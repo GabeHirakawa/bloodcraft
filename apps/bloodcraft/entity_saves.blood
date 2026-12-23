@@ -3,7 +3,7 @@ namespace bloodcraft
 
 /// What `Entities` remembers about the save.
 pub struct EntityArchive {
-    /// Saved entities of kinds that this server does not know, such as minecarts. They go back into the
+    /// Saved entities of kinds that this server does not know, such as villagers. They go back into the
     /// save as they were.
     priv strangers: Map<world.ChunkPos, Vec<nbt.Compound>>
     /// Chunks whose list of entities on the disk is not empty, so that they are saved without entities too.
@@ -57,8 +57,15 @@ pub fn Entities.to_save(mut entities: Entities, chunk: world.ChunkPos, is_leavin
     let saved: Vec<nbt.Compound> = []
     for id in entities.in_chunk(chunk) {
         let .Some(at) = entities.find(id) else { continue }
+        // Riders are saved with what they ride, wherever that is.
+        if entities.list[at].vehicle is .Some(_) { continue }
         if !(entities.list[at].what is .Bolt(_)) { saved.push(entities.saved(at)) }
-        if is_leaving { entities.list[at].gone = true }
+        if is_leaving {
+            entities.list[at].gone = true
+            for rider in entities.list[at].riders.clone() {
+                if entities.find(rider) is .Some(mob) { entities.list[mob].gone = true }
+            }
+        }
     }
     if entities.archive.strangers.get_cloned(chunk) is .Some(strangers) {
         for stranger in move strangers { saved.push(stranger) }
@@ -93,7 +100,17 @@ pub fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
     let rest = if entity.passage.is_leaving { 0i32 } else { entity.passage.cooldown.to_i32() }
     out.insert("PortalCooldown", .Int(rest))
     if entity.name is .Some(name) { out.insert("CustomName", name.clone()) }
+    if !entity.cargo.is_empty() { out.insert("Items", save_slots(entity.cargo)) }
     if !entity.tags.is_empty() { out.insert("Tags", .List([.String(tag.clone()) for tag in entity.tags.items()])) }
+    // Those that this server does not know wait in `rest`.
+    let riders: Vec<nbt.Tag> = []
+    if out.get_list_view("Passengers") is .Some(strangers) {
+        for i in 0..strangers.len { riders.push(strangers[i].clone()) }
+    }
+    for id in entity.riders {
+        if entities.find(id) is .Some(rider) { riders.push(.Compound(entities.saved(rider))) }
+    }
+    if !riders.is_empty() { out.insert("Passengers", .List(riders)) }
     match entity.what {
         .Item(item) => {
             out.insert("Health", short(entity.health.to_i64()))
@@ -119,6 +136,8 @@ pub fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
             add_shooter_fields(mut out)
         }
         .Cloud(cloud) => cloud.add_fields(mut out),
+        .Boat(_) => (),
+        .Cart(cart) => cart.add_fields(entity.kind, mut out),
         // Never saved.
         .Bolt(_) => (),
         .Hanging(hanging) => hanging.add_fields(mut out),
@@ -190,9 +209,34 @@ priv fn short(value: i64) -> nbt.Tag { .Short(std.num.clamp(value, -0x8000, 0x7F
 
 priv fn doubles(v: world.Vec3) -> nbt.Tag { .List([.Double(v.x), .Double(v.y), .Double(v.z)]) }
 
-/// Puts a saved entity in the world. Answers its id, or `.None` if this server does not know its kind or
-/// the save makes no sense.
-pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> Option<u32> {
+/// Puts a saved entity in the world with everyone who rides it. Answers its id, or `.None` if this server
+/// does not know its kind or the save makes no sense.
+pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> Option<u32> { game.wake_tower(saved, 0) }
+
+/// How many may sit on top of each other in a save.
+priv const TALLEST_TOWER: u32 = 16
+
+/// Puts a saved entity in the world with everyone who rides it, unless this server does not know its
+/// kind or the save makes no sense. `below` counts what it rides itself.
+priv fn Game.wake_tower(mut game: Game, saved: nbt.Compound, below: u32) -> Option<u32> {
+    let id = game.wake_alone(saved)?
+    let .Some(tags) = saved.get_list_view("Passengers") else { return .Some(id) }
+    let strangers: Vec<nbt.Tag> = []
+    for i in 0..tags.len {
+        let rider: Option<u32> = if tags[i] is .Compound(fields) && below < TALLEST_TOWER {
+            game.wake_tower(fields, below + 1)
+        } else {
+            .None
+        }
+        if rider is .Some(known) { game.mount(known, id) } else { strangers.push(tags[i].clone()) }
+    }
+    let .Some(at) = game.entities.find(id) else { return .Some(id) }
+    let _ = game.entities.list[at].rest.remove("Passengers")
+    if !strangers.is_empty() { game.entities.list[at].rest.insert("Passengers", .List(strangers)) }
+    .Some(id)
+}
+
+priv fn Game.wake_alone(mut game: Game, saved: nbt.Compound) -> Option<u32> {
     let kind = gamedata.EntityType.from_name(saved.get_str_view("id")?)?
     let position = vector(saved, "Pos")?
     let far = 3.0e7
@@ -265,6 +309,8 @@ priv fn thing_from(kind: gamedata.EntityType, saved: nbt.Compound) -> Option<Wha
         return .Some(.Arrow(Arrow.from_nbt(saved, kind)))
     }
     if kind == gamedata.entity.AREA_EFFECT_CLOUD { return .Some(.Cloud(Cloud.from_nbt(saved))) }
+    if is_cart(kind) { return .Some(.Cart(Cart.from_nbt(saved))) }
+    if is_boat(kind) { return .Some(.Boat(Boat {})) }
     .Some(.Thrown(Thrown.from_nbt(kind, saved)?))
 }
 
@@ -306,7 +352,11 @@ pub fn Game.reload_entity(mut game: Game, id: u32, saved: nbt.Compound) {
     game.entities.list[at].name = .None
     game.entities.list[at].tags = Set.new()
     game.entities.list[at].body.velocity = physics.ZERO
+    // Whoever rides it goes on doing so, whatever the data says.
+    let strangers = game.entities.list[at].rest.remove("Passengers")
     game.entities.list[at].restore(saved)
+    let _ = game.entities.list[at].rest.remove("Passengers")
+    if move strangers is .Some(known) { game.entities.list[at].rest.insert("Passengers", known) }
     game.entities.list[at].uuid = uuid
     game.entities.straighten(at)
     game.entities.list[at].needs_sync = true
@@ -357,6 +407,7 @@ priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
         if tag is .String(word) { entity.tags.insert(word.clone()) }
     }
     entity.rest = saved.clone()
+    entity.load_cargo()
 }
 
 priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {

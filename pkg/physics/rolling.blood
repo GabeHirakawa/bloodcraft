@@ -1,0 +1,221 @@
+/// Minecarts, which follow rails.
+namespace physics
+
+/// A rail, and the way through it.
+@derive(Copy, Eq, Show)
+pub struct Track {
+    pub pos: world.BlockPos
+    /// The two sides that it leads to, seen from its middle. `y` is -1 where a slope goes down.
+    from_: world.BlockPos
+    to: world.BlockPos
+    /// Whether it is a rail that pushes or brakes, and whether it has power.
+    pub is_booster: bool
+    pub has_power: bool
+}
+
+/// What is different from one cart to another.
+@derive(Copy)
+pub struct Ride {
+    pub is_ridden: bool = false
+    pub in_water: bool = false
+    /// The most blocks in a tick.
+    pub fastest: f64 = 0.4
+    /// Where a rider wants to go, as a vector of length 1, or `ZERO`.
+    pub urge: world.Vec3 = ZERO
+}
+
+/// How far above the bottom of its block a cart stands on a rail.
+pub const RAIL_TOP: f64 = 0.0625
+/// How much a slope changes the speed in a tick, and how much of that is left under water.
+priv const SLOPE_PULL: f64 = 0.0078125
+priv const SLOPE_IN_WATER: f64 = 0.2
+/// The most of a cart's speed that a rail passes on.
+priv const FASTEST_ON_TRACK: f64 = 2.0
+/// Riders weigh carts down.
+priv const RIDDEN_PACE: f64 = 0.75
+/// Riders get a cart going that is slower than this, squared, by this much in a tick.
+priv const URGE_BELOW: f64 = 0.01
+priv const URGE: f64 = 0.001
+/// Rails without power halve the speed, and stop carts below this.
+priv const BRAKE_STOPS: f64 = 0.03
+/// How much rails with power add in a tick, and with how much they start a cart that stands.
+priv const BOOST: f64 = 0.06
+priv const KICK: f64 = 0.02
+priv const STANDS_BELOW: f64 = 0.01
+/// Speed for each block of height that a cart loses or wins.
+priv const HEIGHT_TO_SPEED: f64 = 0.05
+/// How much of its speed a cart keeps on the ground, and in the air.
+priv const KEEPS_ON_GROUND: f64 = 0.5
+priv const KEEPS_IN_AIR: f64 = 0.95
+
+/// The rail at a position or right below it.
+pub fn track_at<B: Blocks>(blocks: B, position: world.Vec3) -> Option<Track> {
+    let here = position.block()
+    for pos in [here.neighbor(.Down), here] {
+        let state = blocks.state_at(pos) ?? world.AIR
+        if gamedata.block_tag.RAILS.contains(gamedata.block_of(state).id) { return .Some(Track.of(pos, state)) }
+    }
+    .None
+}
+
+pub fn Track.of(pos: world.BlockPos, state: world.BlockState) -> Track {
+    let shape = gamedata.property(state, "shape") ?? "north_south"
+    let west = world.BlockPos { x: -1, y: 0, z: 0 }
+    let east = world.BlockPos { x: 1, y: 0, z: 0 }
+    let north = world.BlockPos { x: 0, y: 0, z: -1 }
+    let south = world.BlockPos { x: 0, y: 0, z: 1 }
+    let (from_, to) = match shape {
+        "east_west" => (west, east),
+        "ascending_east" => (world.BlockPos { y: -1, ..west }, east),
+        "ascending_west" => (west, world.BlockPos { y: -1, ..east }),
+        "ascending_north" => (north, world.BlockPos { y: -1, ..south }),
+        "ascending_south" => (world.BlockPos { y: -1, ..north }, south),
+        "south_east" => (south, east),
+        "south_west" => (south, west),
+        "north_west" => (north, west),
+        "north_east" => (north, east),
+        _ => (north, south),
+    }
+    Track {
+        pos
+        from_
+        to
+        is_booster: gamedata.block_of(state) == gamedata.block.POWERED_RAIL
+        has_power: gamedata.property(state, "powered") == .Some("true")
+    }
+}
+
+pub fn Track.is_slope(track: Track) -> bool { track.from_.y != track.to.y }
+
+/// The middle of the side of the rail that `end` leads to, where a cart stands on it.
+priv fn Track.end_point(track: Track, end: world.BlockPos) -> world.Vec3 {
+    add(corner(track.pos), world.Vec3 {
+        x: 0.5 + end.x.to_f64() * 0.5
+        y: RAIL_TOP + end.y.to_f64() * 0.5
+        z: 0.5 + end.z.to_f64() * 0.5
+    })
+}
+
+/// How far along the rail a position is, from 0 to 1.
+priv fn Track.progress(track: Track, position: world.Vec3) -> f64 {
+    let start = track.end_point(track.from_)
+    let way = subtract(track.end_point(track.to), start)
+    if way.x == 0.0 { return position.z - track.pos.z.to_f64() }
+    if way.z == 0.0 { return position.x - track.pos.x.to_f64() }
+    ((position.x - start.x) * way.x + (position.z - start.z) * way.z) * 2.0
+}
+
+/// Where on the rail a cart at `position` really is.
+pub fn Track.snap(track: Track, position: world.Vec3) -> world.Vec3 {
+    let start = track.end_point(track.from_)
+    let way = subtract(track.end_point(track.to), start)
+    let rise = way.y * 2.0
+    let at = track.progress(position)
+    // The numbers of the original, which put carts on slopes a little above them.
+    let lift = if rise < 0.0 { 1.0 } else if rise > 0.0 { 0.5 } else { 0.0 }
+    world.Vec3 { x: start.x + way.x * at, y: start.y + rise * at + lift, z: start.z + way.z * at }
+}
+
+priv fn flat_speed(velocity: world.Vec3) -> f64 { (velocity.x * velocity.x + velocity.z * velocity.z).sqrt() }
+
+/// Moves a cart along the rail that it is on. What slows it down comes next, and then `settle`.
+pub fn Body.roll<B: Blocks>(mut body: Body, blocks: B, track: Track, ride: Ride) {
+    let Track { pos, from_, to, .. } = track
+    if track.is_slope() {
+        // Downhill is toward the lower end.
+        let low = if from_.y < 0 { from_ } else { to }
+        let pull = SLOPE_PULL * if ride.in_water { SLOPE_IN_WATER } else { 1.0 }
+        body.velocity.x += low.x.to_f64() * pull
+        body.velocity.z += low.z.to_f64() * pull
+    }
+    let way = world.Vec3 { x: (to.x - from_.x).to_f64(), y: 0.0, z: (to.z - from_.z).to_f64() }
+    let along = if body.velocity.x * way.x + body.velocity.z * way.z < 0.0 { -1.0 } else { 1.0 }
+    let pace = std.f64.min(FASTEST_ON_TRACK, flat_speed(body.velocity)) * along / flat_speed(way)
+    body.velocity = world.Vec3 { x: pace * way.x, y: body.velocity.y, z: pace * way.z }
+
+    let brakes = track.is_booster && !track.has_power
+    let speed = flat_speed(body.velocity)
+    if ride.urge != ZERO && speed * speed < URGE_BELOW {
+        body.velocity = add(body.velocity, scale(ride.urge, URGE))
+        brakes = false
+    }
+    if brakes {
+        body.velocity = if speed < BRAKE_STOPS {
+            ZERO
+        } else {
+            world.Vec3 { x: body.velocity.x * 0.5, y: 0.0, z: body.velocity.z * 0.5 }
+        }
+    }
+
+    let snapped = track.snap(body.position)
+    let height = pos.y.to_f64() + if track.is_slope() { 1.0 } else { 0.0 }
+    body.position = world.Vec3 { y: height, ..snapped }
+    let share = if ride.is_ridden { RIDDEN_PACE } else { 1.0 }
+    let kept = body.velocity
+    let step = world.Vec3 {
+        x: std.f64.clamp(kept.x * share, -ride.fastest, ride.fastest)
+        y: 0.0
+        z: std.f64.clamp(kept.z * share, -ride.fastest, ride.fastest)
+    }
+    // It keeps the speed that it may not use yet.
+    body.velocity = step
+    body.advance(blocks)
+    body.velocity = world.Vec3 {
+        x: if body.velocity.x == 0.0 && step.x != 0.0 { 0.0 } else { kept.x }
+        y: kept.y
+        z: if body.velocity.z == 0.0 && step.z != 0.0 { 0.0 } else { kept.z }
+    }
+    body.on_ground = false
+    let left = body.position.block()
+    for end in [from_, to] {
+        if end.y != 0 && left.x - pos.x == end.x && left.z - pos.z == end.z {
+            body.position.y += end.y.to_f64()
+            break
+        }
+    }
+}
+
+/// Ends a cart's move that began at the height `was` on `track`: it stands on the rail that it came to,
+/// is faster the lower that is, follows the bend, and feels the power of the rail.
+pub fn Body.settle<B: Blocks>(mut body: Body, blocks: B, track: Track, was: f64) {
+    if track_at(blocks, body.position) is .Some(next) {
+        let height = next.snap(body.position).y
+        let speed = flat_speed(body.velocity)
+        if speed > 0.0 {
+            let change = (speed + (was - height) * HEIGHT_TO_SPEED) / speed
+            body.velocity.x *= change
+            body.velocity.z *= change
+        }
+        body.position.y = height
+    }
+    let now = body.position.block()
+    let (x, z) = (now.x - track.pos.x, now.z - track.pos.z)
+    if x != 0 || z != 0 {
+        let speed = flat_speed(body.velocity)
+        body.velocity.x = speed * x.to_f64()
+        body.velocity.z = speed * z.to_f64()
+    }
+    if !track.is_booster || !track.has_power { return }
+    let speed = flat_speed(body.velocity)
+    if speed > STANDS_BELOW {
+        body.velocity.x += body.velocity.x / speed * BOOST
+        body.velocity.z += body.velocity.z / speed * BOOST
+    } else if !track.is_slope() {
+        // It starts away from the block at the end of the track.
+        for end in [track.from_, track.to] {
+            let beside = world.BlockPos { x: track.pos.x + end.x, y: track.pos.y, z: track.pos.z + end.z }
+            if !gamedata.facts(blocks.state_at(beside) ?? world.AIR).has(.ConductsRedstone) { continue }
+            if end.x != 0 { body.velocity.x = -end.x.to_f64() * KICK } else { body.velocity.z = -end.z.to_f64() * KICK }
+            break
+        }
+    }
+}
+
+/// Moves a cart that is on no rail.
+pub fn Body.derail<B: Blocks>(mut body: Body, blocks: B, fastest: f64) {
+    body.velocity.x = std.f64.clamp(body.velocity.x, -fastest, fastest)
+    body.velocity.z = std.f64.clamp(body.velocity.z, -fastest, fastest)
+    if body.on_ground { body.velocity = scale(body.velocity, KEEPS_ON_GROUND) }
+    body.advance(blocks)
+    if !body.on_ground { body.velocity = scale(body.velocity, KEEPS_IN_AIR) }
+}
