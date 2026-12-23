@@ -24,3 +24,6 @@ entry when the pinned compiler no longer needs it.
   standard library alone. `pkg/protocol/cipher.blood` has the AES-CFB8 that Minecraft needs, at about
   25 MB/s on one core.
 - A pattern cannot bind a mutable view into an `Option`. `take` the value, change it and put it back.
+- Two traits in the workspace with a method of the same name make a dot call on a generic value ambiguous
+  (`dot_call`), even in a package that does not depend on both. Give trait methods names of their own:
+  `blocks.Level.get_block`, `light.World.block` and `physics.Blocks.state_at` read the same thing.

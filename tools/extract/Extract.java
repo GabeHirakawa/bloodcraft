@@ -5,6 +5,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -25,12 +28,14 @@ import net.minecraft.core.LayeredRegistryAccess;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistrySynchronization;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.WorldLoader;
@@ -42,10 +47,20 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.StandingAndWallBlockItem;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.GrowingPlantBlock;
+import net.minecraft.world.level.block.SupportType;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockSetType;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
@@ -73,6 +88,7 @@ public final class Extract {
         Extract extract = new Extract();
         write(out, "version.json", version());
         write(out, "blocks.json", extract.blocks());
+        write(out, "behaviors.json", behaviors());
         write(out, "items.json", items());
         write(out, "entities.json", entities());
         write(out, "registries.json", builtInRegistries());
@@ -223,6 +239,101 @@ public final class Extract {
         o.addProperty("collision", shape(state.getCollisionShape(VOID, ORIGIN)));
         o.addProperty("outline", shape(state.getShape(VOID, ORIGIN)));
         return o;
+    }
+
+    /** How each block acts, for pkg/blocks: the class that defines it and what sets it apart there. */
+    private static JsonArray behaviors() throws ReflectiveOperationException {
+        Map<Block, Block> walls = new IdentityHashMap<>();
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (item instanceof StandingAndWallBlockItem places) {
+                walls.put(places.getBlock(), (Block) value(places, "wallBlock"));
+            }
+        }
+        JsonArray blocks = new JsonArray();
+        for (Block block : BuiltInRegistries.BLOCK) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", name(block));
+            // Block itself has no rules, so an empty kind says that there is nothing special.
+            o.addProperty("kind", block.getClass().getSimpleName().replaceAll("^Weathering|Block$", ""));
+            JsonObject related = new JsonObject();
+            for (Class<?> type = block.getClass(); type != Block.class; type = type.getSuperclass()) {
+                for (Field field : type.getDeclaredFields()) {
+                    if (!Modifier.isStatic(field.getModifiers())) {
+                        field.setAccessible(true);
+                        relate(related, field.getName(), field.get(block));
+                    }
+                }
+            }
+            if (walls.containsKey(block)) {
+                related.addProperty("wall", name(walls.get(block)));
+            }
+            WeatheringCopper.getNext(block).ifPresent(next -> related.addProperty("weathered", name(next)));
+            if (block instanceof GrowingPlantBlock) {
+                related.addProperty("body", name((Block) call(GrowingPlantBlock.class, block, "getBodyBlock")));
+                related.addProperty("head", name((Block) call(GrowingPlantBlock.class, block, "getHeadBlock")));
+            }
+            o.add("related", related);
+            o.addProperty("ignite_odds", ((Object2IntMap<?>) value(Blocks.FIRE, "igniteOdds")).getInt(block));
+            o.addProperty("burn_odds", ((Object2IntMap<?>) value(Blocks.FIRE, "burnOdds")).getInt(block));
+            o.addProperty("press_ticks", block instanceof ButtonBlock ? (int) value(block, "ticksToStayPressed") : 0);
+            BlockSetType set = block instanceof DoorBlock || block instanceof TrapDoorBlock
+                || block instanceof BasePressurePlateBlock ? (BlockSetType) value(block, "type") : null;
+            o.addProperty("opens_by_hand", set != null && set.canOpenByHand());
+            o.addProperty("pressed_by_items",
+                set != null && set.pressurePlateSensitivity() == BlockSetType.PressurePlateSensitivity.EVERYTHING);
+            o.addProperty("instrument", block.defaultBlockState().instrument().getSerializedName());
+            JsonArray supports = new JsonArray();
+            for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+                supports.add(supports(state));
+            }
+            o.add("supports", supports);
+            blocks.add(o);
+        }
+        return blocks;
+    }
+
+    private static void relate(JsonObject related, String field, Object value) {
+        if (value instanceof Block block) {
+            related.addProperty(field, name(block));
+        } else if (value instanceof ResourceKey<?> key && key.registryKey().equals(Registries.BLOCK)) {
+            related.addProperty(field, key.identifier().toString());
+        }
+    }
+
+    /** Bits 0 to 5: the middle of each side carries weight. Bits 6 to 11: its rim does. */
+    private static int supports(BlockState state) {
+        int bits = 0;
+        for (Direction side : Direction.values()) {
+            if (state.isFaceSturdy(VOID, ORIGIN, side, SupportType.CENTER)) {
+                bits |= 1 << side.ordinal();
+            }
+            if (state.isFaceSturdy(VOID, ORIGIN, side, SupportType.RIGID)) {
+                bits |= 64 << side.ordinal();
+            }
+        }
+        return bits;
+    }
+
+    private static String name(Block block) {
+        return BuiltInRegistries.BLOCK.getKey(block).toString();
+    }
+
+    private static Object value(Object owner, String name) throws ReflectiveOperationException {
+        for (Class<?> type = owner.getClass(); type != null; type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (field.getName().equals(name)) {
+                    field.setAccessible(true);
+                    return field.get(owner);
+                }
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private static Object call(Class<?> type, Object owner, String name) throws ReflectiveOperationException {
+        var method = type.getDeclaredMethod(name);
+        method.setAccessible(true);
+        return method.invoke(owner);
     }
 
     private static void flag(JsonArray flags, String name, boolean set) {
