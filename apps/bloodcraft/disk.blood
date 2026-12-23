@@ -9,6 +9,8 @@ pub enum DiskJob {
     LoadPlayer { who: ConnectionId, id: std.Uuid }
     SavePlayer { id: std.Uuid, player: anvil.SavedPlayer }
     SaveLevel { state: WorldState }
+    LoadMap { number: u32 }
+    SaveMap { number: u32, saved: nbt.Compound }
     /// The last job. Answered by `Finished`.
     Finish
 }
@@ -21,7 +23,9 @@ pub enum DiskResult {
     PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer> }
     /// There is a save, but it cannot be read. Letting the player in would replace it.
     PlayerDamaged { who: ConnectionId }
-    /// Everything else is on the disk but this many saves of players and the level, which it refused.
+    /// `.None` if there is no such map, or none that can be read.
+    MapLoaded { number: u32, saved: Option<nbt.Compound> }
+    /// Everything else is on the disk but this many saves of players, maps and the level, which it refused.
     Finished { lost: u64 }
 }
 
@@ -35,6 +39,8 @@ pub struct WorldState {
     pub border: Border
     pub teams: scores.Teams
     pub scores: scores.Board
+    /// How many maps players have made. Their numbers start at 0.
+    pub maps: u32
 }
 
 pub fn WorldState.new(name: str) -> WorldState {
@@ -51,6 +57,7 @@ pub fn WorldState.new(name: str) -> WorldState {
         border: Border {}
         teams: scores.Teams.new()
         scores: scores.Board.new()
+        maps: 0
     }
 }
 
@@ -72,6 +79,10 @@ pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
     std.sys.Fs.make_dir_all(regions.entities)?
     let name = std.path.file_name(dir) catch { std.NotFound { .. } => "world" }
     let state = WorldState.new(name)
+    // Even without a level, since the next map must not take the place of one that was saved.
+    if anvil.read_data(dir, LAST_MAP)? is .Some(saved) {
+        state.maps = (std.num.clamp(saved.get_i64("map") ?? -1, -1, MOST_MAPS) + 1).to_u32()
+    }
     let .Some(level) = anvil.read_level(dir)? else {
         // A server that crashed before its first save leaves no level, but maybe chunks. More of them
         // have to come from the same seed.
@@ -98,6 +109,9 @@ pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
 
 priv const SCOREBOARD: str = "minecraft:scoreboard"
 priv const GAME_RULES: str = "minecraft:game_rules"
+priv const LAST_MAP: str = "minecraft:maps/last_id"
+/// Leaves room to count on.
+priv const MOST_MAPS: i64 = 0x7000_0000
 /// Each dimension has its own.
 priv const BORDER: str = "minecraft:world_border"
 
@@ -140,11 +154,12 @@ pub struct Disk {
     regions: Folders
     /// The newest saves that the disk refused, perhaps because it was full.
     players: Map<std.Uuid, anvil.SavedPlayer>
+    maps: Map<u32, nbt.Compound>
     level: Option<WorldState>
 }
 
 pub fn Disk.new(dir: str, regions: Folders) -> Disk {
-    Disk { dir: dir.clone(), regions: regions.clone(), players: [], level: .None }
+    Disk { dir: dir.clone(), regions: regions.clone(), players: [], maps: [], level: .None }
 }
 
 /// Does jobs until the game closes `jobs`, and what was asked before that.
@@ -208,6 +223,26 @@ pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
             disk.write_player(id)
             .None
         }
+        .LoadMap { number } => {
+            if (try disk.maps.get(number)) is .Ok(saved) { return .Some(.MapLoaded { number, saved: .Some(saved) }) }
+            try {
+                .Some(.MapLoaded { number, saved: anvil.read_data(disk.dir, map_id(number))? })
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
+                    .Some(.MapLoaded { number, saved: .None })
+                }
+                e => {
+                    std.sys.Stdio.eprintln("bloodcraft: cannot read map $number: $e")
+                    .Some(.MapLoaded { number, saved: .None })
+                }
+            }
+        }
+        .SaveMap { number, saved } => {
+            disk.maps.insert(number, saved)
+            disk.write_map(number)
+            .None
+        }
         .SaveLevel { state } => {
             disk.level = .Some(state)
             // The game sends this every few minutes: a good time to try the players again too.
@@ -231,7 +266,9 @@ priv fn Disk.write_rest(mut disk: Disk) -> u64 needs { std.sys.Fs, std.sys.Clock
     let ids = [id for id in disk.players.keys()]
     for id in ids { disk.write_player(id) }
     disk.write_level()
-    disk.players.len() + (if disk.level is .Some(_) { 1 } else { 0 })
+    let maps = [number for number in disk.maps.keys()]
+    for number in maps { disk.write_map(number) }
+    disk.players.len() + disk.maps.len() + (if disk.level is .Some(_) { 1 } else { 0 })
 }
 
 /// Writes a player who waits in `players`. They stay there if the disk refuses.
@@ -245,6 +282,22 @@ priv fn Disk.write_player(mut disk: Disk, id: std.Uuid) needs { std.sys.Fs, std.
         e => std.sys.Stdio.eprintln("bloodcraft: cannot save the player ${id.text()}: $e")
     }
 }
+
+/// The same for a map. It also waits for a level that the disk refused, which has the count of maps: after
+/// a crash without it, another map would get the same number.
+priv fn Disk.write_map(mut disk: Disk, number: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    if disk.level is .Some(_) { return }
+    let .Ok(saved) = (try disk.maps.get(number)) else { return }
+    try {
+        anvil.write_data(disk.dir, map_id(number), saved)?
+        let _ = disk.maps.remove(number)
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
+        e => std.sys.Stdio.eprintln("bloodcraft: cannot save map $number: $e")
+    }
+}
+
+priv fn map_id(number: u32) -> str { "minecraft:maps/$number" }
 
 /// The same for the level.
 priv fn Disk.write_level(mut disk: Disk) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -268,6 +321,11 @@ priv fn save_state(dir: str, state: WorldState, now_ms: i64)
     state.teams.save(mut scoreboard)
     state.scores.save(mut scoreboard)
     anvil.write_data(dir, SCOREBOARD, scoreboard)?
+    if state.maps > 0 {
+        let last = nbt.Compound.new()
+        last.push("map", .Int((state.maps - 1).to_i32()))
+        anvil.write_data(dir, LAST_MAP, last)?
+    }
     anvil.write_clocks(dir, state.clocks)?
     anvil.write_weather(dir, state.weather)?
     anvil.write_data(anvil.dimension_dir(dir, OVERWORLD)?, BORDER, state.border.save())?
