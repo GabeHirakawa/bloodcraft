@@ -50,10 +50,10 @@ that as its speed.
 
 What cannot be turned off, so that **the Java servers still do more**:
 
-- they run their full chunk generator even for flat chunks, and their natural terrain has the
-  structures that Bloodcraft still lacks;
-- they check each move against blocks, let players push each other, and send footsteps;
-- they keep the Nether and the End running.
+- they run their full chunk generator even for flat chunks;
+- they check each move against blocks, let players push each other, and send footsteps.
+
+Results from before commit 8873c5f have one more difference: Bloodcraft ran no Nether or End.
 
 Say so wherever the numbers are shown, and take a line out when Bloodcraft catches up.
 
