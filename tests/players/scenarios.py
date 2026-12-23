@@ -820,7 +820,7 @@ async def hoppers(target: Target) -> None:
     async with target.player("miner") as player:
         await _clear(player)
         x, ground, z = await _clearing(player)
-        await _fly_to(player, x + 2.5, ground + 2, z + 0.5)
+        await _fly_to(player, x + 1.5, ground + 2, z + 0.5)
         below = await _put(player, "chest", (x, ground, z))
         # Without sneaking, the click would open the chest.
         player.sneak(True)
