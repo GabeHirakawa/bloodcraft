@@ -1,0 +1,776 @@
+/// Random ticks: what grows, spreads, decays and rusts by itself.
+namespace blocks
+
+/// A cube of 16 blocks a side that gets random ticks. `corner` is its lowest block.
+@derive(Copy, Eq, Show)
+pub struct RandomSection { pub corner: world.BlockPos }
+
+/// One block to either side.
+priv const NEAR: [i32; 3] = [-1, 0, 1]
+priv const NEAR_OR_ABOVE: [i32; 2] = [0, 1]
+/// Four blocks to either side.
+priv const WIDE: [i32; 9] = [-4, -3, -2, -1, 0, 1, 2, 3, 4]
+
+/// The chance per random tick that a block rusts at all.
+priv const RUST_CHANCE: f64 = 0.05688889
+
+priv fn run_random_ticks<L: Level>(mut rules: Rules, mut level: L, ticking: [RandomSection]) {
+    for section in ticking {
+        for _ in 0..rules.options.random_tick_speed {
+            let bits = rules.random.next()
+            let pos = world.BlockPos {
+                x: section.corner.x + (bits & 15).to_i32()
+                y: section.corner.y + ((bits >> 16) & 15).to_i32()
+                z: section.corner.z + ((bits >> 8) & 15).to_i32()
+            }
+            let state = level.get_block(pos)
+            if !gamedata.facts(state).has(.RandomTicks) { continue }
+            rules.on_random_tick(mut level, pos, state)
+            if holds(state, .Lava) { lava_fire(mut rules, mut level, pos) }
+        }
+    }
+}
+
+/// One random tick of the block at `pos`.
+pub fn Rules.on_random_tick<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    match kind_of(state) {
+        .Crop | .Carrot | .Potato => rules.grow_crop(mut level, pos, state),
+        .Beetroot | .TorchflowerCrop => {
+            if rules.random.below(3) != 0 { rules.grow_crop(mut level, pos, state) }
+        }
+        .Stem => rules.grow_stem(mut level, pos, state),
+        .PitcherCrop => if !is_upper(state) && rules.grows_now(level, pos, state) {
+            grow_pitcher(mut rules, mut level, pos, state, 1)
+        }
+        .NetherWart => rules.maybe_age(mut level, pos, state, 10),
+        .Cocoa => rules.maybe_age(mut level, pos, state, 5),
+        .SweetBerryBush => if rules.random.below(5) == 0 && level.light(pos.neighbor(.Up), .Full) >= 9 {
+            rules.age(mut level, pos, state, 1)
+        }
+        .SugarCane => rules.grow_cane(mut level, pos, state),
+        .Cactus => rules.grow_cactus(mut level, pos, state),
+        .BambooStalk => {
+            if number_of(state, .Stage) != 0 || rules.random.below(3) != 0 { return }
+            let above = pos.neighbor(.Up)
+            if !level.get_block(above).is_air() || level.light(above, .Full) < 9 { return }
+            let height = bamboo_run(level, pos, .Down) + 1
+            if height < MAX_BAMBOO { grow_bamboo(mut rules, mut level, pos, state, height) }
+        }
+        .BambooSapling => {
+            let above = pos.neighbor(.Up)
+            if rules.random.below(3) == 0 && level.get_block(above).is_air() && level.light(above, .Full) >= 9 {
+                sprout_bamboo(mut rules, mut level, pos)
+            }
+        }
+        .Kelp | .CaveVines | .WeepingVines | .TwistingVines => {
+            let chance = if kind_of(state) is .Kelp { 0.14 } else { 0.1 }
+            if number_of(state, .Age) >= MAX_VINE_AGE || rules.random.unit() >= chance { return }
+            let there = pos.neighbor(growth_of(state))
+            if !vine_grows_into(state, level.get_block(there)) { return }
+            extend_vine(mut rules, mut level, there, state, number_of(state, .Age) + 1)
+        }
+        .Sapling | .MangrovePropagule => {
+            if is_on(state, .Hanging) {
+                rules.age(mut level, pos, state, 1)
+            } else {
+                let bright = kind_of(state) is .MangrovePropagule || level.light(pos.neighbor(.Up), .Now) >= 9
+                if bright && rules.random.below(7) == 0 { rules.advance_tree(mut level, pos, state) }
+            }
+        }
+        .Leaves | .MangroveLeaves | .TintedParticleLeaves | .UntintedParticleLeaves => {
+            if !is_on(state, .Persistent) && number_of(state, .Distance) == LEAVES_REACH {
+                break_off(mut rules, mut level, pos, state)
+            }
+        }
+        .Farmland => rules.wet_farmland(mut level, pos, state),
+        .Grass | .Mycelium => rules.spread_grass(mut level, pos, state),
+        .Nylium => if !gets_light_from_above(level, pos, state) {
+            let _ = rules.set_block(mut level, pos, gamedata.state.NETHERRACK, CHANGE)
+        }
+        .Mushroom => rules.spread_mushroom(mut level, pos, state),
+        .Vine => rules.spread_vine(mut level, pos, state),
+        .ChorusFlower => rules.grow_chorus(mut level, pos, state),
+        .Ice => {
+            let opacity = gamedata.facts(state).opacity
+            if level.light(pos, .Ignored) > 11 - opacity { melt(mut rules, mut level, pos, state) }
+        }
+        .SnowLayer => if level.light(pos, .Ignored) > 11 { break_off(mut rules, mut level, pos, state) }
+        .RedStoneOre => if is_on(state, .Lit) {
+            let _ = rules.set_block(mut level, pos, with_on(state, .Lit, false), CHANGE)
+        }
+        .BuddingAmethyst => rules.grow_amethyst(mut level, pos),
+        .PointedDripstone | .SulfurSpike | .Icicle => rules.grow_spike(mut level, pos, state),
+        .TurtleEgg => rules.hatch_turtles(mut level, pos, state),
+        .NetherPortal => {
+            // Harder worlds send more piglins.
+            if rules.random.below(2000) < rules.options.difficulty.to_u64() {
+                rules.effects.push(.Hatch { pos, state })
+            }
+        }
+        .CopperFull | .CopperStair | .CopperSlab | .CopperDoor | .CopperTrapDoor | .CopperGrate
+        | .CopperBulb | .CopperBars | .CopperChain | .CopperChest | .CopperGolemStatue | .LightningRod
+        | .Lantern => rules.rust(mut level, pos, state),
+        _ => (),
+    }
+}
+
+/// Makes a plant `by` older, up to its last age.
+priv fn Rules.age<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, plant: world.BlockState, by: i32,
+) {
+    let age = std.num.min(number_of(plant, .Age) + by, highest(plant, .Age))
+    let _ = rules.set_block(mut level, pos, with_number(plant, .Age, age), QUIET)
+}
+
+priv fn Rules.maybe_age<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, plant: world.BlockState, one_in: u64,
+) requires one_in > 0 {
+    if rules.random.below(one_in) == 0 { rules.age(mut level, pos, plant, 1) }
+}
+
+/// How fast a crop grows here: wet farmland helps, rows of the same crop side by side do not.
+priv fn crop_speed<L: Level>(level: L, pos: world.BlockPos, crop: world.BlockState) -> f64 {
+    let speed: f64 = 1.0
+    for dx in NEAR {
+        for dz in NEAR {
+            let soil = level.get_block(world.BlockPos { x: pos.x + dx, y: pos.y - 1, z: pos.z + dz })
+            if !has_tag(soil, gamedata.block_tag.GROWS_CROPS) { continue }
+            let bonus: f64 = if number_of(soil, .Moisture) > 0 { 3.0 } else { 1.0 }
+            speed += if dx == 0 && dz == 0 { bonus } else { bonus / 4.0 }
+        }
+    }
+    let north = pos.neighbor(.North)
+    let south = pos.neighbor(.South)
+    let along_x = grows_same(level, crop, pos.neighbor(.West)) || grows_same(level, crop, pos.neighbor(.East))
+    let along_z = grows_same(level, crop, north) || grows_same(level, crop, south)
+    let crowded = (along_x && along_z) || grows_same(level, crop, north.neighbor(.West)) || grows_same(level, crop, north.neighbor(.East))
+        || grows_same(level, crop, south.neighbor(.West)) || grows_same(level, crop, south.neighbor(.East))
+    if crowded { speed / 2.0 } else { speed }
+}
+
+priv fn grows_same<L: Level>(level: L, crop: world.BlockState, pos: world.BlockPos) -> bool {
+    same_block(level.get_block(pos), crop)
+}
+
+priv fn Rules.grows_now<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, crop: world.BlockState,
+) -> bool {
+    rules.random.below((25.0 / crop_speed(level, pos, crop)).to_u64() + 1) == 0
+}
+
+priv fn Rules.grow_crop<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, crop: world.BlockState,
+) {
+    if level.light(pos, .Full) < 9 { return }
+    if number_of(crop, .Age) == highest(crop, .Age) && !(kind_of(crop) is .TorchflowerCrop) { return }
+    if rules.grows_now(level, pos, crop) { rules.age_crop(mut level, pos, crop, 1) }
+}
+
+/// A torchflower becomes another block once it is grown; other crops only get older.
+priv fn Rules.age_crop<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, crop: world.BlockState, by: i32,
+) {
+    if kind_of(crop) is .TorchflowerCrop && number_of(crop, .Age) + by > highest(crop, .Age) {
+        let _ = rules.set_block(mut level, pos, gamedata.state.TORCHFLOWER, QUIET)
+        return
+    }
+    rules.age(mut level, pos, crop, by)
+}
+
+priv fn Rules.grow_stem<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, stem: world.BlockState,
+) {
+    if level.light(pos, .Full) < 9 || !rules.grows_now(level, pos, stem) { return }
+    if number_of(stem, .Age) < highest(stem, .Age) {
+        rules.age(mut level, pos, stem, 1)
+        return
+    }
+    let face = world.HORIZONTAL_FACES[rules.random.below(4)]
+    let there = pos.neighbor(face)
+    let soil = level.get_block(there.neighbor(.Down))
+    let fruit = turns_into(stem) ?? return
+    let holds_fruit = if fruit == gamedata.block.MELON { gamedata.block_tag.SUPPORTS_MELON_STEM_FRUIT } else { gamedata.block_tag.SUPPORTS_PUMPKIN_STEM_FRUIT }
+    if !level.get_block(there).is_air() || !has_tag(soil, holds_fruit) { return }
+    let _ = rules.set_block(mut level, there, fruit.default_state(), CHANGE)
+    let attached = (partner_of(stem) ?? return).default_state()
+    let _ = rules.set_block(mut level, pos, with_facing(attached, face), CHANGE)
+}
+
+priv const PITCHER_GROWN: i32 = 4
+
+priv fn grow_pitcher<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, crop: world.BlockState, by: i32,
+) {
+    let above = pos.neighbor(.Up)
+    let age = std.num.min(number_of(crop, .Age) + by, PITCHER_GROWN)
+    let is_tall = age >= PITCHER_IS_TALL
+    let over = level.get_block(above)
+    let has_room = !is_tall || over.is_air() || same_block(over, crop)
+    if number_of(crop, .Age) >= PITCHER_GROWN || level.light(pos, .Full) < 8 || !has_room { return }
+    let new = with_number(crop, .Age, age)
+    let _ = rules.set_block(mut level, pos, new, QUIET)
+    if is_tall { let _ = rules.set_block(mut level, above, with_index(new, .Half, UPPER), CHANGE) }
+}
+
+priv fn stalk_height<L: Level>(level: L, pos: world.BlockPos, stalk: world.BlockState) -> i32 {
+    let height: i32 = 1
+    // No taller one grows, so there is no need to count on.
+    while height < 4 && same_block(level.get_block(along(pos, .Down, height)), stalk) { height += 1 }
+    height
+}
+
+priv fn Rules.grow_cane<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, cane: world.BlockState,
+) {
+    let above = pos.neighbor(.Up)
+    if !level.get_block(above).is_air() || stalk_height(level, pos, cane) >= 3 { return }
+    let age = number_of(cane, .Age)
+    if age == 15 {
+        let _ = rules.set_block(mut level, above, gamedata.state.SUGAR_CANE, CHANGE)
+        age = -1
+    }
+    let _ = rules.set_block(mut level, pos, with_number(cane, .Age, age + 1), UNNOTICED)
+}
+
+priv fn Rules.grow_cactus<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, cactus: world.BlockState,
+) {
+    let above = pos.neighbor(.Up)
+    if !level.get_block(above).is_air() { return }
+    let height = stalk_height(level, pos, cactus)
+    let age = number_of(cactus, .Age)
+    if height >= 3 && age == 15 { return }
+    if age == 8 && survives(level, above, gamedata.state.CACTUS) {
+        if rules.random.unit() <= if height >= 3 { 0.25 } else { 0.1 } {
+            let _ = rules.set_block(mut level, above, gamedata.state.CACTUS_FLOWER, CHANGE)
+        }
+    } else if age == 15 {
+        let _ = rules.set_block(mut level, above, gamedata.state.CACTUS, CHANGE)
+        let young = with_number(cactus, .Age, 0)
+        let _ = rules.set_block(mut level, pos, young, UNNOTICED)
+        rules.update_state(mut level, above, young, gamedata.block.CACTUS)
+        return
+    }
+    let _ = rules.set_block(mut level, pos, with_number(cactus, .Age, age + 1), UNNOTICED)
+}
+
+priv const MAX_BAMBOO: i32 = 16
+priv const BAMBOO_BARE: u16 = 0
+priv const BAMBOO_SMALL: u16 = 1
+priv const BAMBOO_LARGE: u16 = 2
+
+/// How many pieces of bamboo follow the one at `pos`.
+priv fn bamboo_run<L: Level>(level: L, pos: world.BlockPos, way: world.Face) -> i32 {
+    let count: i32 = 0
+    while count < MAX_BAMBOO && kind_of(level.get_block(along(pos, way, count + 1))) is .BambooStalk { count += 1 }
+    count
+}
+
+priv fn sprout_bamboo<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let stalk = with_index(gamedata.state.BAMBOO, .Leaves, BAMBOO_SMALL)
+    let _ = rules.set_block(mut level, pos.neighbor(.Up), stalk, CHANGE)
+}
+
+/// Puts another piece on top of the one at `pos`, which is the `height`th from the ground.
+priv fn grow_bamboo<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, top: world.BlockState, height: i32,
+) {
+    let below_pos = pos.neighbor(.Down)
+    let below = level.get_block(below_pos)
+    let second_pos = below_pos.neighbor(.Down)
+    let second = level.get_block(second_pos)
+    let on_bamboo = kind_of(second) is .BambooStalk
+    let leaves = BAMBOO_SMALL
+    if kind_of(below) is .BambooStalk && index_of(below, .Leaves) != BAMBOO_BARE {
+        leaves = BAMBOO_LARGE
+        if on_bamboo {
+            let _ = rules.set_block(mut level, below_pos, with_index(below, .Leaves, BAMBOO_SMALL), CHANGE)
+            let _ = rules.set_block(mut level, second_pos, with_index(second, .Leaves, BAMBOO_BARE), CHANGE)
+        }
+    }
+    let thick = number_of(top, .Age) == 1 || on_bamboo
+    let done = height == MAX_BAMBOO - 1 || (height >= 11 && rules.random.unit() < 0.25)
+    let new = with_index(gamedata.state.BAMBOO, .Leaves, leaves)
+    new = with_number(with_number(new, .Age, if thick { 1 } else { 0 }), .Stage, if done { 1 } else { 0 })
+    let _ = rules.set_block(mut level, pos.neighbor(.Up), new, CHANGE)
+}
+
+priv const MAX_VINE_AGE: i32 = 25
+
+priv fn vine_grows_into(vine: world.BlockState, there: world.BlockState) -> bool {
+    if kind_of(vine) is .Kelp { is_block(there, gamedata.block.WATER) } else { there.is_air() }
+}
+
+priv fn extend_vine<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, vine: world.BlockState, age: i32,
+) {
+    let new = with_number(vine, .Age, age)
+    if kind_of(vine) is .CaveVines { new = with_on(new, .Berries, rules.random.unit() < 0.11) }
+    let _ = rules.set_block(mut level, pos, new, CHANGE)
+}
+
+/// A sapling needs two pushes. The second makes a tree, which the caller places.
+pub fn Rules.advance_tree<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, sapling: world.BlockState,
+) {
+    if number_of(sapling, .Stage) == 0 {
+        let _ = rules.set_block(mut level, pos, with_number(sapling, .Stage, 1), UNNOTICED)
+    } else {
+        rules.effects.push(.GrowTree { pos, sapling })
+    }
+}
+
+priv fn Rules.wet_farmland<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, soil: world.BlockState,
+) {
+    let moisture = number_of(soil, .Moisture)
+    let above = pos.neighbor(.Up)
+    if is_near_water(level, pos) || level.rains_at(above) {
+        if moisture < 7 { let _ = rules.set_block(mut level, pos, with_number(soil, .Moisture, 7), QUIET) }
+    } else if moisture > 0 {
+        let _ = rules.set_block(mut level, pos, with_number(soil, .Moisture, moisture - 1), QUIET)
+    } else if !has_tag(level.get_block(above), gamedata.block_tag.MAINTAINS_FARMLAND) {
+        turn_to_dirt(mut rules, mut level, pos)
+    }
+}
+
+/// Farmland drinks from four blocks away, on its own height or one above.
+priv fn is_near_water<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    for dy in NEAR_OR_ABOVE {
+        for dz in WIDE {
+            for dx in WIDE {
+                if holds_water(level.get_block(world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz })) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any light comes through the block above into the top of this one.
+priv fn gets_light_from_above<L: Level>(level: L, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let above = gamedata.facts(level.get_block(pos.neighbor(.Up)))
+    let _ = state
+    above.opacity < 15 && !(above.has(.ShapeOccludesLight) && above.has(.OpaqueDown))
+}
+
+priv fn grass_lives<L: Level>(level: L, pos: world.BlockPos, grass: world.BlockState) -> bool {
+    let above = level.get_block(pos.neighbor(.Up))
+    if is_block(above, gamedata.block.SNOW) && number_of(above, .Layers) == 1 { return true }
+    if fluid_of(above) is .Some(inside) && inside.amount == 8 { return false }
+    gets_light_from_above(level, pos, grass)
+}
+
+priv fn Rules.spread_grass<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, grass: world.BlockState,
+) {
+    if !grass_lives(level, pos, grass) {
+        turn_to_dirt(mut rules, mut level, pos)
+        return
+    }
+    if level.light(pos.neighbor(.Up), .Now) < 9 { return }
+    let fresh = gamedata.block_of(grass).default_state()
+    for _ in 0..4 {
+        let dx = rules.random.below(3).to_i32() - 1
+        let dy = rules.random.below(5).to_i32() - 3
+        let dz = rules.random.below(3).to_i32() - 1
+        let there = world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+        if !is_block(level.get_block(there), gamedata.block.DIRT) || !grass_lives(level, there, fresh) { continue }
+        let above = level.get_block(there.neighbor(.Up))
+        if holds_water(above) { continue }
+        let _ = rules.set_block(mut level, there, with_on(fresh, .Snowy, has_tag(above, gamedata.block_tag.SNOW)), CHANGE)
+    }
+}
+
+/// Whether at most four of the same are near, as mushrooms and vines need to spread.
+priv fn has_room_to_spread<L: Level>(level: L, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let others: u32 = 0
+    for dy in NEAR {
+        for dz in WIDE {
+            for dx in WIDE {
+                let there = level.get_block(world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz })
+                if same_block(there, state) { others += 1 }
+            }
+        }
+        if others > 4 { return false }
+    }
+    true
+}
+
+priv fn mushroom_fits<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    if !level.get_block(pos).is_air() { return false }
+    let below = level.get_block(pos.neighbor(.Down))
+    has_tag(below, gamedata.block_tag.OVERRIDES_MUSHROOM_LIGHT_REQUIREMENT)
+        || (level.light(pos, .Full) < 13 && gamedata.facts(below).has(.Occludes))
+}
+
+priv fn Rules.spread_mushroom<L: Level>(
+    mut rules: Rules, mut level: L, start: world.BlockPos, mushroom: world.BlockState,
+) {
+    let pos = start
+    if rules.random.below(25) != 0 || !has_room_to_spread(level, pos, mushroom) { return }
+    let there = rules.wander(pos)
+    for _ in 0..4 {
+        if mushroom_fits(level, there) { pos = there }
+        there = rules.wander(pos)
+    }
+    if mushroom_fits(level, there) { let _ = rules.set_block(mut level, there, mushroom, QUIET) }
+}
+
+priv fn Rules.wander(mut rules: Rules, pos: world.BlockPos) -> world.BlockPos {
+    let dy = rules.random.below(2).to_i32() - rules.random.below(2).to_i32()
+    step_aside(mut rules, pos, dy)
+}
+
+priv fn Rules.spread_vine<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, vine: world.BlockState,
+) {
+    if !rules.options.vines_spread || rules.random.below(4) != 0 { return }
+    let face = world.FACES[rules.random.below(6)]
+    if face.is_horizontal() && !is_on(vine, side_prop(face)) {
+        rules.spread_vine_sideways(mut level, pos, vine, face)
+        return
+    }
+    let above = pos.neighbor(.Up)
+    if face is .Up && pos.y < rules.options.max_y {
+        if covers_side(level.get_block(above), .Down) {
+            let _ = rules.set_block(mut level, pos, with_on(vine, .Up, true), QUIET)
+            return
+        }
+        if level.get_block(above).is_air() {
+            if !has_room_to_spread(level, pos, vine) { return }
+            let new = vine
+            for side in world.HORIZONTAL_FACES {
+                let holder = level.get_block(above.neighbor(side))
+                if rules.random.below(2) == 0 || !covers_side(holder, side.opposite()) {
+                    new = with_on(new, side_prop(side), false)
+                }
+            }
+            if climbs_wall(new) { let _ = rules.set_block(mut level, above, new, QUIET) }
+            return
+        }
+    }
+    if pos.y <= rules.options.min_y { return }
+    let below_pos = pos.neighbor(.Down)
+    let below = level.get_block(below_pos)
+    if !below.is_air() && !(kind_of(below) is .Vine) { return }
+    let old = if below.is_air() { gamedata.state.VINE } else { below }
+    let new = old
+    for side in world.HORIZONTAL_FACES {
+        if rules.random.below(2) == 0 && is_on(vine, side_prop(side)) { new = with_on(new, side_prop(side), true) }
+    }
+    if new != old && climbs_wall(new) { let _ = rules.set_block(mut level, below_pos, new, QUIET) }
+}
+
+priv fn climbs_wall(vine: world.BlockState) -> bool {
+    for side in world.HORIZONTAL_FACES {
+        if is_on(vine, side_prop(side)) { return true }
+    }
+    false
+}
+
+/// Vine grows on along a wall, around its corner, or onto one beside it.
+priv fn Rules.spread_vine_sideways<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, vine: world.BlockState, face: world.Face,
+) {
+    if !has_room_to_spread(level, pos, vine) { return }
+    let there = pos.neighbor(face)
+    let edge = level.get_block(there)
+    if !edge.is_air() {
+        if covers_side(edge, face.opposite()) {
+            let _ = rules.set_block(mut level, pos, with_on(vine, side_prop(face), true), QUIET)
+        }
+        return
+    }
+    let bare = gamedata.state.VINE
+    let turns: [world.Face; 2] = [face.clockwise(), face.counter_clockwise()]
+    for turn in turns {
+        if is_on(vine, side_prop(turn)) && covers_side(level.get_block(there.neighbor(turn)), turn.opposite()) {
+            let _ = rules.set_block(mut level, there, with_on(bare, side_prop(turn), true), QUIET)
+            return
+        }
+    }
+    for turn in turns {
+        let corner = there.neighbor(turn)
+        let holder = level.get_block(pos.neighbor(turn))
+        if is_on(vine, side_prop(turn)) && level.get_block(corner).is_air() && covers_side(holder, face) {
+            let _ = rules.set_block(mut level, corner, with_on(bare, side_prop(face.opposite()), true), QUIET)
+            return
+        }
+    }
+    if rules.random.unit() < 0.05 && covers_side(level.get_block(there.neighbor(.Up)), .Down) {
+        let _ = rules.set_block(mut level, there, with_on(bare, .Up, true), QUIET)
+    }
+}
+
+priv const CHORUS_DEAD: i32 = 5
+
+priv fn Rules.grow_chorus<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, flower: world.BlockState,
+) {
+    let above = pos.neighbor(.Up)
+    let age = number_of(flower, .Age)
+    if !level.get_block(above).is_air() || above.y > rules.options.max_y || age >= CHORUS_DEAD { return }
+    let up = false
+    let rooted = false
+    let below = level.get_block(pos.neighbor(.Down))
+    if has_tag(below, gamedata.block_tag.SUPPORTS_CHORUS_FLOWER) || below.is_air() {
+        up = true
+    } else if kind_of(below) is .ChorusPlant {
+        let height: i32 = 1
+        for _ in 0..4 {
+            let next = level.get_block(along(pos, .Down, height + 1))
+            if !(kind_of(next) is .ChorusPlant) {
+                rooted = has_tag(next, gamedata.block_tag.SUPPORTS_CHORUS_FLOWER)
+                break
+            }
+            height += 1
+        }
+        up = height < 2 || height <= rules.random.below(if rooted { 5 } else { 4 }).to_i32()
+    }
+    if up && is_open(level, above, .None) && level.get_block(above.neighbor(.Up)).is_air() {
+        rules.grow_chorus_stalk(mut level, pos)
+        rules.bloom_chorus(mut level, above, age)
+        return
+    }
+    let branched = false
+    if age < 4 {
+        for _ in 0..rules.random.below(4) + if rooted { 1 } else { 0 } {
+            let face = world.HORIZONTAL_FACES[rules.random.below(4)]
+            let there = pos.neighbor(face)
+            let free = level.get_block(there).is_air() && level.get_block(there.neighbor(.Down)).is_air()
+            if free && is_open(level, there, .Some(face.opposite())) {
+                rules.bloom_chorus(mut level, there, age + 1)
+                branched = true
+            }
+        }
+    }
+    if branched {
+        rules.grow_chorus_stalk(mut level, pos)
+    } else {
+        let _ = rules.set_block(mut level, pos, with_number(flower, .Age, CHORUS_DEAD), QUIET)
+        rules.effects.push(.Show { event: .ChorusDies, pos, data: 0 })
+    }
+}
+
+priv fn is_open<L: Level>(level: L, pos: world.BlockPos, skip: Option<world.Face>) -> bool {
+    for face in world.HORIZONTAL_FACES {
+        if skip != .Some(face) && !level.get_block(pos.neighbor(face)).is_air() { return false }
+    }
+    true
+}
+
+priv fn Rules.bloom_chorus<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, age: i32) {
+    let _ = rules.set_block(mut level, pos, with_number(gamedata.state.CHORUS_FLOWER, .Age, age), QUIET)
+    rules.effects.push(.Show { event: .ChorusGrows, pos, data: 0 })
+}
+
+priv fn Rules.grow_chorus_stalk<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let plant = gamedata.state.CHORUS_PLANT
+    for face in world.FACES {
+        plant = with_on(plant, side_prop(face), chorus_joins(plant, level.get_block(pos.neighbor(face)), face))
+    }
+    let _ = rules.set_block(mut level, pos, plant, QUIET)
+}
+
+priv fn Rules.grow_amethyst<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    if rules.random.below(5) != 0 { return }
+    let face = world.FACES[rules.random.below(6)]
+    let there = pos.neighbor(face)
+    let old = level.get_block(there)
+    let block = gamedata.block_of(old)
+    let next = if old.is_air() || is_water_source(old) && kind_of(old) is .Liquid {
+        gamedata.block.SMALL_AMETHYST_BUD
+    } else if facing_of(old) != face {
+        return
+    } else if block == gamedata.block.SMALL_AMETHYST_BUD {
+        gamedata.block.MEDIUM_AMETHYST_BUD
+    } else if block == gamedata.block.MEDIUM_AMETHYST_BUD {
+        gamedata.block.LARGE_AMETHYST_BUD
+    } else if block == gamedata.block.LARGE_AMETHYST_BUD {
+        gamedata.block.AMETHYST_CLUSTER
+    } else {
+        return
+    }
+    let new = with_on(with_facing(next.default_state(), face), .Waterlogged, is_water_source(old))
+    let _ = rules.set_block(mut level, there, new, CHANGE)
+}
+
+priv fn Rules.hatch_turtles<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, eggs: world.BlockState,
+) {
+    if !has_tag(level.get_block(pos.neighbor(.Down)), gamedata.block_tag.SAND) { return }
+    if rules.random.unit() >= rules.options.turtle_hatch_chance { return }
+    let hatch = number_of(eggs, .Hatch)
+    if hatch < 2 {
+        let _ = rules.set_block(mut level, pos, with_number(eggs, .Hatch, hatch + 1), QUIET)
+    } else {
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+        rules.effects.push(.Hatch { pos, state: eggs })
+    }
+}
+
+/// Copper rusts to its next stage. Neighbors that are less rusty hold it back.
+priv fn Rules.rust<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, copper: world.BlockState,
+) {
+    let next = turns_into(copper) ?? return
+    if kind_of(copper) is .CopperChest && (index_of(copper, .Type) == CHEST_RIGHT || level.activity(pos) > 0) {
+        return
+    }
+    if rules.random.unit() >= RUST_CHANCE { return }
+    let own = rust_stage(copper) ?? return
+    let same: u32 = 0
+    let older: u32 = 0
+    for dx in WIDE {
+        for dy in WIDE {
+            for dz in WIDE {
+                if dx.abs() + dy.abs() + dz.abs() > 4 || (dx == 0 && dy == 0 && dz == 0) { continue }
+                let there = level.get_block(world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz })
+                let .Some(stage) = rust_stage(there) else { continue }
+                if stage < own { return }
+                if stage > own { older += 1 } else { same += 1 }
+            }
+        }
+    }
+    let share = (older + 1).to_f64() / (older + same + 1).to_f64()
+    let chance = share * share * if own == 0 { 0.75 } else { 1.0 }
+    if rules.random.unit() < chance { let _ = rules.set_block(mut level, pos, as_block(copper, next), CHANGE) }
+}
+
+/// How rusty copper is, from 0 to 3. `.None` for all else, and for waxed copper.
+priv fn rust_stage(state: world.BlockState) -> Option<u8> {
+    match kind_of(state) {
+        .CopperFull | .CopperStair | .CopperSlab | .CopperDoor | .CopperTrapDoor | .CopperGrate
+        | .CopperBulb | .CopperBars | .CopperChain | .CopperChest | .CopperGolemStatue | .LightningRod
+        | .Lantern => (),
+        _ => return .None,
+    }
+    let left: u8 = 0
+    let block = gamedata.block_of(state)
+    while block_or_none(BEHAVIORS[block.id.to_u64()].turns_into) is .Some(next) {
+        left += 1
+        block = next
+    }
+    if left > 0 { return .Some(3 - left) }
+    // Nothing comes after the last stage, nor after wax.
+    if gamedata.block_of(state).name().starts_with("minecraft:oxidized_") { .Some(3) } else { .None }
+}
+
+priv const SPIKE_GROWTH_CHANCE: f64 = 0.011377778
+
+priv fn Rules.grow_spike<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, spike: world.BlockState,
+) {
+    let above = level.get_block(pos.neighbor(.Up))
+    let is_root = is_spike(spike, .Down) && !same_block(above, spike)
+    let icy = kind_of(spike) is .Icicle
+    if icy && !is_root && icicle_melts(rules, level, pos) {
+        let loose = is_spike(spike, .Down)
+            && (index_of(spike, .Thickness) != SPIKE_TIP || level.get_block(pos.neighbor(.Down)).is_air())
+        if loose {
+            drop_stalactite(mut rules, mut level, pos)
+        } else {
+            let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH)
+        }
+        return
+    }
+    if rules.random.unit() >= SPIKE_GROWTH_CHANCE || !is_root { return }
+    let feeds = match kind_of(spike) {
+        .PointedDripstone => is_block(above, gamedata.block.DRIPSTONE_BLOCK)
+            && is_water_source(level.get_block(along(pos, .Up, 2))),
+        .Icicle => is_block(above, gamedata.block.PACKED_ICE) && !icicle_melts(rules, level, pos),
+        _ => false,
+    }
+    if !feeds { return }
+    let longest: i32 = if icy { 4 } else { 7 }
+    let tip = pos
+    let length: i32 = 1
+    while index_of(level.get_block(tip), .Thickness) != SPIKE_TIP {
+        tip = tip.neighbor(.Down)
+        length += 1
+        if length > longest || !is_spike(level.get_block(tip), .Down) { return }
+    }
+    if is_waterlogged(level.get_block(tip)) || !tip_grows(level, tip, level.get_block(tip)) { return }
+    if icy || rules.random.below(2) == 0 {
+        rules.extend_spike(mut level, tip, spike, .Down)
+    } else {
+        rules.grow_stalagmite(mut level, tip, spike)
+    }
+}
+
+priv fn icicle_melts<L: Level>(rules: Rules, level: L, pos: world.BlockPos) -> bool {
+    rules.options.ultra_warm || level.light(pos, .Ignored) > 4
+        || has_tag(level.get_block(pos.neighbor(.Down)), gamedata.block_tag.MELTS_ICICLE_ABOVE)
+        || has_tag(level.get_block(along(pos, .Down, 2)), gamedata.block_tag.MELTS_ICICLE_ABOVE)
+}
+
+/// Whether this is a spike's tip that points along `way` and touches no other.
+priv fn is_free_tip(state: world.BlockState, spike: world.BlockState, way: world.Face) -> bool {
+    same_block(state, spike) && is_spike(state, way) && index_of(state, .Thickness) == SPIKE_TIP
+}
+
+priv fn tip_grows<L: Level>(level: L, pos: world.BlockPos, tip: world.BlockState) -> bool {
+    let way = face_in(tip, .VerticalDirection)
+    let there = level.get_block(pos.neighbor(way))
+    if fluid_of(there) is .Some(_) { return false }
+    there.is_air() || is_free_tip(there, tip, way.opposite())
+}
+
+/// Makes a spike longer by one, or joins it with one that comes the other way.
+priv fn Rules.extend_spike<L: Level>(
+    mut rules: Rules, mut level: L, from_: world.BlockPos, spike: world.BlockState, way: world.Face,
+) {
+    let there = from_.neighbor(way)
+    let state = level.get_block(there)
+    if is_free_tip(state, spike, way.opposite()) && !(kind_of(spike) is .Icicle) {
+        let upper = if way is .Up { there.neighbor(.Up) } else { there }
+        if face_in(state, .VerticalDirection) is .Up { upper = there.neighbor(.Up) }
+        rules.put_spike(mut level, upper, spike, .Down, SPIKE_MERGED)
+        rules.put_spike(mut level, upper.neighbor(.Down), spike, .Up, SPIKE_MERGED)
+    } else if state.is_air() || is_block(state, gamedata.block.WATER) {
+        rules.put_spike(mut level, there, spike, way, SPIKE_TIP)
+    }
+}
+
+priv fn Rules.put_spike<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    spike: world.BlockState,
+    way: world.Face,
+    thickness: u16,
+) {
+    let new = with_face(gamedata.block_of(spike).default_state(), .VerticalDirection, way)
+    new = with_on(with_index(new, .Thickness, thickness), .Waterlogged, is_water_source(level.get_block(pos)))
+    let _ = rules.set_block(mut level, pos, new, CHANGE)
+}
+
+/// How far below a stalactite its drops still make a stalagmite grow.
+priv const STALAGMITE_REACH: i32 = 10
+
+/// What drips from a stalactite makes a stalagmite grow on the ground below.
+priv fn Rules.grow_stalagmite<L: Level>(
+    mut rules: Rules, mut level: L, tip: world.BlockPos, spike: world.BlockState,
+) {
+    for i in 1..STALAGMITE_REACH + 1 {
+        let pos = along(tip, .Down, i)
+        let state = level.get_block(pos)
+        if fluid_of(state) is .Some(_) { return }
+        if is_free_tip(state, spike, .Up) && tip_grows(level, pos, state) {
+            rules.extend_spike(mut level, pos, spike, .Up)
+            return
+        }
+        let ground = level.get_block(pos.neighbor(.Down))
+        let holds_one = is_sturdy(ground, .Up) || same_block(ground, spike) && is_spike(ground, .Up)
+        if holds_one && !holds_water(ground) {
+            rules.extend_spike(mut level, pos.neighbor(.Down), spike, .Up)
+            return
+        }
+        // Nothing drips through a whole block.
+        if gamedata.facts(state).has(.FullCube) { return }
+    }
+}

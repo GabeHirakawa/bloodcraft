@@ -1,0 +1,276 @@
+/// Buttons, levers, pressure plates, tripwire and other things that players and creatures set off.
+namespace blocks
+
+/// Presses a button. Nothing happens if it is pressed already.
+pub fn Rules.press<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, button: world.BlockState,
+) {
+    let _ = rules.set_block(mut level, pos, with_on(button, .Powered, true), CHANGE)
+    update_behind(mut rules, mut level, pos, button, attached_to(button))
+    rules.schedule(pos, button, row_of(button).press_ticks.to_u64())
+}
+
+/// Wooden buttons stay pressed under an arrow.
+priv fn check_button<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, button: world.BlockState,
+) {
+    let held = has_tag(button, gamedata.block_tag.WOODEN_BUTTONS)
+        && rules.touches(level, pos, gamedata.facts(button).outline.box_at(0), .Arrows) > 0
+    if held {
+        rules.schedule(pos, button, row_of(button).press_ticks.to_u64())
+        return
+    }
+    let _ = rules.set_block(mut level, pos, with_on(button, .Powered, false), CHANGE)
+    rules.effects.push(.Click { pos, state: button, on: false })
+    update_behind(mut rules, mut level, pos, button, attached_to(button))
+}
+
+pub fn Rules.pull_lever<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, lever: world.BlockState,
+) {
+    let _ = rules.set_block(mut level, pos, with_on(lever, .Powered, !is_on(lever, .Powered)), CHANGE)
+    update_behind(mut rules, mut level, pos, lever, attached_to(lever))
+}
+
+/// An entity touches the block at `pos`. Call it for each block that an entity's box reaches.
+pub fn Rules.touched<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let state = level.get_block(pos)
+    match kind_of(state) {
+        .PressurePlate | .WeightedPressurePlate => {
+            if own_power(rules, level, pos, state) == 0 { check_plate(mut rules, mut level, pos, state) }
+        }
+        .TripWire => if !is_on(state, .Powered) { check_wire(mut rules, mut level, pos, state) }
+        .DetectorRail => if !is_on(state, .Powered) { check_detector(mut rules, mut level, pos, state) }
+        .Button => {
+            if !has_tag(state, gamedata.block_tag.WOODEN_BUTTONS) || is_on(state, .Powered) { return }
+            let box = gamedata.facts(state).outline.box_at(0)
+            if rules.touches(level, pos, box, .Arrows) > 0 { rules.press(mut level, pos, state) }
+        }
+        _ => (),
+    }
+}
+
+priv fn Rules.touches<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, box: gamedata.Box, who: Touching,
+) -> u32 {
+    let _ = rules
+    level.entities_in(moved(box, pos), who)
+}
+
+/// Where something presses a plate.
+priv fn plate_box() -> gamedata.Box {
+    gamedata.Box {
+        min: world.Vec3 { x: 0.0625, y: 0.0, z: 0.0625 }
+        max: world.Vec3 { x: 0.9375, y: 0.25, z: 0.9375 }
+    }
+}
+
+priv fn check_plate<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, plate: world.BlockState,
+) {
+    let old = own_power(rules, level, pos, plate)
+    let weighs = kind_of(plate) is .WeightedPressurePlate
+    let who = if weighs || row_of(plate).pressed_by_items { Touching.Anything } else { Touching.Living }
+    let count = rules.touches(level, pos, plate_box(), who).to_i32()
+    let power = if !weighs {
+        if count > 0 { FULL_POWER } else { 0 }
+    } else {
+        // Gold is full with 15 entities and iron with 150.
+        let most = if is_block(plate, gamedata.block.LIGHT_WEIGHTED_PRESSURE_PLATE) { 15 } else { 150 }
+        (std.num.min(count, most) * FULL_POWER + most - 1) / most
+    }
+    if power != old {
+        let new = if weighs { with_number(plate, .Power, power) } else { with_on(plate, .Powered, power > 0) }
+        let _ = rules.set_block(mut level, pos, new, QUIET)
+        update_behind(mut rules, mut level, pos, plate, .Down)
+    }
+    if (power > 0) != (old > 0) { rules.effects.push(.Click { pos, state: plate, on: power > 0 }) }
+    if power > 0 { rules.schedule(pos, plate, if weighs { 10 } else { 20 }) }
+}
+
+/// Strands of tripwire between two hooks, hooks not counted, plus one.
+priv const TRIPWIRE_REACH: i32 = 42
+
+priv fn along(pos: world.BlockPos, face: world.Face, steps: i32) -> world.BlockPos {
+    world.BlockPos {
+        x: pos.x + face.dx() * steps, y: pos.y + face.dy() * steps, z: pos.z + face.dz() * steps
+    }
+}
+
+/// Tells the hooks at the ends that a strand of wire changed.
+priv fn update_hooks<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, wire: world.BlockState,
+) {
+    for face in [world.Face.South, .West] {
+        for i in 1..TRIPWIRE_REACH {
+            let there = along(pos, face, i)
+            let state = level.get_block(there)
+            if kind_of(state) is .TripWireHook {
+                if facing_of(state) == face.opposite() {
+                    check_hook(mut rules, mut level, there, state, .Wire { at: i, state: wire })
+                }
+                break
+            }
+            if !(kind_of(state) is .TripWire) { break }
+        }
+    }
+}
+
+priv fn check_wire<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, wire: world.BlockState,
+) {
+    let was_pressed = is_on(wire, .Powered)
+    let box = gamedata.facts(wire).outline.box_at(0)
+    let pressed = rules.touches(level, pos, box, .Anything) > 0
+    if pressed != was_pressed {
+        let new = with_on(wire, .Powered, pressed)
+        let _ = rules.set_block(mut level, pos, new, CHANGE)
+        update_hooks(mut rules, mut level, pos, new)
+    }
+    if pressed { rules.schedule(pos, wire, 10) } else if was_pressed { rules.schedule(pos, wire, 1) }
+}
+
+/// Why a tripwire hook looks along its wire.
+@derive(Copy)
+priv enum HookCause {
+    Placed
+    Tick
+    Removed
+    /// The strand `at` blocks away is now, or was until now, `state`.
+    Wire { at: i32, state: world.BlockState }
+}
+
+/// Looks for the hook on the other end, and whether something stands in the wire between them.
+priv fn check_hook<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, hook: world.BlockState, cause: HookCause,
+) {
+    let facing = facing_of(hook)
+    let source = gamedata.block.TRIPWIRE_HOOK
+    let was_attached = is_on(hook, .Attached)
+    let was_powered = is_on(hook, .Powered)
+    let removed = cause is .Removed
+    let attached = !removed
+    let powered = false
+    let other: i32 = 0
+    let strands: Vec<Option<world.BlockState>> = []
+    for i in 1..TRIPWIRE_REACH {
+        let state = level.get_block(along(pos, facing, i))
+        if kind_of(state) is .TripWireHook {
+            if facing_of(state) == facing.opposite() { other = i }
+            break
+        }
+        let is_cause = false
+        if cause is .Wire { at, state: strand } && at == i {
+            is_cause = true
+            state = strand
+        }
+        if !(kind_of(state) is .TripWire) && !is_cause {
+            strands.push(.None)
+            attached = false
+            continue
+        }
+        let armed = !is_on(state, .Disarmed)
+        if armed && is_on(state, .Powered) { powered = true }
+        strands.push(.Some(state))
+        if is_cause {
+            rules.schedule(pos, hook, 10)
+            if !armed { attached = false }
+        }
+    }
+    if other <= 1 { attached = false }
+    if !attached { powered = false }
+    let new = with_on(with_on(gamedata.state.TRIPWIRE_HOOK, .Attached, attached), .Powered, powered)
+    if other > 0 {
+        let end = along(pos, facing, other)
+        let opposite = facing.opposite()
+        let _ = rules.set_block(mut level, end, with_facing(new, opposite), CHANGE)
+        rules.update_neighbors(mut level, end, source)
+        rules.update_neighbors(mut level, end.neighbor(facing), source)
+        if !(kind_of(level.get_block(pos)) is .TripWireHook) {
+            // The strands stay attached, which the original gets wrong too.
+            hook_removed(mut rules, mut level, pos, with_facing(new, facing))
+            return
+        }
+        rules.hook_click(end, new, was_attached, was_powered)
+    }
+    rules.hook_click(pos, new, was_attached, was_powered)
+    if !removed {
+        let _ = rules.set_block(mut level, pos, with_facing(new, facing), CHANGE)
+        if !(cause is .Placed) {
+            rules.update_neighbors(mut level, pos, source)
+            rules.update_neighbors(mut level, pos.neighbor(facing.opposite()), source)
+        }
+    }
+    if was_attached == attached { return }
+    for i in 1..other {
+        let .Some(strand) = strands[(i - 1).to_u64()] else { continue }
+        let there = along(pos, facing, i)
+        if kind_of(level.get_block(there)) is .TripWire | .TripWireHook {
+            let _ = rules.set_block(mut level, there, with_on(strand, .Attached, attached), CHANGE)
+        }
+    }
+}
+
+priv fn Rules.hook_click(
+    mut rules: Rules, pos: world.BlockPos, hook: world.BlockState, was_attached: bool, was_powered: bool,
+) {
+    let changed = is_on(hook, .Attached) != was_attached || is_on(hook, .Powered) != was_powered
+    if changed { rules.effects.push(.Click { pos, state: hook, on: is_on(hook, .Powered) }) }
+}
+
+priv fn hook_removed<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, hook: world.BlockState,
+) {
+    let powered = is_on(hook, .Powered)
+    if is_on(hook, .Attached) || powered { check_hook(mut rules, mut level, pos, hook, .Removed) }
+    if powered { update_behind(mut rules, mut level, pos, hook, facing_of(hook).opposite()) }
+}
+
+/// A reader turned the page: the lectern gives a short pulse.
+pub fn Rules.turn_page<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, lectern: world.BlockState,
+) {
+    set_lectern(mut rules, mut level, pos, lectern, true)
+    rules.schedule(pos, lectern, 2)
+}
+
+priv fn set_lectern<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, lectern: world.BlockState, on: bool,
+) {
+    let _ = rules.set_block(mut level, pos, with_on(lectern, .Powered, on), CHANGE)
+    rules.update_neighbors(mut level, pos.neighbor(.Down), gamedata.block_of(lectern))
+}
+
+/// A projectile hits a target `off_center` away from its middle, from 0 to 0.5.
+pub fn Rules.hit_target<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    target: world.BlockState,
+    off_center: f64,
+    is_arrow: bool,
+) {
+    if rules.is_scheduled(pos, target) { return }
+    let closeness = std.num.clamp((0.5 - off_center) / 0.5, 0.0, 1.0)
+    let power = std.num.max(1, (15.0 * closeness).ceil().to_i32())
+    let _ = rules.set_block(mut level, pos, with_number(target, .Power, power), CHANGE)
+    rules.schedule(pos, target, if is_arrow { 20 } else { 8 })
+}
+
+/// Lightning strikes a rod.
+pub fn Rules.strike<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, rod: world.BlockState,
+) {
+    let _ = rules.set_block(mut level, pos, with_on(rod, .Powered, true), CHANGE)
+    rules.update_neighbors(mut level, pos.neighbor(facing_of(rod).opposite()), gamedata.block_of(rod))
+    rules.schedule(pos, rod, 8)
+}
+
+/// Whether tripwire joins what is on its side `face`.
+priv fn tripwire_joins(other: world.BlockState, face: world.Face) -> bool {
+    match kind_of(other) {
+        .TripWire => true,
+        .TripWireHook => facing_of(other) == face.opposite(),
+        _ => false,
+    }
+}

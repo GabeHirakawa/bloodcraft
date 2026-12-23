@@ -1,0 +1,178 @@
+/// The order in which blocks learn that something beside them changed. Contraptions depend on it.
+namespace blocks
+
+/// The order for "a neighbor changed", which redstone listens to.
+priv const NEIGHBOR_ORDER: [world.Face; 6] = [.West, .East, .Down, .Up, .North, .South]
+/// The order for "look at the shape beside you".
+priv const SHAPE_ORDER: [world.Face; 6] = [.West, .East, .North, .South, .Down, .Up]
+
+/// More updates than this in one chain are a runaway machine. The rest is dropped.
+priv const MAX_CHAIN: u64 = 1_000_000
+
+@derive(Copy)
+priv enum Update {
+    /// The block at `pos` looks at `neighbor_state` on its side `face`.
+    Shape {
+        pos: world.BlockPos
+        face: world.Face
+        neighbor_state: world.BlockState
+        change: Change
+        depth: u16
+    }
+    /// Something changed beside whatever is at `pos` when its turn comes.
+    One { pos: world.BlockPos, source: gamedata.Block }
+    /// The same for a block that was there when the update was made.
+    State { pos: world.BlockPos, state: world.BlockState, source: gamedata.Block }
+    /// All around `center`, except for one side, from the `next`th in order.
+    Around { center: world.BlockPos, source: gamedata.Block, skip: Option<world.Face>, next: u64 }
+}
+
+/// Updates that wait. What an update causes runs before what waited already, so chains go deep
+/// first.
+pub struct UpdateQueue {
+    priv stack: Vec<Update>
+    /// Caused by the update that runs now.
+    priv added: Vec<Update>
+    priv count: u64
+}
+
+pub fn UpdateQueue.new() -> UpdateQueue { UpdateQueue { stack: [], added: [], count: 0 } }
+
+/// Tells the blocks around that the one here changed from `source`.
+pub fn Rules.update_neighbors<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, source: gamedata.Block,
+) {
+    rules.add_update(mut level, .Around { center: pos, source, skip: .None, next: 0 })
+}
+
+pub fn Rules.update_neighbors_except<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    source: gamedata.Block,
+    skip: world.Face,
+) {
+    rules.add_update(mut level, .Around {
+        center: pos
+        source
+        skip: .Some(skip)
+        next: if NEIGHBOR_ORDER[0] == skip { 1 } else { 0 }
+    })
+}
+
+/// Tells one block that something beside it changed.
+pub fn Rules.update_one<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, source: gamedata.Block,
+) {
+    rules.add_update(mut level, .One { pos, source })
+}
+
+pub fn Rules.update_state<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    source: gamedata.Block,
+) {
+    rules.add_update(mut level, .State { pos, state, source })
+}
+
+/// Has the block at `pos` look at `neighbor_state` on its side `face`.
+pub fn Rules.update_shape_at<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    face: world.Face,
+    neighbor_state: world.BlockState,
+    change: Change,
+    depth: u16,
+) {
+    rules.add_update(mut level, .Shape { pos, face, neighbor_state, change, depth })
+}
+
+/// Has all blocks around look at the new state here.
+pub fn Rules.update_shapes_around<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    change: Change,
+    depth: u16,
+) {
+    for face in SHAPE_ORDER {
+        rules.update_shape_at(mut level, pos.neighbor(face), face.opposite(), state, change, depth)
+    }
+}
+
+priv fn Rules.add_update<L: Level>(mut rules: Rules, mut level: L, update: Update) {
+    let nested = rules.updates.count > 0
+    rules.updates.count += 1
+    if rules.updates.count <= MAX_CHAIN {
+        if nested { rules.updates.added.push(update) } else { rules.updates.stack.push(update) }
+    }
+    if !nested { rules.run_updates(mut level) }
+}
+
+priv fn Rules.run_updates<L: Level>(mut rules: Rules, mut level: L) {
+    loop {
+        while !rules.updates.added.is_empty() {
+            rules.updates.stack.push(rules.updates.added.pop() ?? break)
+        }
+        let update = rules.updates.stack.pop() ?? break
+        match update {
+            .Shape { pos, face, neighbor_state, change, depth } => {
+                rules.run_shape_update(mut level, pos, face, neighbor_state, change, depth)
+            }
+            .One { pos, source } => {
+                let state = level.get_block(pos)
+                on_neighbor_changed(mut rules, mut level, pos, state, source)
+            }
+            .State { pos, state, source } => {
+                on_neighbor_changed(mut rules, mut level, pos, state, source)
+            }
+            .Around { center, source, skip, next } => {
+                let after = next + 1
+                if after < 6 && skip == .Some(NEIGHBOR_ORDER[after]) { after += 1 }
+                if after < 6 {
+                    rules.updates.stack.push(.Around { center, source, skip, next: after })
+                }
+                let pos = center.neighbor(NEIGHBOR_ORDER[next])
+                let state = level.get_block(pos)
+                on_neighbor_changed(mut rules, mut level, pos, state, source)
+            }
+        }
+    }
+    rules.updates.count = 0
+}
+
+priv fn Rules.run_shape_update<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    face: world.Face,
+    neighbor_state: world.BlockState,
+    change: Change,
+    depth: u16,
+) {
+    let old = level.get_block(pos)
+    let new = reshape(mut rules, level, pos, old, face, neighbor_state)
+    rules.replace_shape(mut level, pos, old, new, change, depth)
+}
+
+/// Stores what a block became after a look around. Air means that it broke.
+pub fn Rules.replace_shape<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    old: world.BlockState,
+    new: world.BlockState,
+    change: Change,
+    depth: u16,
+) {
+    if old == new { return }
+    if new.is_air() {
+        let _ = rules.destroy(mut level, pos, !change.has(NO_DROPS), depth)
+    } else {
+        let _ = rules.set_block_within(mut level, pos, new, change.without(NO_DROPS), depth)
+    }
+}

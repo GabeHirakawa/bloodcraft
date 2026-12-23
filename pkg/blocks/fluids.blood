@@ -1,0 +1,494 @@
+/// Water and lava: how they flow, meet and lift.
+namespace blocks
+
+@derive(Copy, Eq, Show)
+pub enum Fluid { Water, Lava }
+
+/// The fluid in one block. Full is 8.
+@derive(Copy, Eq, Show)
+pub struct FluidState {
+    pub fluid: Fluid
+    pub amount: i32
+    /// Does not run dry.
+    pub source: bool
+    /// Comes from above, so it is full without being a source.
+    pub falling: bool
+}
+
+/// The fluid in a block, which may be a waterlogged one.
+pub fn fluid_of(state: world.BlockState) -> Option<FluidState> {
+    let facts = gamedata.facts(state)
+    if facts.fluid == 0 { return .None }
+    let fluid = if facts.fluid.to_u16() == gamedata.fluid.WATER { Fluid.Water } else { Fluid.Lava }
+    // Other blocks that hold a fluid hold a source of it.
+    let level = if kind_of(state) is .Liquid { number_of(state, .Level) } else { 0 }
+    .Some(FluidState { fluid, amount: facts.fluid_level.to_i32(), source: level == 0, falling: level >= 8 })
+}
+
+/// The block that holds nothing but this fluid.
+pub fn fluid_block(state: Option<FluidState>) -> world.BlockState {
+    let .Some(inside) = state else { return world.AIR }
+    let block = match inside.fluid {
+        .Water => gamedata.state.WATER,
+        .Lava => gamedata.state.LAVA,
+    }
+    if inside.source { return block }
+    with_number(block, .Level, 8 - inside.amount + if inside.falling { 8 } else { 0 })
+}
+
+/// The fluid's id in the registry, by which it waits for its tick.
+priv fn fluid_id(state: Option<FluidState>) -> u16 {
+    let .Some(inside) = state else { return 0 }
+    match inside.fluid {
+        .Water => gamedata.fluid.WATER,
+        .Lava => gamedata.fluid.LAVA,
+    }
+}
+
+pub fn holds_water(state: world.BlockState) -> bool {
+    if fluid_of(state) is .Some(inside) { inside.fluid is .Water } else { false }
+}
+
+priv fn holds(state: world.BlockState, fluid: Fluid) -> bool {
+    if fluid_of(state) is .Some(inside) { inside.fluid == fluid } else { false }
+}
+
+/// Ticks from one step of the flow to the next.
+priv fn Rules.flow_delay(rules: Rules, fluid: Fluid) -> u64 {
+    match fluid {
+        .Water => 5,
+        .Lava => if rules.options.ultra_warm { 10 } else { 30 },
+    }
+}
+
+/// How much thinner the flow gets with each block.
+priv fn Rules.flow_drop(rules: Rules, fluid: Fluid) -> i32 {
+    if fluid is .Lava && !rules.options.ultra_warm { 2 } else { 1 }
+}
+
+/// How far the flow looks for a way down.
+priv fn Rules.flow_sight(rules: Rules, fluid: Fluid) -> i32 {
+    if fluid is .Lava && !rules.options.ultra_warm { 2 } else { 4 }
+}
+
+/// Wakes the fluid in a block, if it has any.
+pub fn Rules.schedule_fluid(mut rules: Rules, pos: world.BlockPos, state: world.BlockState) {
+    if fluid_of(state) is .Some(inside) {
+        let due = rules.time + rules.flow_delay(inside.fluid)
+        rules.fluid_ticks.add(pos, fluid_id(.Some(inside)), due, .Normal)
+    }
+}
+
+pub fn Rules.tick_fluid<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, old: world.BlockState,
+) {
+    let state = old
+    let .Some(now) = fluid_of(state) else { return }
+    if !now.source {
+        match rules.settled(level, pos, now.fluid) {
+            .None => {
+                let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+                return
+            }
+            .Some(next) if next != now => {
+                let delay = rules.settle_delay(level, pos, now, next)
+                state = fluid_block(.Some(next))
+                now = next
+                let _ = rules.set_block(mut level, pos, state, CHANGE)
+                rules.fluid_ticks.add(pos, fluid_id(.Some(next)), rules.time + delay, .Normal)
+            }
+            .Some(_) => (),
+        }
+    }
+    rules.spread_fluid(mut level, pos, state, now)
+}
+
+/// Rising lava is lazy.
+priv fn Rules.settle_delay<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, old: FluidState, new: FluidState,
+) -> u64 {
+    let delay = rules.flow_delay(new.fluid)
+    if new.fluid is .Lava && !old.falling && !new.falling && new.amount > old.amount
+        && !holds(level.get_block(pos.neighbor(.Up)), .Lava) && rules.random.below(4) != 0
+    {
+        delay *= 4
+    }
+    delay
+}
+
+/// What fluid the surroundings feed into a place.
+priv fn Rules.settled<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, fluid: Fluid,
+) -> Option<FluidState> {
+    let state = level.get_block(pos)
+    let highest: i32 = 0
+    let sources: u32 = 0
+    for face in SIDES {
+        let beside = level.get_block(pos.neighbor(face))
+        let .Some(there) = fluid_of(beside) else { continue }
+        if there.fluid != fluid || !lets_through(state, beside, face) { continue }
+        if there.source { sources += 1 }
+        highest = std.num.max(highest, there.amount)
+    }
+    let multiplies = match fluid {
+        .Water => rules.options.water_source_conversion,
+        .Lava => rules.options.lava_source_conversion,
+    }
+    if sources >= 2 && multiplies {
+        let below = level.get_block(pos.neighbor(.Down))
+        if gamedata.facts(below).has(.Solid) || is_source(below, fluid) {
+            return .Some(FluidState { fluid, amount: 8, source: true, falling: false })
+        }
+    }
+    let above = level.get_block(pos.neighbor(.Up))
+    if holds(above, fluid) && lets_through(state, above, .Up) {
+        return .Some(FluidState { fluid, amount: 8, source: false, falling: true })
+    }
+    let amount = highest - rules.flow_drop(fluid)
+    if amount <= 0 { return .None }
+    .Some(FluidState { fluid, amount, source: false, falling: false })
+}
+
+priv fn is_source(state: world.BlockState, fluid: Fluid) -> bool {
+    if fluid_of(state) is .Some(inside) { inside.fluid == fluid && inside.source } else { false }
+}
+
+/// Whether it holds a fluid that does not run dry.
+priv fn is_any_source(state: world.BlockState) -> bool {
+    if fluid_of(state) is .Some(inside) { inside.source } else { false }
+}
+
+/// The order in which the original goes around a block when it looks for fluids.
+priv const SIDES: [world.Face; 4] = [.North, .East, .South, .West]
+
+priv fn Rules.spread_fluid<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, now: FluidState,
+) {
+    let below_pos = pos.neighbor(.Down)
+    let below = level.get_block(below_pos)
+    if may_enter(state, below, .Down, now.fluid) {
+        let falling = rules.settled(level, below_pos, now.fluid)
+        if gives_way(below, now.fluid, .Down, level, below_pos) && can_hold(below, falling) {
+            rules.pour(mut level, below_pos, below, .Down, falling)
+            let sources: u32 = 0
+            for face in SIDES {
+                if is_source(level.get_block(pos.neighbor(face)), now.fluid) { sources += 1 }
+            }
+            if sources >= 3 { rules.spread_sideways(mut level, pos, state, now) }
+            return
+        }
+    }
+    if now.source || !is_way_down(state, below, now.fluid) {
+        rules.spread_sideways(mut level, pos, state, now)
+    }
+}
+
+priv fn Rules.spread_sideways<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, now: FluidState,
+) {
+    let amount = if now.falling { 7 } else { now.amount - rules.flow_drop(now.fluid) }
+    if amount <= 0 { return }
+    // Flows only towards the nearest way down, or everywhere if there is none in sight.
+    let nearest: i32 = 1000
+    let ways: Vec<(world.Face, Option<FluidState>)> = []
+    for face in SIDES {
+        let beside_pos = pos.neighbor(face)
+        let beside = level.get_block(beside_pos)
+        if !may_enter(state, beside, face, now.fluid) { continue }
+        let there = rules.settled(level, beside_pos, now.fluid)
+        if !can_hold(beside, there) { continue }
+        let distance: i32 = 0
+        if !is_way_down(beside, level.get_block(beside_pos.neighbor(.Down)), now.fluid) {
+            distance = rules.way_down(level, beside_pos, beside, 1, face.opposite(), now.fluid)
+        }
+        if distance < nearest { ways.clear() }
+        if distance <= nearest {
+            if gives_way(beside, now.fluid, face, level, beside_pos) { ways.push((face, there)) }
+            nearest = distance
+        }
+    }
+    // Pouring one way must not change how the next is judged, but it does run after it. The
+    // original keeps the ways in the order of the faces' numbers.
+    for face in [world.Face.North, .South, .West, .East] {
+        for way in ways {
+            if way.0 != face { continue }
+            let to = pos.neighbor(face)
+            let beside = level.get_block(to)
+            rules.pour(mut level, to, beside, face, way.1)
+        }
+    }
+}
+
+/// How many steps from `pos` the nearest way down is, not going back `from_`. 1000 if out of sight.
+priv fn Rules.way_down<L: Level>(
+    rules: Rules,
+    level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    steps: i32,
+    from_: world.Face,
+    fluid: Fluid,
+) -> i32 {
+    let nearest: i32 = 1000
+    for face in SIDES {
+        if face == from_ { continue }
+        let beside_pos = pos.neighbor(face)
+        let beside = level.get_block(beside_pos)
+        if !may_enter(state, beside, face, fluid) || !can_hold_flow(beside) { continue }
+        if is_way_down(beside, level.get_block(beside_pos.neighbor(.Down)), fluid) { return steps }
+        if steps < rules.flow_sight(fluid) {
+            let further = rules.way_down(level, beside_pos, beside, steps + 1, face.opposite(), fluid)
+            nearest = std.num.min(nearest, further)
+        }
+    }
+    nearest
+}
+
+priv fn is_way_down(state: world.BlockState, below: world.BlockState, fluid: Fluid) -> bool {
+    lets_through(state, below, .Down)
+        && (holds(below, fluid) || (can_hold_any(below) && can_hold_flow(below)))
+}
+
+/// Whether a flow could go from `state` into the block on its side `face`, by the shapes of both.
+priv fn may_enter(
+    state: world.BlockState, to: world.BlockState, face: world.Face, fluid: Fluid,
+) -> bool {
+    !is_source(to, fluid) && can_hold_any(to) && lets_through(state, to, face)
+}
+
+/// `type` of a slab that fills its block.
+priv const SLAB_DOUBLE: u16 = 2
+
+/// Blocks that can hold water beside their own shape.
+priv fn is_container(state: world.BlockState) -> bool {
+    has_prop(state, .Waterlogged) || kind_of(state) is .Kelp | .KelpPlant | .Seagrass | .TallSeagrass
+}
+
+priv fn can_hold_any(state: world.BlockState) -> bool {
+    state.is_air() || is_container(state) || has_tag(state, gamedata.block_tag.WASHED_AWAY_BY_FLUIDS)
+}
+
+/// Whether what is there takes in this fluid. Containers want a source of water.
+priv fn can_hold(state: world.BlockState, inside: Option<FluidState>) -> bool {
+    if !is_container(state) { return true }
+    if !has_prop(state, .Waterlogged) { return false }
+    if kind_of(state) is .Slab | .CopperSlab && index_of(state, .Type) == SLAB_DOUBLE {
+        return false
+    }
+    inside is .Some(what) && what.source && what.fluid is .Water
+}
+
+priv fn can_hold_flow(state: world.BlockState) -> bool { !is_container(state) }
+
+/// Whether the fluid that is already there makes room for another.
+priv fn gives_way<L: Level>(
+    there: world.BlockState, new: Fluid, face: world.Face, level: L, pos: world.BlockPos,
+) -> bool {
+    let .Some(old) = fluid_of(there) else { return true }
+    match old.fluid {
+        .Water => face is .Down && !(new is .Water),
+        .Lava => new is .Water && fluid_height(level, pos) >= 4.0 / 9.0,
+    }
+}
+
+/// Puts a flow where `old` is, which it washes away or fills.
+priv fn Rules.pour<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    old: world.BlockState,
+    face: world.Face,
+    inside: Option<FluidState>,
+) {
+    let .Some(new) = inside else { return }
+    if new.fluid is .Lava && face is .Down && holds_water(old) {
+        if kind_of(old) is .Liquid {
+            let _ = rules.set_block(mut level, pos, gamedata.state.STONE, CHANGE)
+        }
+        rules.effects.push(.Show { event: .LavaHiss, pos, data: 0 })
+        return
+    }
+    if is_container(old) {
+        let _ = rules.fill_with_water(mut level, pos, old, new)
+        return
+    }
+    if !old.is_air() {
+        match new.fluid {
+            .Lava => rules.effects.push(.Show { event: .LavaHiss, pos, data: 0 }),
+            .Water => rules.effects.push(.Drop { pos, state: old }),
+        }
+    }
+    let _ = rules.set_block(mut level, pos, fluid_block(inside), CHANGE)
+}
+
+/// Waterlogs a block. False if it does not take the fluid.
+pub fn Rules.fill_with_water<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    inside: FluidState,
+) -> bool {
+    if !has_prop(state, .Waterlogged) || is_waterlogged(state) { return false }
+    if !can_hold(state, .Some(inside)) { return false }
+    let wet = with_on(state, .Waterlogged, true)
+    if kind_of(state) is .Campfire | .Candle && is_on(state, .Lit) {
+        wet = with_on(wet, .Lit, false)
+        rules.effects.push(.Show { event: .Extinguish, pos, data: 0 })
+    }
+    let _ = rules.set_block(mut level, pos, wet, CHANGE)
+    rules.schedule_fluid(pos, wet)
+    true
+}
+
+/// Whether nothing solid parts two blocks, where `face` is the side of `state` towards `beside`.
+priv fn lets_through(
+    state: world.BlockState, beside: world.BlockState, face: world.Face,
+) -> bool {
+    let near = gamedata.facts(state)
+    let far = gamedata.facts(beside)
+    if near.has(.FullCube) || far.has(.FullCube) { return false }
+    if near.collision.len() == 0 && far.collision.len() == 0 { return true }
+    let covered = side_cover(near.collision, face)
+    covered.add(side_cover(far.collision, face.opposite()))
+    !covered.is_full()
+}
+
+/// Lava next to water, and water next to blue ice, harden. True if the fluid stays one.
+priv fn Rules.stays_fluid<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) -> bool {
+    let .Some(inside) = fluid_of(state) else { return true }
+    match inside.fluid {
+        .Lava => {
+            let on_soul_soil = is_block(level.get_block(pos.neighbor(.Down)), gamedata.block.SOUL_SOIL)
+            for face in [world.Face.Up, .North, .South, .West, .East] {
+                let beside = level.get_block(pos.neighbor(face))
+                let rock = if holds_water(beside) {
+                    if inside.source { gamedata.state.OBSIDIAN } else { gamedata.state.COBBLESTONE }
+                } else if on_soul_soil && is_block(beside, gamedata.block.BLUE_ICE) {
+                    gamedata.state.BASALT
+                } else {
+                    continue
+                }
+                let _ = rules.set_block(mut level, pos, rock, CHANGE)
+                rules.effects.push(.Show { event: .LavaHiss, pos, data: 0 })
+                return false
+            }
+        }
+        .Water => {
+            for face in SIDES {
+                if is_block(level.get_block(pos.neighbor(face)), gamedata.block.BLUE_ICE) {
+                    let _ = rules.set_block(mut level, pos, gamedata.state.BRITTLE_ICE, CHANGE)
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A fluid block was placed, or something beside it changed.
+pub fn Rules.stir_fluid<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    if rules.stays_fluid(mut level, pos, state) { rules.schedule_fluid(pos, state) }
+    if is_water_source(state) && starts_bubbles(level.get_block(pos.neighbor(.Down))) {
+        rules.schedule(pos, state, 20)
+    }
+}
+
+/// How high the fluid stands in a block, from 0 to 1.
+pub fn fluid_height<L: Level>(level: L, pos: world.BlockPos) -> f64 {
+    let .Some(inside) = fluid_of(level.get_block(pos)) else { return 0.0 }
+    if holds(level.get_block(pos.neighbor(.Up)), inside.fluid) { return 1.0 }
+    inside.amount.to_f64() / 9.0
+}
+
+/// Which way the fluid in a block pushes, as a vector of length 1, or zero where it is still.
+pub fn fluid_flow<L: Level>(level: L, pos: world.BlockPos) -> world.Vec3 {
+    let still = world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let .Some(here) = fluid_of(level.get_block(pos)) else { return still }
+    let own = here.amount.to_f64() / 9.0
+    let x: f64 = 0.0
+    let z: f64 = 0.0
+    for face in SIDES {
+        let beside = level.get_block(pos.neighbor(face))
+        let pull: f64 = 0.0
+        if fluid_of(beside) is .Some(there) {
+            if there.fluid != here.fluid { continue }
+            pull = own - there.amount.to_f64() / 9.0
+        } else if !has_tag(beside, gamedata.block_tag.BLOCKS_FLUID_FLOW) {
+            // Over an edge, the fluid below pulls.
+            let below = fluid_of(level.get_block(pos.neighbor(face).neighbor(.Down)))
+            if below is .Some(there) && there.fluid == here.fluid {
+                pull = own - (there.amount.to_f64() / 9.0 - 8.0 / 9.0)
+            }
+        }
+        match face {
+            .North => { z -= pull },
+            .South => { z += pull },
+            .West => { x -= pull },
+            _ => { x += pull },
+        }
+    }
+    let flow = unit(world.Vec3 { x, y: 0.0, z })
+    if here.falling {
+        for face in SIDES {
+            let beside = pos.neighbor(face)
+            if holds_back(level.get_block(beside), face, here.fluid)
+                || holds_back(level.get_block(beside.neighbor(.Up)), face, here.fluid)
+            {
+                return unit(world.Vec3 { y: flow.y - 6.0, ..flow })
+            }
+        }
+    }
+    flow
+}
+
+priv fn holds_back(state: world.BlockState, face: world.Face, fluid: Fluid) -> bool {
+    !holds(state, fluid) && !(kind_of(state) is .Ice | .FrostedIce | .BrittleIce)
+        && is_sturdy(state, face)
+}
+
+priv fn unit(v: world.Vec3) -> world.Vec3 {
+    let length = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    if length < 0.00001 { return world.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    world.Vec3 { x: v.x / length, y: v.y / length, z: v.z / length }
+}
+
+/// Whether a bubble column can stand here: still water, or one already.
+priv fn can_bubble(state: world.BlockState) -> bool {
+    if kind_of(state) is .BubbleColumn { return true }
+    kind_of(state) is .Liquid && is_source(state, .Water)
+}
+
+priv fn makes_bubbles(below: world.BlockState) -> bool {
+    kind_of(below) is .BubbleColumn || starts_bubbles(below)
+}
+
+priv fn starts_bubbles(below: world.BlockState) -> bool {
+    has_tag(below, gamedata.block_tag.ENABLES_BUBBLE_COLUMN_PUSH_UP)
+        || has_tag(below, gamedata.block_tag.ENABLES_BUBBLE_COLUMN_DRAG_DOWN)
+}
+
+/// Starts, turns or ends the bubbles from `pos` up, by what is below.
+priv fn update_bubbles<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    if !can_bubble(level.get_block(pos)) { return }
+    let below = level.get_block(pos.neighbor(.Down))
+    let column = if kind_of(below) is .BubbleColumn {
+        below
+    } else if has_tag(below, gamedata.block_tag.ENABLES_BUBBLE_COLUMN_PUSH_UP) {
+        with_on(gamedata.state.BUBBLE_COLUMN, .Drag, false)
+    } else if has_tag(below, gamedata.block_tag.ENABLES_BUBBLE_COLUMN_DRAG_DOWN) {
+        with_on(gamedata.state.BUBBLE_COLUMN, .Drag, true)
+    } else {
+        gamedata.state.WATER
+    }
+    let _ = rules.set_block(mut level, pos, column, QUIET)
+    let above = pos.neighbor(.Up)
+    while can_bubble(level.get_block(above)) {
+        if !rules.set_block(mut level, above, column, QUIET) { return }
+        above = above.neighbor(.Up)
+    }
+}

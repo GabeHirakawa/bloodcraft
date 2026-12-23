@@ -1,0 +1,310 @@
+/// Replays what happened on the official server. See traces/README.md.
+namespace blocks
+
+/// A level in memory: open sky, no creatures, no containers with anything in them.
+priv struct Yard {
+    states: Map<world.BlockPos, world.BlockState>
+    /// What changed since the last look.
+    changed: Set<world.BlockPos>
+}
+
+impl Level for Yard {
+    fn get_block(level: Yard, pos: world.BlockPos) -> world.BlockState { level.states.get(pos) ?? world.AIR }
+
+    fn store(mut level: Yard, pos: world.BlockPos, state: world.BlockState) -> bool {
+        if level.get_block(pos) == state { return false }
+        level.states.insert(pos, state)
+        let _ = level.changed.insert(pos)
+        true
+    }
+
+    fn is_loaded(level: Yard, pos: world.BlockPos) -> bool {
+        let _ = (level.states.len(), pos.x)
+        true
+    }
+
+    fn light(level: Yard, pos: world.BlockPos, sky: Sky) -> u8 {
+        let _ = (level.states.len(), pos.x)
+        if sky is .Ignored { 0 } else { 15 }
+    }
+
+    fn container_signal(level: Yard, pos: world.BlockPos) -> Option<u8> {
+        if kind_of(level.get_block(pos)) is .Chest | .TrappedChest | .Furnace { .Some(0) } else { .None }
+    }
+
+    fn item_frame_signal(level: Yard, pos: world.BlockPos, face: world.Face) -> Option<u8> {
+        let _ = (level.states.len(), pos.x, face)
+        .None
+    }
+
+    fn activity(level: Yard, pos: world.BlockPos) -> u8 {
+        let _ = (level.states.len(), pos.x)
+        0
+    }
+
+    fn rains_at(level: Yard, pos: world.BlockPos) -> bool {
+        let _ = (level.states.len(), pos.x)
+        false
+    }
+
+    fn entities_in(level: Yard, box: gamedata.Box, who: Touching) -> u32 {
+        let _ = (level.states.len(), box.min.x, who)
+        0
+    }
+}
+
+/// `name[property=value,...]`, as in commands.
+priv fn read_state(text: str) -> world.BlockState fails { std.NotFound } {
+    let parts = std.text.split(std.text.strip_suffix(text, "]") ?? text.clone(), "[")
+    let state = (gamedata.Block.from_name("minecraft:${parts[0]}") ?? fail std.NotFound {}).default_state()
+    if parts.len() == 1 { return state }
+    for setting in std.text.split(parts[1], ",") {
+        let pair = std.text.split(setting, "=")
+        state = gamedata.with_property(state, pair[0], pair[1]) ?? fail std.NotFound {}
+    }
+    state
+}
+
+priv fn show_state(state: world.BlockState) -> str {
+    let block = gamedata.block_of(state)
+    let text = "${block.name()}["
+    for i in 0..block.property_count() {
+        let name = block.property_at(i).name()
+        let value = gamedata.property(state, name) ?? "?"
+        text = "${text}${name}=${value} "
+    }
+    "${text}]"
+}
+
+priv struct Replay {
+    rules: Rules
+    yard: Yard
+    origin: world.BlockPos
+    size: world.BlockPos
+    scenario: str
+    /// The step under way, with its line number.
+    step: str
+    /// Changes that happened here, but have not been read from the recording yet.
+    pending: Map<world.BlockPos, world.BlockState>
+    seen: Map<world.BlockPos, world.BlockState>
+    problems: Vec<str>
+}
+
+priv const FIRST_PROBLEMS: u64 = 60
+
+priv fn Replay.complain(mut replay: Replay, what: str) {
+    replay.problems.push("${replay.scenario}: ${replay.step}: ${what}")
+}
+
+/// Compares the last step's changes with those that the recording did not mention.
+priv fn Replay.finish_step(mut replay: Replay) {
+    let left: Vec<str> = []
+    for (pos, state) in replay.pending.entries() {
+        left.push("${pos.x} ${pos.y} ${pos.z} should not become ${show_state(state)}")
+    }
+    left.sort()
+    for line in left { replay.complain(line) }
+    replay.pending.clear()
+}
+
+priv fn Replay.collect(mut replay: Replay) {
+    for pos in replay.yard.changed.items() {
+        let at = world.BlockPos { x: pos.x - replay.origin.x, y: pos.y - replay.origin.y, z: pos.z - replay.origin.z }
+        let inside = at.x >= 0 && at.y >= 0 && at.z >= 0
+            && at.x < replay.size.x && at.y < replay.size.y && at.z < replay.size.z
+        let state = replay.yard.get_block(pos)
+        if inside && state != (replay.seen.get(at) ?? world.AIR) {
+            replay.seen.insert(at, state)
+            replay.pending.insert(at, state)
+        }
+    }
+    replay.yard.changed.clear()
+}
+
+priv fn Replay.expect(mut replay: Replay, at: world.BlockPos, state: world.BlockState) {
+    let now = replay.seen.get(at) ?? world.AIR
+    let _ = replay.pending.remove(at)
+    if now == state || differs_by_chance(now, state) { return }
+    // Carry on from what is right, or one mistake would show up in every later step.
+    replay.complain("${at.x} ${at.y} ${at.z} should become ${show_state(state)}, not ${show_state(now)}")
+    replay.seen.insert(at, state)
+}
+
+/// Vines get an age at random when they are placed.
+priv fn differs_by_chance(a: world.BlockState, b: world.BlockState) -> bool {
+    kind_of(a) is .Kelp | .CaveVines | .WeepingVines | .TwistingVines && with_number(a, .Age, 0) == with_number(b, .Age, 0)
+}
+
+priv fn number(word: str) -> i32 fails { std.Malformed, std.Overflow } { std.num.parse_i32(word)? }
+
+priv fn position(words: Vec<str>, first: u64) -> world.BlockPos fails { std.Malformed, std.Overflow } {
+    world.BlockPos { x: number(words[first])?, y: number(words[first + 1])?, z: number(words[first + 2])? }
+}
+
+priv fn Replay.use_item(mut replay: Replay, pos: world.BlockPos, words: Vec<str>) fails { std.Malformed, std.NotFound } {
+    let item: Option<gamedata.Item> = if words[5] == "-" { .None } else {
+        .Some(gamedata.Item.from_name("minecraft:${words[5]}") ?? fail std.NotFound {})
+    }
+    let click = Click {
+        pos
+        face: face_named(words[4])
+        cursor: world.Vec3 {
+            x: std.num.parse_f64(words[6])?, y: std.num.parse_f64(words[7])?, z: std.num.parse_f64(words[8])?
+        }
+        rotation: world.Rotation {
+            yaw: std.num.parse_f64(words[9])?.to_f32(), pitch: std.num.parse_f64(words[10])?.to_f32()
+        }
+        sneaking: words.len() > 11
+    }
+    let user = User { item, is_operator: true }
+    if !(click.sneaking && item is .Some(_)) {
+        let outcome = replay.rules.use_block(mut replay.yard, click, user)
+        if outcome != .Pass { return }
+        // Without a screen to open, chests and the like still take the click.
+        if opens_screen(replay.yard.get_block(pos)) { return }
+    }
+    if replay.rules.use_item(mut replay.yard, click, user) != .Pass { return }
+    let .Some(held) = item else { return }
+    let _ = replay.rules.place(mut replay.yard, click, held)
+}
+
+priv fn opens_screen(state: world.BlockState) -> bool {
+    kind_of(state) is .Chest | .TrappedChest | .CopperChest | .Furnace | .Barrel
+}
+
+priv fn face_named(name: str) -> world.Face {
+    match name {
+        "down" => .Down,
+        "up" => .Up,
+        "north" => .North,
+        "south" => .South,
+        "west" => .West,
+        _ => .East,
+    }
+}
+
+priv fn Replay.act(mut replay: Replay, line: str) fails { std.Malformed, std.Overflow, std.NotFound } {
+    let words = std.text.split(line, " ")
+    if words[0] == "size" {
+        replay.size = position(words, 1)?
+        return
+    }
+    let at = position(words, 1)?
+    let pos = world.BlockPos { x: at.x + replay.origin.x, y: at.y + replay.origin.y, z: at.z + replay.origin.z }
+    match words[0] {
+        "put" => {
+            let state = read_state(words[4])?
+            let _ = replay.yard.store(pos, state)
+            replay.seen.insert(at, state)
+        }
+        "set" => { let _ = replay.rules.set_block(mut replay.yard, pos, read_state(words[4])?, CHANGE) }
+        "break" => replay.rules.dig(mut replay.yard, pos, false),
+        "use" => replay.use_item(pos, words)?,
+        _ => fail std.Malformed { at: 0 },
+    }
+    replay.collect()
+}
+
+/// Plays a recording. Returns what differs.
+priv fn replay_file(name: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let text = std.sys.Fs.read_text("pkg/blocks/traces/recorded/${name}.txt")?
+    let replay = new_replay("", world.BlockPos { x: 0, y: 0, z: 0 })
+    let problems: Vec<str> = []
+    let waiting: i32 = 0
+    let tick: i32 = 0
+    for line in std.text.lines(text) {
+        let words = std.text.split(line, " ")
+        if words[0] == "=" {
+            replay.expect(position(words, 1)?, read_state(words[4])?)
+            continue
+        }
+        // The recording passes over ticks in which nothing changed.
+        let upto = if words[0].starts_with("@") { number(std.text.strip_prefix(words[0], "@")?)? } else { tick + waiting }
+        while tick < upto {
+            replay.finish_step()
+            tick += 1
+            waiting -= 1
+            replay.step = "tick ${tick}"
+            replay.rules.tick(mut replay.yard, [])
+            replay.rules.tick_moving(mut replay.yard)
+            replay.collect()
+        }
+        if words[0].starts_with("@") {
+            replay.expect(position(words, 1)?, read_state(words[4])?)
+            continue
+        }
+        replay.finish_step()
+        replay.step = line.clone()
+        match words[0] {
+            "scenario" => {
+                for problem in replay.problems { problems.push(problem.clone()) }
+                replay = new_replay(std.text.strip_prefix(line, "scenario ")?, world.BlockPos { x: 0, y: 0, z: 0 })
+                waiting = 0
+                tick = 0
+            }
+            "origin" => replay.origin = position(words, 1)?,
+            "tick" => waiting = number(words[1])?,
+            _ => replay.act(line)?,
+        }
+    }
+    while waiting > 0 {
+        replay.finish_step()
+        waiting -= 1
+        replay.rules.tick(mut replay.yard, [])
+        replay.rules.tick_moving(mut replay.yard)
+        replay.collect()
+    }
+    replay.finish_step()
+    for problem in replay.problems { problems.push(problem.clone()) }
+    problems
+}
+
+priv fn new_replay(move scenario: str, origin: world.BlockPos) -> Replay {
+    Replay {
+        rules: Rules.new(Options { random_tick_speed: 0 }, 1)
+        yard: Yard { states: [], changed: [] }
+        origin
+        size: world.BlockPos { x: 16, y: 8, z: 16 }
+        scenario
+        step: ""
+        pending: []
+        seen: []
+        problems: []
+    }
+}
+
+priv fn check_file(name: str)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let problems = replay_file(name)?
+    problems.truncate(FIRST_PROBLEMS)
+    std.r#test.assert_eq_str(name, std.text.join(problems, "\n"), "")
+}
+
+test "redstone wire does what it does on the official server" {
+    provide { std.sys.SystemFs } { check_file("wire")? }
+}
+
+test "repeaters, comparators, torches and observers do too" {
+    provide { std.sys.SystemFs } { check_file("diodes")? }
+}
+
+test "switches, doors and tools do too" {
+    provide { std.sys.SystemFs } { check_file("switches")? }
+}
+
+test "pistons do too" {
+    provide { std.sys.SystemFs } { check_file("pistons")? }
+}
+
+test "fluids do too" {
+    provide { std.sys.SystemFs } { check_file("fluids")? }
+}
+
+test "blocks that lose their support or join others do too" {
+    provide { std.sys.SystemFs } { check_file("reactions")? }
+}
+
+test "every block turns the same way when a player places it" {
+    provide { std.sys.SystemFs } { check_file("placement")? }
+}
