@@ -159,10 +159,13 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
   two in `stronghold_rooms.blood` and `fortress_rooms.blood`. `temple.blood` places what is a single
   building: desert pyramids, jungle temples and swamp huts. `monument.blood` lays out the maze in an ocean
-  monument, and `monument_rooms.blood` has its parts. Those who live in structures are missing.
+  monument, and `monument_rooms.blood` has its parts.
 - `generate` also answers what the chunk's chests, spawners, bee nests and the like hold, in the format of
   saves, from `contents.blood`. The app takes it in like the block entities of a chunk that was saved. A
   chest has the name of a loot table and vanilla's seed for it, so it gives the same items as there.
+- `inhabitants.blood` moves in those who live in structures, and minecarts, item frames and End crystals.
+  They stand where vanilla's do, but what vanilla rolls when a mob spawns, such as the profession of a
+  villager or the color of a cat, isn't done. The app gets them as saved entities, which it wakes with the chunk.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
