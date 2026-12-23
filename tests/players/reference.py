@@ -50,10 +50,11 @@ PROPERTIES = {
 BLOCKS = (
     *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
     *("brewing_stand", "sand", "tnt", "water", "water[level=1]", "lava", "redstone_lamp", "redstone_lamp[lit=true]"),
-    *("nether_portal[axis=x]", "nether_portal[axis=z]"),
+    *("nether_portal[axis=x]", "nether_portal[axis=z]", "end_portal", "obsidian"),
+    *("respawn_anchor[charges=0]", "respawn_anchor[charges=1]"),
 )
 ITEMS = (
-    "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
+    "stone dirt armor_stand ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
     "beef cow_spawn_egg sheep_spawn_egg shears wind_charge trident pig_spawn_egg diamond_sword sand tnt flint_and_steel bow arrow "
     "lever redstone_lamp oak_door water_bucket "
@@ -69,7 +70,7 @@ ITEMS = (
 ).split()
 ENTITIES = (
     "player item cow sheep pig lightning_bolt tnt falling_block arrow ender_pearl area_effect_cloud trident "
-    "item_frame painting"
+    "item_frame painting armor_stand"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
