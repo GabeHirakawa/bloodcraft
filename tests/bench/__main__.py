@@ -78,7 +78,9 @@ def watch(server: Server, seconds: float) -> dict[str, Any]:
     peak = before.memory_bytes
     while (left := begun + seconds - time.perf_counter()) > 0:
         time.sleep(min(left, TICK_QUERY_EVERY))
-        if (tick := server.tick_times()) is not None:
+        left = begun + seconds - time.perf_counter()
+        # An overloaded server is slow to say, and must not stretch the window.
+        if left > 0 and (tick := server.tick_times(left)) is not None:
             ticks.append(tick)
         peak = max(peak, server.usage().memory_bytes)
     after, ended = server.usage(), time.perf_counter()
@@ -121,6 +123,7 @@ def bench(kind: str, options: argparse.Namespace, settings: Settings) -> dict[st
                 online=sum(l["players"] for l in loads),
                 tick_rate=statistics.median(rates) if (rates := _merge(loads, "tick_rates")) else None,
                 response_ms={k: None if (v := percentile(responses, s)) is None else v * 1000 for k, s in (("p50", 0.5), ("p95", 0.95), ("p99", 0.99))},
+                unanswered=sum(l["unanswered"] for l in loads),
                 packets_per_s=sum(l["packets"] for l in loads) / span,
                 mbit_per_s=sum(l["bytes"] for l in loads) * 8e-6 / span,
                 chunks_per_s=sum(l["chunks"] for l in loads) / span,
@@ -170,6 +173,8 @@ def main() -> None:
         parser.error("the servers need --accept-eula")
     if options.players != sorted(set(options.players)):
         parser.error("--players must rise")
+    if options.speed <= 0:
+        parser.error("--speed must be above 0; use --roam 0 to stand still")
     options.directory = options.directory.resolve()
     settings = Settings(options.world, options.view, options.compression, not options.stock, cpus=options.server_cpus)
     report = {

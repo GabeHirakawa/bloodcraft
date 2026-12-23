@@ -14,6 +14,9 @@ from typing import Any
 from .bot import TICK, Bot
 
 
+ANSWER_GRACE = 5.0
+
+
 class Load:
     def __init__(self, host: str, port: int, prefix: str) -> None:
         self.host, self.port, self.prefix = host, port, prefix
@@ -84,7 +87,7 @@ class Load:
             (last[1] - first[1]) / (last[0] - first[0])
             for first, last in ((bot.times[0], bot.times[-1]) for bot in self.bots if len(bot.times) > 1)
         ]
-        return {
+        result = {
             "seconds": elapsed,
             "players": sum(not bot.ended for bot in self.bots),
             "packets": sum(bot.packets for bot in self.bots),
@@ -92,12 +95,19 @@ class Load:
             "chunks": sum(bot.chunks for bot in self.bots),
             "corrections": sum(bot.corrections for bot in self.bots),
             "tick_rates": rates,
-            "responses": [r for bot in self.bots for r in bot.responses],
-            "unanswered": sum(len(bot._probes) for bot in self.bots),
             "own_cpu": (_cpu() - cpu) / elapsed,
-            "late": self.late,
+            "late": self.late[:],
             "ended": self.ended,
         }
+        # The slowest answers are still on their way. Leaving them out would flatter
+        # a slow server, so wait, and count those that never come for the time so far.
+        end = start + elapsed
+        while any(bot.waits(start, end)[1] for bot in self.bots if not bot.ended) and time.perf_counter() < end + ANSWER_GRACE:
+            await asyncio.sleep(0.05)
+        waits = [bot.waits(start, end) for bot in self.bots]
+        result["responses"] = [wait for over, pending in waits for wait in over + pending]
+        result["unanswered"] = sum(len(pending) for _, pending in waits)
+        return result
 
 
 def _cpu() -> float:

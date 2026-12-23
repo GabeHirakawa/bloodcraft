@@ -161,7 +161,7 @@ class Server:
         assert pss is not None
         return Usage((int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK"), int(pss[1]) * 1024)
 
-    def tick_times(self) -> dict[str, float] | None:
+    def tick_times(self, patience: float) -> dict[str, float] | None:
         """Milliseconds of work per tick, by the server's own clock."""
         return None
 
@@ -187,10 +187,10 @@ class JavaServer(Server):
         self.process.stdin.write(command.encode() + b"\n")
         self.process.stdin.flush()
 
-    def tick_times(self) -> dict[str, float] | None:
+    def tick_times(self, patience: float) -> dict[str, float] | None:
         before = self.log.stat().st_size
         self._say("tick query")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + patience
         while time.monotonic() < deadline:
             time.sleep(0.1)
             with self.log.open("rb") as log:

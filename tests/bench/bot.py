@@ -23,6 +23,8 @@ RISE = 5.0  # Blocks per tick on the way up. Servers allow just under 10.
 PROBE_EVERY = 20  # Ticks between two response-time probes.
 
 _POSITION = struct.Struct(">ddd")
+_TURN = struct.Struct(">ffi")
+_ANGLES = struct.Struct(">ff")
 _LONG = struct.Struct(">q")
 _FLOAT = struct.Struct(">f")
 
@@ -64,6 +66,7 @@ class Bot(asyncio.Protocol):
         self.ended = False
         self.started = 0.0
         self.position: tuple[float, float, float] | None = None
+        self.rotation = (0.0, 0.0)
         self.home: tuple[float, float] = (0.0, 0.0)
         self.target: tuple[float, float] = (0.0, 0.0)
         self.packets = 0
@@ -73,7 +76,7 @@ class Bot(asyncio.Protocol):
         self.last_chunk_after = 0.0
         self.corrections = 0
         self.times: list[tuple[float, int]] = []  # Wall clock and game time.
-        self.responses: list[float] = []
+        self.responses: list[tuple[float, float]] = []  # When asked, and the wait.
         self._probes: dict[int, float] = {}
         self._sequence = 0
         self._flying = False
@@ -219,8 +222,16 @@ class Bot(asyncio.Protocol):
     def _play_player_position(self, body: bytes) -> None:
         teleport, at = _varint(body, 0)
         x, y, z = _POSITION.unpack_from(body, at)
-        yaw_pitch = body[at + 48 : at + 56]
-        self.answer("accept_teleportation", Writer().varint(teleport).bytes() + body[at : at + 24] + yaw_pitch)
+        yaw, pitch, relative = _TURN.unpack_from(body, at + 48)
+        # Each flag says that a value is a change to what the client has.
+        if self.position is not None:
+            x += self.position[0] if relative & 1 else 0
+            y += self.position[1] if relative & 2 else 0
+            z += self.position[2] if relative & 4 else 0
+        yaw += self.rotation[0] if relative & 8 else 0
+        pitch += self.rotation[1] if relative & 16 else 0
+        self.rotation = (yaw, pitch)
+        self.answer("accept_teleportation", Writer().varint(teleport).bytes() + _POSITION.pack(x, y, z) + _ANGLES.pack(yaw, pitch))
         if self.position is None:
             self.home = self.target = (x, z)
             self.joined_after = time.perf_counter() - self.started
@@ -245,7 +256,14 @@ class Bot(asyncio.Protocol):
         now = time.perf_counter()
         acknowledged = _varint(body, 0)[0]
         for sequence in [s for s in self._probes if s <= acknowledged]:
-            self.responses.append(now - self._probes.pop(sequence))
+            asked = self._probes.pop(sequence)
+            self.responses.append((asked, now - asked))
+
+    def waits(self, start: float, end: float) -> tuple[list[float], list[float]]:
+        """The waits of probes sent in that time: those over, and those so far of the rest."""
+        now = time.perf_counter()
+        over = [wait for asked, wait in self.responses if start <= asked < end]
+        return over, [now - asked for asked in self._probes.values() if start <= asked < end]
 
     # What a real client does every tick
 

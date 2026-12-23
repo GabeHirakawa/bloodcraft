@@ -62,6 +62,20 @@ class BotTests(unittest.TestCase):
                 answer = Writer().varint(protocol.serverbound("play", "keep_alive")).bytes() + keep_alive
                 self.assertEqual(self.transport.sent, plain(answer))
 
+    def test_a_relative_teleport_moves_the_bot_from_where_it_is(self) -> None:
+        def teleport(x: float, y: float, z: float, relative: int) -> bytes:
+            return packet("player_position", b"\x01" + struct.pack(">6dffi", x, y, z, 0, 0, 0, 10, 0, relative))
+
+        self.bot.data_received(plain(teleport(5, 70, 5, 0)) + plain(teleport(1, 80, -2, 0b01101)))
+        self.assertEqual((self.bot.position, self.bot.rotation), ((6, 80, 3), (20, 0)))
+        self.assertEqual(self.bot.corrections, 1)
+
+    def test_waits_cover_only_probes_of_the_window(self) -> None:
+        self.bot._probes = {1: 5.0, 2: 15.0, 3: 16.0}
+        self.bot.data_received(plain(packet("block_changed_ack", b"\x02")))
+        over, pending = self.bot.waits(10.0, 20.0)
+        self.assertEqual((len(over), len(pending)), (1, 1))
+
     def test_a_malformed_packet_ends_the_bot(self) -> None:
         self.bot.data_received(plain(packet("set_time", b"")))
         self.assertTrue(self.bot.ended)
