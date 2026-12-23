@@ -2350,6 +2350,42 @@ async def armor_stands(target: Target) -> None:
 
 
 @scenario
+async def shaped_entities(target: Target) -> None:
+    """Items can say what the entity is like that they put in the world."""
+    async with target.operator() as chief, target.player("shaper") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 2, z - 1.5)
+        player.look(0, 0)
+        player.select(0)
+
+        async def use(item: str, name: str, kind: int) -> Entity:
+            # The server does not repeat what this player set, so forget the item before this one.
+            player.windows[0][36] = None
+            chief.command(f"give {player.name} {item}")
+            await player.wait_for(lambda: (held := player.windows[0][36]) and held.item == protocol.ITEMS[name], item)
+            player.touch((x, ground, z), 1, 0.5, 1.0, 0.5)
+            near = lambda e: e.kind == kind and math.dist(e.position, (x + 0.5, ground + 1, z + 0.5)) < 1
+            made = await player.wait_for(lambda: next(filter(near, player.entities.values()), None), f"what {item} makes")
+            player.set_creative(36, 0, 0)
+            return made
+
+        stand = await use('armor_stand[entity_data={id:"armor_stand",Small:1b,ShowArms:1b}]', "armor_stand", protocol.STAND_ENTITY)
+        await player.wait_for(lambda: stand.looks.get(15) == 5, "a small stand with arms")
+        player.attack(stand.id)
+        await player.wait_for(lambda: stand.id not in player.entities, "the stand to break")
+        red = {"text": "Guard", "color": "red"}
+        guard = await use('armor_stand[custom_name={text:"Guard",color:"red"}]', "armor_stand", protocol.STAND_ENTITY)
+        await player.wait_for(lambda: guard.looks.get(2) == red, "a red name")
+        player.attack(guard.id)
+        await player.wait_for(lambda: guard.id not in player.entities, "the named stand to break")
+        # The egg of a cow, but what it says goes.
+        sheep = await use('cow_spawn_egg[entity_data={id:"sheep",NoAI:1b}]', "cow_spawn_egg", protocol.SHEEP_ENTITY)
+        chief.command(f"tp @e[type=sheep,x={x},y={ground},z={z},distance=..4] ~ -200 ~")
+        await player.wait_for(lambda: sheep.id not in player.entities, "the sheep to go")
+
+
+@scenario
 async def brewing_stands(target: Target) -> None:
     """A brewing stand takes blaze powder and shows its bottles."""
     async with target.player("brewer") as player:
