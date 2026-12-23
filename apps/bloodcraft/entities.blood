@@ -1,0 +1,211 @@
+/// Everything in the world that is neither a block nor a player.
+namespace bloodcraft
+
+pub struct Entities {
+    /// In the order of their ids, which only go up.
+    pub list: Vec<Entity>
+    /// Which entities stand in each chunk, to find neighbors without looking at them all.
+    priv by_chunk: Map<world.ChunkPos, Vec<u32>>
+    pub random: std.rand.Rng
+}
+
+pub struct Entity {
+    pub id: u32
+    pub uuid: std.Uuid
+    pub kind: gamedata.EntityType
+    pub body: physics.Body
+    pub rotation: world.Rotation
+    pub head_yaw: f32
+    /// Set by commands.
+    pub name: Option<str>
+    pub tags: Set<str>
+    /// Ticks since it appeared.
+    pub ticks: u32
+    pub health: f32
+    pub what: What
+    /// Leaves the world at the end of the tick. Nothing else may touch it then.
+    pub gone: bool
+    /// Its movement changed in a way that clients cannot guess.
+    pub needs_sync: bool
+    /// Its data changed, so clients need it again.
+    pub changed: bool
+    chunk: world.ChunkPos
+    seen: Seen
+}
+
+/// What makes each kind of entity different.
+pub enum What {
+    Item { item: DroppedItem }
+    Experience { orb: Orb }
+}
+
+pub fn Entities.new(seed: u64) -> Entities {
+    Entities { list: [], by_chunk: [], random: std.rand.seeded(seed) }
+}
+
+/// The place in `list` of an entity that is still in the world.
+pub fn Entities.find(entities: Entities, id: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = entities.list.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let found = entities.list[middle].id
+        if found == id { return if entities.list[middle].gone { .None } else { .Some(middle) } }
+        if found < id { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// The places in `list` of the entities whose boxes overlap `box`.
+pub fn Entities.touching(entities: Entities, box: gamedata.Box) -> Vec<u64> {
+    let found: Vec<u64> = []
+    // An entity is listed where its middle is, and may reach into the next chunk.
+    let low = physics.add(box.min, world.Vec3 { x: -WIDEST, y: 0.0, z: -WIDEST }).block().chunk()
+    let high = physics.add(box.max, world.Vec3 { x: WIDEST, y: 0.0, z: WIDEST }).block().chunk()
+    for x in low.x..high.x + 1 {
+        for z in low.z..high.z + 1 {
+            let .Some(ids) = entities.by_chunk.get_view(world.ChunkPos { x, z }) else { continue }
+            for id in ids.view_of() {
+                let .Some(at) = entities.find(id) else { continue }
+                if physics.overlaps(entities.list[at].body.bounds(), box) { found.push(at) }
+            }
+        }
+    }
+    found
+}
+
+/// Half the width of the widest entities that are common. Ghasts are 4 wide.
+priv const WIDEST: f64 = 2.0
+
+priv fn Entities.move_index(mut entities: Entities, at: u64) {
+    let was = entities.list[at].chunk
+    let now = entities.list[at].body.position.block().chunk()
+    if was == now { return }
+    let id = entities.list[at].id
+    entities.forget(was, id)
+    entities.by_chunk.push_entry(now, id)
+    entities.list[at].chunk = now
+}
+
+priv fn Entities.forget(mut entities: Entities, chunk: world.ChunkPos, id: u32) {
+    let emptied = false
+    let _ = entities.by_chunk.modify(chunk) { mut ids =>
+        for i in 0..ids.len() {
+            if ids[i] != id { continue }
+            let _ = ids.swap_remove(i) catch { NotFound { .. } => 0 }
+            break
+        }
+        emptied = ids.is_empty()
+    }
+    if emptied { let _ = entities.by_chunk.remove(chunk) }
+}
+
+/// Puts a new entity in the world and returns its id. Players see it at the end of the tick.
+pub fn Game.add_entity(
+    mut game: Game,
+    kind: gamedata.EntityType,
+    position: world.Vec3,
+    velocity: world.Vec3,
+    move what: What,
+) -> u32 {
+    let id = game.next_entity
+    game.next_entity += 1
+    let random = game.entities.random.next()
+    let uuid = std.Uuid {
+        hi: random & 0xFFFFFFFFFFFF0FFF | 0x4000
+        lo: game.entities.random.next() & 0x3FFFFFFFFFFFFFFF | 0x8000000000000000
+    }
+    let rotation = world.Rotation { yaw: game.entities.random.unit_f32() * 360.0, pitch: 0.0 }
+    let body = physics.Body {
+        velocity
+        ..physics.Body.at(position, kind.width().to_f64(), kind.height().to_f64())
+    }
+    let chunk = position.block().chunk()
+    game.entities.by_chunk.push_entry(chunk, id)
+    game.entities.list.push(Entity {
+        id
+        uuid
+        kind
+        body
+        rotation
+        head_yaw: rotation.yaw
+        name: .None
+        tags: []
+        ticks: 0
+        health: 5.0
+        what
+        gone: false
+        needs_sync: false
+        changed: false
+        chunk
+        seen: seen_now(body, rotation, rotation.yaw)
+    })
+    id
+}
+
+/// Takes an entity out of the world, without drops or a death animation.
+pub fn Game.remove_entity(mut game: Game, id: u32) {
+    if game.entities.find(id) is .Some(at) { game.entities.list[at].gone = true }
+}
+
+/// The ids of all entities, players included, whose boxes overlap a box in world coordinates.
+pub fn Game.entities_touching(game: Game, box: gamedata.Box) -> Vec<u32> {
+    let ids = [game.entities.list[at].id for at in game.entities.touching(box)]
+    for player in game.players {
+        if player.is_present() && physics.overlaps(player.bounds(), box) { ids.push(player.entity) }
+    }
+    ids
+}
+
+/// Moves an entity by a piston or the like, as far as the blocks allow.
+pub fn Game.push_entity(mut game: Game, id: u32, by: world.Vec3) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let body = game.entities.list[at].body
+    let moved = physics.reach(game.chunks, body.bounds(), by, 0.0, body.on_ground)
+    game.entities.list[at].body.position = physics.add(body.position, moved)
+    game.entities.list[at].needs_sync = true
+}
+
+/// Lets every entity live for a tick.
+pub fn Game.tick_entities(mut game: Game) {
+    // Those that appear during the tick wait for the next one.
+    let count = game.entities.list.len()
+    for at in 0..count {
+        if game.entities.list[at].gone || !game.chunks.is_loaded(game.entities.list[at].chunk) { continue }
+        game.entities.list[at].ticks += 1
+        match game.entities.list[at].what {
+            .Item(_) => game.tick_item(at),
+            .Experience(_) => game.tick_orb(at),
+        }
+        // Vanilla removes what falls out of the world 64 blocks below its floor.
+        if game.entities.list[at].body.position.y < world.OVERWORLD_HEIGHT.min_y().to_f64() - 64.0 {
+            game.entities.list[at].gone = true
+        }
+        game.entities.move_index(at)
+    }
+    game.pick_things_up()
+}
+
+/// Tells players about entities that left, and forgets those. Runs after everything that may remove
+/// one.
+pub fn Game.bury_entities(mut game: Game) {
+    let gone = [entity.id for entity in game.entities.list if entity.gone]
+    if gone.is_empty() { return }
+    for player in mut game.players {
+        let known = [id for id in gone if player.sees.contains(id)]
+        if known.is_empty() { continue }
+        player.out.remove_entities(known)
+        for id in known { let _ = player.sees.remove(id) }
+    }
+    for id in gone {
+        // `find` skips those that are gone, so look at the list itself.
+        if game.entities.list.find_index({ entity => entity.id == id }) is .Some(at) {
+            game.entities.forget(game.entities.list[at].chunk, id)
+        }
+    }
+    game.entities.list.retain { entity => !entity.gone }
+}
+
+impl physics.Blocks for ChunkStore {
+    fn state_at(blocks: ChunkStore, pos: world.BlockPos) -> Option<world.BlockState> { blocks.block(pos) }
+}

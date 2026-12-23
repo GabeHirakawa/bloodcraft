@@ -112,7 +112,7 @@ def extract(directory: Path) -> None:
         "ground_states": states(GROUND),
         "cover_states": states(COVER),
         "items": {"stone": registry("item", "stone")},
-        "entity_types": {"player": registry("entity_type", "player")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
     }
     Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
 

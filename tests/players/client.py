@@ -167,6 +167,8 @@ class Entity:
     #: Where relative moves start from. Teleports leave it alone, so it can
     #: differ from the position.
     base: tuple[float, float, float]
+    #: What an item entity shows: how many of which item.
+    stack: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -195,6 +197,8 @@ class Player:
         self.position: tuple[float, float, float] | None = None
         self.rotation = (0.0, 0.0)
         self.teleports = 0
+        #: Each pickup of an item: the item's entity, who took it, how many.
+        self.pickups: list[tuple[int, int, int]] = []
         self.chunks: dict[tuple[int, int], Chunk] = {}
         self.chunk_center: tuple[int, int] | None = None
         self.chunk_batches = 0
@@ -520,6 +524,24 @@ class Player:
         r.varint()
         self.entities[entity.id] = entity
 
+    def _play_set_entity_data(self, r: Reader) -> None:
+        entity = self.entities.get(r.varint())
+        if entity is None or entity.kind != protocol.ITEM_ENTITY:
+            r.raw(r.remaining)  # Some values have formats that no scenario needs.
+            return
+        while (index := r.u8()) != 0xFF:
+            kind = r.varint()
+            if index != 8 or kind != 7:
+                r.raw(r.remaining)
+                return
+            count = r.varint()
+            entity.stack = (count, r.varint()) if count else None
+            r.raw(r.remaining)  # The item's components, and what follows.
+            return
+
+    def _play_take_item_entity(self, r: Reader) -> None:
+        self.pickups.append((r.varint(), r.varint(), r.varint()))
+
     def _play_remove_entities(self, r: Reader) -> None:
         for number in r.many(r.varint):
             self.entities.pop(number, None)
@@ -626,6 +648,9 @@ class Player:
             self._route.clear()
             raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
 
+    def look(self, yaw: float, pitch: float) -> None:
+        self.connection.send("move_player_rot", Writer().f32(yaw).f32(pitch).u8(0))
+
     def fly(self) -> None:
         self.connection.send("player_abilities", Writer().u8(2))
 
@@ -641,6 +666,10 @@ class Player:
         """Put one creative item in the first hotbar slot and select it."""
         self.connection.send("set_creative_mode_slot", Writer().i16(36).varint(1).varint(item).varint(0).varint(0))
         self.connection.send("set_carried_item", Writer().i16(0))
+
+    def throw(self, item: int, count: int) -> None:
+        """Throws a new stack, as creative players do from the inventory window."""
+        self.connection.send("set_creative_mode_slot", Writer().i16(-1).varint(count).varint(item).varint(0).varint(0))
 
     def place_on(self, pos: Position) -> int:
         """Use the held item on the top face of a block."""
