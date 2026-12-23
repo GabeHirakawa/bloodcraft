@@ -188,6 +188,10 @@ class Entity:
     first: tuple[float, float, float]
     #: What an item entity shows: how many of which item.
     stack: tuple[int, int] | None = None
+    #: How it moved when it appeared.
+    velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    #: What the server says besides. For projectiles that is who shot them.
+    data: int = 0
 
 
 @dataclass(frozen=True)
@@ -589,10 +593,9 @@ class Player:
 
     def _play_add_entity(self, r: Reader) -> None:
         number, profile, kind, position = r.varint(), r.uuid(), r.varint(), r.vec3()
-        entity = Entity(number, profile, kind, position, position, position)
-        r.packed_velocity()
+        velocity = r.packed_velocity()
         r.raw(3)  # Pitch, yaw and head yaw.
-        r.varint()
+        entity = Entity(number, profile, kind, position, position, position, None, velocity, r.varint())
         self.entities[entity.id] = entity
 
     def _play_set_entity_data(self, r: Reader) -> None:
@@ -984,6 +987,10 @@ class Player:
         self.look(yaw, pitch)
         self.connection.send("use_item", Writer().varint(0).varint(self._sequence).f32(yaw).f32(pitch))
         return self._sequence
+
+    def release(self) -> None:
+        """Lets go of the item that is in use, such as a drawn bow."""
+        self.connection.send("player_action", Writer().varint(6).block_pos((0, 0, 0)).u8(0).varint(0))
 
     def dig(self, pos: Position, action: int = 0) -> int:
         """Start breaking a block, which is all a creative player needs. Action 3 says that it broke."""

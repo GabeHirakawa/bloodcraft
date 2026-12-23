@@ -355,7 +355,8 @@ async def redstone_lamp(target: Target) -> None:
     """A lever lights the lamp under it for everyone, and turns it off again."""
     lit, unlit = protocol.BLOCKS["redstone_lamp[lit=true]"], protocol.BLOCKS["redstone_lamp"]
     async with target.player("watcher") as watcher, target.player("builder") as builder:
-        ground = _building_site(builder)
+        ground = await _clearing(builder)
+        await _fly_to(builder, ground[0] + 0.5, ground[1] + 4, ground[2] + 0.5)
         lamp = (ground[0], ground[1] + 1, ground[2])
         lever = (lamp[0], lamp[1] + 1, lamp[2])
         await watcher.wait_for(lambda: watcher.block(lamp) is not None, "the building site's chunk")
@@ -662,8 +663,76 @@ async def tnt(target: Target) -> None:
         near = lambda: next((e for e in miner.explosions if math.dist(e[0], (x + 0.5, ground + 1, z + 0.5)) < 1), None)
         at, power, reached = await miner.wait_for(near, "the explosion", 8)
         expect(power == 4 and reached > 50, f"the explosion had a power of {power} and reached {reached} blocks")
-        await miner.wait_for(lambda: miner.block((x, ground, z)) in protocol.AIR_STATES, "the hole")
+        # On a beach, the hole fills with water.
+        await miner.wait_for(lambda: miner.block((x, ground, z)) not in protocol.GROUND_STATES, "the hole")
         await miner.wait_for(lambda: lit.id not in miner.entities, "the TNT to vanish")
+
+
+def _aim(player: Player, at: tuple[float, float, float]) -> tuple[float, float]:
+    """The yaw and pitch that look from the player's eyes at a point."""
+    assert player.position is not None
+    x, y, z = (to - from_ for to, from_ in zip(at, player.position))
+    y -= 1.62
+    return math.degrees(math.atan2(-x, z)), -math.degrees(math.atan2(y, math.hypot(x, z)))
+
+
+async def _shoot(archer: Player, yaw: float, pitch: float) -> None:
+    """Shoots an arrow from a fully drawn bow."""
+    archer.use(yaw, pitch)
+    await archer.settle(1.2)
+    archer.release()
+
+
+@scenario
+async def archery(target: Target) -> None:
+    """Arrows fly as fast as they should, stick in the ground, and hurt a cow."""
+    async with target.player("archer") as archer:
+        x, ground, z = await _workshop(archer)
+        archer.set_creative(37, protocol.ITEMS["arrow"], 5)
+        archer.hold(protocol.ITEMS["bow"])
+        await archer.settle(0.3)
+        await _shoot(archer, 0, 80)
+        find = lambda: next((e for e in archer.entities.values() if e.kind == protocol.ARROW_ENTITY and e.data == archer.entity_id), None)
+        arrow = await archer.wait_for(find, "the arrow")
+        speed = math.hypot(*arrow.velocity)
+        expect(2.8 < speed < 3.2 and arrow.velocity[1] < -2.7, f"the arrow left at {arrow.velocity}")
+        await _come_to_rest(archer, arrow)
+        expect(ground < arrow.position[1] < ground + 1.2, f"the arrow stopped at {arrow.position}")
+
+        known = set(archer.entities)
+        archer.hold(protocol.ITEMS["cow_spawn_egg"])
+        archer.place_on((x, ground, z))
+        find = lambda: next((e for e in archer.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+        cow = await archer.wait_for(find, "the cow to appear")
+        archer.hold(protocol.ITEMS["bow"])
+        is_hit = lambda: (cow.id, "arrow", archer.entity_id) in archer.hits
+        for _ in range(8):
+            if is_hit():
+                break
+            await archer.walk_to(cow.position[0], cow.position[1] + 5, cow.position[2])
+            await archer.settle(0.2)
+            await _shoot(archer, *_aim(archer, (cow.position[0], cow.position[1] + 0.7, cow.position[2])))
+            await archer.settle(0.5)
+        expect(is_hit(), f"no arrow hit the cow, only {archer.hits}")
+
+
+@scenario
+async def ender_pearl(target: Target) -> None:
+    """A pearl takes its thrower to where it lands."""
+    async with target.player("wanderer") as wanderer:
+        x, ground, z = await _workshop(wanderer)
+        wanderer.hold(protocol.ITEMS["ender_pearl"])
+        await wanderer.settle(0.3)
+        before, moves = wanderer.position, wanderer.teleports
+        assert before is not None
+        wanderer.use(0, 60)
+        find = lambda: next((e for e in wanderer.entities.values() if e.kind == protocol.PEARL_ENTITY and e.data == wanderer.entity_id), None)
+        pearl = await wanderer.wait_for(find, "the pearl")
+        expect(1.3 < math.hypot(*pearl.velocity) < 1.7, f"the pearl left at {pearl.velocity}")
+        await wanderer.wait_for(lambda: wanderer.teleports > moves, "the pearl to land")
+        assert wanderer.position is not None
+        way = wanderer.position[2] - before[2]
+        expect(1 < way < 5 and wanderer.position[1] < before[1], f"the pearl led from {before} to {wanderer.position}")
 
 
 @scenario

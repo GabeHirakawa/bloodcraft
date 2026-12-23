@@ -1,0 +1,138 @@
+/// What arrows and thrown items have in common: how they start, and what they meet on their way.
+namespace bloodcraft
+
+/// Who shot something, and whether it can hit them yet.
+@derive(Copy)
+pub struct Shooter {
+    pub id: Option<u32>
+    /// It has been away from its shooter, so it may hit them when it comes back.
+    pub is_past: bool
+}
+
+/// Someone in the way of a projectile.
+@derive(Copy)
+pub struct InTheWay {
+    pub id: u32
+    /// How much of the way it takes to reach them.
+    part: f64
+    pub at: world.Vec3
+}
+
+/// How far a shot may go astray, for each point of inaccuracy.
+priv const SPREAD: f64 = 0.0172275
+/// How much wider than they are things are for projectiles that have flown for a while.
+priv const WIDEST_MARGIN: f64 = 0.3
+
+/// The velocity of a shot towards `way`. The higher `inaccuracy`, the farther it goes astray.
+pub fn Game.shot_velocity(mut game: Game, way: world.Vec3, power: f64, inaccuracy: f64) -> world.Vec3 {
+    let spread = SPREAD * inaccuracy
+    let astray = world.Vec3 {
+        x: spread * (game.entities.random.unit() - game.entities.random.unit())
+        y: spread * (game.entities.random.unit() - game.entities.random.unit())
+        z: spread * (game.entities.random.unit() - game.entities.random.unit())
+    }
+    physics.scale(physics.add(physics.normalize(way), astray), power)
+}
+
+/// The direction of a look, with the pitch moved by `lift` degrees for the height alone.
+pub fn look_along(rotation: world.Rotation, lift: f32 = 0.0) -> world.Vec3 {
+    let yaw = radians(rotation.yaw)
+    let pitch = radians(rotation.pitch)
+    world.Vec3 { x: -yaw.sin() * pitch.cos(), y: -radians(rotation.pitch + lift).sin(), z: yaw.cos() * pitch.cos() }
+}
+
+/// Puts a projectile in the world, turned the way it flies.
+pub fn Game.launch(
+    mut game: Game, kind: gamedata.EntityType, from_: world.Vec3, velocity: world.Vec3, move what: What,
+) -> u32 {
+    let id = game.add_entity(kind, from_, velocity, what)
+    if game.entities.find(id) is .Some(at) {
+        game.entities.list[at].rotation = rotation_along(velocity)
+        game.entities.list[at].needs_sync = true
+    }
+    id
+}
+
+/// How fast a player moves, which their shots take over.
+pub fn Game.speed_of(game: Game, who: u64) -> world.Vec3 {
+    let player = game.players[who]
+    if game.age - player.moved_at > 1 { return physics.ZERO }
+    world.Vec3 { y: if player.on_ground { 0.0 } else { player.moved.y }, ..player.moved }
+}
+
+/// Projectiles have their angles the other way around than those who look.
+priv fn rotation_along(velocity: world.Vec3) -> world.Rotation {
+    let flat = (velocity.x * velocity.x + velocity.z * velocity.z).sqrt()
+    let degrees = 180.0 / std.f64.PI
+    world.Rotation {
+        yaw: (std.f64.atan2(velocity.x, velocity.z) * degrees).to_f32()
+        pitch: (std.f64.atan2(velocity.y, flat) * degrees).to_f32()
+    }
+}
+
+/// Turns a projectile a part of the way towards where it flies, as clients do.
+pub fn Entity.turn_along(mut entity: Entity, velocity: world.Vec3) {
+    let aim = rotation_along(velocity)
+    let yaw = entity.rotation.yaw + wrapped(aim.yaw - entity.rotation.yaw) * 0.2
+    let pitch = entity.rotation.pitch + wrapped(aim.pitch - entity.rotation.pitch) * 0.2
+    entity.rotation = world.Rotation { yaw, pitch }
+}
+
+/// Notes when a projectile has got away from whoever shot it.
+pub fn Game.leave_shooter(game: Game, at: u64, mut shooter: Shooter) {
+    if shooter.is_past { return }
+    let .Some(id) = shooter.id else {
+        shooter.is_past = true
+        return
+    }
+    let body = game.entities.list[at].body
+    let around = physics.inflated(physics.swept(body.bounds(), body.velocity), world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    shooter.is_past = !(game.being(id) is .Some(being) && physics.overlaps(being.box, around))
+}
+
+/// Whom a projectile meets when it goes along `way`, the nearest first.
+pub fn Game.in_the_way(game: Game, at: u64, shooter: Shooter, way: world.Vec3) -> Vec<InTheWay> {
+    let Entity { id: own, body, ticks, .. } = game.entities.list[at]
+    let from_ = body.position
+    let margin = std.f64.clamp((ticks.to_f64() - 2.0) / 20.0, 0.0, WIDEST_MARGIN)
+    let space = physics.inflated(physics.swept(body.bounds(), way), world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let found: Vec<InTheWay> = []
+    for id in game.entities_touching(space) {
+        if id == own || !shooter.is_past && shooter.id == .Some(id) { continue }
+        let .Some(box) = game.target_box(id) else { continue }
+        let wide = physics.inflated(box, world.Vec3 { x: margin, y: margin, z: margin })
+        let .Some(part) = physics.way_to_box(wide, from_, way) else { continue }
+        found.push(InTheWay { id, part, at: physics.add(from_, physics.scale(way, part)) })
+    }
+    // Between 0 and 1, the bits of floats are in the same order as their values.
+    found.sort_by_key { each => each.part.to_bits() }
+    found
+}
+
+/// The box of something that projectiles hit, or `.None` if they pass it.
+priv fn Game.target_box(game: Game, id: u32) -> Option<gamedata.Box> {
+    if game.being(id) is .Some(being) { return .Some(being.box) }
+    let .Some(at) = game.entities.find(id) else { return .None }
+    if game.entities.list[at].what is .Falling(_) | .Tnt(_) { return .Some(game.entities.list[at].body.bounds()) }
+    .None
+}
+
+/// Has a block react to a projectile that hits it.
+pub fn Game.shoot_block(mut game: Game, hit: physics.Hit, shooter: Shooter, is_arrow: bool, burns: bool) {
+    let by: Option<u64> = if shooter.id is .Some(id) { game.find_player(id) } else { .None }
+    let cursor = physics.subtract(hit.at, physics.corner(hit.pos))
+    let rules = game.chunks.lend_rules()
+    rules.take_shot(mut game, blocks.Shot { pos: hit.pos, face: hit.face, cursor, is_arrow, burns })
+    game.finish_rules(rules, by)
+}
+
+/// Sets a player or a mob on fire, unless fire does nothing to it.
+pub fn Game.set_alight(mut game: Game, id: u32, ticks: i32) {
+    if game.find_player(id) is .Some(who) {
+        if game.players[who].mode is .Survival | .Adventure { game.players[who].vitals.life.ignite(ticks) }
+        return
+    }
+    let .Some(at) = game.entities.find(id) else { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    if !game.entities.list[at].kind.has(.FireImmune) { game.entities.mobs[me.slot].life.ignite(ticks) }
+}
