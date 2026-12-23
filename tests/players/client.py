@@ -621,6 +621,9 @@ class Player:
             self._route.clear()
             raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
 
+    def look(self, yaw: float, pitch: float) -> None:
+        self.connection.send("move_player_rot", Writer().f32(yaw).f32(pitch).u8(0))
+
     def fly(self) -> None:
         self.connection.send("player_abilities", Writer().u8(2))
 
