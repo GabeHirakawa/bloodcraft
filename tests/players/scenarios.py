@@ -1902,6 +1902,38 @@ async def dispensers(target: Target) -> None:
 
 
 @scenario
+async def limited_crafting(target: Target) -> None:
+    """With the rule on, the grid makes only what the player's recipe book has."""
+    item = protocol.ITEMS
+    async with target.operator() as chief, target.player("crafter") as player:
+        await _clear(player)
+        shown = lambda slot: player.windows[0][slot]
+        chief.command("gamerule limited_crafting true")
+        try:
+            await player.wait_for(lambda: player.has_limited_crafting, "word of the rule")
+            # Having a stone pickaxe unlocks torches, not having what they are made of.
+            player.set_creative(1, item["coal"], 2)
+            player.set_creative(3, item["stick"], 2)
+            await player.settle(0.5)
+            expect(shown(0) is None, f"the grid makes {shown(0)}")
+            chief.command(f"recipe give {player.name} torch")
+            await player.wait_for(lambda: player.recipe_for(item["torch"]), "the recipe for torches")
+            player.set_creative(3, item["stick"], 1)
+            await player.wait_for(lambda: shown(0) == stack("torch", 4), "torches")
+            chief.command(f"recipe take {player.name} torch")
+            await player.wait_for(lambda: player.recipe_for(item["torch"]) is None, "the recipe to go")
+            player.set_creative(3, item["stick"], 2)
+            await player.wait_for(lambda: shown(0) is None, "the torches to go")
+        finally:
+            chief.command("gamerule limited_crafting false")
+            await player.wait_for(lambda: not player.has_limited_crafting, "word that the rule is off")
+        player.set_creative(3, item["stick"], 1)
+        await player.wait_for(lambda: shown(0) == stack("torch", 4), "torches without the recipe")
+        player.set_creative(1, 0, 0)
+        player.set_creative(3, 0, 0)
+
+
+@scenario
 async def recipe_books(target: Target) -> None:
     """Items unlock recipes, a click on one fills the grid, and the book is there after coming back."""
     item = protocol.ITEMS
