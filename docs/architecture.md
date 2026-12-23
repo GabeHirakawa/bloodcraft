@@ -130,8 +130,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
-- `read_feature_kind` in `decoration_load.blood` and `read_landform` in `landform_load.blood` list the
-  kinds of features that we can make. A feature with a part of another kind is left out as a whole.
+- `read_feature_kind` in `decoration_load.blood`, `read_landform` in `landform_load.blood` and
+  `read_cavern` in `cavern_load.blood` list the kinds of features that we can make. A feature with a part of another kind is left out as a whole.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
