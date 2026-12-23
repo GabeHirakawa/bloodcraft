@@ -2,8 +2,10 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore: &documentation ["docs/**", "**/*.md"]
   push:
     branches: [main]
+    paths-ignore: *documentation
 
 permissions:
   contents: read
@@ -15,20 +17,22 @@ concurrency:
 env:
   BLOOD_VERSION: 0.0.19
 
+# The runners are on the owner's own server. Before this repository becomes public, switch every workflow
+# back to ubuntu-24.04, or pull requests from strangers could run code there.
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, orion]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: ~/.blood/toolchains
-          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The home folder of a runner stays from job to job, and so does Blood. Its /tmp is small.
       - name: Install Blood
         run: |
-          curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          if [ "$(readlink "$HOME/.blood/default")" != "toolchains/v$BLOOD_VERSION" ]; then
+            curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       # Blood runs a test again only if something that it uses has changed. Only `main` saves what passed, so
       # that pull requests do not push each other's results out of the cache.
@@ -44,26 +48,28 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
+      - run: python3 -m unittest discover -t . -s tests/players/unit
+      - run: python3 -m unittest discover -t . -s tests/bench/unit
       - if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v6
         with:
           path: *results
           key: tests-${{ env.BLOOD_VERSION }}-${{ github.sha }}
 
-  # Scripted Minecraft clients join the server that was just built.
+  # Scripted Minecraft clients join the server that was just built, and Mojang's server opens its worlds.
   play:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, orion]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: ~/.blood/toolchains
-          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The home folder of a runner stays from job to job, and so does Blood. Its /tmp is small.
       - name: Install Blood
         run: |
-          curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          if [ "$(readlink "$HOME/.blood/default")" != "toolchains/v$BLOOD_VERSION" ]; then
+            curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood build bloodcraft.main -o "$RUNNER_TEMP/bloodcraft"
@@ -73,5 +79,23 @@ jobs:
       - name: Play the rest
         run: |
           "$RUNNER_TEMP/players" operators .
-          "$RUNNER_TEMP/bloodcraft" 127.0.0.1:25580 --offline --world "$RUNNER_TEMP/world" &
+          "$RUNNER_TEMP/bloodcraft" 127.0.0.1:25580 --offline --world "$RUNNER_TEMP/world" > "$RUNNER_TEMP/server.log" 2>&1 &
+          trap "kill $!" EXIT
           python3 -m tests.players 127.0.0.1:25580 --wait 30 --skip "$("$RUNNER_TEMP/players" list)"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - run: blood build savecheck.main -o "$RUNNER_TEMP/savecheck"
+      # The repository owner accepted the Minecraft EULA for this use on 2026-12-23.
+      - run: python3 -u tests/saves/check.py "$RUNNER_TEMP/saves" "$RUNNER_TEMP/savecheck" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/players" --accept-eula
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: world
+          path: |
+            ${{ runner.temp }}/saves/original
+            ${{ runner.temp }}/saves/copy
+            ${{ runner.temp }}/saves/ours
+          if-no-files-found: ignore
+          retention-days: 7
