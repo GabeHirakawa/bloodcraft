@@ -21,6 +21,7 @@ pub struct WorldGenerator {
     priv climate: ClimateFunctions
     priv biomes: BiomeSource
     priv carvers: Carvers
+    priv decorations: Decorations
     priv seed: i64
     priv zoom_seed: i64
 }
@@ -37,7 +38,8 @@ priv struct ClimateFunctions {
 }
 
 priv enum BiomeSource {
-    Nearest { tree: BiomeTree }
+    /// `all` names them in the order that decides how features are ordered.
+    Nearest { tree: BiomeTree, all: Vec<world.Biome> }
     /// The End: one biome in the middle, and others by how much land there is.
     End
 }
@@ -45,11 +47,16 @@ priv enum BiomeSource {
 /// Whether a place can have each biome, by id.
 priv fn BiomeSource.possible(b: BiomeSource) -> Vec<bool> {
     let possible = Vec.filled(gamedata.registry.BIOME.len().to_u64(), false)
-    match b {
-        .End => for biome in END_BIOMES { possible[biome.id.to_u64()] = true }
-        .Nearest { tree } => for node in tree.nodes { if node.count == 0 { possible[node.biome.id.to_u64()] = true } }
-    }
+    for biome in b.all() { possible[biome.id.to_u64()] = true }
     possible
+}
+
+/// All biomes that a place can have.
+priv fn BiomeSource.all(b: BiomeSource) -> Vec<world.Biome> {
+    match b {
+        .End => std.slice.to_vec(END_BIOMES)
+        .Nearest { all, .. } => all.clone()
+    }
 }
 
 /// Loads the dimension called `dimension`, such as `minecraft:overworld`, as `preset` describes it.
@@ -84,12 +91,17 @@ priv fn read_dimension(root: std.json.Cursor, dimension: str) -> (str, BiomeSour
     entries.reserve(list.len())
     // The list names each of a few dozen biomes many times.
     let known: Map<str, world.Biome> = Map.new()
+    let all: Vec<world.Biome> = []
     for (at, name) in list {
-        let biome = if known.lookup(name) is .Some(found) { found } else { biome_named(name)? }
-        known.insert(name.clone(), biome)
+        let biome = known.lookup(name) ?? {
+            let found = biome_named(name)?
+            known.insert(name.clone(), found)
+            all.push(found)
+            found
+        }
         entries.push((at, biome))
     }
-    (settings, .Nearest { tree: BiomeTree.new(entries) })
+    (settings, .Nearest { tree: BiomeTree.new(entries), all })
 }
 
 priv fn load_settings(
@@ -109,6 +121,7 @@ priv fn load_settings(
     let materials = load_materials(mut l, data, file, rule)?
     let surface = load_surface(mut l, data)?
     let possible = biomes.possible()
+    let decorations = load_decorations(data, heights, biomes.all())?
     let aquifer = l.random.named("minecraft:aquifer")
     let ore = l.random.named("minecraft:ore")
     WorldGenerator {
@@ -127,6 +140,7 @@ priv fn load_settings(
         temperatures: read_temperatures(data)?
         biomes
         carvers: load_carvers(data, heights, possible)?
+        decorations
         seed
         zoom_seed: biome_zoom_seed(seed)
         graph: move l.graph
@@ -205,21 +219,109 @@ pub struct ChunkScratch {
     priv biomes: Vec<Option<NearbyBiomes>>
     /// The biomes that decide which caves start in a chunk, if that depends on them.
     priv carver_biomes: Map<world.ChunkPos, u16>
+    /// Undecorated chunks and decorations made lately, at a slot that depends on the position.
+    priv bare: Vec<Option<BareChunk>>
+    priv decorations: Vec<Option<Decoration>>
 }
 
 priv struct NearbyBiomes { pos: world.ChunkPos, ids: Vec<u16> }
 
-/// How many chunks each way have their own slot.
-const BIOME_SLOTS: i32 = 32
+/// How many chunks each way have their own slot. A chunk needs two more on each side.
+const CHUNK_SLOTS: i32 = 32
 
 pub fn WorldGenerator.new_scratch(t: WorldGenerator) -> ChunkScratch {
     let biomes: Vec<Option<NearbyBiomes>> = []
-    for _ in 0..BIOME_SLOTS * BIOME_SLOTS { biomes.push(.None) }
-    ChunkScratch { densities: t.graph.new_scratch(), biomes, carver_biomes: Map.new() }
+    let bare: Vec<Option<BareChunk>> = []
+    let decorations: Vec<Option<Decoration>> = []
+    for _ in 0..CHUNK_SLOTS * CHUNK_SLOTS {
+        biomes.push(.None)
+        bare.push(.None)
+        decorations.push(.None)
+    }
+    ChunkScratch { densities: t.graph.new_scratch(), biomes, carver_biomes: Map.new(), bare, decorations }
 }
 
-/// The chunk at `pos`, without what decorates it: no ores, no plants and no structures yet.
+/// The chunk at `pos` with everything in it: so far that is terrain and ores, but no plants and no
+/// structures yet. It looks at the 5x5 chunks around it, so making chunks next to each other in a row
+/// is much faster than making them far apart.
 pub fn WorldGenerator.generate(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
+    for x in -1..2i32 { for z in -1..2i32 { find_decoration(t, mut s, world.ChunkPos { x: pos.x + x, z: pos.z + z }) } }
+    let slot = find_bare(t, mut s, pos)
+    let .Some(bare) = s.bare[slot] else { return t.generate_terrain(mut s, pos) }
+    let chunk = bare.chunk.clone()
+    for x in -1..2i32 {
+        for z in -1..2i32 {
+            let from = chunk_slot(world.ChunkPos { x: pos.x + x, z: pos.z + z })
+            let .Some(decoration) = s.decorations[from] else { continue }
+            for change in decoration.changes[((1 - x) * REGION_CHUNKS + 1 - z).to_u64()] {
+                let (x, y, z) = (change.x.to_i32(), change.y.to_i32(), change.z.to_i32())
+                // Where two chunks place something, the first one stays.
+                if chunk.block(x, y, z) != bare.chunk.block(x, y, z) { continue }
+                let _ = chunk.set_block(x, y, z, world.BlockState { id: change.state })
+            }
+        }
+    }
+    chunk
+}
+
+/// Makes sure that the decoration by the chunk at `pos` is in its slot.
+priv fn find_decoration(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) {
+    let slot = chunk_slot(pos)
+    if s.decorations[slot] is .Some(known) { if known.pos == pos { return } }
+    let chunks: Vec<BareChunk> = []
+    let corner = world.ChunkPos { x: pos.x - 1, z: pos.z - 1 }
+    for x in 0..REGION_CHUNKS {
+        for z in 0..REGION_CHUNKS {
+            let from = find_bare(t, mut s, world.ChunkPos { x: corner.x + x, z: corner.z + z })
+            if s.bare[from].take() is .Some(bare) { chunks.push(move bare) }
+        }
+    }
+    let land = Region { corner, height: t.height, chunks }
+    s.decorations[slot] = .Some(decorate(t.decorations, t.seed, mut land))
+    for bare in move land.chunks {
+        let from = chunk_slot(bare.chunk.pos)
+        s.bare[from] = .Some(move bare)
+    }
+}
+
+/// Makes sure that the undecorated chunk at `pos` is in its slot, which it answers.
+priv fn find_bare(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> u64 {
+    let slot = chunk_slot(pos)
+    if s.bare[slot] is .Some(known) { if known.chunk.pos == pos { return slot } }
+    let chunk = t.generate_terrain(mut s, pos)
+    let heights = world.Heightmaps.from_chunk(chunk, stops_heightmap)
+    let biomes = chunk_biomes(chunk)
+    s.bare[slot] = .Some(BareChunk { chunk, heights, biomes })
+    slot
+}
+
+/// The ids of the biomes in a chunk, each once.
+priv fn chunk_biomes(chunk: world.Chunk) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for section in chunk.sections() {
+        let cells = section.biomes()
+        if cells.uniform_id() is .Some(id) {
+            if !found.contains(id) { found.push(id) }
+            continue
+        }
+        let last: Option<u16> = .None
+        for i in 0..cells.len() {
+            let id = cells.at(i)
+            if last == .Some(id) { continue }
+            last = .Some(id)
+            if !found.contains(id) { found.push(id) }
+        }
+    }
+    found
+}
+
+priv fn chunk_slot(pos: world.ChunkPos) -> u64 {
+    (floor_mod(pos.x, CHUNK_SLOTS) * CHUNK_SLOTS + floor_mod(pos.z, CHUNK_SLOTS)).to_u64()
+}
+
+/// The chunk at `pos` without what decorates it: no ores, no plants and no structures. Enough to look
+/// for land, and much faster for a single chunk.
+pub fn WorldGenerator.generate_terrain(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
     let biomes = generate_biomes(t, mut s, pos)
     let cuts = find_cuts(t, mut s, pos)
     let ids = fill_chunk(t, mut s.densities, pos, biomes, cuts)
@@ -255,7 +357,7 @@ pub fn generate_biomes(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkP
 
 /// Makes sure that the biome cells of the chunk at `pos` are in their slot, which it answers.
 priv fn find_biomes(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> u64 {
-    let slot = (floor_mod(pos.x, BIOME_SLOTS) * BIOME_SLOTS + floor_mod(pos.z, BIOME_SLOTS)).to_u64()
+    let slot = chunk_slot(pos)
     if s.biomes[slot] is .Some(near) { if near.pos == pos { return slot } }
     s.biomes[slot] = .Some(NearbyBiomes { pos, ids: biome_cells(t, mut s.densities, pos) })
     slot
@@ -270,7 +372,7 @@ priv fn biome_cells(t: WorldGenerator, mut s: Scratch, pos: world.ChunkPos) -> V
     let ids = Vec.filled(volume.len(), 0u16)
     match t.biomes {
         .End => each_block(volume) { (i: u64, x: i32, y: i32, z: i32) -> () => ids[i] = end_biome(t, mut s, x, y, z).id }
-        .Nearest { tree } => {
+        .Nearest { tree, .. } => {
             let c = t.climate
             let values: Vec<Vec<f32>> = []
             for d in [c.temperature, c.humidity, c.continentalness, c.erosion, c.depth, c.weirdness] {
