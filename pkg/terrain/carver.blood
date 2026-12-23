@@ -1,0 +1,439 @@
+/// Caves and canyons that are cut out of the finished rock.
+///
+/// Each starts in one chunk and winds through those around it, so a chunk follows every one that
+/// starts nearby and keeps what falls inside.
+namespace terrain
+
+/// How far away, in chunks, the ones that reach a chunk can start.
+const CARVER_REACH: i32 = 8
+/// The longest that a cave or canyon gets, in steps of a block.
+const LONGEST: i32 = 112
+/// How many chunks a worker remembers the biome of.
+const MOST_CARVER_BIOMES: u64 = 4096
+/// Blocks at the top of the world that are never cut.
+const PROTECTED_TOP: i32 = 7
+
+const PI: f32 = 3.1415927
+const TWO_PI: f32 = 6.2831855
+const HALF_PI: f32 = 1.5707964
+
+priv struct Carver {
+    probability: f32
+    y: HeightProvider
+    kind: CarverKind
+}
+
+priv enum CarverKind {
+    Cave { cave: Cave }
+    Canyon { canyon: Canyon }
+}
+
+priv struct Cave {
+    count: IntProvider
+    thickness: FloatProvider
+    /// One in ten tunnels is thicker.
+    varied: bool
+    room_flatness: FloatProvider
+    width: FloatProvider
+    height: FloatProvider
+    start_height: FloatProvider
+    /// Below this part of the radius, floors are flat.
+    floor: FloatProvider
+}
+
+@derive(Copy)
+priv struct Canyon {
+    pitch: FloatProvider
+    length: FloatProvider
+    thickness: FloatProvider
+    /// About how many blocks of height the walls keep their distance for.
+    smoothness: i32
+    width: FloatProvider
+    height_at_ends: f32
+    height_at_middle: f32
+    flatness: FloatProvider
+}
+
+/// Which blocks of a chunk are cut out.
+priv struct CarvingMask {
+    chunk: world.ChunkPos
+    /// The lowest and highest block that may be cut.
+    min_y: i32
+    max_y: i32
+    /// By column like `column_index`, then up from `min_y`. Empty until something is cut.
+    cut: Vec<bool> = []
+}
+
+priv fn CarvingMask.height(m: CarvingMask) -> u64 { std.num.max(m.max_y - m.min_y + 1, 0).to_u64() }
+
+priv fn is_cut(m: CarvingMask, x: i32, y: i32, z: i32) -> bool {
+    if m.cut.is_empty() || y < m.min_y || y > m.max_y { return false }
+    m.cut[column_index(x, z) * m.height() + (y - m.min_y).to_u64()]
+}
+
+/// The middle of the chunk, as vanilla counts it.
+priv fn CarvingMask.middle(m: CarvingMask) -> (f64, f64) { ((m.chunk.x * 16 + 8).to_f64(), (m.chunk.z * 16 + 8).to_f64()) }
+
+/// Whether a tunnel at `x`, `z` can still get to the chunk in the steps that it has left.
+priv fn CarvingMask.is_in_reach(m: CarvingMask, x: f64, z: f64, steps_left: i32, thickness: f32) -> bool {
+    let (dx, dz) = (x - m.middle().0, z - m.middle().1)
+    let left = steps_left.to_f64()
+    let size = (thickness + 2.0 + 16.0).to_f64()
+    dx * dx + dz * dz - left * left <= size * size
+}
+
+/// Cuts the blocks of an ellipsoid for which `is_inside` holds, given how far they are from its middle
+/// in radiuses, and their height.
+@inline(always)
+priv fn CarvingMask.cut_ellipsoid(
+    mut m: CarvingMask, x: f64, y: f64, z: f64, width: f64, height: f64, is_inside: (f64, f64, f64, i32) -> bool,
+) {
+    let limit = 16.0 + width * 2.0
+    if std.f64.abs(x - m.middle().0) > limit || std.f64.abs(z - m.middle().1) > limit { return }
+    let (corner_x, corner_z) = (m.chunk.x * 16, m.chunk.z * 16)
+    let from_x = std.num.max(floor_i32(x - width) - corner_x - 1, 0)
+    let to_x = std.num.min(floor_i32(x + width) - corner_x, 15)
+    let from_z = std.num.max(floor_i32(z - width) - corner_z - 1, 0)
+    let to_z = std.num.min(floor_i32(z + width) - corner_z, 15)
+    // The lowest block stays, also at the bottom of the mask.
+    let from_y = std.num.max(floor_i32(y - height) - 1, m.min_y) + 1
+    let to_y = std.num.min(floor_i32(y + height) + 1, m.max_y)
+    if from_y > to_y { return }
+    if m.cut.is_empty() { m.cut = Vec.filled(m.height() * 256, false) }
+    for block_x in from_x..to_x + 1 {
+        let dx = ((corner_x + block_x).to_f64() + 0.5 - x) / width
+        for block_z in from_z..to_z + 1 {
+            let dz = ((corner_z + block_z).to_f64() + 0.5 - z) / width
+            let flat = dx * dx + dz * dz
+            if flat >= 1.0 { continue }
+            let column = column_index(block_x, block_z) * m.height()
+            for block_y in from_y..to_y + 1 {
+                let dy = (block_y.to_f64() - 0.5 - y) / height
+                if is_inside(dx * dx, dz * dz, dy, block_y) { m.cut[column + (block_y - m.min_y).to_u64()] = true }
+            }
+        }
+    }
+}
+
+priv fn floor_i32(x: f64) -> i32 { std.f64.floor(x).to_i32() }
+
+/// Cuts what `carver` makes of the caves that start in chunk `from`.
+priv fn Carver.carve(c: Carver, mut r: Random, heights: HeightRange, from: world.ChunkPos, mut m: CarvingMask) {
+    match c.kind {
+        .Cave { cave } => {
+            for _ in 0..draw_int(cave.count, mut r) {
+                let x = (from.x * 16 + r.next_below(16)).to_f64()
+                let y = draw_height(c.y, mut r).to_f64()
+                let z = (from.z * 16 + r.next_below(16)).to_f64()
+                cave.carve(mut r, x, y, z, mut m)
+            }
+        }
+        .Canyon { canyon } => {
+            let x = (from.x * 16 + r.next_below(16)).to_f64()
+            let y = draw_height(c.y, mut r).to_f64()
+            let z = (from.z * 16 + r.next_below(16)).to_f64()
+            canyon.carve(mut r, heights, x, y, z, mut m)
+        }
+    }
+}
+
+/// What the tunnels of one cave have in common.
+@derive(Copy)
+priv struct CaveShape { width: f64, height: f64, floor: f64 }
+
+priv fn CaveShape.cut(s: CaveShape, x: f64, y: f64, z: f64, width: f64, height: f64, mut m: CarvingMask) {
+    m.cut_ellipsoid(x, y, z, width, height) { (dx2: f64, dz2: f64, dy: f64, _: i32) -> bool =>
+        dy > s.floor && dx2 + dy * dy + dz2 < 1.0
+    }
+}
+
+priv fn Cave.carve(c: Cave, mut r: Random, x: f64, y: f64, z: f64, mut m: CarvingMask) {
+    let width = draw_float(c.width, mut r).to_f64()
+    let height = draw_float(c.height, mut r).to_f64()
+    let start_height = draw_float(c.start_height, mut r).to_f64()
+    let shape = CaveShape { width, height, floor: draw_float(c.floor, mut r).to_f64() }
+    let tunnels: i32 = 1
+    if r.next_below(4) == 0 {
+        let flatness = draw_float(c.room_flatness, mut r).to_f64()
+        let radius = 1.5 + (1.0 + r.next_f32() * 6.0).to_f64()
+        shape.cut(x + 1.0, y, z, radius, radius * flatness, mut m)
+        tunnels += r.next_below(4)
+    }
+    for _ in 0..tunnels {
+        let yaw = r.next_f32() * TWO_PI
+        let pitch = (r.next_f32() - 0.5) / 4.0
+        let thickness = draw_float(c.thickness, mut r)
+        if c.varied && r.next_below(10) == 0 { thickness *= r.next_f32() * r.next_f32() * 3.0 + 1.0 }
+        let length = LONGEST - r.next_below(LONGEST / 4)
+        let tunnel = Tunnel { seed: r.next_i64(), x, y, z, thickness, yaw, pitch, step: 0, length, flatness: start_height }
+        tunnel.carve(shape, mut m)
+    }
+}
+
+/// A tunnel that winds on from `step` to `length`, and can split in two on the way.
+@derive(Copy)
+priv struct Tunnel {
+    seed: i64
+    x: f64
+    y: f64
+    z: f64
+    thickness: f32
+    yaw: f32
+    pitch: f32
+    step: i32
+    length: i32
+    /// How high the tunnel is for its width.
+    flatness: f64
+}
+
+priv fn Tunnel.carve(start: Tunnel, shape: CaveShape, mut m: CarvingMask) {
+    let t = start
+    let r = Random.legacy(t.seed)
+    let split = r.next_below(t.length / 2) + t.length / 4
+    let straightening: f32 = if r.next_below(6) == 0 { 0.92 } else { 0.7 }
+    let turn = Turn { yaw: 0.0, pitch: 0.0 }
+    while t.step < t.length {
+        let radius = 1.5 + (table_sin((PI * t.step.to_f32() / t.length.to_f32()).to_f64()) * t.thickness).to_f64()
+        t.advance()
+        t.pitch = t.pitch * straightening + turn.pitch * 0.1
+        t.yaw += turn.yaw * 0.1
+        turn.change(mut r, 0.9, 0.75)
+        if t.step == split && t.thickness > 1.0 {
+            for side in [-HALF_PI, HALF_PI] {
+                let branch = Tunnel {
+                    seed: r.next_i64(), thickness: r.next_f32() * 0.5 + 0.5, yaw: t.yaw + side, pitch: t.pitch / 3.0, flatness: 1.0
+                    ..t
+                }
+                branch.carve(shape, mut m)
+            }
+            return
+        }
+        if r.next_below(4) != 0 {
+            if !m.is_in_reach(t.x, t.z, t.length - t.step, t.thickness) { return }
+            shape.cut(t.x, t.y, t.z, radius * shape.width, radius * t.flatness * shape.height, mut m)
+        }
+        t.step += 1
+    }
+}
+
+/// Goes one block ahead.
+priv fn Tunnel.advance(mut t: Tunnel) {
+    let flat = table_cos(t.pitch.to_f64())
+    t.x += (table_cos(t.yaw.to_f64()) * flat).to_f64()
+    t.y += table_sin(t.pitch.to_f64()).to_f64()
+    t.z += (table_sin(t.yaw.to_f64()) * flat).to_f64()
+}
+
+/// How fast the direction changes.
+priv struct Turn { yaw: f32, pitch: f32 }
+
+priv fn Turn.change(mut t: Turn, mut r: Random, keep_pitch: f32, keep_yaw: f32) {
+    t.pitch *= keep_pitch
+    t.yaw *= keep_yaw
+    t.pitch += (r.next_f32() - r.next_f32()) * r.next_f32() * 2.0
+    t.yaw += (r.next_f32() - r.next_f32()) * r.next_f32() * 4.0
+}
+
+priv fn Canyon.carve(c: Canyon, mut start: Random, heights: HeightRange, x: f64, y: f64, z: f64, mut m: CarvingMask) {
+    let yaw = start.next_f32() * TWO_PI
+    let pitch = draw_float(c.pitch, mut start)
+    let flatness = draw_float(c.flatness, mut start).to_f64()
+    let thickness = draw_float(c.thickness, mut start)
+    let length = (LONGEST.to_f32() * draw_float(c.length, mut start)).to_i32()
+    let t = Tunnel { seed: start.next_i64(), x, y, z, thickness, yaw, pitch, step: 0, length, flatness }
+    let r = Random.legacy(t.seed)
+    let walls = c.wall_factors(mut r, heights)
+    let turn = Turn { yaw: 0.0, pitch: 0.0 }
+    while t.step < length {
+        let radius = 1.5 + (table_sin((t.step.to_f32() * PI / length.to_f32()).to_f64()) * thickness).to_f64()
+        let width = radius * draw_float(c.width, mut r).to_f64()
+        let nearness = 1.0 - std.f32.abs(0.5 - t.step.to_f32() / length.to_f32()) * 2.0
+        let height_factor = c.height_at_ends + c.height_at_middle * nearness
+        let height = height_factor.to_f64() * (radius * flatness) * (r.next_f32() * 0.25 + 0.75).to_f64()
+        t.advance()
+        t.pitch = t.pitch * 0.7 + turn.pitch * 0.05
+        t.yaw += turn.yaw * 0.05
+        turn.change(mut r, 0.8, 0.5)
+        if r.next_below(4) != 0 {
+            if !m.is_in_reach(t.x, t.z, length - t.step, thickness) { return }
+            m.cut_ellipsoid(t.x, t.y, t.z, width, height) { (dx2: f64, dz2: f64, dy: f64, block_y: i32) -> bool =>
+                (dx2 + dz2) * walls[(block_y - heights.min_y - 1).to_u64()].to_f64() + dy * dy / 6.0 < 1.0
+            }
+        }
+        t.step += 1
+    }
+}
+
+/// How much closer the walls are at each height, which makes ledges.
+priv fn Canyon.wall_factors(c: Canyon, mut r: Random, heights: HeightRange) -> Vec<f32> {
+    let factors: Vec<f32> = []
+    factors.reserve(heights.height.to_u64())
+    let factor: f32 = 1.0
+    for i in 0..heights.height {
+        if i == 0 || r.next_below(std.num.max(c.smoothness, 1)) == 0 { factor = 1.0 + r.next_f32() * r.next_f32() }
+        factors.push(factor * factor)
+    }
+    factors
+}
+
+const SINE_STEPS: f64 = 10430.378350470453
+
+/// The sine as vanilla looks it up, in a table of 65,536 angles.
+priv fn table_sin(x: f64) -> f32 {
+    if x >= 0.0 { sine_at((x * SINE_STEPS + 0.5).to_i64()) } else { -sine_at((-x * SINE_STEPS + 0.5).to_i64()) }
+}
+
+priv fn table_cos(x: f64) -> f32 { sine_at((std.f64.abs(x) * SINE_STEPS + 16384.0 + 0.5).to_i64()) }
+
+priv fn sine_at(step: i64) -> f32 {
+    match step & 65535 {
+        0 | 32768 => 0.0
+        16384 => 1.0
+        49152 => -1.0
+        i => std.f64.sin(i.to_f64() / SINE_STEPS).to_f32()
+    }
+}
+
+/// Everything that a dimension cuts out of its rock.
+priv struct Carvers {
+    all: Vec<Carver> = []
+    /// For each biome, by id, the ones that start in it, in order.
+    by_biome: Vec<Vec<u32>> = []
+    /// Whether every biome that the dimension can have starts the same ones, those of this biome.
+    everywhere: Option<u16> = .None
+}
+
+/// What the carvers of the chunks around `chunk` cut out of it.
+priv fn find_cuts(t: WorldGenerator, mut s: ChunkScratch, chunk: world.ChunkPos) -> CarvingMask {
+    let m = CarvingMask {
+        chunk
+        min_y: std.num.max(t.heights.min_y, t.height.min_y()) + 1
+        max_y: std.num.min(t.heights.min_y + t.heights.height, t.height.end_y()) - 1 - PROTECTED_TOP
+    }
+    if t.carvers.all.is_empty() || m.max_y < m.min_y { return m }
+    let r = Random.legacy_worldgen()
+    for dx in -CARVER_REACH..=CARVER_REACH {
+        for dz in -CARVER_REACH..=CARVER_REACH {
+            let from = world.ChunkPos { x: chunk.x + dx, z: chunk.z + dz }
+            let biome = t.carvers.everywhere ?? carver_biome(t, mut s, from)
+            let index: i64 = 0
+            for number in t.carvers.by_biome[biome.to_u64()] {
+                let carver = t.carvers.all[number.to_u64()]
+                r.set_large_feature_seed(t.seed + index, from.x, from.z)
+                if r.next_f32() <= carver.probability { carver.carve(mut r, t.heights, from, mut m) }
+                index += 1
+            }
+        }
+    }
+    m
+}
+
+/// The biome at the corner of a chunk, at height 0, which decides what starts there.
+priv fn carver_biome(t: WorldGenerator, mut s: ChunkScratch, from: world.ChunkPos) -> u16 {
+    if s.carver_biomes.lookup(from) is .Some(known) { return known }
+    let (x, z) = (from.x * 16, from.z * 16)
+    let biome = match t.biomes {
+        .End => end_biome(t, mut s.densities, x, 0, z)
+        .Nearest { tree } => {
+            let c = t.climate
+            let at = Climate {
+                temperature: quantize_climate(t.graph.sample(mut s.densities, c.temperature, x, 0, z))
+                humidity: quantize_climate(t.graph.sample(mut s.densities, c.humidity, x, 0, z))
+                continentalness: quantize_climate(t.graph.sample(mut s.densities, c.continentalness, x, 0, z))
+                erosion: quantize_climate(t.graph.sample(mut s.densities, c.erosion, x, 0, z))
+                depth: quantize_climate(t.graph.sample(mut s.densities, c.depth, x, 0, z))
+                weirdness: quantize_climate(t.graph.sample(mut s.densities, c.weirdness, x, 0, z))
+            }
+            let last: Option<u32> = .None
+            tree.find(at, mut last)
+        }
+    }
+    if s.carver_biomes.len() >= MOST_CARVER_BIOMES { s.carver_biomes.clear() }
+    s.carver_biomes.insert(from, biome.id)
+    biome.id
+}
+
+/// Reads the carvers of every biome. `possible` holds the ids of those that the dimension can have.
+priv fn load_carvers(data: WorldgenData, heights: HeightRange, possible: [bool]) -> Carvers fails { DataError } {
+    let c = Carvers {}
+    let known: Map<str, u32> = Map.new()
+    for id in 0..gamedata.registry.BIOME.len() {
+        let list: Vec<u32> = []
+        c.by_biome.push([])
+        if !possible[id.to_u64()] { continue }
+        let file = "biome/${local_name(gamedata.registry.BIOME.entry_name(id))}"
+        for name in try { read_names(data.open(file)?, "carvers")? } catch {
+            std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+            e => fail in_file(e, file)
+        } {
+            let number = known.lookup(name) ?? {
+                c.all.push(load_carver(data, heights, "carver/$name")?)
+                (c.all.len() - 1).to_u32()
+            }
+            known.insert(name.clone(), number)
+            list.push(number)
+        }
+        c.by_biome[id.to_u64()] = move list
+    }
+    let same: Option<u16> = .None
+    for id in 0..gamedata.registry.BIOME.len() {
+        if !possible[id.to_u64()] { continue }
+        if same is .Some(first) { if c.by_biome[id.to_u64()] != c.by_biome[first.to_u64()] { return c } }
+        same = .Some(id)
+    }
+    c.everywhere = same
+    c
+}
+
+/// Reads a field with one name or a list of them, or nothing.
+priv fn read_names(json: std.json.Cursor, field: str) -> Vec<str> fails { std.json.Bad, DataError } {
+    let names: Vec<str> = []
+    let .Some(items) = json.opt_field(field)? else { return names }
+    if items.kind()? == .Str {
+        names.push(local_name(items.as_str()?))
+    } else {
+        while items.next_elem()? is .Some(item) { names.push(local_name(item.as_str()?)) }
+    }
+    for name in names { if name.starts_with("#") { fail unsupported("tags of $field are not supported") } }
+    names
+}
+
+priv fn load_carver(data: WorldgenData, heights: HeightRange, file: str) -> Carver fails { DataError } {
+    let json = data.open(file)?
+    try { read_carver(json, heights)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+priv fn read_carver(json: std.json.Cursor, heights: HeightRange) -> Carver fails { std.json.Bad, DataError } {
+    let kind = match local_name(json.field("type")?.as_str()?) {
+        "cave" => CarverKind.Cave { cave: Cave {
+            count: read_int_provider(json.field("count")?)?
+            thickness: read_float_provider(json.field("thickness")?)?
+            varied: json.bool_or("weird_thickness_bias", false)?
+            room_flatness: read_float_provider(json.field("room_vertical_radius_multiplier")?)?
+            width: read_float_provider(json.field("horizontal_radius_multiplier")?)?
+            height: read_float_provider(json.field("vertical_radius_multiplier")?)?
+            start_height: if json.opt_field("start_vertical_radius_multiplier")? is .Some(x) { read_float_provider(x)? } else {
+                FloatProvider.Constant { value: 1.0 }
+            }
+            floor: read_float_provider(json.field("floor_level")?)?
+        } }
+        "canyon" => {
+            let shape = json.field("shape")?
+            CarverKind.Canyon { canyon: Canyon {
+                pitch: read_float_provider(json.field("vertical_rotation")?)?
+                length: read_float_provider(shape.field("distance_factor")?)?
+                thickness: read_float_provider(shape.field("thickness")?)?
+                smoothness: small_i32(shape.field("width_smoothness")?)?
+                width: read_float_provider(shape.field("horizontal_radius_factor")?)?
+                height_at_ends: json_f32(shape.field("vertical_radius_default_factor")?)?
+                height_at_middle: json_f32(shape.field("vertical_radius_center_factor")?)?
+                flatness: read_float_provider(shape.field("y_scale")?)?
+            } }
+        }
+        _ => fail unsupported("unknown carver")
+    }
+    Carver { probability: json_f32(json.field("probability")?)?, y: read_height_provider(json.field("y")?, heights)?, kind }
+}
