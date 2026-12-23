@@ -19,8 +19,11 @@ blood build bloodcraft.main -o bloodcraft
 ```
 
 The address is optional. Players can join, move, chat, and break and place blocks in creative mode on
-a flat world. The server runs in offline mode: it does not check who players are, so do not open it to
-the internet yet. Nothing is saved.
+a flat world. Nothing is saved.
+
+Mojang's session server confirms every player's account, and connections are encrypted. `--offline`
+turns both off and lets anyone join under any name, so use it only for tests and trusted networks.
+`--session-server URL` asks another server. Blood's cryptography has had no security audit yet.
 
 ## Contributing
 
