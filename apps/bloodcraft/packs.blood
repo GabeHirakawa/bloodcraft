@@ -1,0 +1,273 @@
+/// Data packs: reading them from the world's `datapacks` folder, which holds folders and zip archives.
+/// Of what vanilla finds in them, only functions and their tags count so far.
+namespace bloodcraft
+
+/// The files of one pack, as `data/minecraft/...` with what they hold.
+pub struct Pack {
+    /// As vanilla calls it, such as `file/mine.zip`.
+    pub name: str
+    /// What it says about itself, in the form of `protocol.read_markup`.
+    pub description: nbt.Tag = .String("")
+    pub files: Vec<(str, str)>
+}
+
+/// The functions of all packs, ready to run.
+pub struct Library {
+    pub scripts: Vec<LoadedFunction>
+    /// Where each is in `scripts`.
+    pub places: std.BTreeMap<str, u64>
+    pub tags: std.BTreeMap<str, Vec<u64>>
+    /// All packs, whether they count or not.
+    pub packs: Vec<KnownPack>
+    /// Everything in the folder of packs, which new ones must not replace.
+    pub taken: Vec<str>
+}
+
+pub struct KnownPack { pub name: str, pub description: nbt.Tag }
+
+pub struct LoadedFunction {
+    pub name: str
+    pub script: command.Script
+}
+
+/// What functions may do, unless whoever calls them may do more.
+pub const FUNCTION_LEVEL: u8 = 2
+
+/// No function comes near this. It keeps a wrong file from filling the memory.
+priv const LARGEST_FILE: u64 = 16 << 20
+priv const LARGEST_ARCHIVE: u64 = 256 << 20
+
+pub fn Library.new() -> Library { Library { scripts: [], places: std.BTreeMap.new(), tags: std.BTreeMap.new(), packs: [], taken: [] } }
+
+/// Reads the functions of `packs`, of which later ones replace those before. Adds to `problems` why it
+/// leaves some out.
+pub fn Library.build(packs: [Pack], tree: command.Tree, mut problems: Vec<str>) -> Library {
+    let texts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let tags: std.BTreeMap<str, Vec<TagEntry>> = std.BTreeMap.new()
+    for pack in packs {
+        for (path, text) in pack.files {
+            if name_in(path, "function", ".mcfunction") is .Some(name) { texts.insert(name, text.clone()) }
+            let .Some(name) = name_in(path, "tags/function", ".json") else { continue }
+            let .Some(tag) = read_tag(text) else {
+                problems.push("the tag $name of ${pack.name} is not valid")
+                continue
+            }
+            let entries = if tag.replaces { [] } else { tags.get_cloned(name) ?? [] }
+            for entry in move tag.entries { entries.push(move entry) }
+            tags.insert(name, entries)
+        }
+    }
+    let library = Library.new()
+    for (name, text) in move texts.entries_cloned() {
+        let script = tree.script(text, FUNCTION_LEVEL) catch {
+            command.ScriptError { line, reason } => {
+                problems.push("the function $name is left out: line $line: ${reason.plain(wording)}")
+                continue
+            }
+        }
+        library.places.insert(name.clone(), library.scripts.len())
+        library.scripts.push(LoadedFunction { name: name.clone(), script })
+    }
+    for name in tags.keys_cloned() {
+        let found: Vec<u64> = []
+        if library.collect(tags, name, mut found, 0) is .Some(missing) {
+            problems.push("the tag $name is left out: there is no $missing")
+        } else {
+            library.tags.insert(name.clone(), found)
+        }
+    }
+    library
+}
+
+/// Adds the functions of a tag, each once. Answers what it names but nobody has, if anything.
+priv fn Library.collect(
+    library: Library, tags: std.BTreeMap<str, Vec<TagEntry>>, name: str, mut found: Vec<u64>, depth: u64,
+) -> Option<str> {
+    // Deeper than any sensible tag, so these go in circles.
+    if depth > 32 { return .Some("end to #$name") }
+    let .Some(entries) = tags.get_cloned(name) else { return .Some("#$name") }
+    for entry in entries {
+        let missing: Option<str> = if entry.is_tag {
+            library.collect(tags, entry.name, mut found, depth + 1)
+        } else if library.places.get_cloned(entry.name) is .Some(place) {
+            if !found.contains(place) { found.push(place) }
+            .None
+        } else {
+            .Some(entry.name.clone())
+        }
+        if missing is .Some(_) && entry.required { return missing }
+    }
+    .None
+}
+
+priv struct TagEntry { name: str, is_tag: bool, required: bool }
+
+priv struct TagFile { replaces: bool, entries: Vec<TagEntry> }
+
+/// `{"replace":false,"values":["a:b","#a:c",{"id":"a:d","required":false}]}`. This is also NBT as commands
+/// spell it.
+priv fn read_tag(text: str) -> Option<TagFile> {
+    let read = try nbt.read_snbt(text)
+    let .Ok((tag, _)) = read else { return .None }
+    let .Compound(fields) = tag else { return .None }
+    let file = TagFile { replaces: (fields.get_i64("replace") ?? 0) != 0, entries: [] }
+    for value in fields.get_list_view("values")? {
+        let (id, required): (str, bool) = match value {
+            .String(id) => (id.clone(), true),
+            .Compound(entry) => ((entry.get_str_view("id")?).to_owned(), (entry.get_i64("required") ?? 1) != 0),
+            _ => return .None,
+        }
+        let is_tag = id.starts_with("#")
+        file.entries.push(TagEntry { name: command.full_name(if is_tag { id[1..id.len()].clone() } else { id }), is_tag, required })
+    }
+    .Some(file)
+}
+
+/// `a:b/c` for `data/a/<kind>/b/c<ending>`.
+priv fn name_in(path: str, kind: str, ending: str) -> Option<str> {
+    if !path.starts_with("data/") || !path.ends_with(ending) { return .None }
+    let inside = path[5..path.len() - ending.len()].clone()
+    let slash = inside.find("/") ?? { return .None }
+    let start = "/$kind/"
+    let rest = inside[slash..inside.len()].clone()
+    if !rest.starts_with(start) || rest.len() == start.len() { return .None }
+    .Some("${inside[0..slash]}:${rest[start.len()..rest.len()]}")
+}
+
+/// Which packs count, and in which order: those that are `enabled` and still there, then the new ones.
+pub fn choose_packs(found: Vec<str>, enabled: Vec<str>, disabled: Vec<str>) -> Vec<str> {
+    // Packs of vanilla itself have no folder.
+    let chosen = [name.clone() for name in enabled if !name.starts_with("file/") || found.contains(name)]
+    for name in found { if !chosen.contains(name) && !disabled.contains(name) { chosen.push(name.clone()) } }
+    chosen
+}
+
+/// What the disk task does for `LoadPacks`.
+pub fn load_library(
+    dir: str, enabled: Vec<str>, disabled: Vec<str>, mut problems: Vec<str>,
+) -> Library needs { std.sys.Fs } {
+    let packs = read_packs(dir, mut problems)
+    let chosen: Vec<Pack> = []
+    for name in choose_packs([pack.name.clone() for pack in packs], enabled, disabled) {
+        if packs.find_index({ pack => pack.name == name }) is .Some(at) { chosen.push(packs[at].clone()) }
+    }
+    // Nothing to read is common, and the tree of commands takes a moment.
+    let library = if chosen.is_empty() { Library.new() } else {
+        Library.build(chosen, Commands.new().tree, mut problems)
+    }
+    library.packs = [KnownPack { name: pack.name.clone(), description: pack.description.clone() } for pack in packs]
+    library.taken = names_in_folder(dir) catch { std.sys.IoError { .. } => [] }
+    library
+}
+
+/// The version of packs in 26.4.1.
+priv const PACK_VERSION: u32 = 129
+
+/// Makes a pack with nothing in it.
+pub fn write_pack(dir: str, name: str, description: nbt.Tag) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(std.path.join(dir, "datapacks"), name)
+    if std.sys.Fs.exists(folder)? { return }
+    std.sys.Fs.make_dir_all(std.path.join(folder, "data"))?
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"pack\":{\"description\":")
+    description.push_json(mut text)
+    text.push_str(",\"min_format\":$PACK_VERSION,\"max_format\":$PACK_VERSION}}\n")
+    std.sys.Fs.write(std.path.join(folder, "pack.mcmeta"), text.view_of().to_vec())?
+}
+
+/// In order.
+priv fn names_in_folder(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(dir, "datapacks")
+    if !std.sys.Fs.exists(folder)? { return [] }
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+/// Reads all packs of the world in `dir`, in the order of their names. Adds to `problems` what cannot be read.
+pub fn read_packs(dir: str, mut problems: Vec<str>) -> Vec<Pack> needs { std.sys.Fs } {
+    let folder = std.path.join(dir, "datapacks")
+    let packs: Vec<Pack> = []
+    let names = names_in_folder(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            problems.push("cannot list $folder: $kind")
+            return packs
+        }
+    }
+    for name in names {
+        let path = std.path.join(folder, name)
+        let files: Vec<(str, str)> = []
+        let about: Option<str> = {
+            if name.ends_with(".zip") {
+                read_archive(path, mut files)?
+            } else if std.sys.Fs.exists(std.path.join(path, "pack.mcmeta"))? {
+                read_folder(std.path.join(path, "data"), "data", mut files, 0)?
+                .Some(std.text.from_utf8_lossy(
+                    std.sys.Fs.read_regular_bounded(std.path.join(path, "pack.mcmeta"), LARGEST_FILE)?.view_of(),
+                ))
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                problems.push("cannot read $path: $kind")
+                .None
+            }
+            e => {
+                problems.push("cannot read $path: ${e}")
+                .None
+            }
+        }
+        let .Some(text) = about else { continue }
+        if describe(text) is .Some(description) {
+            packs.push(Pack { name: "file/$name", description, files })
+        } else {
+            problems.push("the pack.mcmeta in $path is not valid")
+        }
+    }
+    packs
+}
+
+/// The description in a `pack.mcmeta`.
+priv fn describe(text: str) -> Option<nbt.Tag> {
+    let read = try nbt.read_snbt(text)
+    let .Ok((tag, _)) = read else { return .None }
+    let .Compound(fields) = tag else { return .None }
+    protocol.read_markup(fields.get_compound_view("pack")?.get_view("description")?, { _ => false })
+}
+
+/// Only what `Library.build` looks at.
+priv fn matters(path: str) -> bool {
+    name_in(path, "function", ".mcfunction") is .Some(_) || name_in(path, "tags/function", ".json") is .Some(_)
+}
+
+priv fn read_archive(path: str, mut files: Vec<(str, str)>) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, zip.Error }
+{
+    let bytes = std.sys.Fs.read_regular_bounded(path, LARGEST_ARCHIVE)?
+    let archive = zip.Archive.open(bytes.view_of())?
+    // Without `pack.mcmeta`, the archive is something else.
+    let about: Option<str> = .None
+    for entry in archive.entries() {
+        if entry.name == "pack.mcmeta" {
+            about = .Some(std.text.from_utf8_lossy(entry.read(bytes.view_of(), LARGEST_FILE)?))
+        }
+        if !matters(entry.name) { continue }
+        files.push((entry.name.clone(), std.text.from_utf8_lossy(entry.read(bytes.view_of(), LARGEST_FILE)?)))
+    }
+    about
+}
+
+priv fn read_folder(dir: str, inside: str, mut files: Vec<(str, str)>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Links could lead around in circles.
+    if depth > 32 || !std.sys.Fs.exists(dir)? { return }
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        let name = "$inside/${entry.name}"
+        if std.sys.Fs.stat(path)?.kind is .Dir {
+            read_folder(path, name, mut files, depth + 1)?
+        } else if matters(name) {
+            files.push((name, std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(path, LARGEST_FILE)?.view_of())))
+        }
+    }
+}

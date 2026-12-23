@@ -31,6 +31,10 @@ const CELL_HEIGHT: i32 = 12
 /// How much closer the nearest pocket's middle is when a block belongs to it alone.
 const POCKET_EDGE: f64 = 25.0
 
+/// Where a pocket is at least this close, by `closeness`, its fluid may run into the nearest one: 12 blocks away
+/// when the nearest is 10.
+const FLOW_EDGE: f64 = 1.0 - 44.0 / POCKET_EDGE
+
 /// The places, in chunks, whose surface a pocket has to stay under. The first is its own.
 const SURFACE_OFFSETS: [(i32, i32); 13] = [
     (0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1),
@@ -67,6 +71,8 @@ priv struct Aquifer {
     surface_from: (i32, i32)
     surface_size: (i32, i32)
     near: NearPockets
+    /// Whether the fluid that `fill_block` just answered has to start flowing, because another pocket is near.
+    flows: bool = false
 }
 
 const UNKNOWN: i32 = -2147483648
@@ -164,6 +170,7 @@ priv fn Aquifer.surface_at(mut a: Aquifer, g: DensityGraph, mut s: Scratch, leve
 
 /// What fills a block where the terrain's density is `density`: `ROCK`, `AIR` or a fluid's state.
 priv fn fill_block(mut a: Aquifer, g: DensityGraph, mut s: Scratch, x: i32, y: i32, z: i32, density: f64) -> u16 {
+    a.flows = false
     if density > 0.0 { return ROCK }
     let sea = a.seas.at(y).block(y)
     let .Some(functions) = a.settings else { return sea }
@@ -172,8 +179,16 @@ priv fn fill_block(mut a: Aquifer, g: DensityGraph, mut s: Scratch, x: i32, y: i
     let first = a.fluid_of(g, mut s, functions, nearest[0].1)
     let block = first.block(y)
     let share = closeness(nearest[0].0, nearest[1].0)
-    // Deep inside one pocket, or right above the lava at the bottom of the world.
-    if share <= 0.0 || block == a.seas.water && a.seas.at(y - 1).block(y - 1) == a.seas.lava { return block }
+    // Deep inside one pocket.
+    if share <= 0.0 {
+        if block != AIR && share >= FLOW_EDGE { a.flows = first != a.fluid_of(g, mut s, functions, nearest[1].1) }
+        return block
+    }
+    // Right above the lava at the bottom of the world.
+    if block == a.seas.water && a.seas.at(y - 1).block(y - 1) == a.seas.lava {
+        a.flows = true
+        return block
+    }
     let noise: Option<f64> = .None
     let second = a.fluid_of(g, mut s, functions, nearest[1].1)
     if density + share * a.pressure(g, mut s, functions, (x, y, z), mut noise, first, second) > 0.0 { return ROCK }
@@ -188,6 +203,12 @@ priv fn fill_block(mut a: Aquifer, g: DensityGraph, mut s: Scratch, x: i32, y: i
         let barrier = share * share_23 * a.pressure(g, mut s, functions, (x, y, z), mut noise, second, third)
         if density + barrier > 0.0 { return ROCK }
     }
+    if block == AIR { return AIR }
+    a.flows = first != second || share_23 >= FLOW_EDGE && second != third || share_13 >= FLOW_EDGE && first != third
+    if !a.flows && share_13 >= FLOW_EDGE {
+        let (distance, fourth) = a.near.next_after(y, nearest[2])
+        if closeness(nearest[0].0, distance) >= FLOW_EDGE { a.flows = first != a.fluid_of(g, mut s, functions, fourth) }
+    }
     block
 }
 
@@ -199,8 +220,7 @@ priv fn Aquifer.nearest_pockets(mut a: Aquifer, x: i32, y: i32, z: i32) -> [(i32
     // The place in the list goes in the low bits, turned around: of two as near, the later is first.
     let (one, two, three) = (std.i32.MAX, std.i32.MAX, std.i32.MAX)
     for i in 0..12i32 {
-        let dy = a.near.y[i.to_u64()] - y
-        let key = (a.near.flat[i.to_u64()] + dy * dy) << 4 | 15 - i
+        let key = a.near.key(i, y)
         let after_one = std.num.max(one, key)
         one = std.num.min(one, key)
         let after_two = std.num.max(two, after_one)
@@ -210,8 +230,27 @@ priv fn Aquifer.nearest_pockets(mut a: Aquifer, x: i32, y: i32, z: i32) -> [(i32
     [a.near.unpack(one), a.near.unpack(two), a.near.unpack(three)]
 }
 
+/// What the pocket at place `i` of the list is sorted by, for a block at height `y`.
+@inline(always)
+priv fn NearPockets.key(n: NearPockets, i: i32, y: i32) -> i32 {
+    let dy = n.y[i.to_u64()] - y
+    (n.flat[i.to_u64()] + dy * dy) << 4 | 15 - i
+}
+
 @inline(always)
 priv fn NearPockets.unpack(n: NearPockets, key: i32) -> (i32, u64) { (key >> 4, n.pockets[(15 - (key & 15)).to_u64()].to_u64()) }
+
+/// The pocket that is next nearest after `last`, like those of `nearest_pockets`.
+priv fn NearPockets.next_after(n: NearPockets, y: i32, last: (i32, u64)) -> (i32, u64) {
+    let passed = std.i32.MIN
+    for i in 0..12i32 { if n.pockets[i.to_u64()].to_u64() == last.1 { passed = n.key(i, y) } }
+    let next = std.i32.MAX
+    for i in 0..12i32 {
+        let key = n.key(i, y)
+        if key > passed { next = std.num.min(next, key) }
+    }
+    n.unpack(next)
+}
 
 priv fn Aquifer.find_near(mut a: Aquifer, x: i32, y: i32, z: i32) {
     let cell = cell_of(x, y, z)
