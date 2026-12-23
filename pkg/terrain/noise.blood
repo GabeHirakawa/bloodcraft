@@ -110,25 +110,67 @@ pub fn Perlin.sample(p: Perlin, x: f64, y: f64, z: f64) -> f32 {
     )
 }
 
-/// Where one sampled height falls in the noise lattice.
-@derive(Copy)
-priv struct HeightStep {
-    cell: i32
-    ty: f32
-    ry: f32
+/// The most heights that are worked out together.
+const COLUMN: u64 = 64
+/// Corners of a cell of the noise lattice. They go by z, then y, then x.
+const CORNERS: u64 = 8
+
+/// What a column of samples needs, laid out for vector instructions. Each array has one value for
+/// each height.
+priv struct ColumnBuffer {
+    height: u64
+    /// Which layer of the noise lattice each height is in.
+    cells: [i32; 64] = [0; 64]
+    /// How much the upper layer weighs, and how far the height is above the lower layer and the upper.
+    weights: [f32; 64] = [0.0; 64]
+    above_low: [f32; 64] = [0.0; 64]
+    above_high: [f32; 64] = [0.0; 64]
+    /// For each corner around the height, the part that is fixed along the column, and its slope.
+    bases: [[f32; 64]; 8] = [[0.0; 64]; 8]
+    slopes: [[f32; 64]; 8] = [[0.0; 64]; 8]
 }
 
-/// The part of a lattice corner that is fixed along a column, and its slope with height.
-@derive(Copy)
-priv struct ColumnCorner { base: f32, slope: f32 }
-
-@inline(always) @overflow(wrap)
-priv fn column_corner(table: [u8; 256], hash: i32, x: f32, z: f32) -> ColumnCorner {
-    let g = (lookup(table, hash) & 15).to_u64()
-    ColumnCorner { base: GRADIENT_X[g] * x + GRADIENT_Z[g] * z, slope: GRADIENT_Y[g] }
+/// Works out the heights from the volume's `start`.
+priv fn ColumnBuffer.set_heights(mut c: ColumnBuffer, p: Perlin, volume: Volume, start: u64, y_scale: f64) {
+    c.height = std.num.min(volume.size_y - start, COLUMN)
+    for i in 0..c.height {
+        let original = volume.block_y(start + i).to_f64() * y_scale
+        let y = wrap_coordinate(original) + p.y
+        let floor = std.f64.floor(y)
+        let exact = y - floor
+        let ry = (if p.smear == 0.0 { exact } else { exact - smear_offset(p.smear, original, exact) }).to_f32()
+        c.cells[i] = floor.to_i32()
+        c.weights[i] = smoothstep(exact.to_f32())
+        c.above_low[i] = ry
+        c.above_high[i] = ry - 1.0
+    }
 }
 
-@inline(always) priv fn ColumnCorner.at(c: ColumnCorner, y: f32) -> f32 { c.base + c.slope * y }
+/// Finds the gradients around every height of the column whose lattice cells along x hash to `x0`
+/// and `x1`.
+@overflow(wrap)
+priv fn ColumnBuffer.set_corners(mut c: ColumnBuffer, table: [u8; 256], x0: i32, x1: i32, cell_z: i32, rx: f32, rz: f32) {
+    let away_x = [rx, rx - 1.0]
+    let away_z = [rz, rz - 1.0]
+    for i in 0..c.height {
+        let at = i & 63
+        if at > 0 && c.cells[at] == c.cells[at - 1] {
+            for corner in 0..CORNERS {
+                c.bases[corner][at] = c.bases[corner][at - 1]
+                c.slopes[corner][at] = c.slopes[corner][at - 1]
+            }
+            continue
+        }
+        for corner in 0..CORNERS {
+            let (side_x, side_y, side_z) = (corner & 1, corner >> 1 & 1, corner >> 2)
+            let layer = c.cells[at] + side_y.to_i32()
+            let hash = lookup(table, (if side_x == 0 { x0 } else { x1 }) + layer) + cell_z + side_z.to_i32()
+            let gradient = (lookup(table, hash) & 15).to_u64()
+            c.bases[corner][at] = GRADIENT_X[gradient] * away_x[side_x] + GRADIENT_Z[gradient] * away_z[side_z]
+            c.slopes[corner][at] = GRADIENT_Y[gradient]
+        }
+    }
+}
 
 /// Adds the noise, times `amplitude`, to every point of `volume`.
 ///
@@ -136,65 +178,66 @@ priv fn column_corner(table: [u8; 256], hash: i32, x: f32, z: f32) -> ColumnCorn
 /// differ between the two. Vanilla has the same difference.
 @overflow(wrap)
 pub fn Perlin.add_to_volume(p: Perlin, mut out: [f32], volume: Volume, xz_scale: f64, y_scale: f64, amplitude: f32) {
-    let heights = Vec.with_capacity<HeightStep>(volume.size_y)
-    for iy in 0..volume.size_y {
-        let original = volume.block_y(iy).to_f64() * y_scale
-        let y = wrap_coordinate(original) + p.y
-        let floor = std.f64.floor(y)
-        let exact = y - floor
-        let ry = if p.smear == 0.0 { exact } else { exact - smear_offset(p.smear, original, exact) }
-        heights.push(HeightStep { cell: floor.to_i32(), ty: smoothstep(exact.to_f32()), ry: ry.to_f32() })
-    }
-    let steps = heights.view_of()
-    let index: u64 = 0
-    for ix in 0..volume.size_x {
-        let x = wrap_coordinate(volume.block_x(ix).to_f64() * xz_scale) + p.x
-        let floor_x = std.f64.floor(x)
-        let rx = (x - floor_x).to_f32()
-        let x0 = lookup(p.table, floor_x.to_i32())
-        let x1 = lookup(p.table, floor_x.to_i32() + 1)
-        let tx = smoothstep(rx)
-        for iz in 0..volume.size_z {
-            let z = wrap_coordinate(volume.block_z(iz).to_f64() * xz_scale) + p.z
-            let floor_z = std.f64.floor(z)
-            let rz = (z - floor_z).to_f32()
-            let cell_z = floor_z.to_i32()
-            let tz = smoothstep(rz)
-            let from: u64 = 0
-            while from < steps.len() {
-                let cell = steps[from].cell
-                let xy00 = lookup(p.table, x0 + cell) + cell_z
-                let xy01 = lookup(p.table, x0 + cell + 1) + cell_z
-                let xy10 = lookup(p.table, x1 + cell) + cell_z
-                let xy11 = lookup(p.table, x1 + cell + 1) + cell_z
-                let c000 = column_corner(p.table, xy00, rx, rz)
-                let c100 = column_corner(p.table, xy10, rx - 1.0, rz)
-                let c010 = column_corner(p.table, xy01, rx, rz)
-                let c110 = column_corner(p.table, xy11, rx - 1.0, rz)
-                let c001 = column_corner(p.table, xy00 + 1, rx, rz - 1.0)
-                let c101 = column_corner(p.table, xy10 + 1, rx - 1.0, rz - 1.0)
-                let c011 = column_corner(p.table, xy01 + 1, rx, rz - 1.0)
-                let c111 = column_corner(p.table, xy11 + 1, rx - 1.0, rz - 1.0)
-                while from < steps.len() && steps[from].cell == cell {
-                    let step = steps[from]
-                    let above = step.ry - 1.0
-                    let near = lerp(
-                        step.ty,
-                        lerp(tx, c000.at(step.ry), c100.at(step.ry)),
-                        lerp(tx, c010.at(above), c110.at(above)),
-                    )
-                    let far = lerp(
-                        step.ty,
-                        lerp(tx, c001.at(step.ry), c101.at(step.ry)),
-                        lerp(tx, c011.at(above), c111.at(above)),
-                    )
-                    out[index] += amplitude * lerp(tz, near, far)
-                    index += 1
-                    from += 1
-                }
+    let c = ColumnBuffer { height: 0 }
+    let start: u64 = 0
+    while start < volume.size_y {
+        c.set_heights(p, volume, start, y_scale)
+        for ix in 0..volume.size_x {
+            let x = wrap_coordinate(volume.block_x(ix).to_f64() * xz_scale) + p.x
+            let floor_x = std.f64.floor(x)
+            let rx = (x - floor_x).to_f32()
+            let x0 = lookup(p.table, floor_x.to_i32())
+            let x1 = lookup(p.table, floor_x.to_i32() + 1)
+            for iz in 0..volume.size_z {
+                let z = wrap_coordinate(volume.block_z(iz).to_f64() * xz_scale) + p.z
+                let floor_z = std.f64.floor(z)
+                let rz = (z - floor_z).to_f32()
+                c.set_corners(p.table, x0, x1, floor_z.to_i32(), rx, rz)
+                let index = volume.index(ix, start, iz)
+                blend_column(c, smoothstep(rx), smoothstep(rz), amplitude, mut out[index..index + c.height])
             }
         }
+        start += COLUMN
     }
+}
+
+/// Adds a column of noise to `out`: the corners around each height, weighed by how near they are.
+priv fn blend_column(c: ColumnBuffer, tx: f32, tz: f32, amplitude: f32, mut out: [f32]) {
+    let n = std.num.min(out.len(), COLUMN)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let ty = std.simd.f32x8.load_slice(c.weights, i)
+        let near = lerp8(ty, c.edge8(0, i, c.above_low, tx), c.edge8(2, i, c.above_high, tx))
+        let far = lerp8(ty, c.edge8(4, i, c.above_low, tx), c.edge8(6, i, c.above_high, tx))
+        let value = lerp8(std.simd.f32x8.splat(tz), near, far)
+        (std.simd.f32x8.load_slice(out, i) + std.simd.f32x8.splat(amplitude) * value).store_slice(mut out, i)
+        i += 8
+    }
+    while i < n {
+        let ty = c.weights[i]
+        let near = lerp(ty, c.edge(0, i, c.above_low, tx), c.edge(2, i, c.above_high, tx))
+        let far = lerp(ty, c.edge(4, i, c.above_low, tx), c.edge(6, i, c.above_high, tx))
+        out[i] += amplitude * lerp(tz, near, far)
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn lerp8(t: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { a + t * (b - a) }
+
+/// Between `corner` and the next one, along x.
+@inline(always)
+priv fn ColumnBuffer.edge(c: ColumnBuffer, corner: u64, i: u64, above: [f32; 64], tx: f32) -> f32 {
+    let left = c.bases[corner][i] + c.slopes[corner][i] * above[i]
+    lerp(tx, left, c.bases[corner + 1][i] + c.slopes[corner + 1][i] * above[i])
+}
+
+@inline(always)
+priv fn ColumnBuffer.edge8(c: ColumnBuffer, corner: u64, i: u64, above: [f32; 64], tx: f32) -> simd<f32, 8> {
+    let y = std.simd.f32x8.load_slice(above, i)
+    let left = std.simd.f32x8.load_slice(c.bases[corner], i) + std.simd.f32x8.load_slice(c.slopes[corner], i) * y
+    let right = std.simd.f32x8.load_slice(c.bases[corner + 1], i) + std.simd.f32x8.load_slice(c.slopes[corner + 1], i) * y
+    lerp8(std.simd.f32x8.splat(tx), left, right)
 }
 
 priv struct Octave {

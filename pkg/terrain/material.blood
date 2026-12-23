@@ -62,9 +62,10 @@ priv struct Place {
     slope_x: i32
     slope_z: i32
     soil: i32
+    /// The lowest block of the column that counts as its surface.
+    surface: i32
     /// Filled in when a rule asks.
     secondary: Option<f64> = .None
-    surface: Option<i32> = .None
     /// The last noise asked for in this column. Neighboring rules often ask for the same one.
     column_noise: Option<(u32, f32)> = .None
     /// How many blocks of stone there are from this one up, and down.
@@ -80,55 +81,90 @@ priv struct MaterialChunk {
     volume: Volume
     min_y: i32
     biomes: Vec<world.Cells>
-    /// Whether a condition has one answer for the whole chunk, given its biomes.
-    settled: Vec<Option<bool>>
-    /// The lowest level of each column that counts as its surface, before adding soil.
-    surface: Vec<f32>
-    /// The density and richness of each vein, over `volume`.
+    /// How many blocks of soil each column has, and the lowest block that counts as its surface.
+    soil: Vec<i32>
+    surface: Vec<i32>
+    /// The density and richness of each vein, over `volume`. No richness if nowhere is dense enough.
     veins: Vec<(Vec<f32>, Vec<f32>)>
+    /// What the rules come down to in the sections of the chunk, and where each section's steps start.
+    steps: Vec<Step> = []
+    starts: Vec<u32> = []
 }
 
 priv fn new_material_chunk(
     t: WorldGenerator, mut s: Scratch, volume: Volume, min_y: i32, move biomes: Vec<world.Cells>,
 ) -> MaterialChunk {
     let ground = Volume { size_y: 1, min_y: 0, ..volume }
-    let surface: Vec<f32> = Vec.filled(ground.len(), 0.0)
-    t.graph.sample_volume(mut s, t.surface_level, mut surface, ground)
+    let levels = s.take(ground.len())
+    t.graph.sample_volume(mut s, t.surface_level, mut levels, ground)
+    let soil: Vec<i32> = []
+    let surface: Vec<i32> = []
+    each_block(ground) { (i: u64, x: i32, _y: i32, z: i32) -> () =>
+        let depth = soil_depth(t.surface, t.graph, x, z)
+        soil.push(depth)
+        surface.push(std.f32.floor(levels[i]).to_i32() + depth - 8)
+    }
+    s.give(move levels)
     let veins: Vec<(Vec<f32>, Vec<f32>)> = []
     for vein in t.materials.veins {
         let density: Vec<f32> = Vec.filled(volume.len(), 0.0)
-        let richness: Vec<f32> = Vec.filled(volume.len(), 0.0)
         t.graph.sample_volume(mut s, vein.density, mut density, volume)
-        t.graph.sample_volume(mut s, vein.richness, mut richness, volume)
+        let richness: Vec<f32> = []
+        if density.any({ d => d > 0.0 }) {
+            richness = Vec.filled(volume.len(), 0.0)
+            t.graph.sample_volume(mut s, vein.richness, mut richness, volume)
+        }
         veins.push((move density, move richness))
     }
-    let present = Vec.filled(t.temperatures.len(), false)
-    for section in biomes {
-        for id in section.to_palette().palette { present[id.to_u64()] = true }
-    }
-    MaterialChunk { volume, min_y, biomes, settled: settle_conditions(t.materials, present), surface, veins }
+    let c = MaterialChunk { volume, min_y, biomes, soil, surface, veins }
+    plan_sections(t, mut c)
+    c
 }
 
-priv fn settle_conditions(m: Materials, present: [bool]) -> Vec<Option<bool>> {
-    let settled: Vec<Option<bool>> = []
-    settled.reserve(m.conditions.len())
-    for c in m.conditions {
-        let answer: Option<bool> = match c {
-            .Biome { set } => {
-                let any = false
-                let all = true
-                for i in 0..present.len() {
-                    if present[i] { if m.biome_sets[set.to_u64()][i] { any = true } else { all = false } }
-                }
-                if !any { .Some(false) } else if all { .Some(true) } else { .None }
-            }
-            // A condition always comes after those that it is made of.
-            .Not { condition } => if settled[condition.to_u64()] is .Some(x) { .Some(!x) } else { .None }
-            _ => .None
+/// Lays out the steps for each section.
+priv fn plan_sections(t: WorldGenerator, mut c: MaterialChunk) {
+    let soil = extent(c.soil)
+    let surface = extent(c.surface)
+    let before: Vec<Option<bool>> = []
+    let veins_before: Vec<bool> = []
+    for section in 0..c.biomes.len() {
+        let min_y = c.min_y + section.to_i32() * 16
+        let biomes = Vec.filled(t.temperatures.len(), false)
+        for id in c.biomes[section].to_palette().palette { biomes[id.to_u64()] = true }
+        let veins = [has_vein(c.volume, density, min_y) for (density, _) in c.veins]
+        let settled = settle_conditions(t.materials, SectionFacts { min_y, max_y: min_y + 15, biomes, soil, surface, veins })
+        if section > 0 && settled == before && veins == veins_before {
+            c.starts.push(c.starts[section - 1])
+            continue
         }
-        settled.push(answer)
+        c.starts.push(c.steps.len().to_u32())
+        let _ = add_steps(t.materials, settled, veins, t.materials.root, mut c.steps)
+        c.steps.push(.End)
+        before = settled
+        veins_before = veins
     }
-    settled
+}
+
+/// The lowest and the highest of `values`.
+priv fn extent(values: [i32]) -> (i32, i32) {
+    let (lowest, highest) = (std.i32.MAX, std.i32.MIN)
+    for x in values {
+        lowest = std.num.min(lowest, x)
+        highest = std.num.max(highest, x)
+    }
+    (lowest, highest)
+}
+
+/// Whether a vein is dense enough anywhere in the section from `min_y`. Above what was sampled it might be.
+priv fn has_vein(volume: Volume, density: [f32], min_y: i32) -> bool {
+    let from = min_y - volume.min_y
+    if from < 0 || from + 16 > volume.size_y.to_i32() { return true }
+    let start = from.to_u64()
+    while start < density.len() {
+        if density[start..start + 16].any({ d => d > 0.0 }) { return true }
+        start += volume.size_y
+    }
+    false
 }
 
 /// The biome at a block, or at the nearest one inside the world.
@@ -137,36 +173,32 @@ priv fn chunk_biome(c: MaterialChunk, x: i32, y: i32, z: i32) -> u16 {
     c.biomes[((inside - c.min_y) >> 4).to_u64()].at(world.cell_index(x, inside, z))
 }
 
-/// The lowest block of the column that counts as its surface.
-priv fn surface_bottom(c: MaterialChunk, mut p: Place) -> i32 {
-    if p.surface is .Some(known) { return known }
-    let column = ((p.x & 15) * 16 + (p.z & 15)).to_u64()
-    let found = std.f32.floor(c.surface[column]).to_i32() + p.soil - 8
-    p.surface = .Some(found)
-    found
-}
+/// Where a column is in the buffers that have one value for each.
+@inline(always)
+priv fn column_index(x: i32, z: i32) -> u64 { ((x & 15) * 16 + (z & 15)).to_u64() }
 
-/// The block that `rule` makes of the rock at `p`, if it has anything to say about it.
-priv fn apply_rule(t: WorldGenerator, mut s: Scratch, c: MaterialChunk, mut p: Place, rule: u32) -> Option<u16> {
-    match t.materials.rules[rule.to_u64()] {
-        .Block { state } => .Some(state)
-        .Sequence { list } => {
-            for part in t.materials.sequences[list.to_u64()] {
-                let found = apply_rule(t, mut s, c, mut p, part)
-                if found is .Some(_) { return found }
+/// The block that the rules make of the rock at `p`, if they have anything to say about it.
+priv fn apply_rules(t: WorldGenerator, mut s: Scratch, c: MaterialChunk, mut p: Place) -> Option<u16> {
+    let at = c.starts[((p.y - c.min_y) >> 4).to_u64()].to_u64()
+    while true {
+        match c.steps[at] {
+            .Block { state } => return .Some(state)
+            .When { condition, otherwise } => {
+                at = if holds(t, c, mut p, condition) { at + 1 } else { otherwise.to_u64() }
+                continue
             }
-            .None
+            .Bands => return .Some(band_at(t.surface, t.graph, p.x, p.y, p.z))
+            .Vein { index } => if apply_vein(t, mut s, c, p, index.to_u64()) is .Some(state) { return .Some(state) }
+            .End => return .None
         }
-        .When { condition, then } => if holds(t, c, mut p, condition) { apply_rule(t, mut s, c, mut p, then) } else { .None }
-        .Bands => .Some(band_at(t.surface, t.graph, p.x, p.y, p.z))
-        .Vein { index } => apply_vein(t, mut s, c, p, index.to_u64())
+        at += 1
     }
+    .None
 }
 
 priv fn holds(t: WorldGenerator, c: MaterialChunk, mut p: Place, condition: u32) -> bool {
-    if c.settled[condition.to_u64()] is .Some(known) { return known }
     match t.materials.conditions[condition.to_u64()] {
-        .AboveSurface => p.y >= surface_bottom(c, mut p)
+        .AboveSurface => p.y >= p.surface
         .Biome { set } => t.materials.biome_sets[set.to_u64()][chunk_biome(c, p.x, p.y, p.z).to_u64()]
         .Hole => p.soil <= 0
         .Noise { noise, min, max, is_3d } => {
