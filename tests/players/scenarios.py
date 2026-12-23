@@ -266,8 +266,9 @@ def _clearing(player: Player) -> Position:
     raise AssertionError("no level ground near spawn")
 
 
-def _way_out(player: Player) -> list[tuple[int, int]]:
-    """The columns to pass, at the height where the player is, to stand under the open sky."""
+def _way_out(player: Player) -> list[tuple[int, int]] | None:
+    """The columns to pass, at the height where the player is, to stand under the open sky. None if
+    no way leads there through the chunks that have arrived."""
     assert player.position is not None
     x, y, z = (int(part // 1) for part in player.position)
     free = protocol.AIR_STATES | protocol.COVER_STATES
@@ -284,7 +285,7 @@ def _way_out(player: Player) -> list[tuple[int, int]]:
                 continue
             seen.add(column)
             ways.append([*way, column])
-    raise AssertionError(f"no way to the open sky from {player.position}")
+    return None
 
 
 async def _rise(player: Player, height: float) -> None:
@@ -292,7 +293,7 @@ async def _rise(player: Player, height: float) -> None:
     assert player.position is not None
     player.fly()
     y = player.position[1]
-    for x, z in _way_out(player):
+    for x, z in await player.wait_for(lambda: _way_out(player), f"a way to the open sky from {player.position}"):
         await player.walk_to(x + 0.5, y, z + 0.5)
     await player.walk_to(player.position[0], height, player.position[2], step=0.8)
 
