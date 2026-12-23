@@ -254,6 +254,24 @@ async def operator_blocks(target: Target) -> None:
 
 
 @scenario
+async def operator_mobs(target: Target) -> None:
+    """An operator makes a cow, moves it and takes it away."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        assert bob.position is not None
+        x, y, z = (math.floor(v) for v in bob.position)
+        known = set(bob.entities)
+        # High up, away from other cows. It falls, so only its way across counts.
+        chief.command(f"tp @s {bob.name}")
+        chief.command(f"summon cow {x + 0.5} {y + 40} {z + 0.5}")
+        find = lambda: next((e for e in bob.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+        cow = await bob.wait_for(find, "the cow to appear")
+        chief.command(f"tp {cow.uuid} {x + 6.5} {y + 40} {z + 0.5}")
+        await bob.wait_for(lambda: abs(cow.position[0] - x - 6.5) < 1, "the cow to move")
+        chief.command(f"kill {cow.uuid}")
+        await bob.wait_for(lambda: cow.id not in bob.entities, "the cow to vanish")
+
+
+@scenario
 async def players_see_each_other(target: Target) -> None:
     """Joining, moving and leaving all show up for another player."""
     async with target.player("watcher") as watcher:
