@@ -1,6 +1,6 @@
 """A player that costs the load generator as little as possible.
 
-Unlike `tests.players`, which checks every packet it can, a bot reads only the
+Unlike `apps/players`, which checks every packet it can, a bot reads only the
 packets it must answer or that a measurement needs, and only counts the rest."""
 
 from __future__ import annotations
@@ -14,9 +14,8 @@ import uuid
 import zlib
 from typing import Callable
 
-from tests.players import protocol
-from tests.players.client import intention
-from tests.players.wire import Writer
+from . import protocol
+from .protocol import Writer, intention
 
 TICK = 0.05
 RISE = 5.0  # Blocks per tick on the way up. Servers allow just under 10.
@@ -51,7 +50,7 @@ _ABILITIES = _id("play", "player_abilities")
 
 
 def _clientbound(state: str) -> dict[int, str]:
-    return {number: name for name, number in protocol.DATA["packets"][state]["clientbound"].items()}
+    return {number: name for name, number in protocol.PACKETS[state]["clientbound"].items()}
 
 
 class Bot(asyncio.Protocol):

@@ -33,7 +33,6 @@ A package may depend only on packages above it in this table.
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
-| `tests/players` | The older form of `apps/players` in Python, which is moving there | sockets | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
@@ -526,12 +525,14 @@ Each system has a file of its own and touches the shared ones with a line or two
 |---|---|---|
 | Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
 | Travel: Nether and End portals, gateways | `travel.blood`, `portals.blood`, `end_portals.blood`, `gateways.blood`, `crossing.blood`, `pkg/blocks/portals.blood` | `Player.passage` and `Entity.passage`; `Game.use_portals` for each player and `Game.tick_entities` for the rest in step 2, and `Game.tick_journeys` after the dimensions |
-| Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
+| The Ender Dragon | `dragon_fight.blood`, `dragon.blood`, `dragon_phases.blood`, `crystals.blood`, `fireballs.blood` | `Game.fight` and `Game.tick_fight` once a tick for the End; `Entities.dragons`; `What.Crystal` and `What.Fireball` in the entities. See "The dragon fight" below |
+| Eyes of ender | `eyes.blood` | `What.Eye` in the entities; `Game.use_eye` in `using.blood` asks a worker for the stronghold, and `Game.release_eye` lets the eye go with the answer |
+| Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal`. `Source.dimension` is where a command runs. Whatever acts on a target calls `Game.visit` first, since selectors look in every dimension |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Advancements | `advancements.blood`, `scene.blood`, `command_advancement.blood`, `pkg/advancements`, `pkg/predicates` | Report events with `Game.trigger`; see [Advancements](#advancements) |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
-| Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
+| Boss bars | `boss_bars.blood` | The bars of `/bossbar`. The dragon's own bar is in `dragon_fight.blood` |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
 | Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
 | Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
