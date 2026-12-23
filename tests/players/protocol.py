@@ -16,6 +16,7 @@ BLOCK_STATE_COUNT: int = DATA["block_state_count"]
 ITEMS: dict[str, int] = DATA["items"]
 COMPONENTS: dict[str, int] = DATA["components"]
 MENUS: dict[str, int] = DATA["menus"]
+BLOCK_ENTITIES: dict[str, int] = DATA["block_entities"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 ITEM_ENTITY: int = DATA["entity_types"]["item"]
 #: What each number for a kind of command argument means.
