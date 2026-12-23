@@ -61,7 +61,8 @@ ITEMS = (
     "grindstone smithing_table stonecutter loom iron_pickaxe netherite_sword netherite_ingot "
     "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye "
     "dispenser dropper crafter barrel lava_bucket bundle composter pumpkin_pie bone_meal "
-    "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion"
+    "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion "
+    "oak_sign glow_ink_sac honeycomb"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
