@@ -26,7 +26,7 @@ export class Game {
 	#seed = 1;
 	#grown = 0;
 	#touched = false;
-	/** Someone asked for the dam to blow before the island was ready. */
+	/** Someone pressed the button before the island was ready. */
 	#eager = false;
 	#ticks = 0;
 
@@ -90,7 +90,7 @@ export class Game {
 			this.#pass(now);
 		};
 		this.#frame = requestAnimationFrame(next);
-		if (this.#eager) this.#blow();
+		if (this.#eager) this.act();
 		this.#eager = false;
 	}
 
