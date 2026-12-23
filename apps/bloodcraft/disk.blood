@@ -5,7 +5,7 @@ namespace bloodcraft
 
 pub enum DiskJob {
     /// `entities` is `.None` where there never were any.
-    SaveChunk { chunk: anvil.SavedChunk, game_time: i64, entities: Option<Vec<nbt.Compound>> }
+    SaveChunk { dimension: world.Dimension, chunk: anvil.SavedChunk, game_time: i64, entities: Option<Vec<nbt.Compound>> }
     LoadPlayer { who: ConnectionId, id: std.Uuid }
     SavePlayer { id: std.Uuid, player: anvil.SavedPlayer }
     SaveLevel { state: WorldState }
@@ -14,9 +14,9 @@ pub enum DiskJob {
 }
 
 pub enum DiskResult {
-    ChunkSaved { pos: world.ChunkPos }
+    ChunkSaved { dimension: world.Dimension, pos: world.ChunkPos }
     /// The chunk is not on the disk, so the game has to keep it.
-    ChunkFailed { chunk: anvil.SavedChunk, entities: Option<Vec<nbt.Compound>> }
+    ChunkFailed { dimension: world.Dimension, chunk: anvil.SavedChunk, entities: Option<Vec<nbt.Compound>> }
     /// `.None` for someone who never played here.
     PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer> }
     /// There is a save, but it cannot be read. Letting the player in would replace it.
@@ -32,7 +32,8 @@ pub struct WorldState {
     pub clocks: Vec<anvil.Clock>
     pub weather: anvil.Weather
     pub rules: world.GameRules
-    pub border: Border
+    /// By the index of the dimension.
+    pub borders: Vec<Border>
     pub teams: scores.Teams
 }
 
@@ -47,7 +48,7 @@ pub fn WorldState.new(name: str) -> WorldState {
         clocks: []
         weather: anvil.Weather {}
         rules: world.GameRules.new()
-        border: Border {}
+        borders: [Border {} for _ in world.DIMENSIONS]
         teams: scores.Teams.new()
     }
 }
@@ -55,7 +56,8 @@ pub fn WorldState.new(name: str) -> WorldState {
 pub struct OpenedWorld {
     pub state: WorldState
     pub generation: anvil.Generation
-    pub regions: Folders
+    /// By the index of the dimension.
+    pub regions: Vec<Folders>
 }
 
 /// Where the region files of a dimension are.
@@ -65,9 +67,14 @@ pub struct Folders { pub chunks: str, pub entities: str }
 pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
     needs { std.sys.Fs } fails { std.sys.IoError, anvil.Error }
 {
-    let regions = Folders { chunks: anvil.region_dir(dir, OVERWORLD)?, entities: anvil.entity_dir(dir, OVERWORLD)? }
-    std.sys.Fs.make_dir_all(regions.chunks)?
-    std.sys.Fs.make_dir_all(regions.entities)?
+    let regions: Vec<Folders> = []
+    for dimension in world.DIMENSIONS {
+        let name = dimension.name()
+        let folders = Folders { chunks: anvil.region_dir(dir, name)?, entities: anvil.entity_dir(dir, name)? }
+        std.sys.Fs.make_dir_all(folders.chunks)?
+        std.sys.Fs.make_dir_all(folders.entities)?
+        regions.push(folders)
+    }
     let name = std.path.file_name(dir) catch { std.NotFound { .. } => "world" }
     let state = WorldState.new(name)
     let .Some(level) = anvil.read_level(dir)? else {
@@ -86,7 +93,11 @@ pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
     state.clocks = anvil.read_clocks(dir)?
     if anvil.read_weather(dir)? is .Some(weather) { state.weather = weather }
     if anvil.read_data(dir, GAME_RULES)? is .Some(saved) { read_rules(saved, mut state.rules) }
-    if anvil.read_data(anvil.dimension_dir(dir, OVERWORLD)?, BORDER)? is .Some(saved) { state.border = Border.load(saved) }
+    for dimension in world.DIMENSIONS {
+        if anvil.read_data(anvil.dimension_dir(dir, dimension.name())?, BORDER)? is .Some(saved) {
+            state.borders[dimension.index()] = Border.load(saved)
+        }
+    }
     if anvil.read_data(dir, SCOREBOARD)? is .Some(saved) { state.teams = scores.Teams.load(saved) }
     OpenedWorld { state, generation, regions }
 }
@@ -131,21 +142,21 @@ pub const SAVE_PAUSE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 
 pub struct Disk {
     /// The world's directory.
     dir: str
-    /// Where the region files of the overworld are.
-    regions: Folders
+    /// Where the region files of each dimension are, by its index.
+    regions: Vec<Folders>
     /// The newest saves that the disk refused, perhaps because it was full.
     players: Map<std.Uuid, anvil.SavedPlayer>
     level: Option<WorldState>
 }
 
-pub fn Disk.new(dir: str, regions: Folders) -> Disk {
+pub fn Disk.new(dir: str, regions: Vec<Folders>) -> Disk {
     Disk { dir: dir.clone(), regions: regions.clone(), players: [], level: .None }
 }
 
 /// Does jobs until the game closes `jobs`, and what was asked before that.
 pub fn run_disk(
     world_dir: str,
-    regions: Folders,
+    regions: Vec<Folders>,
     jobs: std.sync.Channel<DiskJob>,
     move results: std.sync.Sink<DiskResult>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -161,22 +172,23 @@ pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     match move job {
-        .SaveChunk { chunk, game_time, entities } => {
+        .SaveChunk { dimension, chunk, game_time, entities } => {
+            let folders = disk.regions[dimension.index()]
             let pos = chunk.chunk.pos
             let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u32()
             try {
                 // Before the chunk: whoever finds the chunk in the save looks for its entities too.
-                if entities is .Some(list) { anvil.save_entities(disk.regions.entities, pos, list.clone(), now_s)? }
-                anvil.save_chunk(disk.regions.chunks, chunk, game_time, now_s)?
-                .Some(.ChunkSaved { pos })
+                if entities is .Some(list) { anvil.save_entities(folders.entities, pos, list.clone(), now_s)? }
+                anvil.save_chunk(folders.chunks, chunk, game_time, now_s)?
+                .Some(.ChunkSaved { dimension, pos })
             } catch {
                 std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("bloodcraft: cannot save the chunk at ${pos.x} ${pos.z} to $path: $kind")
-                    .Some(.ChunkFailed { chunk, entities })
+                    std.sys.Stdio.eprintln("bloodcraft: cannot save the chunk at ${pos.x} ${pos.z} in ${dimension.name()} to $path: $kind")
+                    .Some(.ChunkFailed { dimension, chunk, entities })
                 }
                 e => {
-                    std.sys.Stdio.eprintln("bloodcraft: cannot save the chunk at ${pos.x} ${pos.z}: $e")
-                    .Some(.ChunkFailed { chunk, entities })
+                    std.sys.Stdio.eprintln("bloodcraft: cannot save the chunk at ${pos.x} ${pos.z} in ${dimension.name()}: $e")
+                    .Some(.ChunkFailed { dimension, chunk, entities })
                 }
             }
         }
@@ -264,6 +276,10 @@ priv fn save_state(dir: str, state: WorldState, now_ms: i64)
     anvil.write_data(dir, SCOREBOARD, scoreboard)?
     anvil.write_clocks(dir, state.clocks)?
     anvil.write_weather(dir, state.weather)?
-    anvil.write_data(anvil.dimension_dir(dir, OVERWORLD)?, BORDER, state.border.save())?
+    for dimension in world.DIMENSIONS {
+        anvil.write_data(
+            anvil.dimension_dir(dir, dimension.name())?, BORDER, state.borders[dimension.index()].save(),
+        )?
+    }
     anvil.write_level(dir, state.level, now_ms)?
 }

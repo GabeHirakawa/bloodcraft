@@ -1,0 +1,116 @@
+namespace bloodcraft
+
+/// Alice, who left the server in the Nether, and Bob at the spawn point.
+priv fn apart() -> Game {
+    let game = new_game(Config { compression_threshold: THRESHOLD })
+    game.rules.set_flag(.SpawnMobs, false)
+    game.tick([joining(2, "Alice")], 0)
+    let left = anvil.SavedPlayer { dimension: "minecraft:the_nether", ..saved_player(8.0) }
+    game.disk.clear()
+    game.install(.PlayerLoaded { who: ConnectionId { raw: 2 }, player: .Some(left) })
+    step(mut game, [joining(3, "Bob")])
+    for _ in 0..5 { step(mut game, []) }
+    game
+}
+
+test "players are back in the dimension that they left" {
+    let game = apart()
+    let alice = game.players[0]
+    assert alice.dimension is .Nether && alice.position == world.Vec3 { x: 8.0, y: 70.0, z: -4.5 }
+    assert alice.to_saved().dimension == "minecraft:the_nether"
+    assert game.players[1].dimension is .Overworld
+    assert alice.view.has(world.ChunkPos { x: 0, z: -1 })
+
+    let below = world.BlockPos { x: 8, y: 31, z: -5 }
+    assert game.chunks.block(below) == .Some(world.AIR)
+    game.enter(.Nether)
+    assert game.chunks.block(below) == .Some(gamedata.state.NETHERRACK)
+    assert game.chunks.height() == world.NETHER_HEIGHT
+}
+
+test "players in other dimensions neither see nor hear nor hurt each other" {
+    let game = apart()
+    game.players[1].position = game.players[0].position
+    for _ in 0..3 { step(mut game, []) }
+    assert !game.players[0].sees.contains(game.players[1].entity)
+    assert !game.players[1].sees.contains(game.players[0].entity)
+    for player in game.players { assert player.is_present() == (player.dimension is .Overworld) }
+
+    let _ = sent_to(mut game, 3)
+    game.enter(.Nether)
+    let below = world.BlockPos { x: 8, y: 31, z: -5 }
+    assert game.change_block(below, gamedata.state.GLOWSTONE)
+    step(mut game, [])
+    let (alice, bob) = sent_to_both(mut game)
+    assert alice.contains(number(.BlockUpdate)) && !bob.contains(number(.BlockUpdate))
+}
+
+priv fn sent_to_both(mut game: Game) -> (Vec<u32>, Vec<u32>) {
+    let orders = game.outbox.clone()
+    let alice = sent_to(mut game, 2)
+    game.outbox = orders
+    (alice, sent_to(mut game, 3))
+}
+
+test "a dimension without players comes to rest" {
+    let game = apart()
+    step(mut game, [.Left(ConnectionId { raw: 2 })])
+    for _ in 0..UNLOAD_EVERY * 2 { step(mut game, []) }
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        assert game.is_awake() == (dimension is .Overworld)
+    }
+}
+
+test "who dies in the Nether without a respawn point comes back in the overworld" {
+    let game = apart()
+    game.enter(.Nether)
+    game.players[0].mode = .Survival
+    for _ in 0..200 {
+        if game.players[0].vitals.life.is_dead() { break }
+        game.players[0].vitals.life.health = 0.5
+        let _ = game.hurt_player(0, Damage { kind: gamedata.damage.LAVA, amount: 9.0 })
+        step(mut game, [])
+        game.enter(.Nether)
+    }
+    assert game.players[0].vitals.life.is_dead()
+    let _ = sent_to(mut game, 2)
+    step(mut game, [says(2, .Respawn)])
+    for _ in 0..5 { step(mut game, [says(2, .ChunkBatchReceived(64.0))]) }
+    let alice = game.players[0]
+    assert alice.dimension is .Overworld && alice.position == game.spawn && !alice.vitals.life.is_dead()
+    assert alice.vitals.died_at is .Some((.Nether, _))
+    assert alice.sees.contains(game.players[1].entity)
+}
+
+test "what happens in the Nether is saved in the Nether" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let config = Config { compression_threshold: THRESHOLD }
+        let opened = open_world(DIR, flat(5))?
+        let below = world.BlockPos { x: 8, y: 31, z: -5 }
+        anvil.write_player(DIR, protocol.offline_id("Alice"), anvil.SavedPlayer {
+            dimension: "minecraft:the_nether", ..saved_player(8.0)
+        })?
+        let game = Game.new(config, opened.state)
+        step_on_disk(mut game, opened.regions, [joining(2, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, opened.regions, []) }
+        game.enter(.Nether)
+        assert game.change_block(below, gamedata.state.GLOWSTONE)
+        game.border.size = 500.0
+        game.border.target = 500.0
+        game.stop()
+        write_all(mut game, opened.regions)
+        assert game.saves_left() == 0 && game.unsaved_left() == 0
+
+        let again = open_world(DIR, flat(6))?
+        let game = Game.new(config, again.state)
+        assert game.border.size > 500.0
+        step_on_disk(mut game, again.regions, [joining(3, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, again.regions, []) }
+        assert game.chunks.block(below) == .None || game.chunks.block(below) == .Some(world.AIR)
+        game.enter(.Nether)
+        assert game.chunks.block(below) == .Some(gamedata.state.GLOWSTONE) && game.border.size == 500.0
+        // There is no sky, so the lamp is all the light there is.
+        assert game.chunks.light(.Block, below.neighbor(.Up)) == 14 && game.chunks.light(.Sky, below.neighbor(.Up)) == 0
+    }
+}
