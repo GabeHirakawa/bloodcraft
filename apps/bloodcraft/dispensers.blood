@@ -1,0 +1,284 @@
+/// Dispensers and droppers, which give away what they hold when redstone tells them to.
+namespace bloodcraft
+
+/// Sounds and particles that clients know by number.
+priv const DISPENSED: i32 = 1000
+priv const NOTHING_CAME: i32 = 1001
+priv const SMOKE: i32 = 2000
+/// How far items may stray from their way.
+priv const ITEM_SPREAD: f64 = 0.0172275 * 6.0
+
+/// How a dispenser fared with an item.
+priv enum Sent {
+    /// It used one up.
+    Used
+    /// It turned one into another.
+    Turned { into_: items.ItemStack }
+    /// It wore a tool down.
+    Worn
+    /// There was nothing to do with the item, so it comes out as it is.
+    Thrown
+    /// There was nothing to do with the item, and it stays.
+    Failed
+}
+
+/// Has the dispenser or dropper at `pos` give one item away, or the crafter there make one.
+pub fn Game.dispense(mut game: Game, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let block = gamedata.block_of(state)
+    if block == gamedata.block.CRAFTER {
+        game.fire_crafter(pos, state)
+        return
+    }
+    if block != gamedata.block.DROPPER && block != gamedata.block.DISPENSER { return }
+    let .Some(slot) = game.random_slot(pos) else {
+        game.show_event(pos, NOTHING_CAME)
+        return
+    }
+    let .Some(stack) = game.stored_in(pos, slot) else { return }
+    let face = blocks.facing_of(state)
+    let one = items.ItemStack { count: 1, ..stack.clone() }
+
+    let sent: Sent = if block == gamedata.block.DROPPER {
+        if game.fill_front(pos, face, one) is .Some(fits) {
+            // Between containers, items move without a sound.
+            if fits { game.store_in(pos, slot, less_one(stack)) }
+            return
+        }
+        .Thrown
+    } else {
+        game.send_out(pos, face, stack)
+    }
+    // Lighters and bottles make their own sound instead.
+    let is_heard = stack.item != gamedata.item.FLINT_AND_STEEL && stack.item != gamedata.item.GLASS_BOTTLE
+    let sound = DISPENSED
+    match sent {
+        .Used => game.store_in(pos, slot, less_one(stack)),
+        .Turned { into_ } => {
+            if !is_heard { sound = 0 }
+            if stack.count == 1 {
+                game.store_in(pos, slot, .Some(into_))
+            } else {
+                game.store_in(pos, slot, less_one(stack))
+                game.keep_or_throw(pos, face, into_.clone())
+            }
+        }
+        .Worn => {
+            if !is_heard { sound = 0 }
+            let tool = Option.Some(stack)
+            let _ = items.wear(mut tool, 1, mut game.entities.random)
+            game.store_in(pos, slot, tool)
+        }
+        .Thrown => {
+            game.throw_from(pos, face, one)
+            game.store_in(pos, slot, less_one(stack))
+        }
+        .Failed => { sound = NOTHING_CAME }
+    }
+    if sound != 0 { game.show_event(pos, sound) }
+    game.show_event(pos, SMOKE, face.index().to_i32())
+}
+
+priv fn less_one(stack: items.ItemStack) -> Option<items.ItemStack> {
+    if stack.count == 1 { .None } else { .Some(items.ItemStack { count: stack.count - 1, ..stack.clone() }) }
+}
+
+/// Any slot that is not empty, all with the same chance.
+priv fn Game.random_slot(mut game: Game, pos: world.BlockPos) -> Option<u64> {
+    game.unpack_loot(pos)
+    let storage = game.chunks.systems.containers.blocks.get_view(pos)?
+    let filled = [i for i in 0..storage.slots.len() if storage.slots[i] is .Some(_)]
+    if filled.is_empty() { return .None }
+    .Some(filled[game.entities.random.below(filled.len())])
+}
+
+priv fn Game.stored_in(game: Game, pos: world.BlockPos, slot: u64) -> Option<items.ItemStack> {
+    game.chunks.systems.containers.blocks.get_view(pos)?.slots[slot].clone()
+}
+
+priv fn Game.store_in(mut game: Game, pos: world.BlockPos, slot: u64, stack: Option<items.ItemStack>) {
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage => storage.slots[slot] = stack.clone() }
+    game.slots_changed(pos)
+}
+
+/// Puts what an item turned into with the others, or throws it out if there is no room.
+priv fn Game.keep_or_throw(mut game: Game, pos: world.BlockPos, face: world.Face, stack: items.ItemStack) {
+    let left = Option.Some(stack.clone())
+    let plain: machines.Shape = .Plain
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        left = plain.insert(mut storage.slots, stack.clone(), .Beside)
+    }
+    if left is .Some(rest) {
+        game.throw_from(pos, face, rest.clone())
+        game.show_event(pos, DISPENSED)
+        game.show_event(pos, SMOKE, face.index().to_i32())
+    }
+    game.slots_changed(pos)
+}
+
+/// Throws items out of the front of a block.
+pub fn Game.throw_from(mut game: Game, pos: world.BlockPos, face: world.Face, move stack: items.ItemStack) {
+    // A little lower than the middle, more so to the sides.
+    let sunk = if face.is_horizontal() { 0.15625 } else { 0.125 }
+    let at = physics.add(physics.corner(pos), world.Vec3 {
+        x: 0.5 + face.dx().to_f64() * 0.7
+        y: 0.5 + face.dy().to_f64() * 0.7 - sunk
+        z: 0.5 + face.dz().to_f64() * 0.7
+    })
+    let speed = game.entities.random.unit() * 0.1 + 0.2
+    let velocity = world.Vec3 {
+        x: game.scattered(face.dx().to_f64() * speed)
+        y: game.scattered(0.2)
+        z: game.scattered(face.dz().to_f64() * speed)
+    }
+    let _ = game.drop_item(at, velocity, stack, 0)
+}
+
+/// A number near `middle`, most often close to it.
+priv fn Game.scattered(mut game: Game, middle: f64) -> f64 {
+    middle + ITEM_SPREAD * (game.entities.random.unit() - game.entities.random.unit())
+}
+
+/// Has a dispenser do with an item what a player would do in front of it.
+priv fn Game.send_out(mut game: Game, pos: world.BlockPos, face: world.Face, stack: items.ItemStack) -> Sent {
+    let item = stack.item
+    let front = pos.neighbor(face)
+    let .Some(there) = game.chunks.block(front) else { return .Failed }
+    let block = gamedata.block_of(there)
+
+    if item == gamedata.item.BUCKET {
+        let rules = game.chunks.lend_rules()
+        let outcome = rules.scoop(mut game, front)
+        game.finish_rules(rules)
+        return if outcome is .Becomes(full) { .Turned(items.ItemStack.new(full)) } else { .Thrown }
+    }
+    if blocks.bucket_fluid(item) is .Some(fluid) {
+        let rules = game.chunks.lend_rules()
+        let poured = rules.empty_bucket(mut game, front, fluid)
+        game.finish_rules(rules)
+        return if poured { .Turned(items.ItemStack.new(gamedata.item.BUCKET)) } else { .Thrown }
+    }
+    if item == gamedata.item.POWDER_SNOW_BUCKET {
+        if !there.is_air() || !game.change_block(front, gamedata.state.POWDER_SNOW) { return .Thrown }
+        game.play_block_sound(front, gamedata.sound.ITEM_BUCKET_EMPTY_POWDER_SNOW, 1.0, 1.0, .None)
+        return .Turned(items.ItemStack.new(gamedata.item.BUCKET))
+    }
+    if item == gamedata.item.GLASS_BOTTLE {
+        if game.is_full_hive(front) { return game.use_in_front(front, face, stack) }
+        if !blocks.holds_water(there) { return .Thrown }
+        game.play_block_sound(front, gamedata.sound.ITEM_BOTTLE_FILL, 1.0, 1.0, .None)
+        return .Turned(water_bottle())
+    }
+    if item == gamedata.item.SHEARS {
+        return if game.is_full_hive(front) { game.use_in_front(front, face, stack) } else { .Failed }
+    }
+    if item == gamedata.item.BONE_MEAL {
+        let rules = game.chunks.lend_rules()
+        // The second one is for plants under water, which grow in front of what was clicked.
+        let grew = rules.fertilize(mut game, front, face.opposite()) || rules.fertilize(mut game, pos, face)
+        game.finish_rules(rules)
+        return if grew { .Used } else { .Failed }
+    }
+    if item == gamedata.item.FLINT_AND_STEEL {
+        if block == gamedata.block.TNT { return game.use_in_front(front, face, stack) }
+        let rules = game.chunks.lend_rules()
+        // Fire goes in front of what was clicked, and candles light where they are.
+        let burns = rules.light(mut game, pos, face) || rules.light(mut game, front, face.opposite())
+        game.finish_rules(rules)
+        return if burns { .Worn } else { .Failed }
+    }
+    if item == gamedata.item.GLOWSTONE && block == gamedata.block.RESPAWN_ANCHOR {
+        return if gamedata.property(there, "charges") == .Some("4") { .Failed } else { game.use_in_front(front, face, stack) }
+    }
+    if item == gamedata.item.HONEYCOMB || is_water_bottle(stack) {
+        let click = clicked_from(front, face)
+        let rules = game.chunks.lend_rules()
+        let user = blocks.User { item: .Some(item), has_water_bottle: is_water_bottle(stack) }
+        let outcome = rules.use_item(mut game, click, user)
+        game.finish_rules(rules)
+        return sent_by(outcome, .Thrown)
+    }
+    if menus.is_shulker_box(item) { return if game.set_down(front, face, stack) { .Used } else { .Failed } }
+    if item.equipment_slot() is .Some(part) && part is .Head | .Chest | .Legs | .Feet {
+        if game.dress(front, part, stack) { return .Used }
+        // These two are for building golems and withers too, so they stay for that.
+        let builds = item == gamedata.item.CARVED_PUMPKIN || item == gamedata.item.WITHER_SKELETON_SKULL
+        return if builds { .Failed } else { .Thrown }
+    }
+    if is_spawn_egg(item) {
+        let feet = physics.add(physics.corner(front), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+        // It starts on what is below, up to a block lower.
+        if !(face is .Up) { feet.y += pathing.top_of(game.chunks.block(front.neighbor(.Down)) ?? world.AIR) - 1.0 }
+        return if game.hatch(item, feet) { .Used } else { .Failed }
+    }
+    // Arrows, boats, armor stands and the like belong here once the game has them as entities.
+    .Thrown
+}
+
+/// A click on the side of a block that faces the dispenser.
+priv fn clicked_from(front: world.BlockPos, face: world.Face) -> blocks.Click {
+    // Bottles of water make no mud from below, but dispensers do not care.
+    let side: world.Face = if face is .Up { .North } else { face.opposite() }
+    blocks.Click {
+        pos: front
+        face: side
+        cursor: world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+        rotation: world.Rotation { yaw: 0.0, pitch: 0.0 }
+    }
+}
+
+priv fn Game.use_in_front(mut game: Game, front: world.BlockPos, face: world.Face, stack: items.ItemStack) -> Sent {
+    let rules = game.chunks.lend_rules()
+    let outcome = rules.use_block(mut game, clicked_from(front, face), blocks.User { item: .Some(stack.item) })
+    game.finish_rules(rules)
+    sent_by(outcome, .Failed)
+}
+
+priv fn sent_by(outcome: blocks.Outcome, move otherwise: Sent) -> Sent {
+    match outcome {
+        .Spent => .Used,
+        .Worn => .Worn,
+        .Becomes { item } => .Turned(items.ItemStack.new(item)),
+        _ => otherwise,
+    }
+}
+
+priv fn Game.is_full_hive(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    gamedata.block_tag.BEEHIVES.contains(gamedata.block_of(state).id)
+        && gamedata.property(state, "honey_level") == .Some("5")
+}
+
+/// Puts a shulker box down with what is in it.
+priv fn Game.set_down(mut game: Game, front: world.BlockPos, face: world.Face, stack: items.ItemStack) -> bool {
+    let .Some(there) = game.chunks.block(front) else { return false }
+    let .Some(box) = stack.item.block() else { return false }
+    if !gamedata.facts(there).has(.Replaceable) { return false }
+    // It stands on the ground if there is any.
+    let under = game.chunks.block(front.neighbor(.Down)) ?? world.AIR
+    let up: world.Face = if under.is_air() { face } else { .Up }
+    let names = ["down", "up", "north", "south", "west", "east"]
+    let state = gamedata.with_property(box.default_state(), "facing", names[up.index()]) ?? box.default_state()
+    if blocks.is_obstructed(game, front, state) || !game.change_block(front, state) { return false }
+    game.fill_from_item(front, stack)
+    game.play_place_sound(.None, front)
+    true
+}
+
+/// Puts armor on a player who stands in front, if they wear nothing there.
+priv fn Game.dress(
+    mut game: Game, front: world.BlockPos, part: gamedata.EquipmentSlot, stack: items.ItemStack,
+) -> bool {
+    let .Some(slot) = menus.equipment_index(part, 0) else { return false }
+    let space = physics.shifted(
+        gamedata.Box { min: world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: world.Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+        physics.corner(front)
+    )
+    for player in mut game.players {
+        let is_there = player.is_present() && !(player.mode is .Spectator) && physics.overlaps(player.bounds(), space)
+        if !is_there || player.inventory[slot] is .Some(_) { continue }
+        player.inventory[slot] = .Some(items.ItemStack { count: 1, ..stack.clone() })
+        return true
+    }
+    false
+}
