@@ -1,0 +1,188 @@
+/// Who may join, and who may do what: operators, the whitelist and the bans.
+namespace admin
+
+priv const NS_PER_SECOND: i64 = 1_000_000_000
+
+/// A player's account, as the lists name it.
+@derive(Eq, Show)
+pub struct Account { pub id: std.Uuid, pub name: str }
+
+@derive(Eq, Show)
+pub struct Operator {
+    pub account: Account
+    /// From 1 to 4; what each allows is in the commands' own list.
+    pub level: u8
+    /// Whether they may join a full server.
+    pub bypasses_limit: bool
+}
+
+/// Times are in seconds since 1970.
+@derive(Eq, Show)
+pub struct Ban {
+    /// The name of an account, or an address.
+    pub subject: str
+    pub created: i64
+    /// Who banned them.
+    pub source: str
+    /// `None` is forever.
+    pub expires: Option<i64>
+    pub reason: Option<str>
+}
+
+pub struct Access {
+    priv operators: Vec<Row<std.Uuid, Operator>>
+    priv whitelist: Vec<Row<std.Uuid, str>>
+    priv banned_players: Vec<Row<std.Uuid, Ban>>
+    priv banned_addresses: Vec<Row<str, Ban>>
+    /// Whether only operators and players on the whitelist may join.
+    pub is_whitelist_on: bool
+}
+
+/// Why a player may not join.
+@derive(Eq, Show)
+pub enum Refusal {
+    Banned { ban: Ban }
+    NotListed
+    BannedAddress { ban: Ban }
+    Full
+}
+
+pub fn Access.new() -> Access {
+    Access { operators: [], whitelist: [], banned_players: [], banned_addresses: [], is_whitelist_on: false }
+}
+
+/// Whether something keeps this player out now. `is_full` says that no place is left.
+pub fn Access.refusal(access: Access, who: std.Uuid, address: str, is_full: bool, now: i64) -> Option<Refusal> {
+    if access.ban_of(who, now) is .Some(ban) { return .Some(.Banned(ban)) }
+    if !access.is_welcome(who) { return .Some(.NotListed) }
+    if access.ban_of_address(address, now) is .Some(ban) { return .Some(.BannedAddress(ban)) }
+    let may_squeeze_in = match find(access.operators, who) {
+        .Some(at) => access.operators[at].value.bypasses_limit,
+        .None => false,
+    }
+    if is_full && !may_squeeze_in { return .Some(.Full) }
+    .None
+}
+
+/// Whether the whitelist, if it is on, lets this player in.
+pub fn Access.is_welcome(access: Access, who: std.Uuid) -> bool {
+    !access.is_whitelist_on || access.is_operator(who) || access.is_listed(who)
+}
+
+pub fn Access.is_operator(access: Access, who: std.Uuid) -> bool { find(access.operators, who) is .Some(_) }
+
+/// 0 for everyone who is no operator.
+pub fn Access.level_of(access: Access, who: std.Uuid) -> u8 {
+    match find(access.operators, who) {
+        .Some(at) => access.operators[at].value.level,
+        .None => 0,
+    }
+}
+
+pub fn Access.operators(access: Access) -> Vec<Account> {
+    [row.value.account.clone() for row in access.operators]
+}
+
+pub fn Access.add_operator(mut access: Access, move operator: Operator) {
+    put(mut access.operators, operator.account.id, operator)
+}
+
+/// Answers whether they were an operator.
+pub fn Access.remove_operator(mut access: Access, who: std.Uuid) -> bool { take(mut access.operators, who) }
+
+pub fn Access.is_listed(access: Access, who: std.Uuid) -> bool { find(access.whitelist, who) is .Some(_) }
+
+pub fn Access.whitelist(access: Access) -> Vec<Account> {
+    [Account { id: row.key, name: row.value.clone() } for row in access.whitelist]
+}
+
+pub fn Access.add_to_whitelist(mut access: Access, move account: Account) {
+    put(mut access.whitelist, account.id, account.name)
+}
+
+/// Answers whether they were on it.
+pub fn Access.remove_from_whitelist(mut access: Access, who: std.Uuid) -> bool { take(mut access.whitelist, who) }
+
+pub fn Access.replace_whitelist(mut access: Access, move accounts: Vec<Account>) {
+    access.whitelist = []
+    for account in move accounts { put(mut access.whitelist, account.id, account.name.clone()) }
+}
+
+/// An account that some list has under this name.
+pub fn Access.find_name(access: Access, name: str, any_case: bool) -> Option<Account> {
+    let wanted = std.text.ascii_lower_str(name)
+    access.accounts().find { account =>
+        account.name == name || any_case && std.text.ascii_lower_str(account.name) == wanted
+    }
+}
+
+pub fn Access.find_id(access: Access, id: std.Uuid) -> Option<Account> {
+    access.accounts().find { account => account.id == id }
+}
+
+/// Everyone on any list, some of them more than once.
+priv fn Access.accounts(access: Access) -> Vec<Account> {
+    let all = access.operators()
+    for account in access.whitelist() { all.push(account.clone()) }
+    for row in access.banned_players { all.push(Account { id: row.key, name: row.value.subject.clone() }) }
+    all
+}
+
+/// The ban that keeps this player out now, if any.
+pub fn Access.ban_of(access: Access, who: std.Uuid, now: i64) -> Option<Ban> {
+    let .Some(at) = find(access.banned_players, who) else { return .None }
+    if access.banned_players[at].value.has_expired(now) { return .None }
+    .Some(access.banned_players[at].value.clone())
+}
+
+pub fn Access.ban(mut access: Access, who: std.Uuid, move ban: Ban) { put(mut access.banned_players, who, ban) }
+
+/// Answers whether they were banned.
+pub fn Access.pardon(mut access: Access, who: std.Uuid) -> bool { take(mut access.banned_players, who) }
+
+/// The players whom a ban keeps out now, by id.
+pub fn Access.banned_players(access: Access, now: i64) -> Vec<(std.Uuid, Ban)> {
+    [(row.key, row.value.clone()) for row in current(access.banned_players, now)]
+}
+
+pub fn Access.ban_of_address(access: Access, address: str, now: i64) -> Option<Ban> {
+    let .Some(at) = find(access.banned_addresses, address.clone()) else { return .None }
+    if access.banned_addresses[at].value.has_expired(now) { return .None }
+    .Some(access.banned_addresses[at].value.clone())
+}
+
+/// Bans the address that `ban.subject` holds.
+pub fn Access.ban_address(mut access: Access, move ban: Ban) {
+    put(mut access.banned_addresses, ban.subject.clone(), ban)
+}
+
+/// Answers whether it was banned.
+pub fn Access.pardon_address(mut access: Access, address: str) -> bool {
+    take(mut access.banned_addresses, address.clone())
+}
+
+pub fn Access.banned_addresses(access: Access, now: i64) -> Vec<Ban> {
+    [row.value.clone() for row in current(access.banned_addresses, now)]
+}
+
+/// The bans that hold now.
+priv fn current<K: Clone>(bans: [Row<K, Ban>], now: i64) -> Vec<Row<K, Ban>> {
+    let holding: Vec<Row<K, Ban>> = []
+    for row in bans {
+        if !row.value.has_expired(now) { holding.push(Row { key: row.key.clone(), value: row.value.clone() }) }
+    }
+    holding
+}
+
+priv fn Ban.has_expired(ban: Ban, now: i64) -> bool {
+    match ban.expires {
+        .Some(end) => end < now,
+        .None => false,
+    }
+}
+
+/// `2026-12-23 10:08:38 +0000`, for `time` seconds since 1970.
+pub fn date_text(time: i64) -> str {
+    let date = std.time.utc(std.time.Timestamp { ns: time * NS_PER_SECOND })
+    std.time.format_civil(date, "%F %T +0000")
+}

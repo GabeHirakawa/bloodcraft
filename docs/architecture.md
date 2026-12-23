@@ -21,6 +21,7 @@ A package may depend only on packages above it in this table.
 | `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
+| `pkg/admin` | What the owner of a server writes down: `server.properties`, operators, whitelist, bans, and who may join | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks` and `loot` from extracted JSON | files | Generate blocks, items and registries |
