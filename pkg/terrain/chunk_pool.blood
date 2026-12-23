@@ -2,32 +2,71 @@
 namespace terrain
 
 /// One thing that all workers share while they make chunks of the same dimension: a pool is a list of
-/// these. Undecorated chunks have the first half of it and decorations the second, each at a place that
-/// depends on its position.
+/// these. The first half of them hold undecorated chunks and the second half decorations, each at a
+/// place that depends on its position, with a few others.
 ///
-/// A slot stays locked while what belongs in it is made, and whoever needs it too waits for that.
-/// A decoration takes locks of undecorated chunks, which take none, so no two workers wait for each other.
-pub enum PoolSlot {
-    Empty
-    Bare { bare: BareChunk }
-    Decorated { decoration: Decoration }
+/// A bucket stays locked while something that belongs in it is made, and whoever needs it too waits for
+/// that. A decoration takes locks of undecorated chunks, which take none, so no two workers wait for
+/// each other.
+pub struct PoolBucket {
+    priv bare: Vec<PoolEntry<BareChunk>>
+    priv decorated: Vec<PoolEntry<Decoration>>
 }
 
+/// Entries of a bucket are in the order in which they were needed, the latest last.
+priv struct PoolEntry<T> {
+    pos: world.ChunkPos
+    item: T
+    /// How many times it was needed.
+    uses: u32
+}
+
+/// Enough for about twenty players who explore in different directions. Chunks that all chunks around
+/// them are done with leave early, so mostly the edges of what was explored fill it.
+const POOL_BUCKETS: u64 = 1024
+const BUCKET_SIZE: u64 = 4
+
+/// The chunk itself and the decorations of the 3x3 chunks around it each need an undecorated chunk once.
+const BARE_USES: u32 = 10
+const DECORATION_USES: u32 = 9
+
 /// A plain list, because the compiler does not let threads share a struct that holds locks.
-pub fn new_chunk_pool() -> Vec<std.sync.Mutex<PoolSlot>> {
-    let pool: Vec<std.sync.Mutex<PoolSlot>> = Vec.new_linear()
-    for _ in 0..CHUNK_SLOTS * CHUNK_SLOTS * 2 { pool.push_linear(std.sync.Mutex.new(.Empty)) }
+pub fn new_chunk_pool() -> Vec<std.sync.Mutex<PoolBucket>> {
+    let pool: Vec<std.sync.Mutex<PoolBucket>> = Vec.new_linear()
+    for _ in 0..POOL_BUCKETS * 2 { pool.push_linear(std.sync.Mutex.new(PoolBucket { bare: [], decorated: [] })) }
     pool
 }
 
-pub fn release_chunk_pool(move pool: Vec<std.sync.Mutex<PoolSlot>>) {
-    pool.drain_with { move slot => { let _ = std.sync.Mutex.into_inner(move slot) } }
+pub fn release_chunk_pool(move pool: Vec<std.sync.Mutex<PoolBucket>>) {
+    pool.drain_with { move bucket => { let _ = std.sync.Mutex.into_inner(move bucket) } }
+}
+
+priv fn has_entry<T>(bucket: Vec<PoolEntry<T>>, pos: world.ChunkPos) -> bool { bucket.any { entry => entry.pos == pos } }
+
+/// Takes the entry at `pos` out of a bucket.
+priv fn take_entry<T>(mut bucket: Vec<PoolEntry<T>>, pos: world.ChunkPos) -> Option<PoolEntry<T>> {
+    for i in 0..bucket.len() { if bucket[i].pos == pos { return bucket.try_remove(i) } }
+    .None
+}
+
+/// Puts an entry into a bucket after a use, unless nothing will need it again. The one that was not
+/// needed for longest makes room.
+priv fn keep_entry<T>(mut bucket: Vec<PoolEntry<T>>, move entry: PoolEntry<T>, most_uses: u32) {
+    if entry.uses >= most_uses { return }
+    if bucket.len() >= BUCKET_SIZE { let _ = bucket.try_remove(0) }
+    bucket.push(move entry)
+}
+
+/// The bucket of a chunk, spread so that chunks of players far apart share one no more than others do.
+priv fn chunk_bucket(pos: world.ChunkPos, buckets: u64) -> u64 {
+    let (x, z) = (pos.x.to_i64() & 0xFFFFFFFF, pos.z.to_i64() & 0xFFFFFFFF)
+    mix_stafford13(x.to_u64() << 32 | z.to_u64()) % buckets
 }
 
 /// The chunk at `pos` with everything in it: so far that is terrain, ores, plants and trees, but no
 /// structures yet. It looks at the 5x5 chunks around it, so making chunks next to each other in a row
 /// is much faster than making them far apart. `pool` and `s` have to be this generator's.
-pub fn WorldGenerator.generate(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
+pub fn WorldGenerator.generate(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
     prepare_terrain(t, pool, mut s, pos)
     let bare = get_bare(t, pool, mut s, pos)
     let chunk = bare.chunk.clone()
@@ -56,30 +95,42 @@ priv fn gives_way(state: u16) -> bool {
 
 /// Makes the undecorated chunks that the one at `pos` needs, except those that another worker is making.
 /// Without this, workers on neighboring chunks would wait for each other's decorations with work left to do.
-priv fn prepare_terrain(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) {
-    for x in -2..3i32 {
-        for z in -2..3i32 {
-            let at = world.ChunkPos { x: pos.x + x, z: pos.z + z }
-            let _ = pool[chunk_slot(at)].try_with { mut slot => {
-                if slot is .Bare { bare } { if bare.chunk.pos == at { return () } }
-                slot = .Bare { bare: make_bare(t, mut s, at) }
-            } }
+priv fn prepare_terrain(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) {
+    let needed = [false; 25]
+    needed[12] = true
+    for x in 1..4u64 {
+        for z in 1..4u64 {
+            let from = world.ChunkPos { x: pos.x + x.to_i32() - 2, z: pos.z + z.to_i32() - 2 }
+            let is_made = pool[POOL_BUCKETS + chunk_bucket(from, POOL_BUCKETS)].try_with { mut bucket => has_entry(bucket.decorated, from) }
+            // If the bucket is locked, another worker is most likely making this decoration.
+            if is_made ?? true { continue }
+            for i in x - 1..x + 2 { for j in z - 1..z + 2 { needed[i * 5 + j] = true } }
         }
+    }
+    for i in 0..needed.len {
+        if !needed[i] { continue }
+        let at = world.ChunkPos { x: pos.x + (i / 5).to_i32() - 2, z: pos.z + (i % 5).to_i32() - 2 }
+        let _ = pool[chunk_bucket(at, POOL_BUCKETS)].try_with { mut bucket => {
+            if !has_entry(bucket.bare, at) {
+                keep_entry(mut bucket.bare, PoolEntry { pos: at, item: make_bare(t, mut s, at), uses: 0 }, BARE_USES)
+            }
+        } }
     }
 }
 
 /// What the 3x3 chunks around the one at `pos` put into it, by x, then z.
-priv fn get_changes(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> Vec<Vec<Change>> {
+priv fn get_changes(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> Vec<Vec<Change>> {
     let all: Vec<Vec<Change>> = []
     for x in 0..REGION_CHUNKS {
         for z in 0..REGION_CHUNKS {
             let from = world.ChunkPos { x: pos.x + x - 1, z: pos.z + z - 1 }
             let ours = ((2 - x) * REGION_CHUNKS + 2 - z).to_u64()
-            all.push(pool[(CHUNK_SLOTS * CHUNK_SLOTS).to_u64() + chunk_slot(from)].with { mut slot => {
-                if slot is .Decorated { decoration } { if decoration.pos == from { return decoration.changes[ours].clone() } }
-                let made = make_decoration(t, pool, mut s, from)
-                let changes = made.changes[ours].clone()
-                slot = .Decorated { decoration: move made }
+            all.push(pool[POOL_BUCKETS + chunk_bucket(from, POOL_BUCKETS)].with { mut bucket => {
+                let entry = take_entry(mut bucket.decorated, from)
+                    ?? PoolEntry { pos: from, item: make_decoration(t, pool, mut s, from), uses: 0 }
+                entry.uses += 1
+                let changes = entry.item.changes[ours].clone()
+                keep_entry(mut bucket.decorated, move entry, DECORATION_USES)
                 changes
             } })
         }
@@ -87,7 +138,7 @@ priv fn get_changes(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut 
     all
 }
 
-priv fn make_decoration(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> Decoration {
+priv fn make_decoration(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> Decoration {
     let corner = world.ChunkPos { x: pos.x - 1, z: pos.z - 1 }
     let chunks: Vec<BareChunk> = []
     for x in 0..REGION_CHUNKS {
@@ -103,12 +154,13 @@ priv fn make_decoration(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, 
 }
 
 /// The undecorated chunk at `pos`.
-priv fn get_bare(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
-    pool[chunk_slot(pos)].with { mut slot => {
-        if slot is .Bare { bare } { if bare.chunk.pos == pos { return bare.clone() } }
-        let made = make_bare(t, mut s, pos)
-        slot = .Bare { bare: made.clone() }
-        made
+priv fn get_bare(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
+    pool[chunk_bucket(pos, POOL_BUCKETS)].with { mut bucket => {
+        let entry = take_entry(mut bucket.bare, pos) ?? PoolEntry { pos, item: make_bare(t, mut s, pos), uses: 0 }
+        entry.uses += 1
+        let bare = entry.item.clone()
+        keep_entry(mut bucket.bare, move entry, BARE_USES)
+        bare
     } }
 }
 
