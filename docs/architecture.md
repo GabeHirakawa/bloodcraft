@@ -134,6 +134,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
   and `ChunkSource.find_spawn` in the app looks from there on.
+- `locate.blood` finds the nearest structure or biome, for `/locate`, maps and eyes of ender, in chunks that
+  were never made. It needs only a `ChunkScratch`, and can take seconds, so call it on a worker thread.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
@@ -417,6 +419,13 @@ are. `Me` holds both places for the length of a tick.
   when it may hit whoever shot it. `pkg/physics` finds the block that it hits.
 - `arrows.blood` and `thrown.blood` fly them. `bows.blood` and `archers.blood` shoot for players and mobs.
 - What a hit does to a block is up to `Rules.take_shot` in `pkg/blocks`.
+- A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
+  someone and may come back.
+
+## Lightning
+
+`lightning.blood` picks what a thunderstorm strikes, and hurts or changes the beings there. Fire, rods
+and copper are up to `Rules.strike` and `Rules.scorch` in `pkg/blocks`.
 
 ## Commands
 
@@ -506,13 +515,14 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Names from tags and eggs | `names.blood` | `Entity.name`; `Game.use_on_entity`, and `Entity.name_data` in `tracking.blood` |
 | Armor stands | `stands.blood` | `What.Stand` in the entities; `Game.set_up_stand` in `building.blood`, `Game.use_on_entity`, `Game.hurt` and `Game.dress` for dispensers |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
-| Arrows, bows, thrown items | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
+| Arrows, bows, thrown items, tridents | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood`, `tridents.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
+| Lightning | `lightning.blood` | `What.Bolt` in the entities; `Game.tick_thunder` in step 2 after the blocks |
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Only functions and their tags count, `function ... with` needs `/data` first, and vanilla's own data stays built in |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
-| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
+| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in

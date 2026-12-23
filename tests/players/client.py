@@ -318,6 +318,9 @@ class Player:
         #: The messages on the player's own death screens.
         #: What game event packets were about, by number: 0 for a lost respawn point, 4 for the credits.
         self.game_events: list[int] = []
+        #: How far rain and thunder have come up, from 0 to 1.
+        self.rain = 0.0
+        self.thunder = 0.0
         self.deaths: list[str] = []
         self.levels = 0
         #: Our own status effects: the amplifier and the ticks that each had left when we heard of it.
@@ -556,7 +559,11 @@ class Player:
         self.game_events.append(event)
         if event == 3:
             self.game_mode = int(value)
-        if event == 12:
+        elif event == 7:
+            self.rain = value
+        elif event == 8:
+            self.thunder = value
+        elif event == 12:
             self.has_limited_crafting = value == 1.0
 
     def _play_player_position(self, r: Reader) -> None:
