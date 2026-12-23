@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from . import protocol
-from .client import Connection, Player, Position, Refused, Stack, status
+from .client import Connection, Entity, Player, Position, Refused, Stack, status
 
 
 @dataclass(frozen=True)
@@ -219,6 +219,80 @@ async def block_changes(target: Target) -> None:
             sequence = builder.dig(spot)
             await builder.wait_for(lambda: builder.acknowledged >= sequence, "the server to acknowledge the dig")
             await witness.wait_for(lambda: witness.block(spot) == 0, f"air at {spot}")
+
+
+async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, float]:
+    """Where an entity lies once it has not moved for a second and a half."""
+    for _ in range(12):
+        before = entity.position
+        await player.settle(1.5)
+        if all(abs(a - b) < 0.05 for a, b in zip(before, entity.position)):
+            return entity.position
+    raise AssertionError(f"the entity still moves, at {entity.position}")
+
+
+def _clearing(player: Player) -> Position:
+    """The nearest three by three blocks of level ground under the open sky, out of reach of the
+    players who stand around."""
+    assert player.position is not None
+    px, _, pz = (int(part // 1) for part in player.position)
+
+    def top(x: int, z: int) -> int | None:
+        chunk = player.chunks.get((x >> 4, z >> 4))
+        return chunk.top(x, z) if chunk else None
+
+    others = [e.position for e in player.entities.values() if e.kind == protocol.PLAYER_ENTITY]
+    columns = [
+        (x, z)
+        for x in range(px - 40, px + 41)
+        for z in range(pz - 40, pz + 41)
+        if all(max(abs(x - other[0]), abs(z - other[2])) > 6 for other in others)
+    ]
+    for x, z in sorted(columns, key=lambda at: (at[0] - px) ** 2 + (at[1] - pz) ** 2):
+        y = top(x, z)
+        around = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
+        if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.GROUND_STATES for at in around):
+            return x, y, z
+    raise AssertionError("no level ground near spawn")
+
+
+async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
+    """Over the trees and hills, then down."""
+    assert player.position is not None
+    height = max(y, player.position[1]) + 25
+    player.fly()
+    await player.walk_to(player.position[0], height, player.position[2], step=0.9)
+    await player.walk_to(x, height, z, step=0.9)
+    await player.walk_to(x, y, z, step=0.9)
+
+
+@scenario
+async def dropped_items(target: Target) -> None:
+    """A thrown stack falls and lies where everyone sees it, until someone comes for it."""
+    async with target.player("catcher") as catcher, target.player("thrower") as thrower:
+        assert catcher.position is not None
+        cx, cz = int(catcher.position[0] // 16), int(catcher.position[2] // 16)
+        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+        await catcher.wait_for(lambda: all(pos in catcher.chunks for pos in around), "the chunks around", 30)
+        x, ground, z = _clearing(catcher)
+        await asyncio.gather(
+            _fly_to(thrower, x + 0.5, ground + 7, z + 0.5), _fly_to(catcher, x + 0.5, ground + 12, z + 0.5)
+        )
+        thrown = (5, protocol.ITEMS["stone"])  # Trees drop items of their own.
+        find = lambda: next((e for e in catcher.entities.values() if e.stack == thrown), None)
+        thrower.look(0, 90)  # Straight down.
+        await thrower.settle(0.1)
+        thrower.throw(protocol.ITEMS["stone"], 5)
+        item = await catcher.wait_for(find, "the thrown item to appear")
+        expect(item.kind == protocol.ITEM_ENTITY, f"the item shows as entity type {item.kind}")
+        landed = await _come_to_rest(catcher, item)
+        # Mud is a little lower than a full block.
+        expect(ground + 0.8 < landed[1] < ground + 1.01, f"the item rests at {landed}, not on the ground at {ground}")
+        await thrower.walk_to(x + 5, ground + 9, z + 0.5)
+        await catcher.walk_to(*landed)
+        await thrower.wait_for(lambda: any(taken[0] == item.id for taken in thrower.pickups), "the pickup")
+        expect((item.id, catcher.entity_id, 5) in thrower.pickups, f"the pickup shows as {thrower.pickups}")
+        await thrower.wait_for(lambda: item.id not in thrower.entities, "the item to vanish")
 
 
 @scenario

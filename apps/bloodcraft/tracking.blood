@@ -1,4 +1,4 @@
-/// Showing players to each other.
+/// Showing players and entities to players.
 namespace bloodcraft
 
 /// How far away players appear, in blocks, unless the view ends sooner. Vanilla's distance.
@@ -49,7 +49,16 @@ priv fn Player.can_see(viewer: Player, other: Player) -> bool {
 /// Everything a client needs to draw this player for the first time.
 priv fn Player.write_appearance(player: Player, mut out: protocol.Packets) {
     let Shown { position, rotation, .. } = player.shown
-    out.add_entity(player.entity, player.profile.id, gamedata.entity.PLAYER, position, rotation)
+    out.add_entity(protocol.Appearance {
+        entity: player.entity
+        id: player.profile.id
+        kind: gamedata.entity.PLAYER
+        position
+        rotation
+        head_yaw: rotation.yaw
+        velocity: physics.ZERO
+        data: 0
+    })
     out.skin_parts(player.entity, player.settings.skin_parts)
     out.posture(player.entity, player.posture)
     player.write_equipment(mut out)
@@ -70,10 +79,148 @@ priv fn Player.write_move(mut player: Player, mut out: protocol.Packets) {
             out.rotate_entity(player.entity, player.rotation, player.on_ground)
         }
     } else {
-        out.entity_position(player.entity, player.position, player.rotation, player.on_ground)
+        out.entity_position(
+            player.entity, player.position, player.rotation, player.rotation.yaw, player.on_ground,
+        )
         player.shown.age = 0
     }
     if turned { out.rotate_head(player.entity, player.rotation.yaw) }
     player.shown.position = player.position
     player.shown.rotation = player.rotation
+}
+
+/// What clients were last told about an entity.
+@derive(Copy)
+priv struct Seen {
+    position: world.Vec3
+    velocity: world.Vec3
+    yaw: u8
+    pitch: u8
+    head: u8
+    on_ground: bool
+    /// Packets about its position since the last exact one.
+    moves: u32
+}
+
+priv fn seen_now(body: physics.Body, rotation: world.Rotation, head_yaw: f32) -> Seen {
+    Seen {
+        position: body.position
+        velocity: body.velocity
+        yaw: protocol.angle(rotation.yaw)
+        pitch: protocol.angle(rotation.pitch)
+        head: protocol.angle(head_yaw)
+        on_ground: body.on_ground
+        moves: 0
+    }
+}
+
+/// Steps between looks at who sees an entity. The entities take turns.
+priv const LOOK_EVERY: u32 = 10
+/// Now and then even an entity at rest sends its position.
+priv const REPEAT_EVERY: u32 = 60
+/// The square of the shortest move worth a packet.
+priv const SHORTEST_MOVE: f64 = 0.0000076293945
+
+/// Sends what entities did to those who see them, then lets them appear and disappear.
+pub fn Game.track_entities(mut game: Game) {
+    if game.players.is_empty() {
+        // Nobody to tell, but whoever joins next must see everything where it is by then.
+        for entity in mut game.entities.list {
+            entity.seen = seen_now(entity.body, entity.rotation, entity.head_yaw)
+        }
+        return
+    }
+    let packets = game.packets()
+    for at in 0..game.entities.list.len() {
+        if game.entities.list[at].gone { continue }
+        game.entities.list[at].write_changes(mut packets)
+        if !packets.is_empty() {
+            game.send_to_watchers(game.entities.list[at].id, packets)
+            let _ = packets.take_wire()
+        }
+        let ticks = game.entities.list[at].ticks
+        if ticks > 1 && (ticks + game.entities.list[at].id) % LOOK_EVERY != 0 { continue }
+        for who in 0..game.players.len() { game.look_at(who, at) }
+    }
+}
+
+priv fn Game.look_at(mut game: Game, who: u64, at: u64) {
+    let id = game.entities.list[at].id
+    let kind = game.entities.list[at].kind
+    let shown = game.entities.list[at].seen.position
+    let x = game.players[who].position.x - shown.x
+    let z = game.players[who].position.z - shown.z
+    let range = kind.tracking_range().to_f64() * 16.0
+    let should = !game.players[who].leaving
+        && x * x + z * z <= range * range
+        && game.players[who].view.has(shown.block().chunk())
+    let sees = game.players[who].sees.contains(id)
+    if should && !sees {
+        game.entities.list[at].write_appearance(mut game.players[who].out)
+        let _ = game.players[who].sees.insert(id)
+    } else if sees && !should {
+        game.players[who].out.remove_entities([id])
+        let _ = game.players[who].sees.remove(id)
+    }
+}
+
+/// Everything a client needs to draw the entity for the first time. It shows the entity where the
+/// others see it, so that the next move fits everyone.
+priv fn Entity.write_appearance(entity: Entity, mut out: protocol.Packets) {
+    out.add_entity(protocol.Appearance {
+        entity: entity.id
+        id: entity.uuid
+        kind: entity.kind
+        position: entity.seen.position
+        rotation: entity.rotation
+        head_yaw: entity.head_yaw
+        velocity: entity.seen.velocity
+        data: 0
+    })
+    entity.write_data(mut out)
+}
+
+priv fn Entity.write_data(entity: Entity, mut out: protocol.Packets) {
+    match entity.what {
+        .Item(item) => out.entity_data(entity.id, [
+            protocol.EntityData { index: protocol.DROPPED_ITEM, value: .Item(.Some(item.stack.clone())) },
+        ]),
+        .Experience(orb) => out.entity_data(entity.id, [
+            protocol.EntityData { index: protocol.ORB_VALUE, value: .Int(orb.value) },
+        ]),
+    }
+}
+
+/// What changed since clients last heard of the entity, at the pace that vanilla has for its kind.
+priv fn Entity.write_changes(mut entity: Entity, mut out: protocol.Packets) {
+    if entity.changed { entity.write_data(mut out) }
+    let due = entity.ticks % entity.kind.update_interval() == 0
+    if !due && !entity.needs_sync && !entity.changed { return }
+    let body = entity.body
+    let seen = entity.seen
+    let now = Seen { moves: seen.moves + 1, ..seen_now(body, entity.rotation, entity.head_yaw) }
+
+    let speed_change = physics.distance_squared(body.velocity, seen.velocity)
+    let tells_speed = (entity.needs_sync || entity.kind.has(.TrackDeltas))
+        && (speed_change > 0.0000001 || speed_change > 0.0 && body.velocity == physics.ZERO)
+    if tells_speed { out.entity_velocity(entity.id, body.velocity) } else { now.velocity = seen.velocity }
+
+    let moved = physics.distance_squared(body.position, seen.position) >= SHORTEST_MOVE
+        || entity.ticks % REPEAT_EVERY == 0
+    let turned = now.yaw != seen.yaw || now.pitch != seen.pitch
+    let step = protocol.move_between(seen.position, body.position, 0, body.on_ground)
+    let exact = now.moves > EXACT_EVERY || body.on_ground != seen.on_ground || (moved && step is .None)
+    if exact {
+        out.entity_position(entity.id, body.position, entity.rotation, entity.head_yaw, body.on_ground)
+        now.moves = 0
+    } else if moved && step is .Some(way) {
+        out.move_entity(entity.id, way, if turned { .Some(entity.rotation) } else { .None })
+    } else {
+        if turned { out.rotate_entity(entity.id, entity.rotation, body.on_ground) }
+        now.position = seen.position
+    }
+    if now.head != seen.head && !exact { out.rotate_head(entity.id, entity.head_yaw) }
+    entity.seen = now
+    entity.needs_sync = false
+    entity.changed = false
 }
