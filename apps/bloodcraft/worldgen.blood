@@ -14,10 +14,8 @@ pub struct ChunkMaker { priv scratch: Option<terrain.ChunkScratch> }
 /// More than any official server takes.
 pub const MOST_SERVER_JAR: u64 = 268_435_456
 
-/// How far around the middle of the world to look for a place to spawn, in chunks.
-priv const SPAWN_REACH: i32 = 64
-/// How far apart the chunks are that are looked at.
-priv const SPAWN_STEP: i32 = 4
+/// How many chunks to search for a place to spawn: a square of 11 by 11.
+priv const SPAWN_CHUNKS: i32 = 121
 
 /// Terrain like vanilla's for `seed`. The numbers that shape it come from Mojang's `server.jar`,
 /// whose bytes these are.
@@ -49,38 +47,71 @@ pub fn ChunkSource.make(source: ChunkSource, pool: Vec<std.sync.Mutex<terrain.Po
     }
 }
 
-/// The land at `pos` without what grows and lies on it, which takes far less time for a single chunk.
-priv fn ChunkSource.make_land(source: ChunkSource, mut maker: ChunkMaker, pos: world.ChunkPos) -> world.Chunk {
+/// Where vanilla's world with this seed has its spawn point: the first place to stand near the chunk
+/// where it begins. Usually looks at one chunk, and at worst at 121.
+pub fn ChunkSource.find_spawn(source: ChunkSource) -> world.Vec3 {
+    let pool = terrain.new_chunk_pool()
+    defer terrain.release_chunk_pool(move pool)
+    let maker = source.maker()
+    let origin = source.origin(mut maker)
+    if place_to_stand(source.make(pool, mut maker, origin)) is .Some(place) { return place }
+    // Walks around that chunk in vanilla's spiral. The order decides which place wins.
+    let (x, z, dx, dz) = (1i32, 0i32, 1i32, 0i32)
+    for _ in 1..SPAWN_CHUNKS {
+        let chunk = source.make(pool, mut maker, world.ChunkPos { x: origin.x + x, z: origin.z + z })
+        if place_to_stand(chunk) is .Some(place) { return place }
+        if x == z || x < 0 && x == -z || x > 0 && x == 1 - z {
+            let turned = -dz
+            dz = dx
+            dx = turned
+        }
+        x += dx
+        z += dz
+    }
+    // All of it is sea, so this is on the water.
+    middle(world.BlockPos { x: origin.x * 16 + 8, y: 64, z: origin.z * 16 + 8 })
+}
+
+priv fn ChunkSource.origin(source: ChunkSource, mut maker: ChunkMaker) -> world.ChunkPos {
     match source {
-        .Flat => flat_chunk(pos),
+        .Flat => world.ChunkPos { x: 0, z: 0 },
         .Terrain { overworld } => {
             let scratch = maker.scratch.take() ?? overworld.new_scratch()
-            let chunk = overworld.generate_terrain(mut scratch, pos)
+            let origin = overworld.origin(mut scratch)
             maker.scratch = .Some(scratch)
-            chunk
+            origin
         }
     }
 }
 
-/// A place on dry ground near the middle of the world, or on the water if there is none.
-pub fn ChunkSource.find_spawn(source: ChunkSource) -> world.Vec3 {
-    let maker = source.maker()
-    let fallback: Option<world.Vec3> = .None
-    for ring in 0..SPAWN_REACH / SPAWN_STEP + 1 {
-        for x in -ring..ring + 1 {
-            for z in -ring..ring + 1 {
-                // The chunks further in have had their turn.
-                if x != -ring && x != ring && z != -ring && z != ring { continue }
-                let pos = world.ChunkPos { x: x * SPAWN_STEP, z: z * SPAWN_STEP }
-                let chunk = source.make_land(mut maker, pos)
-                let top = world.Heightmaps.from_chunk(chunk, anvil.stops_heightmap).at(.MotionBlocking, 8, 8)
-                let place = world.Vec3 { x: (pos.x * 16 + 8).to_f64() + 0.5, y: top.to_f64(), z: (pos.z * 16 + 8).to_f64() + 0.5 }
-                if gamedata.facts(chunk.block(8, top - 1, 8)).has(.OceanFloor) { return place }
-                fallback = .Some(fallback ?? place)
+/// The first column of a chunk where a player can stand on dry ground.
+priv fn place_to_stand(chunk: world.Chunk) -> Option<world.Vec3> {
+    let heights = world.Heightmaps.from_chunk(chunk, anvil.stops_heightmap)
+    for x in 0i32..16 {
+        for z in 0i32..16 {
+            let top = heights.at(.MotionBlocking, x, z)
+            let surface = heights.at(.WorldSurface, x, z)
+            // Under water, or nothing here.
+            if top <= chunk.height.min_y() || surface <= top && surface > heights.at(.OceanFloor, x, z) { continue }
+            for down in 0..top - chunk.height.min_y() + 1 {
+                let y = top - down
+                let facts = gamedata.facts(chunk.block(x, y, z))
+                if facts.fluid != 0 { break }
+                if !has_full_top(facts.collision) { continue }
+                return .Some(middle(world.BlockPos { x: chunk.pos.x * 16 + x, y: y + 1, z: chunk.pos.z * 16 + z }))
             }
         }
     }
-    fallback ?? world.Vec3 { x: 0.5, y: 0.0, z: 0.5 }
+    .None
+}
+
+/// Whether one box of the shape covers the whole top of its block. No natural block needs two for that.
+priv fn has_full_top(shape: gamedata.Shape) -> bool {
+    for i in 0..shape.len() {
+        let box = shape.box_at(i)
+        if box.max.y == 1.0 && box.min.x == 0.0 && box.min.z == 0.0 && box.max.x == 1.0 && box.max.z == 1.0 { return true }
+    }
+    false
 }
 
 /// Reads a seed like vanilla does: a number, or any other text, which is hashed.
