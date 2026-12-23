@@ -1,0 +1,291 @@
+/// Arrows in flight, in what they hit, and back in someone's pocket.
+namespace bloodcraft
+
+pub struct Arrow {
+    pub shooter: Shooter
+    /// What a player gets who picks it up.
+    pub stack: items.ItemStack
+    pub pickup: Pickup
+    /// Damage for each block per tick that it is fast.
+    pub damage: f64
+    /// Shot with a fully drawn bow.
+    pub is_critical: bool
+    /// The level of Punch on the bow.
+    pub punch: u8 = 0
+    /// How many bodies it goes through before it stops in one, and those that it met.
+    pub pierces: u8 = 0
+    pierced: Vec<u32> = []
+    pub burns: bool = false
+    pub is_stuck: bool = false
+    /// Ticks since it got stuck or last had a push.
+    pub age: u32 = 0
+    /// Ticks for which it still shakes from the impact. Nobody can take it until then.
+    pub shake: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pickup {
+    /// What mobs shoot is gone for good.
+    Nobody
+    Anyone
+    /// Costs nothing, so only those who have everything may have it.
+    Creative
+}
+
+pub const ARROW_DAMAGE: f64 = 2.0
+priv const ARROW_GRAVITY: f64 = 0.05
+priv const ARROW_DRAG: f64 = 0.99
+priv const ARROW_DRAG_IN_WATER: f64 = 0.6
+/// Ticks after which a stuck arrow vanishes.
+priv const ARROW_LIFETIME: u32 = 1200
+priv const SHAKE_TIME: u32 = 7
+/// How far from the block an arrow sticks, so that light reaches it.
+priv const STICKS_OUT: f64 = 0.05
+/// Ticks for which a burning arrow sets its victim on fire.
+priv const ARROW_BURNS: i32 = 100
+
+/// The kind of arrow that this item becomes.
+pub fn arrow_kind(stack: items.ItemStack) -> gamedata.EntityType {
+    if stack.item == gamedata.item.SPECTRAL_ARROW { gamedata.entity.SPECTRAL_ARROW } else { gamedata.entity.ARROW }
+}
+
+pub fn Game.tick_arrow(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Arrow(arrow) {
+        game.fly(at, mut arrow)
+        game.entities.list[at].what = .Arrow(arrow)
+    }
+}
+
+priv fn Game.fly(mut game: Game, at: u64, mut arrow: Arrow) {
+    let body = game.entities.list[at].body
+    let way = body.velocity
+    let is_wet = game.is_wet(body)
+    if arrow.shake > 0 { arrow.shake -= 1 }
+    if arrow.burns && (is_wet || game.is_rained_on(body)) {
+        arrow.burns = false
+        game.entities.list[at].changed = true
+    }
+    if !arrow.is_stuck && !physics.is_free(game.chunks, gamedata.Box { min: body.position, max: body.position }) {
+        // A block came to where it is.
+        game.get_stuck(at, mut arrow)
+    }
+    if arrow.is_stuck {
+        game.stay_stuck(at, mut arrow)
+        return
+    }
+    arrow.age = 0
+    if is_wet { game.entities.list[at].body.velocity = physics.scale(way, ARROW_DRAG_IN_WATER) }
+    game.entities.list[at].turn_along(way)
+    game.leave_shooter(at, mut arrow.shooter)
+
+    let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
+    let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
+    let stopped = false
+    for victim in game.in_the_way(at, arrow.shooter, physics.subtract(end, body.position)) {
+        if arrow.pierced.contains(victim.id) { continue }
+        game.entities.list[at].body.position = victim.at
+        stopped = game.pierce(at, mut arrow, victim.id)
+        game.entities.list[at].needs_sync = true
+        if stopped { break }
+    }
+    if game.entities.list[at].gone { return }
+    if !stopped {
+        game.entities.list[at].body.position = end
+        if hit is .Some(met) {
+            game.shoot_block(met, arrow.shooter, true, arrow.burns)
+            game.play_hit(at)
+            let back = world.Vec3 { x: way.x.signum(), y: way.y.signum(), z: way.z.signum() }
+            game.entities.list[at].body.position = physics.subtract(end, physics.scale(back, STICKS_OUT))
+            game.get_stuck(at, mut arrow)
+            return
+        }
+    }
+    let moved = game.entities.list[at].body
+    if !arrow.burns && moved.depth(game.chunks, 0.0).lava > 0.0 {
+        arrow.burns = true
+        game.entities.list[at].changed = true
+    }
+    let velocity = if game.is_wet(moved) { moved.velocity } else { physics.scale(moved.velocity, ARROW_DRAG) }
+    game.entities.list[at].body.velocity = world.Vec3 { y: velocity.y - ARROW_GRAVITY, ..velocity }
+}
+
+priv fn Game.is_wet(game: Game, body: physics.Body) -> bool { body.depth(game.chunks, 0.0).water > 0.0 }
+
+priv fn Game.play_hit(mut game: Game, at: u64) {
+    let pitch = 1.2 / (game.entities.random.unit_f32() * 0.2 + 0.9)
+    let place = game.entities.list[at].body.position
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_ARROW_HIT, source: .Neutral, at: place, pitch })
+}
+
+priv fn Game.get_stuck(mut game: Game, at: u64, mut arrow: Arrow) {
+    arrow.is_stuck = true
+    arrow.is_critical = false
+    arrow.pierces = 0
+    arrow.pierced.clear()
+    arrow.shake = SHAKE_TIME
+    game.entities.list[at].body.velocity = physics.ZERO
+    game.entities.list[at].needs_sync = true
+    game.entities.list[at].changed = true
+}
+
+priv fn Game.stay_stuck(mut game: Game, at: u64, mut arrow: Arrow) {
+    let place = game.entities.list[at].body.position
+    let near = physics.inflated(gamedata.Box { min: place, max: place }, world.Vec3 { x: 0.06, y: 0.06, z: 0.06 })
+    if physics.is_free(game.chunks, near) {
+        // The block that held it is gone.
+        let velocity = game.entities.list[at].body.velocity
+        game.entities.list[at].body.velocity = world.Vec3 {
+            x: velocity.x * game.entities.random.range_f64(0.0, 0.2)
+            y: velocity.y * game.entities.random.range_f64(0.0, 0.2)
+            z: velocity.z * game.entities.random.range_f64(0.0, 0.2)
+        }
+        arrow.is_stuck = false
+        arrow.age = 0
+        game.entities.list[at].changed = true
+        return
+    }
+    arrow.age += 1
+    if arrow.age >= ARROW_LIFETIME { game.entities.list[at].gone = true }
+}
+
+/// Hits someone. Answers whether that stopped the arrow.
+priv fn Game.pierce(mut game: Game, at: u64, mut arrow: Arrow, victim: u32) -> bool {
+    let Entity { id, body, .. } = game.entities.list[at]
+    let speed = physics.length_squared(body.velocity).sqrt()
+    let amount = (speed * arrow.damage).clamp(0.0, 1.0e6).ceil().to_u32()
+    if arrow.pierces > 0 {
+        if arrow.pierced.len() > arrow.pierces.to_u64() {
+            game.entities.list[at].gone = true
+            return true
+        }
+        arrow.pierced.push(victim)
+    }
+    if arrow.is_critical { amount += game.entities.random.below((amount / 2 + 2).to_u64()).to_u32() }
+    let from_: Option<world.Vec3> = match game.being(victim) {
+        // It pushes the way it flies, wherever it was shot.
+        .Some(being) => .Some(physics.subtract(being.position, world.Vec3 { y: 0.0, ..body.velocity })),
+        .None => .None,
+    }
+    let is_hurt = game.hurt(victim, Damage {
+        kind: gamedata.damage.ARROW, amount: amount.to_f32(), cause: arrow.shooter.id, direct: .Some(id), from_
+    })
+    if !is_hurt {
+        game.bounce_off(at, arrow)
+        return true
+    }
+    if arrow.burns { game.set_alight(victim, ARROW_BURNS) }
+    if arrow.punch > 0 { game.punch(victim, body.velocity, arrow.punch) }
+    if arrow.shooter.id is .Some(shooter) && shooter != victim && game.find_player(victim) is .Some(_) {
+        if game.find_player(shooter) is .Some(who) { game.players[who].out.arrow_hits_player() }
+    }
+    game.play_hit(at)
+    if arrow.pierces > 0 { return false }
+    game.entities.list[at].gone = true
+    true
+}
+
+/// Whatever the arrow cannot hurt throws it back, with little of its speed.
+priv fn Game.bounce_off(mut game: Game, at: u64, arrow: Arrow) {
+    let Entity { body, rotation, .. } = game.entities.list[at]
+    let back = physics.scale(body.velocity, -0.1)
+    let turn = 170.0 + game.entities.random.unit_f32() * 20.0
+    game.entities.list[at].body.velocity = back
+    game.entities.list[at].rotation = world.Rotation { yaw: wrapped(rotation.yaw + turn), ..rotation }
+    if physics.length_squared(back) >= 0.0000001 { return }
+    if arrow.pickup is .Anyone {
+        let velocity = game.scatter()
+        let _ = game.drop_item(body.position, velocity, arrow.stack.clone(), USUAL_PICKUP_DELAY)
+    }
+    game.entities.list[at].gone = true
+}
+
+/// The extra push of an arrow from a bow with Punch.
+priv fn Game.punch(mut game: Game, victim: u32, along: world.Vec3, level: u8) {
+    let flat = physics.normalize(world.Vec3 { y: 0.0, ..along })
+    let force = level.to_f64() * 0.6
+    if game.find_player(victim) is .Some(who) {
+        let resistance = game.players[who].attribute(gamedata.attribute.KNOCKBACK_RESISTANCE, 0.0)
+        let push = world.Vec3 { y: 0.1, ..physics.scale(flat, force * std.f64.max(1.0 - resistance, 0.0)) }
+        game.players[who].vitals.push = .Some(physics.add(game.players[who].vitals.push ?? physics.ZERO, push))
+        return
+    }
+    let .Some(at) = game.entities.find(victim) else { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    let push = world.Vec3 { y: 0.1, ..physics.scale(flat, force * (1.0 - game.traits(me).steadiness)) }
+    game.entities.list[at].body.velocity = physics.add(game.entities.list[at].body.velocity, push)
+    game.entities.list[at].needs_sync = true
+}
+
+/// Lets a player take an arrow that they touch.
+pub fn Game.pick_arrow_up(mut game: Game, who: u64, at: u64) {
+    let .Arrow(arrow) = game.entities.list[at].what else { return }
+    if !arrow.is_stuck || arrow.shake > 0 { return }
+    let is_creative = game.players[who].mode is .Creative
+    match arrow.pickup {
+        .Nobody => return,
+        .Creative => if !is_creative { return },
+        .Anyone => {
+            let stack = arrow.stack.clone()
+            if game.give(who, move stack) > 0 { return }
+        }
+    }
+    game.show_pickup(who, at, 1)
+    game.entities.list[at].gone = true
+}
+
+pub fn Arrow.data(arrow: Arrow, kind: gamedata.EntityType) -> Vec<protocol.EntityData> {
+    let data: Vec<protocol.EntityData> = [
+        protocol.EntityData { index: 0, value: .Byte(if arrow.burns { 1 } else { 0 }) },
+        protocol.EntityData { index: protocol.ARROW_FLAGS, value: .Byte(if arrow.is_critical { 1 } else { 0 }) },
+        protocol.EntityData { index: protocol.ARROW_PIERCES, value: .Byte(arrow.pierces) },
+        protocol.EntityData { index: protocol.ARROW_STUCK, value: .Bool(arrow.is_stuck) },
+    ]
+    if kind == gamedata.entity.ARROW {
+        data.push(protocol.EntityData { index: protocol.ARROW_COLOR, value: .Int(arrow_color(arrow.stack)) })
+    }
+    data
+}
+
+/// The color of the potion on a tipped arrow. Plain arrows have none, which is -1.
+priv fn arrow_color(stack: items.ItemStack) -> u32 {
+    if stack.components.get_view(gamedata.component.POTION_CONTENTS) is .Some(.Potion(inside)) {
+        return inside.color ?? 0xFFFFFFFF
+    }
+    0xFFFFFFFF
+}
+
+pub fn Arrow.add_fields(arrow: Arrow, mut out: nbt.Compound) {
+    out.insert("item", .Compound(arrow.stack.to_nbt()))
+    out.insert("pickup", .Byte(match arrow.pickup { .Nobody => 0, .Anyone => 1, .Creative => 2 }))
+    out.insert("damage", .Double(arrow.damage))
+    out.insert("crit", nbt.Tag.from_bool(arrow.is_critical))
+    out.insert("PierceLevel", .Byte(std.num.min(arrow.pierces, 127).to_i8()))
+    out.insert("inGround", nbt.Tag.from_bool(arrow.is_stuck))
+    out.insert("life", .Short(arrow.age.to_i16()))
+    out.insert("shake", .Byte(arrow.shake.to_i8()))
+    out.insert("Fire", .Short(if arrow.burns { 2000 } else { 0 }))
+    add_shooter_fields(mut out)
+}
+
+pub fn Arrow.from_nbt(saved: nbt.Compound) -> Arrow {
+    let known = items.ItemStack.from_nbt(saved.get_compound_view("item") ?? nbt.Compound.new())
+    Arrow {
+        shooter: Shooter { id: .None, is_past: true }
+        stack: known ?? items.ItemStack.new(gamedata.item.ARROW)
+        pickup: match saved.get_i64("pickup") ?? 0 { 1 => .Anyone, 2 => .Creative, _ => .Nobody }
+        damage: saved_number(saved, "damage", 0.0, 1.0e6) ?? ARROW_DAMAGE
+        is_critical: saved.get_bool("crit") ?? false
+        pierces: (saved_number(saved, "PierceLevel", 0.0, 127.0) ?? 0.0).to_u8()
+        burns: (saved.get_i64("Fire") ?? 0) > 0
+        is_stuck: saved.get_bool("inGround") ?? false
+        age: (saved_number(saved, "life", 0.0, 32767.0) ?? 0.0).to_u32()
+        shake: (saved_number(saved, "shake", 0.0, 127.0) ?? 0.0).to_u32()
+    }
+}
+
+/// Vanilla has these for everything that was shot. Whoever shot it is not known after a restart.
+pub fn add_shooter_fields(mut out: nbt.Compound) {
+    out.insert("HasBeenShot", nbt.Tag.from_bool(true))
+    out.insert("LeftOwner", nbt.Tag.from_bool(true))
+}
