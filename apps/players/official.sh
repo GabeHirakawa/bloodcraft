@@ -51,4 +51,5 @@ rm -rf world
 "$java" -Xmx2G -jar server.jar nogui > server.log 2>&1 < /dev/null &
 server=$!
 trap 'kill $server 2>/dev/null || true; wait $server || true' EXIT
+trap 'exit 143' INT TERM
 "$players" "127.0.0.1:$port" --wait 180 "$@"
