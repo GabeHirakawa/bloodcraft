@@ -351,9 +351,9 @@ async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, f
     raise AssertionError(f"the entity still moves, at {entity.position}")
 
 
-async def _clearing(player: Player) -> Position:
+async def _clearing(player: Player, suits: Callable[[Position], bool] = lambda _: True) -> Position:
     """The nearest three by three blocks of level, firm ground under the sky, out of reach of the
-    players who stand around."""
+    players who stand around, among those that suit."""
     assert player.position is not None
     px, _, pz = (int(part // 1) for part in player.position)
     around = [((px >> 4) + dx, (pz >> 4) + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
@@ -374,8 +374,22 @@ async def _clearing(player: Player) -> Position:
         y = top(x, z)
         square = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
         if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.FIRM_STATES for at in square):
-            return x, y, z
+            if suits((x, y, z)):
+                return x, y, z
     raise AssertionError("no level ground near spawn")
+
+
+def _open_side(player: Player, spot: Position, steps: int) -> tuple[int, int] | None:
+    """A side of `spot` where cattle can walk so far, and a player can fly above them."""
+    x, ground, z = spot
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        strip = [
+            (x + dx * step + dz * wide, z + dz * step + dx * wide) for step in range(1, steps + 1) for wide in (-1, 0, 1)
+        ]
+        tops = [chunk.top(*at) if (chunk := player.chunks.get((at[0] >> 4, at[1] >> 4))) else None for at in strip]
+        if all(top is not None and abs(top - ground) <= 1 for top in tops):
+            return dx, dz
+    return None
 
 
 def _way_out(player: Player) -> list[tuple[int, int]] | None:
@@ -452,7 +466,8 @@ async def a_cows_life(target: Target) -> None:
         cx, cz = int(farmer.position[0] // 16), int(farmer.position[2] // 16)
         around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
         await farmer.wait_for(lambda: all(pos in farmer.chunks for pos in around), "the chunks around", 30)
-        x, ground, z = await _clearing(farmer)
+        x, ground, z = await _clearing(farmer, lambda spot: _open_side(farmer, spot, 6) is not None)
+        dx, dz = _open_side(farmer, (x, ground, z), 6) or (0, 0)
         await _fly_to(farmer, x + 0.5, ground + 4, z + 0.5)
         # Others may live here already.
         known = set(farmer.entities)
@@ -467,7 +482,7 @@ async def a_cows_life(target: Target) -> None:
             return math.hypot(farmer.position[0] - cow.position[0], farmer.position[2] - cow.position[2])
 
         farmer.hold(protocol.ITEMS["wheat"])
-        await farmer.walk_to(x + 6.5, ground + 4, z + 0.5)
+        await farmer.walk_to(x + 0.5 + 6 * dx, ground + 4, z + 0.5 + 6 * dz)
         before = away()
         await farmer.wait_for(lambda: away() < before - 2, "the cow to come for the wheat", 20)
 
