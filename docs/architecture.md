@@ -9,12 +9,14 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
-| `pkg/light` | Sky and block light of a chunk | none | Let players join the server |
+| `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
+
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
+| `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
 | `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
 
@@ -63,6 +65,17 @@ do not allocate.
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
 and rerun it.
+
+## Light
+
+`pkg/light` changes light through the `light.World` trait, which the game state implements over its
+loaded chunks.
+
+1. A worker calls `light_chunk` on a chunk that was just generated, which needs no neighbors.
+2. When the game task installs a chunk, generated or loaded, it calls `join_chunk`. Send a chunk to
+   clients only once all eight around it are joined, so that its light is final.
+3. After a block changes, `update_block` fixes the light around it. `affects_light` says whether that
+   is needed at all.
 
 ## Terrain
 
