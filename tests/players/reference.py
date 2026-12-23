@@ -49,7 +49,7 @@ PROPERTIES = {
 #: Without properties, the state that a block has by default.
 BLOCKS = (
     *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
-    *("brewing_stand", "water", "water[level=1]", "redstone_lamp", "redstone_lamp[lit=true]"),
+    *("brewing_stand", "water", "water[level=1]", "lava", "redstone_lamp", "redstone_lamp[lit=true]"),
 )
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
@@ -59,12 +59,16 @@ ITEMS = (
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
     "comparator red_bed enchanting_table lapis_lazuli iron_sword anvil "
     "grindstone smithing_table stonecutter loom iron_pickaxe netherite_sword netherite_ingot "
-    "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye"
+    "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye "
+    "dispenser dropper crafter barrel lava_bucket bundle"
 ).split()
-COMPONENTS = ("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns")
+COMPONENTS = (
+    *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
+    "bundle_contents",
+)
 MENUS = (
     *("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand", "enchantment", "anvil"),
-    *("grindstone", "smithing", "stonecutter", "loom"),
+    *("grindstone", "smithing", "stonecutter", "loom", "generic_3x3", "crafter_3x3"),
 )
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
