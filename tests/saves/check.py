@@ -35,6 +35,8 @@ PROPERTIES = {
     "server-ip": "127.0.0.1",
     "server-port": "25571",
     "online-mode": "false",
+    # The server writes this into the world, and the test players build.
+    "gamemode": "creative",
     "level-seed": "bloodcraft",
     "view-distance": "6",
     "simulation-distance": "6",
