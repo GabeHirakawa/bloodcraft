@@ -1,0 +1,254 @@
+/// Light for a whole chunk at once, from nothing. Every chunk that is generated goes through this, so
+/// it trades the `World` trait for flat arrays: cells are numbers, and a border that stops all light
+/// takes the place of bounds checks.
+namespace light
+
+/// Set for a block that `has_light_shape`. Where two of them meet, the bits for the sides are not enough.
+priv const SHAPED: u8 = 64
+
+/// A chunk with a border one cell wide on every side.
+priv const SIDE: u64 = 18
+priv const LAYER: u64 = SIDE * SIDE
+/// More than any light has.
+priv const WALL: u8 = 255
+
+/// How a cell treats light, by cell number.
+priv struct Grid {
+    layers: u64
+    /// What light loses on entering, at least 1.
+    loss: Vec<u8>
+    /// A bit for each side that `covers`, in the order of `FACES`, and `SHAPED`.
+    covered: Vec<u8>
+}
+
+/// The light of `chunk` as if nothing were loaded around it, for a chunk that was just generated.
+/// `join_chunk` adds what comes from its neighbors.
+pub fn light_chunk(chunk: world.Chunk) -> world.ChunkLight {
+    let grid = grid_of(chunk)
+    let sky = sky_levels(chunk, grid)
+    let block = lamp_levels(chunk, grid)
+    world.ChunkLight.from_sections(pack(sky), pack(block))
+}
+
+/// The cell at x and z of the chunk, in layer `y` counted from the bottom of the lowest section.
+priv fn cell_at(x: u64, y: u64, z: u64) -> u64 { (y + 1) * LAYER + (z + 1) * SIDE + x + 1 }
+
+priv fn grid_of(chunk: world.Chunk) -> Grid {
+    let sections = chunk.sections()
+    let layers = (sections.len + 2) * 16
+    let grid = Grid {
+        layers,
+        loss: Vec.filled((layers + 2) * LAYER, WALL),
+        covered: Vec.filled((layers + 2) * LAYER, 0),
+    }
+    for s in 0..sections.len + 2 {
+        if s > 0 && s <= sections.len {
+            let blocks = sections[s - 1].blocks()
+            if blocks.uniform_id() is .Some(id) {
+                fill_section(mut grid, s, traits_of(.{ id }))
+            } else {
+                fill_mixed(mut grid, s, blocks)
+            }
+        } else {
+            fill_section(mut grid, s, traits_of(world.AIR))
+        }
+    }
+    grid
+}
+
+@derive(Copy)
+priv struct Traits { loss: u8, covered: u8 }
+
+priv fn traits_of(state: world.BlockState) -> Traits {
+    let facts = gamedata.facts(state)
+    let covered: u8 = 0
+    if has_light_shape(facts) {
+        covered = SHAPED
+        for i in 0..6u64 { if covers(facts, FACES[i]) { covered = covered | 1 << i.to_u8() } }
+    }
+    Traits { loss: std.num.max(1, facts.opacity), covered }
+}
+
+priv fn fill_section(mut grid: Grid, section: u64, traits: Traits) {
+    for y in section * 16..section * 16 + 16 {
+        for z in 0..16u64 {
+            let row = cell_at(0, y, z)
+            for x in 0..16u64 {
+                grid.loss[row + x] = traits.loss
+                grid.covered[row + x] = traits.covered
+            }
+        }
+    }
+}
+
+priv fn fill_mixed(mut grid: Grid, section: u64, blocks: world.Cells) {
+    // Most blocks are the same as the one before.
+    let last = blocks.at(0)
+    let traits = traits_of(.{ id: last })
+    let from: u64 = 0
+    for y in section * 16..section * 16 + 16 {
+        for z in 0..16u64 {
+            let row = cell_at(0, y, z)
+            for x in 0..16u64 {
+                let id = blocks.at(from)
+                from += 1
+                if id != last {
+                    last = id
+                    traits = traits_of(.{ id })
+                }
+                grid.loss[row + x] = traits.loss
+                grid.covered[row + x] = traits.covered
+            }
+        }
+    }
+}
+
+priv fn sky_levels(chunk: world.Chunk, grid: Grid) -> Vec<u8> {
+    let sections = chunk.sections()
+    let used = sections.len
+    while used > 0 && sections[used - 1].solid_count() == 0 { used -= 1 }
+    let top = (used + 1) * 16
+    let levels = Vec.filled(grid.loss.len(), FULL)
+
+    // For each column, the lowest layer that the sky shines straight down to. The border counts as
+    // open, so that it asks for no light.
+    let lows: Vec<u64> = Vec.filled(LAYER, 0)
+    for z in 0..16u64 {
+        for x in 0..16u64 {
+            let low = top
+            let above: u8 = 0
+            let block_above = world.AIR
+            while low > 0 {
+                // A cell with no opacity and one with 1 lose the same, so ask for the opacity itself.
+                let state = block_in(chunk, x, low - 1, z)
+                let covered = grid.covered[cell_at(x, low - 1, z)]
+                if above & DOWN != 0 || covered & UP != 0 || gamedata.facts(state).opacity != 0 { break }
+                if above & covered & SHAPED != 0 && sides_join(block_above, state, .Down) { break }
+                above = covered
+                block_above = state
+                low -= 1
+            }
+            for y in 0..low { levels[cell_at(x, y, z)] = 0 }
+            lows[(z + 1) * SIDE + x + 1] = low
+        }
+    }
+
+    // Cells whose light goes on: the lowest of each column, and those beside a darker cell.
+    let queue: Vec<u32> = []
+    for z in 1..17u64 {
+        for x in 1..17u64 {
+            let at = z * SIDE + x
+            let end = lows[at] + 1
+            for beside in [at - 1, at + 1, at - SIDE, at + SIDE] { end = std.num.max(end, lows[beside]) }
+            for y in lows[at]..end { queue.push(((y + 1) * LAYER + at).to_u32()) }
+        }
+    }
+    flood(chunk, grid, mut levels, move queue)
+    levels
+}
+
+priv const DOWN: u8 = 1
+priv const UP: u8 = 2
+
+priv fn block_in(chunk: world.Chunk, x: u64, layer: u64, z: u64) -> world.BlockState {
+    chunk.block(x.to_i32(), chunk.height().min_y() - 16 + layer.to_i32(), z.to_i32())
+}
+
+priv fn lamp_levels(chunk: world.Chunk, grid: Grid) -> Vec<u8> {
+    let levels: Vec<u8> = Vec.filled(grid.loss.len(), 0)
+    let queue: Vec<u32> = []
+    let sections = chunk.sections()
+    for s in 0..sections.len {
+        let blocks = sections[s].blocks()
+        if blocks.uniform_id() is .Some(id) {
+            if gamedata.facts(.{ id }).light == 0 { continue }
+        }
+        let last = blocks.at(0)
+        let level = gamedata.facts(.{ id: last }).light
+        for i in 0..world.SECTION_CELLS {
+            let id = blocks.at(i)
+            if id != last {
+                last = id
+                level = gamedata.facts(.{ id }).light
+            }
+            if level == 0 { continue }
+            let cell = cell_at(i & 15, (s + 1) * 16 + (i >> 8), (i >> 4) & 15)
+            levels[cell] = level
+            queue.push(cell.to_u32())
+        }
+    }
+    flood(chunk, grid, mut levels, move queue)
+    levels
+}
+
+/// Spreads the light of each cell in `queue`. The rules are those of `spread`; sky light has gone
+/// straight down already, so it needs no rule of its own.
+priv fn flood(chunk: world.Chunk, grid: Grid, mut levels: [u8], move queue: Vec<u32>) {
+    let next: u64 = 0
+    while next < queue.len() {
+        let cell = queue[next].to_u64()
+        next += 1
+        let level = levels[cell]
+        if level <= 1 { continue }
+        step(chunk, grid, mut levels, mut queue, cell, cell - LAYER, .Down)
+        step(chunk, grid, mut levels, mut queue, cell, cell + LAYER, .Up)
+        step(chunk, grid, mut levels, mut queue, cell, cell - SIDE, .North)
+        step(chunk, grid, mut levels, mut queue, cell, cell + SIDE, .South)
+        step(chunk, grid, mut levels, mut queue, cell, cell - 1, .West)
+        step(chunk, grid, mut levels, mut queue, cell, cell + 1, .East)
+    }
+}
+
+/// Light goes from one cell to another, out through the side `face`.
+@inline
+priv fn step(
+    chunk: world.Chunk, grid: Grid, mut levels: [u8], mut queue: Vec<u32>, from: u64, to: u64, face: world.Face,
+) {
+    let level = levels[from]
+    let loss = grid.loss[to]
+    if loss >= level { return }
+    let got = level - loss
+    if got <= levels[to] { return }
+    let leaves = grid.covered[from]
+    let enters = grid.covered[to]
+    if leaves | enters != 0 {
+        if leaves & side_bit(face) != 0 || enters & side_bit(opposite(face)) != 0 { return }
+        if leaves & enters & SHAPED != 0 && sides_join(block_of_cell(chunk, from), block_of_cell(chunk, to), face) { return }
+    }
+    levels[to] = got
+    queue.push(to.to_u32())
+}
+
+/// The bit of `face` in `Grid.covered`.
+@inline
+priv fn side_bit(face: world.Face) -> u8 {
+    match face {
+        .Down => 1
+        .Up => 2
+        .North => 4
+        .South => 8
+        .West => 16
+        .East => 32
+    }
+}
+
+priv fn block_of_cell(chunk: world.Chunk, cell: u64) -> world.BlockState {
+    block_in(chunk, cell % SIDE - 1, cell / LAYER - 1, cell / SIDE % SIDE - 1)
+}
+
+priv fn pack(levels: [u8]) -> Vec<world.LightCells> {
+    let sections = (levels.len / LAYER - 2) / 16
+    let out: Vec<world.LightCells> = Vec.with_capacity(sections)
+    for s in 0..sections {
+        let packed: Vec<u8> = Vec.with_capacity(world.LIGHT_BYTES)
+        for y in s * 16..s * 16 + 16 {
+            for z in 0..16u64 {
+                let row = levels[cell_at(0, y, z)..cell_at(16, y, z)]
+                for x in 0..8u64 { packed.push(row[x * 2] | row[x * 2 + 1] << 4) }
+            }
+        }
+        // Never dark: `packed` always has the right length.
+        out.push(world.LightCells.from_packed(move packed) ?? world.LightCells.filled(0))
+    }
+    out
+}

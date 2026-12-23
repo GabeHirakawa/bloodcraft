@@ -1,0 +1,147 @@
+/// Light spreads from block to block and loses at least one level at each step, or as much as the
+/// block takes away. Sky light at full strength also falls straight down through clear blocks without
+/// losing any.
+///
+/// Every function here changes only cells that need it, so a change to one block is cheap.
+namespace light
+
+/// The brightest level, that of open sky.
+priv const FULL: u8 = 15
+
+priv const FACES: [world.Face; 6] = [.Down, .Up, .North, .South, .West, .East]
+
+/// What this package needs from the loaded part of a world. Light reaches one section above and one
+/// below the dimension, where every block is air.
+pub trait World {
+    /// The level at `pos`, or `.None` where no light is kept, such as in a chunk that is not loaded.
+    fn level(w: Self, kind: world.LightKind, pos: world.BlockPos) -> Option<u8>;
+    /// The block at `pos`. This and `set_level` are used only where `level` has an answer.
+    fn block(w: Self, pos: world.BlockPos) -> world.BlockState;
+    fn set_level(mut w: Self, kind: world.LightKind, pos: world.BlockPos, level: u8);
+}
+
+/// A cell with the level it has, or had before it went dark.
+@derive(Copy)
+priv struct Lit { pos: world.BlockPos, level: u8 }
+
+/// Whether replacing block `old` with `new` can change any light. If not, skip `update_block`.
+pub fn affects_light(old: world.BlockState, new: world.BlockState) -> bool {
+    if old == new { return false }
+    let a = gamedata.facts(old)
+    let b = gamedata.facts(new)
+    if a.light != b.light || a.opacity != b.opacity { return true }
+    // Two blocks with a shape may still be alike, but few block changes are like that.
+    has_light_shape(a) || has_light_shape(b)
+}
+
+/// Brings light up to date after the block at `pos` changed.
+pub fn update_block<W: World>(mut w: W, pos: world.BlockPos) {
+    if w.level(.Block, pos) is .None { return }
+    let own = gamedata.facts(w.block(pos)).light
+    for kind in [world.LightKind.Sky, world.LightKind.Block] {
+        let edge = darken(mut w, kind, pos)
+        if kind == .Block && own > 0 {
+            w.set_level(kind, pos, own)
+            edge.push(pos)
+        }
+        spread(mut w, kind, move edge)
+    }
+}
+
+/// Lets light flow between a chunk that was just loaded, lit on its own or read from a save, and the
+/// loaded chunks beside it.
+pub fn join_chunk<W: World>(mut w: W, chunk: world.ChunkPos, height: world.Height) {
+    let x0 = chunk.x * 16
+    let z0 = chunk.z * 16
+    for kind in [world.LightKind.Sky, world.LightKind.Block] {
+        let edge: Vec<world.BlockPos> = []
+        for y in height.min_y() - 16..height.end_y() + 16 {
+            for i in 0..16i32 {
+                join_cells(w, kind, .{ x: x0, y, z: z0 + i }, .West, mut edge)
+                join_cells(w, kind, .{ x: x0 + 15, y, z: z0 + i }, .East, mut edge)
+                join_cells(w, kind, .{ x: x0 + i, y, z: z0 }, .North, mut edge)
+                join_cells(w, kind, .{ x: x0 + i, y, z: z0 + 15 }, .South, mut edge)
+            }
+        }
+        spread(mut w, kind, move edge)
+    }
+}
+
+/// Adds whichever of two touching cells could light the other.
+priv fn join_cells<W: World>(
+    w: W, kind: world.LightKind, pos: world.BlockPos, face: world.Face, mut edge: Vec<world.BlockPos>,
+) {
+    let other = pos.neighbor(face)
+    let .Some(here) = w.level(kind, pos) else { return }
+    let .Some(there) = w.level(kind, other) else { return }
+    if here > there + 1 { edge.push(pos) }
+    if there > here + 1 { edge.push(other) }
+}
+
+/// Spreads light from each cell in `queue`, and from every cell that gets brighter by it.
+priv fn spread<W: World>(mut w: W, kind: world.LightKind, move queue: Vec<world.BlockPos>) {
+    let next: u64 = 0
+    while next < queue.len() {
+        let pos = queue[next]
+        next += 1
+        let .Some(level) = w.level(kind, pos) else { continue }
+        if level <= 1 { continue }
+        let from = w.block(pos)
+        for face in FACES {
+            let beside = pos.neighbor(face)
+            let .Some(old) = w.level(kind, beside) else { continue }
+            // Most neighbors are as bright already, and this is quicker than looking at their blocks.
+            let best = if kind == .Sky && level == FULL && face == .Down { FULL } else { level - 1 }
+            if old >= best { continue }
+            let got = level_through(kind, level, from, w.block(beside), face)
+            if got > old {
+                w.set_level(kind, beside, got)
+                queue.push(beside)
+            }
+        }
+    }
+}
+
+/// Takes away the light at `pos` and all that may have come through it. Returns the cells from which
+/// light has to spread again.
+priv fn darken<W: World>(mut w: W, kind: world.LightKind, pos: world.BlockPos) -> Vec<world.BlockPos> {
+    let queue: Vec<Lit> = [Lit { pos, level: w.level(kind, pos) ?? 0 }]
+    w.set_level(kind, pos, 0)
+    let edge: Vec<world.BlockPos> = []
+    let lamps: Vec<Lit> = []
+    let next: u64 = 0
+    while next < queue.len() {
+        let lost = queue[next]
+        next += 1
+        for face in FACES {
+            let beside = lost.pos.neighbor(face)
+            let .Some(level) = w.level(kind, beside) else { continue }
+            if level == 0 { continue }
+            let fell = kind == .Sky && face == .Down && lost.level == FULL && level == FULL
+            if level >= lost.level && !fell {
+                edge.push(beside)
+                continue
+            }
+            w.set_level(kind, beside, 0)
+            queue.push(Lit { pos: beside, level })
+            if kind == .Sky { continue }
+            let own = gamedata.facts(w.block(beside)).light
+            if own > 0 { lamps.push(Lit { pos: beside, level: own }) }
+        }
+    }
+    for lamp in lamps {
+        w.set_level(kind, lamp.pos, lamp.level)
+        edge.push(lamp.pos)
+    }
+    edge
+}
+
+/// The level that light of `level` still has after it crosses `face` of block `from` into block `to`.
+priv fn level_through(
+    kind: world.LightKind, level: u8, from: world.BlockState, to: world.BlockState, face: world.Face,
+) -> u8 {
+    let opacity = gamedata.facts(to).opacity
+    let lost = if kind == .Sky && level == FULL && face == .Down { opacity } else { std.num.max(1, opacity) }
+    if lost >= level || shapes_stop(from, to, face) { return 0 }
+    level - lost
+}

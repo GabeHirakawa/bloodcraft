@@ -1,0 +1,142 @@
+/// How online mode agrees on keys, and what the player's client signs in to Mojang with.
+namespace protocol
+
+/// The name the server goes by in the exchange. Vanilla has always sent this one.
+priv const SERVER_NAME: str = "server"
+/// What Java puts before the 32 bytes of an X25519 public key: its algorithm, in DER.
+priv const KEY_PREFIX: [u8; 12] = [0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x6E, 0x03, 0x21, 0x00]
+priv const KEY_LEN: u64 = 44
+/// Fixed bytes that Minecraft adds to the salt.
+priv const SALT: [u64; 3] = [3_195_254_534_265_565_831, 8_302_438_179_253_405_948, 6_794_457_759_077_931_664]
+priv const SEPARATOR: u8 = 0x2B
+
+/// The server's half of the exchange for one connection. Use it once.
+pub struct KeyExchange {
+    priv private_key: [u8; 32]
+    priv public_key: Vec<u8>
+    priv salt: u64
+}
+
+/// What both sides know after the exchange and nobody else does.
+pub struct SessionKeys {
+    /// Decrypts what the client sends.
+    pub from_client: StreamCipher
+    /// Encrypts what the server sends.
+    pub to_client: StreamCipher
+    /// What a client with a real account has told Mojang it is joining.
+    pub server_id: str
+}
+
+/// `private_key` and `salt` must be random and new for every connection.
+pub fn KeyExchange.new(private_key: [u8; 32], salt: u64) -> KeyExchange {
+    let public_key: Vec<u8> = []
+    public_key.push_bytes(KEY_PREFIX)
+    public_key.push_bytes(std.crypto.x25519_public(private_key))
+    KeyExchange { private_key, public_key, salt }
+}
+
+/// Asks the client for its key.
+pub fn Packets.key(mut out: Packets, exchange: KeyExchange) {
+    begin(mut out, id.LoginClientbound.Key.index())
+    out.body.push_u64_be(exchange.salt)
+    push_text(mut out.body, SERVER_NAME)
+    push_length(mut out.body, exchange.public_key.len())
+    out.body.push_bytes(exchange.public_key)
+    // Whether the client must sign in to Mojang.
+    push_bool(mut out.body, true)
+    end(mut out)
+}
+
+/// Asks the client to encrypt from its answer on, `OptionsApplied`.
+pub fn Packets.apply_encryption(mut out: Packets) {
+    begin(mut out, id.LoginClientbound.ApplyOptions.index())
+    out.body.push(1)
+    end(mut out)
+}
+
+/// Works out the keys from the client's answer. Fails if its key is unusable or `digest` shows that
+/// someone changed the exchange on its way.
+pub fn KeyExchange.finish(exchange: KeyExchange, name: str, client_key: [u8], digest: [u8]) -> SessionKeys
+    fails { Error }
+{
+    if client_key.len != KEY_LEN || client_key[0..12] != KEY_PREFIX[0..12] { fail .BadKey }
+    let theirs: [u8; 32] = [0; 32]
+    for i in 0u64..32 { theirs[i] = client_key[12 + i] }
+    let shared: [u8; 32] = [0; 32]
+    std.crypto.x25519_shared_into(exchange.private_key, theirs, mut shared) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .BadKey
+    }
+    let salt: Vec<u8> = []
+    salt.push_u64_be(exchange.salt)
+    for part in SALT { salt.push_u64_be(part) }
+    let secret = std.crypto.hkdf_sha256_extract(salt, shared)
+    let names = "a=$SERVER_NAME;b=$name"
+
+    let signed: Vec<u8> = []
+    signed.push_u32_be(VERSION)
+    signed.push(SEPARATOR)
+    signed.push_u64_be(exchange.salt)
+    signed.push(SEPARATOR)
+    // The client signs in to Mojang; 2 would mean that it need not.
+    signed.push(1)
+    signed.push(SEPARATOR)
+    signed.push_str(SERVER_NAME)
+    signed.push(SEPARATOR)
+    signed.push_bytes(exchange.public_key)
+    signed.push(SEPARATOR)
+    signed.push_str(name)
+    signed.push(SEPARATOR)
+    signed.push_bytes(client_key)
+    let expected = std.crypto.hmac_sha256(derive(secret, "verify;$names", 32), signed)
+    if !std.crypto.ct_eq(expected, digest) { fail .BadKey }
+
+    let keys: Vec<u8> = []
+    keys.push_bytes(exchange.public_key)
+    keys.push(SEPARATOR)
+    keys.push_bytes(client_key)
+    let proof = std.crypto.hmac_sha256(derive(secret, "authenticate;$names", 32), keys)
+
+    let random = JavaRandom.new(hash_code(digest))
+    let to_client_start = random.bytes(16)
+    let from_client_start = random.bytes(16)
+    let stream = "$names;protocol=$VERSION"
+    SessionKeys {
+        from_client: StreamCipher.new(derive(secret, "b_to_a;$stream", 16), from_client_start)
+        to_client: StreamCipher.new(derive(secret, "a_to_b;$stream", 16), to_client_start)
+        server_id: std.enc.base32_str(proof[0..25], .Hex)
+    }
+}
+
+priv fn derive(secret: [u8; 32], purpose: str, len: u64) -> Vec<u8> requires len <= 32 {
+    std.crypto.hkdf_sha256_expand(secret, std.bytes.of_str(purpose), len) catch { _ => assert false }
+}
+
+/// Java's `Arrays.hashCode` of a byte array.
+priv fn hash_code(bytes: [u8]) -> i32 {
+    let hash: u32 = 1
+    for byte in bytes {
+        // Java's bytes have a sign.
+        let value = byte.to_u32() | (if byte >= 0x80 { 0xFFFF_FF00 } else { 0 })
+        hash = hash.wrapping_mul(31).wrapping_add(value)
+    }
+    hash.cast_signed()
+}
+
+/// `java.util.Random`, from which both sides take the ciphers' starting blocks.
+priv struct JavaRandom { state: u64 }
+
+priv const JAVA_MULTIPLIER: u64 = 0x5_DEEC_E66D
+priv const JAVA_MASK: u64 = 0xFFFF_FFFF_FFFF
+
+priv fn JavaRandom.new(seed: i32) -> JavaRandom {
+    JavaRandom { state: (seed.to_i64().cast_unsigned() ^ JAVA_MULTIPLIER) & JAVA_MASK }
+}
+
+priv fn JavaRandom.bytes(mut random: JavaRandom, count: u64) -> Vec<u8> requires count % 4 == 0 {
+    let out: Vec<u8> = []
+    while out.len() < count {
+        random.state = random.state.wrapping_mul(JAVA_MULTIPLIER).wrapping_add(11) & JAVA_MASK
+        out.push_u32_le((random.state >> 16).to_u32())
+    }
+    out
+}

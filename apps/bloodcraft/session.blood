@@ -18,6 +18,12 @@ priv enum Phase {
     Handshake
     Status
     Login
+    /// The client has the server's key and has yet to send its own.
+    Exchanging
+    /// Mojang has yet to say whether the player is who they claim.
+    Verifying
+    /// The client has yet to confirm that it encrypts from now on.
+    Encrypting
     /// The client may enter and has yet to acknowledge that.
     Admitted
     Configuration
@@ -27,7 +33,17 @@ priv enum Phase {
     Closed
 }
 
+/// What a session needs that nobody can guess.
+pub struct Secrets { pub key: [u8; 32], pub salt: u64, pub session_id: std.Uuid }
+
 pub struct Session {
+    priv secrets: Secrets
+    priv exchange: Option<protocol.KeyExchange>
+    /// Agreed with the client, but not in use before it confirms.
+    priv keys: Option<protocol.SessionKeys>
+    priv incoming: Option<protocol.StreamCipher>
+    priv outgoing: Option<protocol.StreamCipher>
+    priv name: str
     priv frames: protocol.FrameDecoder
     /// Packets for the client. The network task takes them after every call.
     pub out: protocol.Packets
@@ -41,6 +57,8 @@ pub struct Session {
 }
 
 pub enum SessionEvent {
+    /// Someone must ask Mojang and give the answer to `on_verdict`.
+    Claims { name: str, server_id: str }
     Joined { profile: protocol.Profile, settings: protocol.ClientSettings }
     Packet { packet: protocol.PlayPacket }
 }
@@ -55,8 +73,14 @@ pub fn Lobby.new(config: Config) -> Lobby {
     Lobby { config: config.clone(), online: 0, known_data, full_data }
 }
 
-pub fn Session.new() -> Session {
+pub fn Session.new(move secrets: Secrets) -> Session {
     Session {
+        secrets
+        exchange: .None
+        keys: .None
+        incoming: .None
+        outgoing: .None
+        name: ""
         frames: protocol.FrameDecoder.new(MAX_LOBBY_FRAME)
         out: protocol.Packets.new()
         packet: []
@@ -76,16 +100,20 @@ pub fn Session.is_playing(session: Session) -> bool { session.phase is .Play }
 /// Whether the game knows of this player, even if the session has closed since.
 pub fn Session.has_joined(session: Session) -> bool { session.joined }
 
-/// Handles bytes from the client. A client that breaks the protocol is told so and closed.
+/// Handles bytes from the client, and decrypts them in place. A client that breaks the protocol is
+/// told so and closed.
 pub fn Session.receive(
     mut session: Session,
-    bytes: [u8],
+    mut bytes: [u8],
     lobby: Lobby,
-    session_id: std.Uuid,
     mut events: Vec<SessionEvent>,
 ) {
+    if session.incoming.take() is .Some(cipher) {
+        cipher.decrypt(mut bytes)
+        session.incoming = .Some(cipher)
+    }
     session.frames.feed(bytes)
-    session.read_packets(lobby, session_id, mut events) catch {
+    session.read_packets(lobby, mut events) catch {
         e => {
             session.fault = .Some(e)
             session.refuse(protocol.Text.translated("disconnect.packetError"))
@@ -93,10 +121,21 @@ pub fn Session.receive(
     }
 }
 
+/// Appends bytes that `protocol.Packets` made to `outbox`, encrypted if this connection is. Every
+/// byte for the client must go through here in order.
+pub fn Session.seal(mut session: Session, wire: [u8], mut outbox: std.bytes.Bytes) {
+    let start = outbox.len()
+    outbox.push_bytes(wire)
+    if session.outgoing.take() is .Some(cipher) {
+        cipher.encrypt(mut outbox.slice_mut(start, start + wire.len))
+        session.outgoing = .Some(cipher)
+    }
+}
+
 /// Tells the client why it cannot stay and closes the session.
 pub fn Session.refuse(mut session: Session, reason: protocol.Text) {
     match session.phase {
-        .Login | .Admitted => session.out.login_disconnect(reason),
+        .Login | .Exchanging | .Verifying | .Encrypting | .Admitted => session.out.login_disconnect(reason),
         .Configuration | .Configured => session.out.configuration_disconnect(reason),
         .Play => session.out.disconnect(reason),
         .Handshake | .Status | .Closed => (),
@@ -107,15 +146,14 @@ pub fn Session.refuse(mut session: Session, reason: protocol.Text) {
 priv fn Session.read_packets(
     mut session: Session,
     lobby: Lobby,
-    session_id: std.Uuid,
     mut events: Vec<SessionEvent>,
 ) fails { protocol.Error } {
     while !session.is_closed() && session.frames.next(mut session.packet)? {
         match session.phase {
             .Handshake => session.on_handshake(protocol.decode_handshake(session.packet)?),
             .Status => session.on_status(protocol.decode_status(session.packet)?, lobby),
-            .Login | .Admitted => {
-                session.on_login(protocol.decode_login(session.packet)?, lobby, session_id)?
+            .Login | .Exchanging | .Verifying | .Encrypting | .Admitted => {
+                session.on_login(protocol.decode_login(session.packet)?, lobby, mut events)?
             }
             .Configuration | .Configured => {
                 session.on_configuration(protocol.decode_configuration(session.packet)?, lobby, mut events)?
@@ -158,9 +196,8 @@ priv fn Session.on_login(
     mut session: Session,
     move packet: protocol.LoginPacket,
     lobby: Lobby,
-    session_id: std.Uuid,
+    mut events: Vec<SessionEvent>,
 ) fails { protocol.Error } {
-    let threshold = lobby.config.compression_threshold
     match move packet {
         .Hello { name, .. } => {
             if !(session.phase is .Login) { fail .BadValue }
@@ -168,25 +205,72 @@ priv fn Session.on_login(
                 session.refuse(protocol.Text.translated("multiplayer.disconnect.server_full"))
                 return
             }
-            let profile = protocol.Profile { id: protocol.offline_id(name), name, properties: [] }
-            session.out.setup_compression(threshold)
-            session.out.login_finished(profile, session_id, encrypted: false, compressed: true)
-            session.profile = .Some(profile)
-            session.phase = .Admitted
+            if lobby.config.online_mode {
+                let exchange = protocol.KeyExchange.new(session.secrets.key, session.secrets.salt)
+                session.out.key(exchange)
+                session.exchange = .Some(exchange)
+                session.name = name
+                session.phase = .Exchanging
+            } else {
+                session.profile = .Some(protocol.Profile { id: protocol.offline_id(name), name, properties: [] })
+                session.admit(lobby)?
+            }
         }
         .Acknowledged => {
             if !(session.phase is .Admitted) { fail .BadValue }
             session.frames.enable_compression()
-            session.out.enable_compression(threshold)
+            session.out.enable_compression(lobby.config.compression_threshold)
             session.phase = .Configuration
             session.out.brand("bloodcraft")
             session.out.enable_vanilla_features()
             session.out.offer_core_pack()
         }
+        .Key { public_key, digest } => {
+            if !(session.phase is .Exchanging) { fail .BadValue }
+            let .Some(exchange) = session.exchange.take() else { fail .BadValue }
+            let keys = exchange.finish(session.name, public_key, digest)?
+            events.push(.Claims { name: session.name.clone(), server_id: keys.server_id.clone() })
+            session.keys = .Some(keys)
+            session.phase = .Verifying
+        }
+        .OptionsApplied => {
+            if !(session.phase is .Encrypting) { fail .BadValue }
+            // Bytes already here came before the client could know that it was let in.
+            if !session.frames.is_empty() { fail .BadValue }
+            let .Some(keys) = session.keys.take() else { fail .BadValue }
+            session.incoming = .Some(keys.from_client)
+            session.outgoing = .Some(keys.to_client)
+            session.admit(lobby)?
+        }
         .Ignored => (),
-        // Nothing asked for these: they belong to online mode.
-        .Key { .. } | .OptionsApplied => fail .BadValue,
     }
+}
+
+/// Continues a login that waits for Mojang's answer.
+pub fn Session.on_verdict(mut session: Session, move verdict: Verdict) {
+    if !(session.phase is .Verifying) { return }
+    match move verdict {
+        .Confirmed(profile) => {
+            session.profile = .Some(profile)
+            session.out.apply_encryption()
+            session.phase = .Encrypting
+        }
+        .Denied => {
+            session.refuse(protocol.Text.translated("multiplayer.disconnect.unverified_username"))
+        }
+        .Unknown => {
+            session.refuse(protocol.Text.translated("multiplayer.disconnect.authservers_down"))
+        }
+    }
+}
+
+/// Lets in the player that `profile` names.
+priv fn Session.admit(mut session: Session, lobby: Lobby) fails { protocol.Error } {
+    let .Some(profile) = session.profile.clone() else { fail .BadValue }
+    session.out.setup_compression(lobby.config.compression_threshold)
+    // The last flag asks the client to turn encryption on, which online mode has done by now.
+    session.out.login_finished(profile, session.secrets.session_id, encrypted: false, compressed: true)
+    session.phase = .Admitted
 }
 
 priv fn Session.on_configuration(
