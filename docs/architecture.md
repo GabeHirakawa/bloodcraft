@@ -133,7 +133,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
-  and `ChunkSource.find_spawn` in the app looks from there on.
+  and `ChunkSource.find_spawn` in the app looks from there on. `start_places.blood` then gives each player who
+  starts there a place of their own around it, once the chunks to look at are loaded.
 - `locate.blood` finds the nearest structure or biome, for `/locate`, maps and eyes of ender, in chunks that
   were never made. It needs only a `ChunkScratch`, and can take seconds, so call it on a worker thread.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
@@ -520,7 +521,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Only functions and their tags count, `function ... with` needs `/data` first, and vanilla's own data stays built in |
-| Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
+| Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 

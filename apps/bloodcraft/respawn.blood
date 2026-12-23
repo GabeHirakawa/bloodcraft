@@ -18,6 +18,8 @@ pub struct Returning {
     dimension: world.Dimension
     /// The chunks around their respawn point.
     around: Vec<world.ChunkPos>
+    /// Runs once it is clear that they have no respawn point of their own that works.
+    search: Option<StartSearch>
 }
 
 /// Beds up to this many blocks away can matter to where someone stands beside one.
@@ -52,7 +54,7 @@ pub fn Game.go_home(mut game: Game, who: u64) {
         game.chunks.load(chunk)
     }
     game.enter(back)
-    game.players[who].returning = .Some(Returning { was_dead, dimension, around })
+    game.players[who].returning = .Some(Returning { was_dead, dimension, around, search: .None })
     game.keep_returning(who)
 }
 
@@ -64,31 +66,60 @@ pub fn Game.tick_returning(mut game: Game) {
 }
 
 priv fn Game.keep_returning(mut game: Game, who: u64) {
-    let .Some(Returning { was_dead, dimension, around }) = game.players[who].returning.clone() else { return }
-    let player = game.players[who]
-    if player.vitals.life.is_dead() != was_dead || !was_dead && !(player.dimension is .End) {
-        // They died on the way, or something else took them out of the End.
-        game.stop_returning(who)
-        return
+    let .Some(returning) = game.players[who].returning.take() else { return }
+    if game.advance_return(who, mut returning) {
+        game.release_return(returning)
+    } else {
+        game.players[who].returning = .Some(returning)
     }
+}
+
+/// Whether the player's return is over.
+priv fn Game.advance_return(mut game: Game, who: u64, mut returning: Returning) -> bool {
+    let was_dead = returning.was_dead
+    // They died on the way, or something else took them out of the End.
+    let player = game.players[who]
+    if player.vitals.life.is_dead() != was_dead || !was_dead && !(player.dimension is .End) { return true }
+    if returning.search is .None {
+        let back = game.here
+        game.enter(returning.dimension)
+        let is_there = returning.around.all { chunk => game.chunks.is_loaded(chunk) }
+        game.enter(back)
+        if !is_there { return false }
+        if game.own_home(who, was_dead) is .Some(home) {
+            game.bring_home(who, home, was_dead)
+            return true
+        }
+        returning.search = .Some(game.search_start())
+    }
+    let .Some(search) = returning.search.take() else { return true }
+    let place = game.find_start(mut search)
+    let dimension = search.dimension
+    returning.search = .Some(search)
+    let at = place ?? return false
+    let is_lost = game.players[who].respawn is .Some(_)
+    game.bring_home(who, Home { dimension, at, turn: game.spawn_turn, is_lost }, was_dead)
+    true
+}
+
+priv fn Game.bring_home(mut game: Game, who: u64, home: Home, was_dead: bool) {
     let back = game.here
-    game.enter(dimension)
-    let is_there = around.all { chunk => game.chunks.is_loaded(chunk) }
-    game.enter(back)
-    if !is_there { return }
     game.enter(game.players[who].dimension)
-    if was_dead { game.respawn(who) } else { game.come_home(who) }
-    game.stop_returning(who)
+    if was_dead { game.respawn(who, home) } else { game.come_home(who, home) }
     game.enter(back)
 }
 
 pub fn Game.stop_returning(mut game: Game, who: u64) {
-    if game.players[who].returning.take() is .Some(Returning { dimension, around, .. }) {
-        let back = game.here
-        game.enter(dimension)
-        for chunk in around { game.chunks.release(chunk) }
-        game.enter(back)
-    }
+    if game.players[who].returning.take() is .Some(returning) { game.release_return(returning) }
+}
+
+/// Lets go of the chunks that were loaded for a return.
+priv fn Game.release_return(mut game: Game, returning: Returning) {
+    let back = game.here
+    game.enter(returning.dimension)
+    for chunk in returning.around { game.chunks.release(chunk) }
+    game.enter(back)
+    if returning.search is .Some(search) { game.end_search(search) }
 }
 
 /// Where a player starts again.
@@ -100,11 +131,10 @@ pub struct Home {
     pub is_lost: bool
 }
 
-/// The player's own respawn point, whose surroundings are loaded, or else the world's. An anchor pays for
-/// it with a charge if the player comes back from the dead.
-pub fn Game.home_of(mut game: Game, who: u64, was_dead: bool) -> Home {
-    let home = Home { dimension: game.spawn_dimension, at: game.spawn, turn: game.spawn_turn, is_lost: false }
-    let respawn = game.players[who].respawn ?? return home
+/// The player's own respawn point, whose surroundings are loaded, if they have one that works. An anchor
+/// pays for it with a charge if the player comes back from the dead.
+priv fn Game.own_home(mut game: Game, who: u64, was_dead: bool) -> Option<Home> {
+    let respawn = game.players[who].respawn?
     let back = game.here
     game.enter(respawn.dimension)
     let own = game.own_respawn(respawn)
@@ -114,13 +144,12 @@ pub fn Game.home_of(mut game: Game, who: u64, was_dead: bool) -> Home {
         let _ = game.change_block(respawn.pos, anchor)
     }
     game.enter(back)
-    let (at, turn) = own ?? return Home { is_lost: true, ..home }
-    Home { dimension: respawn.dimension, at, turn, is_lost: false }
+    let (at, turn) = own?
+    .Some(Home { dimension: respawn.dimension, at, turn, is_lost: false })
 }
 
 /// Puts a living player at their respawn point.
-priv fn Game.come_home(mut game: Game, who: u64) {
-    let home = game.home_of(who, false)
+priv fn Game.come_home(mut game: Game, who: u64, home: Home) {
     let saw_credits = game.players[who].in_credits
     game.players[who].in_credits = false
     game.travel(who, home.dimension, home.at, home.turn, false)

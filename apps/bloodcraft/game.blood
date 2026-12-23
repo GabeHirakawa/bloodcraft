@@ -76,8 +76,10 @@ pub struct Game {
     /// Everyone on the way to another dimension.
     pub journeys: Vec<Journey>
     pub tickets: Vec<PortalTicket>
-    /// Players whose saves the disk task is reading.
+    /// Players whose saves the disk task is reading, or who wait for a place to start.
     arriving: Vec<NewPlayer>
+    /// The searches for those who have no save.
+    starts: Map<ConnectionId, StartSearch>
     /// Ends the server after this tick, as `/stop` does.
     pub stopping: bool
     /// Whether changes go to the disk without anyone asking. `/save-off` turns that off for backups.
@@ -172,6 +174,7 @@ pub fn Game.new(
         journeys: []
         tickets: []
         arriving: []
+        starts: []
         stopping: false
         autosaves: true
         level
@@ -241,6 +244,7 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     }
     game.tick_journeys()
     game.tick_returning()
+    game.tick_starts()
     game.enter(.Overworld)
     game.settle_guesses()
     game.unlock_recipes()
@@ -401,13 +405,12 @@ pub fn Game.install(mut game: Game, move result: DiskResult) {
             game.enter(.Overworld)
         }
         .PlayerLoaded { who, player } => {
-            if game.take_arriving(who) is .Some(arrived) {
-                // Someone may have banned them since.
-                if game.access.refusal(arrived.profile.id, arrived.address, false, game.now) is .Some(reason) {
-                    game.turn_away(who, refusal_text(reason))
-                } else {
-                    game.join(arrived, player)
-                }
+            if player is .None && game.arriving.any({ other => other.connection == who }) {
+                let search = game.search_start()
+                game.starts.insert(who, search)
+                game.seek_start(who)
+            } else {
+                game.admit(who, player, game.spawn)
             }
         }
         .MapLoaded { number, saved } => game.install_map(number, saved),
@@ -506,24 +509,57 @@ priv fn Game.await_save(mut game: Game, move who: NewPlayer) {
         if game.players[i].profile.id == who.profile.id { game.kick(i, duplicate) }
     }
     if game.arriving.find_index({ other => other.profile.id == who.profile.id }) is .Some(at) {
-        if game.arriving.try_remove(at) is .Some(older) { game.turn_away(older.connection, duplicate) }
+        let older = game.arriving[at].connection
+        let _ = game.take_arriving(older)
+        game.turn_away(older, duplicate)
     }
     game.disk.push(.LoadPlayer { who: who.connection, id: who.profile.id })
     game.arriving.push(who)
 }
 
-/// Someone whose save was asked for, unless they are gone again.
+/// Lets those join for whom there is a place to start now.
+pub fn Game.tick_starts(mut game: Game) {
+    if game.starts.is_empty() { return }
+    let waiting: Vec<ConnectionId> = [who for who in game.starts.keys_view()]
+    for who in waiting { game.seek_start(who) }
+}
+
+priv fn Game.seek_start(mut game: Game, who: ConnectionId) {
+    let .Some(search) = game.starts.remove(who) else { return }
+    let place = game.find_start(mut search)
+    if place is .Some(at) {
+        game.admit(who, .None, at)
+        // After they joined, so that the chunks stay loaded in between.
+        game.end_search(search)
+    } else {
+        game.starts.insert(who, search)
+    }
+}
+
+/// Lets an arriving player join. Those without a save start at `place`.
+priv fn Game.admit(mut game: Game, who: ConnectionId, move saved: Option<anvil.SavedPlayer>, place: world.Vec3) {
+    let .Some(arrived) = game.take_arriving(who) else { return }
+    // Someone may have banned them since.
+    if game.access.refusal(arrived.profile.id, arrived.address, false, game.now) is .Some(reason) {
+        game.turn_away(who, refusal_text(reason))
+        return
+    }
+    game.join(arrived, saved, place)
+}
+
+/// Someone who asked to join, unless they are gone again. If a search for their place runs, it ends.
 priv fn Game.take_arriving(mut game: Game, who: ConnectionId) -> Option<NewPlayer> {
+    if game.starts.remove(who) is .Some(search) { game.end_search(search) }
     let .Some(at) = game.arriving.find_index({ player => player.connection == who }) else { return .None }
     game.arriving.try_remove(at)
 }
 
-priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.SavedPlayer>) {
+priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.SavedPlayer>, place: world.Vec3) {
     let config = game.config.clone()
     let entity = game.next_entity
     game.next_entity += 1
     let player = Player.new(
-        move who, entity, game.level.game_mode, game.spawn, config.view_distance, config.compression_threshold, game.clock_ms,
+        move who, entity, game.level.game_mode, place, config.view_distance, config.compression_threshold, game.clock_ms,
     )
     player.rotation = game.spawn_turn
     player.dimension = game.spawn_dimension
@@ -543,8 +579,8 @@ priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.
         limited_crafting: game.rules.on(.LimitedCrafting)
         arrival: game.arrival(player)
     })
-    let place = player.position
-    player.teleport_to(place)
+    let at = player.position
+    player.teleport_to(at)
     player.out.append(game.recipes)
     player.book.send(mut player.out)
     player.out.append(game.surroundings(player))
