@@ -1,0 +1,261 @@
+/// The recipe book: which recipes a player knows, as clients show them.
+namespace protocol
+
+/// Ids in `minecraft:recipe_display`.
+priv const SHAPELESS: u32 = 0
+priv const SHAPED: u32 = 1
+priv const COOKING: u32 = 2
+priv const CUTTING: u32 = 3
+priv const SMITHING: u32 = 4
+
+/// Ids in `minecraft:slot_display`, which say what a cell of a recipe shows.
+priv const NOTHING: u32 = 0
+priv const ANY_FUEL: u32 = 1
+priv const ANY_POTION: u32 = 2
+priv const WITH_COMPONENT: u32 = 3
+priv const ONE_ITEM: u32 = 4
+priv const ONE_STACK: u32 = 5
+priv const ANY_OF: u32 = 6
+priv const DYED: u32 = 7
+priv const TRIMMED: u32 = 8
+priv const ANY_DISPLAY: u32 = 10
+
+/// A recipe for the book of a client.
+@derive(Copy, Eq, Show)
+pub struct BookEntry {
+    pub recipe: gamedata.Recipe
+    /// Whether to pop up a message.
+    pub announced: bool
+    /// Whether it wiggles until the player looks at it.
+    pub highlighted: bool
+}
+
+/// The four kinds of windows with a recipe book, as clients number them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum BookKind { Crafting, Furnace, BlastFurnace, Smoker }
+
+pub const BOOK_KINDS: u32 = 4
+
+/// How a player left the recipe book of one kind of window.
+@derive(Copy, Eq, Show)
+pub struct BookSettings {
+    pub open: bool
+    /// Shows only what the player has the ingredients for.
+    pub filtering: bool
+}
+
+/// `books` goes by `BookKind`.
+pub fn Packets.book_settings(mut out: Packets, books: [BookSettings]) {
+    begin(mut out, id.PlayClientbound.RecipeBookSettings.index())
+    for book in books {
+        push_bool(mut out.body, book.open)
+        push_bool(mut out.body, book.filtering)
+    }
+    end(mut out)
+}
+
+/// Adds recipes to the client's book, or replaces what is in it.
+pub fn Packets.add_recipes(mut out: Packets, entries: [BookEntry], replace: bool) {
+    begin(mut out, id.PlayClientbound.RecipeBookAdd.index())
+    let count: u64 = 0
+    for entry in entries { count += entry.recipe.display_count().to_u64() }
+    push_length(mut out.body, count)
+    for entry in entries {
+        for shown in 0..entry.recipe.display_count() {
+            push_var(mut out.body, entry.recipe.first_display().to_u32() + shown.to_u32())
+            push_display(mut out.body, entry.recipe, shown)
+            push_var(mut out.body, entry.recipe.group_number().to_u32())
+            push_var(mut out.body, entry.recipe.category().to_u32())
+            push_needs(mut out.body, entry.recipe)
+            out.body.push((if entry.announced { 1 } else { 0 }) + (if entry.highlighted { 2 } else { 0 }))
+        }
+    }
+    push_bool(mut out.body, replace)
+    end(mut out)
+}
+
+pub fn Packets.remove_recipes(mut out: Packets, recipes: [gamedata.Recipe]) {
+    begin(mut out, id.PlayClientbound.RecipeBookRemove.index())
+    let count: u64 = 0
+    for recipe in recipes { count += recipe.display_count().to_u64() }
+    push_length(mut out.body, count)
+    for recipe in recipes {
+        for shown in 0..recipe.display_count() {
+            push_var(mut out.body, recipe.first_display().to_u32() + shown.to_u32())
+        }
+    }
+    end(mut out)
+}
+
+/// Shows in an open window what a recipe takes, as its entry number `shown` in the book does.
+pub fn Packets.ghost_recipe(mut out: Packets, window: u32, recipe: gamedata.Recipe, shown: u8)
+    requires shown < recipe.display_count()
+{
+    begin(mut out, id.PlayClientbound.PlaceGhostRecipe.index())
+    push_var(mut out.body, window)
+    push_display(mut out.body, recipe, shown)
+    end(mut out)
+}
+
+/// What one of the recipe's entries in the book looks like. `shown` counts them.
+priv fn push_display(mut out: Vec<u8>, recipe: gamedata.Recipe, shown: u8) {
+    match recipe.kind() {
+        .CraftingShaped => {
+            let width = recipe.width()
+            push_var(mut out, SHAPED)
+            push_var(mut out, width.to_u32())
+            push_var(mut out, (recipe.ingredient_count() / width).to_u32())
+            push_ingredients(mut out, recipe)
+            push_result(mut out, recipe)
+            push_station(mut out, gamedata.item.CRAFTING_TABLE)
+        }
+        .CraftingShapeless => {
+            push_var(mut out, SHAPELESS)
+            push_ingredients(mut out, recipe)
+            push_result(mut out, recipe)
+            push_station(mut out, gamedata.item.CRAFTING_TABLE)
+        }
+        .CraftingTransmute => {
+            // Each entry shows one more of the material.
+            let materials = shown.to_u64() + 1
+            push_var(mut out, SHAPELESS)
+            push_length(mut out, 1 + materials)
+            push_choice(mut out, recipe.ingredient_at(0))
+            for _ in 0..materials { push_choice(mut out, recipe.ingredient_at(1)) }
+            if recipe.result() is .Some(_) {
+                push_result(mut out, recipe)
+            } else {
+                let kept = recipe.ingredient_at(0)
+                push_var(mut out, ANY_DISPLAY)
+                push_var(mut out, kept.len().to_u32())
+                for i in 0..kept.len() { push_stack(mut out, gamedata.Item { id: kept.at(i) }, 2 + shown) }
+            }
+            push_station(mut out, gamedata.item.CRAFTING_TABLE)
+        }
+        .CraftingDye => {
+            push_var(mut out, SHAPELESS)
+            push_length(mut out, 2)
+            push_choice(mut out, recipe.ingredient_at(0))
+            push_dyes(mut out, recipe)
+            push_var(mut out, DYED)
+            push_dyes(mut out, recipe)
+            push_choice(mut out, recipe.ingredient_at(0))
+            push_station(mut out, gamedata.item.CRAFTING_TABLE)
+        }
+        .CraftingImbue => {
+            push_var(mut out, SHAPED)
+            push_var(mut out, 3)
+            push_var(mut out, 3)
+            push_length(mut out, 9)
+            for cell in 0..9u64 {
+                if cell == 4 { push_var(mut out, ANY_POTION) }
+                push_choice(mut out, recipe.ingredient_at(if cell == 4 { 0 } else { 1 }))
+            }
+            push_var(mut out, ANY_POTION)
+            push_result(mut out, recipe)
+            push_station(mut out, gamedata.item.CRAFTING_TABLE)
+        }
+        .Smelting => push_cooking(mut out, recipe, gamedata.item.FURNACE),
+        .Blasting => push_cooking(mut out, recipe, gamedata.item.BLAST_FURNACE),
+        .Smoking => push_cooking(mut out, recipe, gamedata.item.SMOKER),
+        .CampfireCooking => push_cooking(mut out, recipe, gamedata.item.CAMPFIRE),
+        .Stonecutting => {
+            push_var(mut out, CUTTING)
+            push_choice(mut out, recipe.ingredient_at(0))
+            push_result(mut out, recipe)
+            push_station(mut out, gamedata.item.STONECUTTER)
+        }
+        .SmithingTransform | .SmithingTrim => {
+            push_var(mut out, SMITHING)
+            for i in 0..3u8 { push_choice(mut out, recipe.ingredient_at(i)) }
+            if recipe.trim_pattern() is .Some(pattern) {
+                push_var(mut out, TRIMMED)
+                push_choice(mut out, recipe.ingredient_at(1))
+                push_choice(mut out, recipe.ingredient_at(2))
+                push_holder(mut out, pattern)
+            } else {
+                push_result(mut out, recipe)
+            }
+            push_station(mut out, gamedata.item.SMITHING_TABLE)
+        }
+        .CraftingDecoratedPot | .CraftingSpecialRepairitem | .CraftingSpecialBookcloning
+            | .CraftingSpecialMapextending | .CraftingSpecialBannerduplicate | .CraftingSpecialShielddecoration
+            | .CraftingSpecialFireworkRocket | .CraftingSpecialFireworkStar
+            | .CraftingSpecialFireworkStarFade => { assert false },
+    }
+}
+
+priv fn push_cooking(mut out: Vec<u8>, recipe: gamedata.Recipe, station: gamedata.Item) {
+    push_var(mut out, COOKING)
+    push_choice(mut out, recipe.ingredient_at(0))
+    push_var(mut out, ANY_FUEL)
+    push_result(mut out, recipe)
+    push_station(mut out, station)
+    push_var(mut out, recipe.cook_ticks().to_u32())
+    push_float(mut out, recipe.experience())
+}
+
+priv fn push_ingredients(mut out: Vec<u8>, recipe: gamedata.Recipe) {
+    push_var(mut out, recipe.ingredient_count().to_u32())
+    for i in 0..recipe.ingredient_count() { push_choice(mut out, recipe.ingredient_at(i)) }
+}
+
+/// What fits a cell, which clients show in turn.
+priv fn push_choice(mut out: Vec<u8>, matcher: gamedata.Matcher) {
+    if matcher is .Nothing {
+        push_var(mut out, NOTHING)
+        return
+    }
+    push_var(mut out, ANY_OF)
+    push_matcher(mut out, matcher)
+}
+
+priv fn push_dyes(mut out: Vec<u8>, recipe: gamedata.Recipe) {
+    push_var(mut out, WITH_COMPONENT)
+    push_choice(mut out, recipe.ingredient_at(1))
+    push_var(mut out, gamedata.component.DYE.to_u32())
+}
+
+priv fn push_result(mut out: Vec<u8>, recipe: gamedata.Recipe) {
+    let .Some(item) = recipe.result() else { assert false }
+    push_var(mut out, ONE_STACK)
+    push_var(mut out, item.id.to_u32())
+    push_var(mut out, recipe.result_count().to_u32())
+    let components = items.Components.new()
+    if recipe.stew_effect() is .Some(effect) {
+        components.set(.StewEffects([items.StewEffect { id: effect.effect, ticks: effect.ticks.to_u32() }]))
+    }
+    push_components(mut out, components)
+}
+
+priv fn push_stack(mut out: Vec<u8>, item: gamedata.Item, count: u8) {
+    push_var(mut out, ONE_STACK)
+    push_var(mut out, item.id.to_u32())
+    push_var(mut out, count.to_u32())
+    push_components(mut out, items.Components.new())
+}
+
+/// The block that makes it, for the icon.
+priv fn push_station(mut out: Vec<u8>, item: gamedata.Item) {
+    push_var(mut out, ONE_ITEM)
+    push_var(mut out, item.id.to_u32())
+}
+
+/// All that a client must see in the inventory to say that a player can make it.
+priv fn push_needs(mut out: Vec<u8>, recipe: gamedata.Recipe) {
+    push_bool(mut out, true)
+    let needs = recipe.needs()
+    push_length(mut out, needs.len())
+    for matcher in needs { push_matcher(mut out, matcher) }
+}
+
+/// A set of items: a tag by its name, or each item.
+priv fn push_matcher(mut out: Vec<u8>, matcher: gamedata.Matcher) {
+    if matcher is .Tagged(tag) {
+        push_var(mut out, 0)
+        push_text(mut out, tag.name())
+        return
+    }
+    push_var(mut out, matcher.len().to_u32() + 1)
+    for i in 0..matcher.len() { push_var(mut out, matcher.at(i).to_u32()) }
+}

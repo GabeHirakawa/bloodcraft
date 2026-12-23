@@ -1270,6 +1270,39 @@ async def dispensers(target: Target) -> None:
 
 
 @scenario
+async def recipe_books(target: Target) -> None:
+    """Items unlock recipes, a click on one fills the grid, and the book is there after coming back."""
+    item = protocol.ITEMS
+    player = target.player("reader")
+    async with player:
+        await _clear(player)
+        await player.wait_for(lambda: player.recipe_for(item["crafting_table"]), "the recipe that everyone knows")
+        expect(player.recipe_for(item["oak_planks"]) is None, "the planks are unlocked already")
+        player.set_creative(9, item["oak_log"], 3)
+        planks = await player.wait_for(lambda: player.recipe_for(item["oak_planks"]), "the recipe for planks")
+        expect(planks.announced and planks.highlighted, f"the new recipe came as {planks}")
+        shown = lambda slot: player.windows[0][slot]
+        player.place_recipe(planks)
+        await player.wait_for(lambda: shown(1) == stack("oak_log") and shown(0) == stack("oak_planks", 4), "a log in the grid")
+        player.place_recipe(planks, everything=True)
+        await player.wait_for(lambda: shown(1) == stack("oak_log", 3) and shown(9) is None, "all logs in the grid")
+        table = player.recipe_for(item["crafting_table"])
+        assert table is not None
+        player.place_recipe(table)
+        await player.wait_for(lambda: player.ghost == item["crafting_table"], "what a crafting table takes")
+        await player.wait_for(lambda: shown(1) is None and shown(0) is None, "the grid to be empty")
+        await player.wait_for(lambda: shown(36) == stack("oak_log", 3), "the logs in the hotbar")
+        player.see_recipe(planks)
+        player.leave_book(1, True, False)
+        await player.settle(0.2)
+    again = Player(player.host, player.port, player.name)
+    async with again:
+        found = await again.wait_for(lambda: again.recipe_for(item["oak_planks"]), "the recipe for planks again")
+        expect(not found.announced and not found.highlighted, f"the old recipe came as {found}")
+        expect(again.book_settings == [(False, False), (True, False), (False, False), (False, False)], f"the books are {again.book_settings}")
+
+
+@scenario
 async def crafters(target: Target) -> None:
     """A crafter with a cell shut turns a log into planks, and puts them in a barrel."""
     async with target.player("engineer") as player:
