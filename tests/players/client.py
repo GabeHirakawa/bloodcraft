@@ -37,6 +37,17 @@ class ScenarioTimeout(Exception):
     """The server did not do something in time."""
 
 
+class _Arrivals(asyncio.StreamReader):
+    """Ends where the connection broke, after all that came before. The usual reader raises at once when a
+    write meets a closed connection, and loses the packet that says why the server closed it."""
+
+    def set_exception(self, exc: BaseException) -> None:
+        if isinstance(exc, ConnectionError):
+            self.feed_eof()
+        else:
+            super().set_exception(exc)
+
+
 class Connection:
     """Frames, compression and protocol state for one socket."""
 
@@ -48,7 +59,11 @@ class Connection:
 
     @classmethod
     async def open(cls, host: str, port: int) -> Connection:
-        return cls(*await asyncio.wait_for(asyncio.open_connection(host, port), 10))
+        loop = asyncio.get_running_loop()
+        reader = _Arrivals(loop=loop)
+        streams = asyncio.StreamReaderProtocol(reader, loop=loop)
+        transport, _ = await asyncio.wait_for(loop.create_connection(lambda: streams, host, port), 10)
+        return cls(reader, asyncio.StreamWriter(transport, streams, reader, loop))
 
     def send(self, name: str, body: Writer | None = None) -> None:
         packet = Writer().varint(protocol.serverbound(self.state, name)).raw(body.bytes() if body else b"").bytes()
