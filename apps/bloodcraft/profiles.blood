@@ -1,0 +1,117 @@
+/// `/fetchprofile`: what Mojang knows about a player, skin included, with links that make use of it.
+namespace bloodcraft
+
+/// Questions that may wait at once.
+priv const MOST_ASKED: u64 = 16
+
+/// By what `/fetchprofile` looks for someone.
+pub enum Whose { Name { name: str }, Id { id: std.Uuid } }
+
+/// Whose profile a command wants. The console typed it if `typist` is `None`.
+pub struct ProfileQuestion { pub whose: Whose, pub typist: Option<ConnectionId> }
+
+pub struct ProfileAnswer { pub question: ProfileQuestion, pub profile: Option<items.Profile> }
+
+pub fn Game.command_fetchprofile(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    if stage.said("entity") {
+        let target = game.any_targets(source, stage, "entity")?[0]
+        let .Player(who) = target else { fail Refusal.new("commands.fetchprofile.no_profile", [game.name_text(target)]) }
+        let profile = head_profile(game.players[who].profile)
+        let name = game.name_text(target)
+        if !source.silent { game.answer(source, shown_profile("entity", name, profile)) }
+        return
+    }
+    // The answer comes later, and in a function nobody would hear it.
+    if source.silent { return }
+    let whose: Whose = if stage.find("id") is .Some(value) && value is .Uuid(id) { .Id(id) } else { .Name(typed_text(stage, "name")) }
+    if whose is .Name(name) && !may_be_a_name(name) {
+        fail Refusal.new("commands.fetchprofile.name.failure", [protocol.Text.literal(name)])
+    }
+    if game.lookups.wanted.len() >= MOST_ASKED {
+        fail Refusal { reason: protocol.Text.literal("Mojang gets too many questions right now. Try again later.") }
+    }
+    let typist: Option<ConnectionId> = if source.typist is .Some(i) { .Some(game.players[i].connection) } else { .None }
+    game.lookups.wanted.push(ProfileQuestion { whose, typist })
+}
+
+/// Tells whoever asked, unless they left.
+pub fn Game.finish_profile(mut game: Game, answer: ProfileAnswer) {
+    let source = game.console_source()
+    if answer.question.typist is .Some(connection) {
+        let .Some(who) = game.find(connection) else { return }
+        source = Source { typist: .Some(who), ..source }
+    }
+    let (kind, words): (str, str) = match answer.question.whose {
+        .Name(name) => ("name", name.clone())
+        .Id(id) => ("id", id.text())
+    }
+    if answer.profile is .Some(profile) {
+        game.answer(source, shown_profile(kind, protocol.Text.literal(words), profile))
+    } else {
+        game.refuse(source, Refusal.new("commands.fetchprofile.$kind.failure", [protocol.Text.literal(words)]))
+    }
+}
+
+/// Asks Mojang. Takes up to two questions, because names have no skins, only ids.
+pub fn find_profile(whose: Whose, session_server: str, profile_server: str) -> Option<items.Profile>
+    needs { http.Client, std.sys.Stdio }
+{
+    let id = match whose {
+        .Id(id) => id
+        .Name(name) => match find_account(name, profile_server) {
+            .Account(account) => account.id
+            .Nobody | .Unknown => return .None
+        }
+    }
+    let request = http.ClientRequest.get(profile_address(id, session_server)).with_max_response_bytes(MAX_PROFILE)
+    let reply = http.Client.execute(request) catch {
+        problem => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot ask for the profile of $id: $problem")
+            return .None
+        }
+    }
+    if reply.status != 200 { return .None }
+    let profile = read_profile(reply.bytes()) catch { std.json.Bad { .. } | std.Malformed { .. } => return .None }
+    .Some(head_profile(profile))
+}
+
+priv fn profile_address(id: std.Uuid, session_server: str) -> str {
+    "$session_server/session/minecraft/profile/${id.text().replace("-", "")}?unsigned=false"
+}
+
+priv fn head_profile(profile: protocol.Profile) -> items.Profile {
+    items.Profile {
+        id: .Some(profile.id)
+        name: .Some(profile.name.clone())
+        properties: [
+            items.ProfileProperty { name: each.name.clone(), value: each.value.clone(), signature: each.signature.clone() }
+            for each in profile.properties
+        ]
+    }
+}
+
+/// The name of whom it is about, and four links.
+priv fn shown_profile(kind: str, move name: protocol.Text, profile: items.Profile) -> protocol.Text {
+    let tag = nbt.Tag.Compound(profile.to_nbt())
+    let data = tag.to_snbt()
+    let face = nbt.Compound.new()
+    face.push("player", tag)
+    let picture = nbt.Tag.Compound(face)
+    let links = [
+        profile_link("copy_component", [], .CopyToClipboard(data.clone()))
+        profile_link("give_item", [], .RunCommand("give @s minecraft:player_head[profile=$data]"))
+        profile_link("summon_mannequin", [], .RunCommand("summon minecraft:mannequin ~ ~ ~ {profile:$data}"))
+        profile_link("copy_text", [protocol.Text.saved(picture).with_color(.White)], .CopyToClipboard(picture.to_snbt()))
+    ]
+    let all = protocol.Text.literal("")
+    for i in 0..links.len {
+        if i > 0 { all = all.then(protocol.Text.literal(" ")) }
+        all = all.then(links[i].clone())
+    }
+    protocol.Text.translated("commands.fetchprofile.$kind.success", [name, all])
+}
+
+priv fn profile_link(what: str, move words: Vec<protocol.Text>, move click: protocol.Click) -> protocol.Text {
+    let text = protocol.Text.translated("commands.fetchprofile.$what", words).with_click(click).with_color(.Green)
+    protocol.Text.translated("chat.square_brackets", [text])
+}
