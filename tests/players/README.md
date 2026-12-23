@@ -9,7 +9,8 @@ the server on purpose: a misreading of the protocol in `pkg/protocol` cannot hid
 ## Run them
 
 Against a server that is already running, in offline mode, creative, without a whitelist. The first
-line goes before the start of the server and makes one of the players an operator:
+line goes before the start of the server. It makes two players operators: the one in the scenarios
+about commands, and the caretaker, who removes every item on the ground after each scenario.
 
 ```sh
 python3 -m tests.players.operators DIRECTORY_OF_THE_SERVER

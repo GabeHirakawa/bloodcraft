@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 import math
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
 
 from . import operators, protocol
+from .caretaker import Caretaker
 from .client import Connection, Entity, Player, Position, Refused, Stack, status
 
 
@@ -17,14 +18,20 @@ from .client import Connection, Entity, Player, Position, Refused, Stack, status
 class Target:
     host: str
     port: int
+    #: The names of all players that a scenario made.
+    guests: set[str] = field(default_factory=set)
 
     def player(self, role: str, **options: object) -> Player:
         # Fresh names, because servers remember where a player left.
-        return Player(self.host, self.port, f"{role}_{secrets.token_hex(3)}", **options)  # type: ignore[arg-type]
+        return self._guest(f"{role}_{secrets.token_hex(3)}", **options)
 
     def operator(self) -> Player:
         """The one player who may use every command. Two of them at once push each other out."""
-        return Player(self.host, self.port, operators.NAME)
+        return self._guest(operators.NAME)
+
+    def _guest(self, name: str, **options: object) -> Player:
+        self.guests.add(name)
+        return Player(self.host, self.port, name, **options)  # type: ignore[arg-type]
 
 
 Scenario = Callable[[Target], Awaitable[None]]
@@ -368,23 +375,6 @@ async def redstone_lamp(target: Target) -> None:
         # Without its lamp, the lever falls off.
         builder.dig(lamp)
         await watcher.wait_for(lambda: watcher.block(lamp) == watcher.block(lever) == 0, "both blocks to go")
-        # Later scenarios would pick it up, and count one item too many.
-        lying = lambda: [
-            e
-            for e in builder.entities.values()
-            if e.stack == (1, protocol.ITEMS["lever"]) and math.dist(e.position, lamp) < 6
-        ]
-        await builder.wait_for(lying, "the lever to drop")
-        for _ in range(10):
-            # It may still slide a little while the builder comes.
-            await builder.settle(0.7)
-            if not lying():
-                break
-            # In the middle of its block, there is room beside whatever it lies against.
-            x, y, z = lying()[0].position
-            await builder.walk_to(x // 1 + 0.5, lamp[1] + 3, z // 1 + 0.5)
-            await builder.walk_to(x // 1 + 0.5, y, z // 1 + 0.5)
-        expect(not lying(), "the builder cannot pick the lever up")
 
 
 @scenario
@@ -769,12 +759,20 @@ async def death_and_return(target: Target) -> None:
 BACKGROUND = {"stays_connected"}
 
 
-async def run_one(run: Scenario, target: Target) -> BaseException | None:
+async def run_one(name: str, run: Scenario, target: Target, caretaker: Caretaker) -> BaseException | None:
+    target = replace(target, guests=set())
+    failure: BaseException | None = None
     try:
         await asyncio.wait_for(run(target), 120)
     except Exception as error:
-        return error
-    return None
+        failure = error
+    # Another scenario may still need its items when one in the background ends.
+    if name not in BACKGROUND:
+        try:
+            await caretaker.tidy(target.guests)
+        except Exception as error:
+            failure = failure or error
+    return failure
 
 
 PICKUP, QUICK_MOVE, SWAP, CLONE, THROW, QUICK_CRAFT, PICKUP_ALL = range(7)
@@ -1016,10 +1014,6 @@ async def containers(target: Target) -> None:
             await player.wait_for(lambda: player.window == 0, "the window to close with its chest")
         fallen = lambda: [e for e in guest.entities.values() if e.stack and e.stack[1] == protocol.ITEMS["stone"]]
         await guest.wait_for(lambda: sum(e.stack[0] for e in fallen() if e.stack) == 10, "ten stones to fall out")
-        # Leave none for the next scenario to trip over.
-        await guest.settle(1)
-        while fallen():
-            await _fly_to(guest, *fallen()[0].position)
 
 
 @scenario
