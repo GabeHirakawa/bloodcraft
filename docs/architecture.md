@@ -134,7 +134,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
-  and `ChunkSource.find_spawn` in the app looks from there on.
+  and `ChunkSource.find_spawn` in the app looks from there on. `start_places.blood` then gives each player who
+  starts there a place of their own around it, once the chunks to look at are loaded.
 - `locate.blood` finds the nearest structure or biome, for `/locate`, maps and eyes of ender, in chunks that
   were never made. It needs only a `ChunkScratch`, and can take seconds, so call it on a worker thread.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
@@ -524,12 +525,14 @@ Each system has a file of its own and touches the shared ones with a line or two
 |---|---|---|
 | Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
 | Travel: Nether and End portals, gateways | `travel.blood`, `portals.blood`, `end_portals.blood`, `gateways.blood`, `crossing.blood`, `pkg/blocks/portals.blood` | `Player.passage` and `Entity.passage`; `Game.use_portals` for each player and `Game.tick_entities` for the rest in step 2, and `Game.tick_journeys` after the dimensions |
-| Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
+| The Ender Dragon | `dragon_fight.blood`, `dragon.blood`, `dragon_phases.blood`, `crystals.blood`, `fireballs.blood` | `Game.fight` and `Game.tick_fight` once a tick for the End; `Entities.dragons`; `What.Crystal` and `What.Fireball` in the entities. See "The dragon fight" below |
+| Eyes of ender | `eyes.blood` | `What.Eye` in the entities; `Game.use_eye` in `using.blood` asks a worker for the stronghold, and `Game.release_eye` lets the eye go with the answer |
+| Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal`. `Source.dimension` is where a command runs. Whatever acts on a target calls `Game.visit` first, since selectors look in every dimension |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Advancements | `advancements.blood`, `scene.blood`, `command_advancement.blood`, `pkg/advancements`, `pkg/predicates` | Report events with `Game.trigger`; see [Advancements](#advancements) |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
-| Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
+| Boss bars | `boss_bars.blood` | The bars of `/bossbar`. The dragon's own bar is in `dragon_fight.blood` |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
 | Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
 | Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
@@ -554,7 +557,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Only functions and their tags count, `function ... with` needs `/data` first, and vanilla's own data stays built in |
-| Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
+| Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
