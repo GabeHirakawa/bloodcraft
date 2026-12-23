@@ -55,11 +55,12 @@ priv linear struct Network {
 pub fn run_network(
     listener: std.os.Fd,
     config: Config,
+    move access: admin.Access,
     orders: std.sync.Channel<ToNetwork>,
     move game: std.sync.Sink<ToGame>,
     move accounts: std.sync.Sink<Claim>,
     move ready: std.sync.Sink<std.sys.Waker>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     defer std.sync.Sink.release(move ready)
     let poller = std.sys.Poll.open() catch {
         e => {
@@ -72,7 +73,7 @@ pub fn run_network(
         poller
         connections: Vec.new_linear()
         next_id: FIRST_CONNECTION
-        lobby: Lobby.new(config)
+        lobby: Lobby.new(config, access)
         game
         accounts
         input: std.bytes.Bytes.new()
@@ -88,6 +89,7 @@ pub fn run_network(
     }
     let events: Vec<std.sys.PollEvent> = []
     let next_sweep = std.sys.Clock.now() + SECOND
+    network.lobby.now = wall_seconds()
     while !orders.is_closed() {
         let _ = std.sys.Poll.wait(mut network.poller, mut events, .Some(SECOND))?
         for event in events {
@@ -102,6 +104,7 @@ pub fn run_network(
         if now >= next_sweep {
             next_sweep = now + SECOND
             network.sweep(now)
+            network.lobby.now = wall_seconds()
         }
     }
     // The reasons for disconnecting that the game sent last.
@@ -123,7 +126,7 @@ priv fn Connection.close(move connection: Connection) needs { std.sys.Net } {
 
 /// Takes every connection that waits.
 priv fn Network.accept(mut network: Network, listener: std.os.Fd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     loop {
         let fd = std.sys.Net.accept_nonblocking(listener) catch {
@@ -153,10 +156,11 @@ priv fn Network.accept(mut network: Network, listener: std.os.Fd)
             continue
         }
         network.next_id += 1
+        let address = peer_address(fd)
         network.connections.push_linear(Connection {
             id
             fd: move fd
-            session: Session.new(move secrets)
+            session: Session.new(move secrets, address)
             outbox: std.bytes.Bytes.new()
             sent: 0
             awaits_room: false
@@ -165,6 +169,13 @@ priv fn Network.accept(mut network: Network, listener: std.os.Fd)
             packets_this_second: 0
         })
     }
+}
+
+/// Where a client connects from, without the port, or nothing if the system does not say. That includes
+/// every client on IPv6: `std` has no way to ask about those.
+priv fn peer_address(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let bits = std.os.peer_addr(fd) catch { std.os.Errno { .. } => return "" }
+    std.sys.Ipv4Addr.from_bits(bits).text()
 }
 
 priv fn draw_secrets() -> Secrets needs { std.sys.Random } fails { std.os.Errno } {
@@ -222,6 +233,7 @@ priv fn Network.report(mut network: Network, at: u64) needs { std.sys.Clock } {
     let events: Vec<SessionEvent> = []
     std.mem.swap(mut events, mut network.events)
     let from_ = network.connections[at].id
+    let address = network.connections[at].session.address.clone()
     network.connections[at].packets_this_second += events.len()
     for event in move events {
         let message: ToGame = match move event {
@@ -230,7 +242,7 @@ priv fn Network.report(mut network: Network, at: u64) needs { std.sys.Clock } {
                 continue
             }
             .Joined { profile, settings } => {
-                .Joined(NewPlayer { connection: from_, profile, settings })
+                .Joined(NewPlayer { connection: from_, address: address.clone(), profile, settings })
             }
             .Packet(packet) => .Packet { from_, packet },
         }
@@ -337,6 +349,7 @@ priv fn Network.obey(mut network: Network, orders: std.sync.Channel<ToNetwork>)
                 }
             }
             .Online(count) => { network.lobby.online = count }
+            .Access(access) => { network.lobby.access = access }
         }
     }
 }

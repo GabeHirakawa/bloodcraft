@@ -16,13 +16,25 @@ priv const SAVE_EVERY: u64 = 30 * TICKS_PER_SECOND
 priv const UNLOAD_EVERY: u64 = 10 * TICKS_PER_SECOND
 
 pub struct Game {
-    config: Config
+    pub config: Config
     pub chunks: ChunkStore
     pub players: Vec<Player>
     pub entities: Entities
     pub containers: Containers
     /// For the network task, in order.
     pub outbox: Vec<ToNetwork>
+    /// Who may join and who may do what.
+    pub access: admin.Access
+    pub properties: admin.Properties
+    /// For the storage task, in order.
+    pub files: Vec<FileJob>
+    /// Whether the storage task is reading the whitelist, and what commands did to it since.
+    pub awaits_whitelist: bool
+    pub whitelist_edits: Vec<WhitelistEdit>
+    /// Lines for the console.
+    pub console: Vec<str>
+    /// The time in seconds since 1970. The game loop sets it before every tick.
+    pub now: i64
     pub rules: world.GameRules
     pub difficulty: world.Difficulty
     /// Where players appear who have no place of their own.
@@ -49,7 +61,12 @@ pub struct Game {
     next_entity: u32
 }
 
-pub fn Game.new(config: Config, move saved: WorldState) -> Game {
+pub fn Game.new(
+    config: Config,
+    move saved: WorldState,
+    move access: admin.Access = admin.Access.new(),
+    move properties: admin.Properties = admin.Properties.new(),
+) -> Game {
     let WorldState { level, clocks, weather, rules } = move saved
     if !level.initialized {
         level.initialized = true
@@ -66,6 +83,13 @@ pub fn Game.new(config: Config, move saved: WorldState) -> Game {
         entities: Entities.new(config.seed)
         containers: Containers.new()
         outbox: []
+        access
+        properties
+        files: []
+        awaits_whitelist: false
+        whitelist_edits: []
+        console: []
+        now: 0
         rules
         difficulty: level.difficulty
         spawn: middle(at)
@@ -163,7 +187,14 @@ pub fn Game.install(mut game: Game, move result: DiskResult) {
         .ChunkSaved(pos) => game.chunks.saved(pos),
         .ChunkFailed(chunk) => game.chunks.save_failed(chunk),
         .PlayerLoaded { who, player } => {
-            if game.take_arriving(who) is .Some(arrived) { game.join(arrived, player) }
+            if game.take_arriving(who) is .Some(arrived) {
+                // Someone may have banned them since.
+                if game.access.refusal(arrived.profile.id, arrived.address, false, game.now) is .Some(reason) {
+                    game.turn_away(who, refusal_text(reason))
+                } else {
+                    game.join(arrived, player)
+                }
+            }
         }
         // Comes only once the game is over.
         .Finished(_) => (),
@@ -200,6 +231,7 @@ pub fn Game.kick(mut game: Game, who: u64, reason: protocol.Text) {
 
 /// Shows a line in everybody's chat.
 pub fn Game.announce(mut game: Game, text: protocol.Text) {
+    game.log(text)
     let packets = game.packets()
     packets.message(text)
     for player in mut game.players { player.out.append(packets) }
@@ -248,6 +280,16 @@ priv fn Game.turn_away(mut game: Game, who: ConnectionId, reason: protocol.Text)
 
 /// Has a new player's save read. They join when it is there.
 priv fn Game.await_save(mut game: Game, move who: NewPlayer) {
+    // The network task refuses most of these sooner, but it hears of new players and bans late, so some
+    // come this far.
+    let id = who.profile.id
+    let others = game.players.count({ player => !player.leaving && player.profile.id != id })
+        + game.arriving.count({ player => player.profile.id != id })
+    let is_full = others >= game.config.max_players.to_u64()
+    if game.access.refusal(id, who.address, is_full, game.now) is .Some(reason) {
+        game.turn_away(who.connection, refusal_text(reason))
+        return
+    }
     // The same player again, perhaps from another computer: the newer connection wins. The older one
     // is saved now, before the save is read.
     let duplicate = protocol.Text.translated("multiplayer.disconnect.duplicate_login")
@@ -256,13 +298,6 @@ priv fn Game.await_save(mut game: Game, move who: NewPlayer) {
     }
     if game.arriving.find_index({ other => other.profile.id == who.profile.id }) is .Some(at) {
         if game.arriving.try_remove(at) is .Some(older) { game.turn_away(older.connection, duplicate) }
-    }
-    // The network task refuses most of these sooner, but it hears of new players late, so several who
-    // log in at once all come this far.
-    let present = game.players.count({ player => !player.leaving }) + game.arriving.len()
-    if present >= game.config.max_players.to_u64() {
-        game.turn_away(who.connection, protocol.Text.translated("multiplayer.disconnect.server_full"))
-        return
     }
     game.disk.push(.LoadPlayer { who: who.connection, id: who.profile.id })
     game.arriving.push(who)
@@ -307,8 +342,8 @@ priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.
     player.out.append(arrival)
     let name = player.profile.name.clone()
     game.players.push(move player)
-    // Nobody is an operator until the server has a list of them.
-    game.set_level(game.players.len() - 1, 0)
+    let last = game.players.len() - 1
+    game.set_level(last, game.access.level_of(game.players[last].profile.id))
     game.announce(protocol.Text.translated("multiplayer.player.joined", [protocol.Text.literal(name)])
         .with_color(.Yellow))
     game.outbox.push(.Online(game.players.len().to_u32()))

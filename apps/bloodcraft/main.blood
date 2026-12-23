@@ -13,11 +13,17 @@ priv const MAX_BEHIND_NS: u64 = 2_000_000_000
 pub fn main() -> u8
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio
-        std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Signals
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Signals, std.os.Libc
     }
 {
     let config = Config { seed: random_seed().cast_unsigned() }
-    let address = "0.0.0.0:25565"
+    let files = load_files(mut config) catch {
+        BadFile { name, why } => {
+            std.sys.Stdio.eprintln("bloodcraft: $name: $why")
+            return 1
+        }
+    }
+    let address: Option<str> = .None
     let server_jar: Option<str> = .None
     let seed: Option<i64> = .None
     let next: u64 = 0
@@ -48,15 +54,22 @@ pub fn main() -> u8
         } else if argument == "--survival" {
             config.mode = .Survival
         } else if !argument.starts_with("-") {
-            address = argument
+            address = .Some(argument)
         } else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
     }
-    let bind_to = std.sys.SocketAddr.parse(address) catch {
+    let bind_to = try {
+        match address {
+            .Some(typed) => std.sys.SocketAddr.parse(typed)?,
+            .None if config.address.is_empty() => std.sys.SocketAddr.unspecified(config.port.to_u16()),
+            .None => std.sys.SocketAddr.parse_ip(config.address, config.port.to_u16())?,
+        }
+    } catch {
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("bloodcraft: $address is not an address like 0.0.0.0:25565")
+            let wrong = address ?? config.address
+            std.sys.Stdio.eprintln("bloodcraft: $wrong is not an address like 0.0.0.0:25565")
             return 2
         }
     }
@@ -75,7 +88,8 @@ pub fn main() -> u8
         }
     }
     defer std.sys.Fs.close_quiet(move lock)
-    let new = anvil.Generation { seed: seed ?? random_seed(), flat: server_jar is .None }
+    let wanted_seed = if config.level_seed.is_empty() { random_seed() } else { parse_seed(config.level_seed) }
+    let new = anvil.Generation { seed: seed ?? wanted_seed, flat: server_jar is .None }
     let opened = open_world(config.world, new) catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("bloodcraft: cannot open the world ${config.world}: $kind at $path")
@@ -117,11 +131,11 @@ pub fn main() -> u8
     let custom = config.session_server != Config {}.session_server
     let asking = http.ClientFetchConfig { allow_http: custom, allow_private_ips: custom }
     provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(asking) } {
-        let outcome = try run_server(bind_to, move config, source, move opened)
+        let outcome = try run_server(bind_to, move config, move files, source, move opened)
         match outcome {
             .Ok(_) => 0,
             .Err(e) => {
-                std.sys.Stdio.eprintln("bloodcraft: cannot serve on $address: $e")
+                std.sys.Stdio.eprintln("bloodcraft: cannot serve on ${bind_to.text()}: $e")
                 1
             }
         }
@@ -136,10 +150,16 @@ priv fn random_seed() -> i64 needs { std.sys.Random, std.sys.Clock } {
 
 /// Starts the tasks and runs the game loop until someone stops the server or the network task fails.
 /// Returns once the world is saved.
-priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: ChunkSource, move opened: OpenedWorld)
+priv fn run_server(
+    bind_to: std.sys.SocketAddr,
+    move config: Config,
+    move files: Files,
+    source: ChunkSource,
+    move opened: OpenedWorld,
+)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
-        std.sys.Fs, std.sys.Signals, http.Client
+        std.sys.Fs, std.sys.Signals, std.os.Libc, http.Client
     }
     fails { std.sys.IoError }
 {
@@ -159,10 +179,21 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
     let results: std.sync.Channel<ChunkResult> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move results)
 
+    let file_jobs: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move file_jobs)
+    let whitelists: std.sync.Channel<Option<Vec<admin.Account>>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move whitelists)
+
+    let typed: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move typed)
+    let shown: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move shown)
+
     let disk_jobs: std.sync.Channel<DiskJob> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move disk_jobs)
     let disk_results: std.sync.Channel<DiskResult> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move disk_results)
+
     let claims: std.sync.Channel<Claim> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move claims)
 
@@ -180,18 +211,22 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
     if !config.online_mode {
         std.sys.Stdio.eprintln("bloodcraft: offline mode: anyone can join under any name")
     }
+    let Files { properties, access } = move files
     let OpenedWorld { state, regions, .. } = move opened
     let world_dir = config.world.clone()
-    let game = Game.new(config, state)
+    let game = Game.new(config, state, access.clone(), move properties)
     std.sys.Stdio.eprintln("bloodcraft: Minecraft ${protocol.MINECRAFT_VERSION} server on ${bind_to.text()}")
     scope {
         let network = fork {
-            run_network(listener, config, to_network, to_game.sink(), claims.sink(), ready.sink())?
+            run_network(listener, config, access.clone(), to_network, to_game.sink(), claims.sink(), ready.sink())?
         }
         let pool: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..workers {
             pool.push_linear(fork { run_worker(jobs, results.sink(), regions, threshold, source, unfinished) })
         }
+        let reader = fork { run_console_reader(typed.sink(), shown) }
+        let writer = fork { run_console_writer(shown) }
+        let storage = fork { run_storage(file_jobs, whitelists.sink()) }
         let disk = fork { run_disk(world_dir, regions, disk_jobs, disk_results.sink()) }
         match (try ready.recv()) {
             .Ok(waker) => {
@@ -204,6 +239,7 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
                     }
                     run_game(
                         mut game, to_game, to_network, waker, jobs, results, disk_jobs, disk_results, signals,
+                        file_jobs, whitelists, typed, shown,
                     )
                     to_network.close()
                     claims.close()
@@ -219,6 +255,11 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
         jobs.close()
         disk_jobs.close()
         std.tasks.Task.join_ok(move disk)
+        file_jobs.close()
+        std.tasks.Task.join_ok(move storage)
+        shown.close()
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move writer)
         pool.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
         match std.tasks.Task.join(move network) {
             .Ok(_) => (),
@@ -239,6 +280,10 @@ priv fn run_game(
     disk_jobs: std.sync.Channel<DiskJob>,
     disk_results: std.sync.Channel<DiskResult>,
     signals: std.sys.SignalWatcher,
+    file_jobs: std.sync.Channel<FileJob>,
+    whitelists: std.sync.Channel<Option<Vec<admin.Account>>>,
+    typed: std.sync.Channel<str>,
+    shown: std.sync.Channel<str>,
 ) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     let next = std.sys.Clock.now() + TICK_NS
     while !to_game.is_closed() && !game.stopping {
@@ -256,17 +301,32 @@ priv fn run_game(
         let written: Vec<DiskResult> = []
         let _ = disk_results.drain(mut written)
         for result in move written { game.install(move result) }
+        let reloaded: Vec<Option<Vec<admin.Account>>> = []
+        let _ = whitelists.drain(mut reloaded)
+        for accounts in move reloaded { game.replace_whitelist(move accounts) }
+        game.now = wall_seconds()
+        let lines: Vec<str> = []
+        let _ = typed.drain(mut lines)
+        for line in lines { game.run_console(line) }
         let messages: Vec<ToGame> = []
         let _ = to_game.drain(mut messages)
         game.tick(move messages, std.sys.Clock.now() / 1_000_000)
 
         for job in move std.mem.replace(mut game.chunks.jobs, []) { let _ = jobs.try_send(move job) }
         send_orders(mut game, to_network, waker, disk_jobs)
+        send_news(mut game, file_jobs, shown)
         if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { game.stopping = true }
     }
     std.sys.Stdio.eprintln("bloodcraft: stopping and saving the world")
     game.stop()
     send_orders(mut game, to_network, waker, disk_jobs)
+    send_news(mut game, file_jobs, shown)
+}
+
+/// Passes on what the game has for the owner's files and the console.
+priv fn send_news(mut game: Game, file_jobs: std.sync.Channel<FileJob>, shown: std.sync.Channel<str>) {
+    for line in move std.mem.replace(mut game.console, []) { let _ = shown.try_send(move line) }
+    for job in move std.mem.replace(mut game.files, []) { let _ = file_jobs.try_send(move job) }
 }
 
 /// Passes on what the game has for the network and disk tasks.

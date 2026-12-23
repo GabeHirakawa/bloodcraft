@@ -120,6 +120,13 @@ def extract(directory: Path) -> None:
         "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box")},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
         "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
+        **{
+            field: {
+                name.removeprefix("minecraft:"): entry["protocol_id"]
+                for name, entry in reports["registries"][key(registry_name)]["entries"].items()
+            }
+            for field, registry_name in (("argument_types", "command_argument_type"), ("suggestion_types", "command_suggestion_type"))
+        },
     }
     Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
 
