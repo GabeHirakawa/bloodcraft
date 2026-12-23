@@ -1,0 +1,327 @@
+/// `/team` and `/teammsg`, and what being on a team changes.
+namespace bloodcraft
+
+/// A name in the looks of the team that `member` is on.
+pub fn Game.teamed(game: Game, member: str, move name: protocol.Text) -> protocol.Text {
+    let .Some(at) = game.teams.team_of(member) else { return name }
+    let team = game.teams.list[at]
+    in_color(team, protocol.Text.literal("")
+        .then(protocol.Text.saved(team.prefix)).then(name).then(protocol.Text.saved(team.suffix)))
+}
+
+priv fn in_color(team: scores.Team, move text: protocol.Text) -> protocol.Text {
+    if team.color is .Some(color) { text.with_color(color) } else { text }
+}
+
+/// A team's name for messages. Pointing at it shows the name that commands use.
+priv fn team_text(team: scores.Team) -> protocol.Text {
+    let title = protocol.Text.literal("").then(protocol.Text.saved(team.title))
+        .with_hover(.ShowText(Box.new(protocol.Text.literal(team.name))))
+        .with_insertion(team.name)
+    in_color(team, protocol.Text.translated("chat.square_brackets", [title]))
+}
+
+/// Whether `member` is on the teams that a selector asks for. An empty name asks for those without one.
+pub fn Game.is_teamed(game: Game, selector: command.Selector, member: str) -> bool {
+    if selector.teams.is_empty() { return true }
+    let team = if game.teams.team_of(member) is .Some(at) { game.teams.list[at].name.clone() } else { "" }
+    selector.teams.all { wanted => (wanted.value == team) != wanted.not }
+}
+
+/// Whether two players are on a team whose members cannot hurt each other.
+pub fn Game.are_friends(game: Game, one: u64, other: u64) -> bool {
+    let name = game.players[one].profile.name
+    game.teams.are_allies(name, game.players[other].profile.name)
+        && game.teams.team_of(name) is .Some(at) && !game.teams.list[at].friendly_fire
+}
+
+/// Tells of a death whoever the player's team lets know.
+pub fn Game.announce_death(mut game: Game, who: u64, message: protocol.Text) {
+    let name = game.players[who].profile.name.clone()
+    let rule: scores.Visibility = if game.teams.team_of(name) is .Some(at) {
+        game.teams.list[at].death_messages
+    } else {
+        .Always
+    }
+    if rule is .Always {
+        game.announce(message)
+        return
+    }
+    game.log(message)
+    for i in 0..game.players.len() {
+        let is_ally = game.teams.are_allies(name, game.players[i].profile.name)
+        let hears = match rule {
+            .Always => true,
+            .Never => false,
+            .HideForOtherTeams => is_ally,
+            .HideForOwnTeam => !is_ally,
+        }
+        if hears { game.players[i].out.message(message) }
+    }
+}
+
+priv fn look_of(team: scores.Team) -> protocol.TeamLook {
+    protocol.TeamLook {
+        title: team.title.clone()
+        prefix: team.prefix.clone()
+        suffix: team.suffix.clone()
+        name_tags: team.name_tags.index().to_u32()
+        collision: team.collision.index().to_u32()
+        color: team.color
+        friendly_fire: team.friendly_fire
+        sees_hidden_friends: team.sees_hidden_friends
+    }
+}
+
+/// All teams, for a player who just came.
+pub fn Game.show_teams(game: Game, mut out: protocol.Packets) {
+    for team in game.teams.list { out.add_team(team.name, look_of(team), team.members) }
+}
+
+priv fn Game.show_everyone(mut game: Game, packets: protocol.Packets) {
+    for player in mut game.players { player.out.append(packets) }
+}
+
+/// Someone who can be on a team or have a score, perhaps only a name.
+priv struct Holder { name: str, target: Option<Target> }
+
+priv fn Game.holder(game: Game, target: Target) -> Holder {
+    let name = match target {
+        .Player(who) => game.players[who].profile.name.clone(),
+        .Thing(id) => if game.entities.place_of(id) is .Some(at) { "${game.entities.list[at].uuid}" } else { "" },
+    }
+    Holder { name, target: .Some(target) }
+}
+
+/// The name of the only one, or how many there are. Pointing at it tells the name that counts.
+priv fn Game.holder_or_count(game: Game, who: [Holder]) -> protocol.Text {
+    if who.len != 1 { return protocol.Text.literal("${who.len}") }
+    let name = protocol.Text.literal(who[0].name)
+    let .Some(target) = who[0].target else { return name }
+    game.name_text(target).with_hover(.ShowText(Box.new(name)))
+}
+
+/// Whom an argument means: whoever a selector finds, or a name, whether anyone has it or not.
+priv fn Game.holders(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+    name: str,
+) -> Vec<Holder> fails { Refusal } {
+    let .Some(value) = stage.find(name) else {
+        let .Some(target) = source.who else { fail Refusal.new("permissions.requires.entity") }
+        return [game.holder(target)]
+    }
+    if value is .Targets(_) {
+        let found = game.any_targets(source, stage, name)?
+        return [game.holder(target) for target in found]
+    }
+    let typed = typed_text(stage, name)
+    // Everyone with a score, of whom there are none yet.
+    if typed == "*" { fail Refusal.new("argument.scoreHolder.empty") }
+    if !typed.starts_with("#") {
+        if command.parse_id(typed) is .Some(id) {
+            for entity in game.entities.list {
+                if entity.uuid == id && !entity.gone { return [game.holder(.Thing(entity.id))] }
+            }
+        }
+        let wanted = std.text.ascii_lower_str(typed)
+        for i in 0..game.players.len() {
+            let player = game.players[i]
+            let is_it = std.text.ascii_lower_str(player.profile.name) == wanted || "${player.profile.id}" == wanted
+            if is_it && !player.leaving { return [game.holder(.Player(i))] }
+        }
+    }
+    [Holder { name: typed.clone(), target: .None }]
+}
+
+pub fn Game.command_team(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let name = typed_text(stage, "team")
+    let what = stage.words[1].clone()
+    if what == "add" {
+        game.add_team(source, stage, name)?
+        return
+    }
+    if what == "leave" {
+        game.leave_teams(source, stage)?
+        return
+    }
+    if !stage.has("team") {
+        game.list_teams(source)
+        return
+    }
+    let at = game.teams.find(name) ?? { fail Refusal.new("team.notFound", [protocol.Text.literal(name)]) }
+    match what {
+        "list" => game.list_members(source, at),
+        "remove" => {
+            let shown = team_text(game.teams.list[at])
+            game.teams.remove(at)
+            let packets = game.packets()
+            packets.remove_team(name)
+            game.show_everyone(packets)
+            game.report(source, protocol.Text.translated("commands.team.remove.success", [shown]))
+        }
+        "empty" => {
+            let members = game.teams.list[at].members.clone()
+            if members.is_empty() { fail Refusal.new("commands.team.empty.unchanged") }
+            for member in members { let _ = game.leave_team(member) }
+            game.report(source, protocol.Text.translated("commands.team.empty.success", [
+                protocol.Text.literal("${members.len()}"), team_text(game.teams.list[at]),
+            ]))
+        }
+        "join" => {
+            let who = game.holders(source, stage, "members")?
+            for holder in who {
+                let left = game.teams.join(at, holder.name)
+                let packets = game.packets()
+                if left is .Some(old) { packets.leave_team(game.teams.list[old].name, holder.name) }
+                packets.join_team(name, holder.name)
+                game.show_everyone(packets)
+            }
+            game.report(source, protocol.Text.translated(
+                single_or_multiple("commands.team.join.success", who.len()), [
+                    game.holder_or_count(who), team_text(game.teams.list[at]),
+                ],
+            ))
+        }
+        "modify" => game.change_team(source, stage, at)?,
+        _ => (),
+    }
+}
+
+priv fn Game.add_team(mut game: Game, source: Source, stage: command.Stage, name: str) fails { Refusal } {
+    if game.teams.find(name) is .Some(_) { fail Refusal.new("commands.team.add.duplicate") }
+    let team = scores.Team.new(name, .String(name.clone()))
+    if stage.has("displayName") { team.title = game.resolved_text(source, stage, "displayName")? }
+    let packets = game.packets()
+    packets.add_team(name, look_of(team), [])
+    game.show_everyone(packets)
+    let shown = team_text(team)
+    game.teams.list.push(team)
+    game.report(source, protocol.Text.translated("commands.team.add.success", [shown]))
+}
+
+/// Takes someone off their team, and tells clients. Answers false if they were on none.
+priv fn Game.leave_team(mut game: Game, member: str) -> bool {
+    let .Some(at) = game.teams.leave(member) else { return false }
+    let packets = game.packets()
+    packets.leave_team(game.teams.list[at].name, member)
+    game.show_everyone(packets)
+    true
+}
+
+priv fn Game.leave_teams(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.holders(source, stage, "members")?
+    let left: Vec<Holder> = []
+    for holder in move who { if game.leave_team(holder.name) { left.push(holder) } }
+    game.report(source, protocol.Text.translated(
+        single_or_multiple("commands.team.leave.success", left.len()), [game.holder_or_count(left)],
+    ))
+}
+
+priv fn Game.list_teams(mut game: Game, source: Source) {
+    if game.teams.list.is_empty() {
+        game.answer(source, protocol.Text.translated("commands.team.list.teams.empty"))
+        return
+    }
+    let names = [team_text(team) for team in game.teams.list]
+    game.answer(source, protocol.Text.translated("commands.team.list.teams.success", [
+        protocol.Text.literal("${names.len()}"), with_commas(names),
+    ]))
+}
+
+priv fn Game.list_members(mut game: Game, source: Source, at: u64) {
+    let shown = team_text(game.teams.list[at])
+    let members = game.teams.list[at].members.clone()
+    if members.is_empty() {
+        game.answer(source, protocol.Text.translated("commands.team.list.members.empty", [shown]))
+        return
+    }
+    members.sort()
+    let names = [protocol.Text.literal(member).with_color(.Green) for member in members]
+    game.answer(source, protocol.Text.translated("commands.team.list.members.success", [
+        shown, protocol.Text.literal("${names.len()}"), with_commas(names),
+    ]))
+}
+
+/// Changes one of a team's options, or fails if it is like that already.
+priv fn Game.change_team(mut game: Game, source: Source, stage: command.Stage, at: u64) fails { Refusal } {
+    let option = stage.words[2].clone()
+    let answer = "commands.team.option.$option"
+    let args: Vec<protocol.Text> = []
+    // Where the answer names the team, it does so as it looks after the change.
+    let names_team = true
+    match option {
+        "displayName" => {
+            let title = game.resolved_text(source, stage, "displayName")?
+            answer = "commands.team.option.name"
+            if game.teams.list[at].title == title { fail Refusal.new("$answer.unchanged") }
+            game.teams.list[at].title = title
+        }
+        "prefix" | "suffix" => {
+            let text = game.resolved_text(source, stage, option)?
+            args.push(protocol.Text.saved(text))
+            names_team = false
+            if option == "prefix" { game.teams.list[at].prefix = text } else { game.teams.list[at].suffix = text }
+        }
+        "color" => {
+            let color: Option<protocol.Color> = .None
+            if stage.find("value") is .Some(value) && value is .Color(asked) { color = .Some(asked) }
+            if game.teams.list[at].color == color { fail Refusal.new("$answer.unchanged") }
+            game.teams.list[at].color = color
+            if color is .Some(new) { args.push(protocol.Text.literal(new.name())) } else { answer = "$answer.clear" }
+        }
+        "friendlyFire" | "seeFriendlyInvisibles" => {
+            let on = stage.find("allowed") is .Some(value) && value is .Flag(allowed) && allowed
+            if option == "friendlyFire" { answer = "commands.team.option.friendlyfire" }
+            let before = if option == "friendlyFire" {
+                std.mem.replace(mut game.teams.list[at].friendly_fire, on)
+            } else {
+                std.mem.replace(mut game.teams.list[at].sees_hidden_friends, on)
+            }
+            if before == on { fail Refusal.new("$answer.already${if on { "Enabled" } else { "Disabled" }}") }
+            answer = "$answer.${if on { "enabled" } else { "disabled" }}"
+        }
+        "collisionRule" => {
+            let word = stage.words[3].clone()
+            let rule = scores.Collision.from_name(word) ?? .Always
+            if game.teams.list[at].collision == rule { fail Refusal.new("$answer.unchanged") }
+            game.teams.list[at].collision = rule
+            args.push(protocol.Text.translated("team.collision.$word"))
+        }
+        _ => {
+            let word = stage.words[3].clone()
+            let rule = scores.Visibility.from_name(word) ?? .Always
+            let is_names = option == "nametagVisibility"
+            let before = if is_names { game.teams.list[at].name_tags } else { game.teams.list[at].death_messages }
+            if before == rule { fail Refusal.new("$answer.unchanged") }
+            if is_names { game.teams.list[at].name_tags = rule } else { game.teams.list[at].death_messages = rule }
+            args.push(protocol.Text.translated("team.visibility.$word"))
+        }
+    }
+    let packets = game.packets()
+    packets.change_team(game.teams.list[at].name, look_of(game.teams.list[at]))
+    game.show_everyone(packets)
+    let words: Vec<protocol.Text> = if names_team { [team_text(game.teams.list[at])] } else { [] }
+    for arg in move args { words.push(arg) }
+    let is_flag = option == "friendlyFire" || option == "seeFriendlyInvisibles"
+    game.report(source, protocol.Text.translated(if is_flag { answer } else { "$answer.success" }, words))
+}
+
+/// Says something to one's own team.
+pub fn Game.command_team_message(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let .Some(speaker) = source.who else { fail Refusal.new("permissions.requires.entity") }
+    let holder = game.holder(speaker)
+    let at = game.teams.team_of(holder.name) ?? { fail Refusal.new("commands.teammsg.failed.noteam") }
+    let team = team_text(game.teams.list[at])
+        .with_hover(.ShowText(Box.new(protocol.Text.translated("chat.type.team.hover"))))
+        .with_click(.SuggestCommand("/teammsg "))
+    let message = game.said_text(source, stage, "message")?
+    let name = game.name_text(speaker)
+    let members = game.teams.list[at].members.clone()
+    for i in 0..game.players.len() {
+        if !members.contains(game.players[i].profile.name) { continue }
+        let key = if speaker == .Player(i) { "chat.type.team.sent" } else { "chat.type.team.text" }
+        game.players[i].out.message(protocol.Text.translated(key, [team.clone(), name.clone(), message.clone()]))
+    }
+}
