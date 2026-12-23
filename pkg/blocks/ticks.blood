@@ -16,17 +16,34 @@ priv struct TickKey { pos: world.BlockPos, id: u16 }
 @derive(Copy, Eq, Ord, Show)
 priv struct ScheduledTick { due: u64, priority: u8, order: u64, pos: world.BlockPos, id: u16 }
 
+/// A tick in the form that Minecraft saves with a chunk.
+@derive(Eq, Show)
+pub struct SavedTick {
+    pub pos: world.BlockPos
+    /// The name of the block or fluid.
+    pub name: str
+    /// How many ticks are left. Below 0 if it is late.
+    pub delay: i32
+    /// From -3, the first, to 0, the usual.
+    pub priority: i32
+}
+
 /// Ticks by the time they are due. A place waits for one thing of each kind only.
 pub struct TickQueue {
+    /// May also hold ticks that no longer count. Those that do are the same in `waiting`.
     priv heap: std.BinaryHeap<std.Reverse<ScheduledTick>>
-    priv waiting: Set<TickKey>
+    priv waiting: Map<TickKey, ScheduledTick>
+    /// How many wait in each chunk, so that a chunk without any costs nothing to save.
+    priv counts: Map<world.ChunkPos, u32>
+    /// Chunks with ticks that came up while the chunk could not change. `wake` brings them back.
+    priv asleep: Set<world.ChunkPos>
     /// Those that run in this tick and have not yet.
     priv running: Set<TickKey>
     priv next_order: u64
 }
 
 pub fn TickQueue.new() -> TickQueue {
-    TickQueue { heap: std.BinaryHeap.new(), waiting: [], running: [], next_order: 0 }
+    TickQueue { heap: std.BinaryHeap.new(), waiting: [], counts: [], asleep: [], running: [], next_order: 0 }
 }
 
 pub fn TickQueue.is_empty(queue: TickQueue) -> bool { queue.waiting.is_empty() }
@@ -34,17 +51,28 @@ pub fn TickQueue.is_empty(queue: TickQueue) -> bool { queue.waiting.is_empty() }
 pub fn TickQueue.add(
     mut queue: TickQueue, pos: world.BlockPos, id: u16, due: u64, priority: Priority,
 ) {
-    // Counts even when it is not needed, which the original does too.
-    let order = queue.next_order
-    queue.next_order += 1
-    if !queue.waiting.insert(TickKey { pos, id }) { return }
     let rank: u8 = match priority {
         .ExtremelyHigh => 0,
         .VeryHigh => 1,
         .High => 2,
-        .Normal => 3,
+        .Normal => HIGHEST_RANK,
     }
-    queue.heap.push(std.Reverse { value: ScheduledTick { due, priority: rank, order, pos, id } })
+    queue.add_ranked(pos, id, due, rank)
+}
+
+priv const HIGHEST_RANK: u8 = 3
+
+priv fn TickQueue.add_ranked(mut queue: TickQueue, pos: world.BlockPos, id: u16, due: u64, priority: u8) {
+    // Counts even when it is not needed, which the original does too.
+    let order = queue.next_order
+    queue.next_order += 1
+    let key = TickKey { pos, id }
+    if queue.waiting.contains(key) { return }
+    let tick = ScheduledTick { due, priority, order, pos, id }
+    queue.waiting.insert(key, tick)
+    let chunk = pos.chunk()
+    queue.counts.insert(chunk, (queue.counts.get_cloned(chunk) ?? 0) + 1)
+    queue.heap.push(std.Reverse { value: tick })
 }
 
 /// Whether the thing at `pos` waits for a later tick.
@@ -57,23 +85,114 @@ pub fn TickQueue.runs_now(queue: TickQueue, pos: world.BlockPos, id: u16) -> boo
     queue.running.contains(TickKey { pos, id })
 }
 
-/// Takes out what is due. What they schedule from now on waits for the next tick at least.
-pub fn TickQueue.take_due(mut queue: TickQueue, now: u64) -> Vec<ScheduledTick> {
+/// Takes out what is due. What they schedule from now on waits for the next tick at least. Ticks in
+/// chunks that cannot change yet stay.
+priv fn TickQueue.take_due<L: Level>(mut queue: TickQueue, now: u64, level: L) -> Vec<ScheduledTick> {
     let due: Vec<ScheduledTick> = []
     while due.len() < MAX_TICKS {
         let .Some(first) = queue.heap.peek_cloned() else { break }
-        if first.value.due > now { break }
+        let tick = first.value
+        if tick.due > now { break }
         let _ = queue.heap.pop()
-        let key = TickKey { pos: first.value.pos, id: first.value.id }
-        queue.waiting.remove(key)
+        let key = TickKey { pos: tick.pos, id: tick.id }
+        if queue.waiting.get_cloned(key) != .Some(tick) { continue }
+        if !level.is_loaded(tick.pos) {
+            let _ = queue.asleep.insert(tick.pos.chunk())
+            continue
+        }
+        queue.remove(key)
         queue.running.insert(key)
-        due.push(first.value)
+        due.push(tick)
     }
     due
 }
 
+priv fn TickQueue.remove(mut queue: TickQueue, key: TickKey) {
+    if queue.waiting.remove(key) is .None { return }
+    let chunk = key.pos.chunk()
+    let left = (queue.counts.get_cloned(chunk) ?? 1) - 1
+    if left > 0 { queue.counts.insert(chunk, left) } else { let _ = queue.counts.remove(chunk) }
+}
+
+/// The ticks that wait in a chunk, in the order in which they run.
+priv fn TickQueue.in_chunk(queue: TickQueue, chunk: world.ChunkPos) -> Vec<ScheduledTick> {
+    let found: Vec<ScheduledTick> = []
+    if !queue.counts.contains(chunk) { return found }
+    for tick in queue.waiting.values_view() {
+        if tick.pos.chunk() == chunk { found.push(tick) }
+    }
+    found.sort()
+    found
+}
+
+priv fn TickQueue.wake(mut queue: TickQueue, chunk: world.ChunkPos) {
+    if !queue.asleep.remove(chunk) { return }
+    // Some may still be in the heap as well. Then `take_due` drops the second one.
+    for tick in queue.in_chunk(chunk) { queue.heap.push(std.Reverse { value: tick }) }
+}
+
+priv fn TickQueue.forget(mut queue: TickQueue, chunk: world.ChunkPos) {
+    for tick in queue.in_chunk(chunk) { queue.remove(TickKey { pos: tick.pos, id: tick.id }) }
+    let _ = queue.asleep.remove(chunk)
+}
+
+priv fn TickQueue.saved(
+    queue: TickQueue, chunk: world.ChunkPos, now: u64, registry: gamedata.Registry,
+) -> Vec<SavedTick> {
+    [SavedTick {
+        pos: tick.pos
+        name: registry.entry_name(tick.id)
+        delay: std.num.clamp(tick.due.to_i64() - now.to_i64(), -1_000_000, 1_000_000).to_i32()
+        priority: tick.priority.to_i32() - HIGHEST_RANK.to_i32()
+    } for tick in queue.in_chunk(chunk)]
+}
+
+priv fn TickQueue.restore(mut queue: TickQueue, saved: [SavedTick], now: u64, registry: gamedata.Registry) {
+    for tick in saved {
+        let .Some(id) = registry.id_of(tick.name) else { continue }
+        let due = std.num.max(now.to_i64() + tick.delay.to_i64(), 0).to_u64()
+        // The original also knows priorities after the usual one, but no block has them.
+        let rank = std.num.clamp(tick.priority + HIGHEST_RANK.to_i32(), 0, HIGHEST_RANK.to_i32()).to_u8()
+        queue.add_ranked(tick.pos, id, due, rank)
+    }
+}
+
+/// The ticks to save with a chunk: those of blocks, then those of fluids.
+pub fn Rules.saved_ticks(rules: Rules, chunk: world.ChunkPos) -> (Vec<SavedTick>, Vec<SavedTick>) {
+    (
+        rules.block_ticks.saved(chunk, rules.time, gamedata.registry.BLOCK),
+        rules.fluid_ticks.saved(chunk, rules.time, gamedata.registry.FLUID),
+    )
+}
+
+/// Takes back what `saved_ticks` gave when the chunk was saved.
+pub fn Rules.restore_ticks(mut rules: Rules, blocks: [SavedTick], fluids: [SavedTick]) {
+    rules.block_ticks.restore(blocks, rules.time, gamedata.registry.BLOCK)
+    rules.fluid_ticks.restore(fluids, rules.time, gamedata.registry.FLUID)
+}
+
+/// Whether the chunk holds something to save that its blocks do not tell.
+pub fn Rules.has_ticks(rules: Rules, chunk: world.ChunkPos) -> bool {
+    rules.block_ticks.counts.contains(chunk) || rules.fluid_ticks.counts.contains(chunk)
+}
+
+/// The chunk can change from now on. Ticks that came up before run in the next tick.
+pub fn Rules.wake_chunk(mut rules: Rules, chunk: world.ChunkPos) {
+    rules.block_ticks.wake(chunk)
+    rules.fluid_ticks.wake(chunk)
+}
+
+/// Drops everything about a chunk that was unloaded.
+pub fn Rules.forget_chunk(mut rules: Rules, chunk: world.ChunkPos) {
+    rules.block_ticks.forget(chunk)
+    rules.fluid_ticks.forget(chunk)
+    rules.moving.retain { pos, _ => pos.chunk() != chunk }
+    rules.comparators.retain { pos, _ => pos.chunk() != chunk }
+    rules.detectors.retain { pos => pos.chunk() != chunk }
+}
+
 pub fn Rules.run_block_ticks<L: Level>(mut rules: Rules, mut level: L) {
-    for tick in rules.block_ticks.take_due(rules.time) {
+    for tick in rules.block_ticks.take_due(rules.time, level) {
         rules.block_ticks.running.remove(TickKey { pos: tick.pos, id: tick.id })
         let state = level.get_block(tick.pos)
         if gamedata.block_of(state).id == tick.id { on_tick(mut rules, mut level, tick.pos, state) }
@@ -81,7 +200,7 @@ pub fn Rules.run_block_ticks<L: Level>(mut rules: Rules, mut level: L) {
 }
 
 pub fn Rules.run_fluid_ticks<L: Level>(mut rules: Rules, mut level: L) {
-    for tick in rules.fluid_ticks.take_due(rules.time) {
+    for tick in rules.fluid_ticks.take_due(rules.time, level) {
         rules.fluid_ticks.running.remove(TickKey { pos: tick.pos, id: tick.id })
         let state = level.get_block(tick.pos)
         if fluid_id(fluid_of(state)) == tick.id { rules.tick_fluid(mut level, tick.pos, state) }
