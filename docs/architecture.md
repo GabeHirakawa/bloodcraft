@@ -264,6 +264,10 @@ are. `Me` holds both places for the length of a tick.
   in vanilla, and most goals think every other tick.
 - `walking.blood` moves the body along a path from `pathing`, with vanilla's acceleration and turns.
 - `mobs.blood` is the rest of a tick: what hurts a mob, its death and loot, and when it vanishes.
+- `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
+  animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
+  stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
+  animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
 
@@ -337,7 +341,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob` |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods

@@ -1,0 +1,403 @@
+/// Mobs that appear by themselves: monsters in the dark, and animals on new land.
+namespace bloodcraft
+
+/// Where mobs may appear now: the chunks around players.
+pub struct Grounds {
+    /// The chunks of the players when `chunks` was made.
+    priv centers: Vec<world.ChunkPos>
+    priv chunks: Vec<world.ChunkPos>
+}
+
+pub fn Grounds.new() -> Grounds { Grounds { centers: [], chunks: [] } }
+
+/// What a kind of mob asks of the place where it appears.
+@derive(Copy)
+priv enum Habitat {
+    /// Any floor that is dark enough.
+    Dark
+    /// The same, but under the open sky.
+    DarkOutside
+    /// A bright place on top of one of these blocks. Some kinds do not mind plants and the like there.
+    Bright { on: gamedata.Tag, is_open: bool }
+}
+
+/// The kinds of mobs with a limit that this server lets appear. The others live in water or fly.
+priv const CATEGORIES: [gamedata.SpawnCategory; 2] = [.Monster, .Creature]
+/// How many of each may be there for every `AREA` chunks, and near each player.
+priv const LIMITS: [u32; 2] = [70, 10]
+priv const AREA: u64 = 17 * 17
+/// How many chunks around a player's own are considered, in each direction.
+priv const SPAWN_CHUNKS: i32 = 8
+/// How far from every player and from the world's spawn mobs appear.
+priv const TOO_NEAR: f64 = 24.0
+/// Animals appear only every so many ticks. Most come with the land.
+priv const ANIMALS_EVERY: u64 = 400
+priv const BABY_CHANCE: f32 = 0.05
+
+/// How many mobs there are of each of the `CATEGORIES`: in all, and near each player.
+priv struct Census { all: [u32; 2], near: Vec<[u32; 2]> }
+
+/// Kinds that are missing here do not appear yet, because they cannot do yet what makes them special.
+priv fn habitat_of(kind: gamedata.EntityType, biome: world.Biome) -> Option<Habitat> {
+    if kind == gamedata.entity.HUSK { return .Some(.DarkOutside) }
+    if kind == gamedata.entity.ZOMBIE || kind == gamedata.entity.ZOMBIE_VILLAGER || kind == gamedata.entity.SPIDER
+        || kind == gamedata.entity.CAVE_SPIDER
+    {
+        return .Some(.Dark)
+    }
+    let on = if kind == gamedata.entity.MOOSHROOM {
+        gamedata.block_tag.MOOSHROOMS_SPAWNABLE_ON
+    } else if kind == gamedata.entity.WOLF {
+        gamedata.block_tag.WOLVES_SPAWNABLE_ON
+    } else if kind == gamedata.entity.RABBIT {
+        gamedata.block_tag.RABBITS_SPAWNABLE_ON
+    } else if kind == gamedata.entity.ARMADILLO {
+        gamedata.block_tag.ARMADILLO_SPAWNABLE_ON
+    } else if kind == gamedata.entity.CAMEL {
+        gamedata.block_tag.CAMELS_SPAWNABLE_ON
+    } else if kind == gamedata.entity.GOAT {
+        gamedata.block_tag.GOATS_SPAWNABLE_ON
+    } else if kind == gamedata.entity.FOX {
+        gamedata.block_tag.FOXES_SPAWNABLE_ON
+    } else if kind == gamedata.entity.POLAR_BEAR
+        && gamedata.biome_tag.POLAR_BEARS_SPAWN_ON_ALTERNATE_BLOCKS.contains(biome.id)
+    {
+        gamedata.block_tag.POLAR_BEARS_SPAWNABLE_ON_ALTERNATE
+    } else if kind == gamedata.entity.COW || kind == gamedata.entity.PIG || kind == gamedata.entity.SHEEP
+        || kind == gamedata.entity.CHICKEN || is_horse(kind) || kind == gamedata.entity.PANDA
+        || kind == gamedata.entity.POLAR_BEAR
+    {
+        gamedata.block_tag.ANIMALS_SPAWNABLE_ON
+    } else {
+        return .None
+    }
+    .Some(.Bright { on, is_open: kind != gamedata.entity.FOX && kind != gamedata.entity.PANDA })
+}
+
+priv fn is_horse(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.HORSE || kind == gamedata.entity.DONKEY || kind == gamedata.entity.LLAMA
+}
+
+/// How many of a kind one attempt can bring at most.
+priv fn largest_cluster(kind: gamedata.EntityType) -> u32 {
+    if kind == gamedata.entity.WOLF { 8 } else if is_horse(kind) || kind == gamedata.entity.CAMEL { 6 } else { 4 }
+}
+
+/// How likely each animal of a group is a baby. The first never is one.
+priv fn baby_chance(kind: gamedata.EntityType) -> f32 {
+    if kind == gamedata.entity.POLAR_BEAR { 1.0 } else if is_horse(kind) { 0.2 } else { BABY_CHANCE }
+}
+
+/// Lets mobs appear around players, as far as there is room for more, and animals on new land.
+pub fn Game.spawn_mobs(mut game: Game) {
+    let land = game.chunks.take_new_land()
+    if !game.rules.on(.SpawnMobs) { return }
+    if !game.config.flat { for pos in land { game.settle(pos) } }
+
+    game.survey()
+    let chunks = game.entities.grounds.chunks.len()
+    if chunks == 0 { return }
+    let census = game.count_mobs()
+    let wants_monsters = game.rules.on(.SpawnMonsters) && !(game.difficulty is .Peaceful)
+    let is_time: [bool; 2] = [wants_monsters, game.age % ANIMALS_EVERY == 0]
+    for category in 0u64..2 {
+        let most = LIMITS[category].to_u64() * chunks / AREA
+        if !is_time[category] || census.all[category].to_u64() >= most { continue }
+        // Somewhere else every time, or the first chunks would use up the limit.
+        let first = game.entities.random.below(chunks)
+        for i in 0..chunks {
+            let pos = game.entities.grounds.chunks[(first + i) % chunks]
+            if game.has_room(census, category, pos) { game.spawn_in(pos, category, mut census) }
+        }
+    }
+}
+
+/// Finds the chunks around players again if one of them went into another chunk.
+priv fn Game.survey(mut game: Game) {
+    let centers = [player.position.block().chunk() for player in game.players if player.is_present()]
+    if centers == game.entities.grounds.centers { return }
+    let known: Set<world.ChunkPos> = Set.new()
+    let chunks: Vec<world.ChunkPos> = []
+    for center in centers {
+        for x in center.x - SPAWN_CHUNKS..center.x + SPAWN_CHUNKS + 1 {
+            for z in center.z - SPAWN_CHUNKS..center.z + SPAWN_CHUNKS + 1 {
+                let pos = world.ChunkPos { x, z }
+                if known.insert(pos) { chunks.push(pos) }
+            }
+        }
+    }
+    game.entities.grounds = Grounds { centers, chunks }
+}
+
+priv fn Game.count_mobs(game: Game) -> Census {
+    let census = Census { all: [0, 0], near: Vec.filled(game.players.len(), [0, 0]) }
+    for entity in game.entities.list {
+        let .Mob { slot } = entity.what else { continue }
+        if entity.gone || game.entities.mobs[slot].persistent { continue }
+        if category_index(entity.kind) is .Some(category) { game.count(mut census, category, entity.chunk) }
+    }
+    census
+}
+
+priv fn category_index(kind: gamedata.EntityType) -> Option<u64> {
+    let category = kind.category()
+    CATEGORIES[0..CATEGORIES.len()].find_index { known => known == category }
+}
+
+priv fn Game.count(game: Game, mut census: Census, category: u64, chunk: world.ChunkPos) {
+    census.all[category] += 1
+    for who in 0..game.players.len() {
+        if game.players[who].is_near_chunk(chunk) { census.near[who][category] += 1 }
+    }
+}
+
+/// Whether some player near the chunk has fewer mobs around than there may be.
+priv fn Game.has_room(game: Game, census: Census, category: u64, chunk: world.ChunkPos) -> bool {
+    for who in 0..game.players.len() {
+        if census.near[who][category] < LIMITS[category] && game.players[who].is_near_chunk(chunk) { return true }
+    }
+    false
+}
+
+priv fn Player.is_near_chunk(player: Player, chunk: world.ChunkPos) -> bool {
+    let x = (chunk.x * 16 + 8).to_f64() - player.position.x
+    let z = (chunk.z * 16 + 8).to_f64() - player.position.z
+    x * x + z * z < FAR * FAR && player.is_present()
+}
+
+/// One attempt to put a few mobs of a category around a random place in a chunk.
+priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut census: Census) {
+    let x = chunk.x * 16 + game.entities.random.below(16).to_i32()
+    let z = chunk.z * 16 + game.entities.random.below(16).to_i32()
+    let .Some(top) = game.chunks.surface(x, z, .WorldSurface) else { return }
+    let bottom = world.OVERWORLD_HEIGHT.min_y()
+    let y = bottom + game.entities.random.below((top + 1 - bottom).to_u64()).to_i32()
+    if y <= bottom { return }
+    let start = world.BlockPos { x, y, z }
+    let .Some(state) = game.chunks.block(start) else { return }
+    if gamedata.facts(state).has(.ConductsRedstone) { return }
+
+    let appeared: u32 = 0
+    for _ in 0..3 {
+        let pos = start
+        let chosen: Option<gamedata.Spawner> = .None
+        let has_babies = false
+        let tries = game.entities.random.below(4).to_u32() + 1
+        let group: u32 = 0
+        let i: u32 = 0
+        while i < tries {
+            i += 1
+            pos.x += game.stray(6)
+            pos.z += game.stray(6)
+            let place = floor_of(pos)
+            if !game.is_apart(place) { continue }
+            if chosen is .None {
+                let biome = world.Biome { id: game.chunks.biome(pos) }
+                let .Some(spawner) = game.choose_spawner(biome, CATEGORIES[category]) else { break }
+                chosen = .Some(spawner)
+                tries = game.group_size(spawner)
+                has_babies = is_zombie(spawner.kind) && game.entities.random.unit_f32() < BABY_CHANCE
+            }
+            let .Some(gamedata.Spawner { kind, .. }) = chosen else { break }
+            if !game.suits(kind, pos) || !game.has_space(kind, place) { continue }
+            let is_baby = has_babies || !is_zombie(kind) && group > 0 && game.has_baby(kind)
+            if game.spawn_mob(kind, place, is_baby) is .None { return }
+            game.count(mut census, category, pos.chunk())
+            group += 1
+            appeared += 1
+            if appeared >= largest_cluster(kind) { return }
+        }
+    }
+}
+
+priv fn floor_of(pos: world.BlockPos) -> world.Vec3 {
+    world.Vec3 { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 }
+}
+
+/// A step of less than `most` in either direction, and most often a short one.
+priv fn Game.stray(mut game: Game, most: u64) -> i32 {
+    game.entities.random.below(most).to_i32() - game.entities.random.below(most).to_i32()
+}
+
+/// Whether the place is neither too near to players or the world's spawn nor too far from players.
+priv fn Game.is_apart(game: Game, place: world.Vec3) -> bool {
+    let .Some(who) = game.nearest_player(place, FAR) else { return false }
+    let least = TOO_NEAR * TOO_NEAR
+    physics.distance_squared(game.players[who].position, place) > least
+        && physics.distance_squared(game.spawn, place) >= least
+}
+
+priv fn Game.choose_spawner(
+    mut game: Game,
+    biome: world.Biome,
+    category: gamedata.SpawnCategory,
+) -> Option<gamedata.Spawner> {
+    let weight = gamedata.spawn_weight(biome, category)
+    if weight == 0 { return .None }
+    gamedata.pick_spawner(biome, category, game.entities.random.below(weight.to_u64()).to_u32())
+}
+
+priv fn Game.group_size(mut game: Game, spawner: gamedata.Spawner) -> u32 {
+    let extra = std.u32.saturating_sub(spawner.most, spawner.least)
+    spawner.least + game.entities.random.below(extra.to_u64() + 1).to_u32()
+}
+
+priv fn Game.has_baby(mut game: Game, kind: gamedata.EntityType) -> bool {
+    kind.category() is .Creature && game.entities.random.unit_f32() <= baby_chance(kind)
+}
+
+/// Whether mobs of this kind appear at `pos`, which includes some luck with the light.
+priv fn Game.suits(mut game: Game, kind: gamedata.EntityType, pos: world.BlockPos) -> bool {
+    let .Some(habitat) = game.habitat_at(kind, pos) else { return false }
+    game.is_open(habitat, pos) && game.has_right_light(habitat, pos) && game.is_welcome(kind, pos)
+}
+
+priv fn Game.habitat_at(game: Game, kind: gamedata.EntityType, pos: world.BlockPos) -> Option<Habitat> {
+    habitat_of(kind, world.Biome { id: game.chunks.biome(pos) })
+}
+
+/// Whether there is a floor below `pos` and nothing that keeps mobs away above it.
+priv fn Game.is_open(game: Game, habitat: Habitat, pos: world.BlockPos) -> bool {
+    if habitat is .Bright { is_open: false, .. } { return true }
+    let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+    gamedata.facts(floor).has(.MobsAppearOn) && game.is_empty_for_mobs(pos) && game.is_empty_for_mobs(pos.neighbor(.Up))
+}
+
+/// Whether light and floor are what the kind asks for.
+priv fn Game.has_right_light(mut game: Game, habitat: Habitat, pos: world.BlockPos) -> bool {
+    match habitat {
+        .Dark => game.is_dark_enough(pos),
+        .DarkOutside => game.chunks.light(.Sky, pos) == 15 && game.is_dark_enough(pos),
+        .Bright { on, .. } => {
+            let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+            on.contains(gamedata.block_of(floor).id)
+                && std.num.max(game.chunks.light(.Sky, pos), game.chunks.light(.Block, pos)) > 8
+        }
+    }
+}
+
+/// Animals like grass at any time, and other ground only by day.
+priv fn Game.is_welcome(game: Game, kind: gamedata.EntityType, pos: world.BlockPos) -> bool {
+    if !(kind.category() is .Creature) || kind == gamedata.entity.MOOSHROOM { return true }
+    let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+    gamedata.block_of(floor) == gamedata.block.GRASS_BLOCK || game.brightness(pos) >= 0.5
+}
+
+/// Whether nothing at `pos` keeps mobs from appearing in it. That is more than room for them.
+priv fn Game.is_empty_for_mobs(game: Game, pos: world.BlockPos) -> bool {
+    let state = game.chunks.block(pos) ?? world.AIR
+    if state.is_air() { return true }
+    let facts = gamedata.facts(state)
+    let block = gamedata.block_of(state)
+    !facts.has(.FullCube) && !facts.has(.SignalSource) && facts.fluid == 0
+        && !gamedata.block_tag.PREVENT_MOB_SPAWNING_INSIDE.contains(block.id)
+        && !pathing.hurts_to_touch(state)
+}
+
+priv fn Game.is_dark_enough(mut game: Game, pos: world.BlockPos) -> bool {
+    let sky = game.chunks.light(.Sky, pos).to_i32()
+    if game.chunks.light(.Block, pos) > 0 || sky > game.entities.random.below(32).to_i32() { return false }
+    let dimming = if game.weather.is_thundering() { 10 } else { game.darkness().to_i32() }
+    sky - dimming <= game.entities.random.below(8).to_i32()
+}
+
+/// Whether a mob fits at `place` without touching a block, a fluid, a player or another mob.
+priv fn Game.has_space(game: Game, kind: gamedata.EntityType, place: world.Vec3) -> bool {
+    let body = physics.Body.at(place, kind.width().to_f64(), kind.height().to_f64())
+    let box = body.bounds()
+    if !physics.is_free(game.chunks, box) || !game.is_dry(kind, body) { return false }
+    if game.players.any({ player => player.is_present() && physics.overlaps(player.bounds(), box) }) { return false }
+    !game.entities.touching(box).any { at => game.mob_at(at) is .Some(_) }
+}
+
+priv fn Game.is_dry(game: Game, kind: gamedata.EntityType, body: physics.Body) -> bool {
+    let depth = body.depth(game.chunks, kind.eye_height().to_f64())
+    depth.water == 0.0 && depth.lava == 0.0
+}
+
+/// Puts the first animals on new land. Draws the same numbers as vanilla, so that the same seed has the
+/// same animals in the same places.
+priv fn Game.settle(mut game: Game, chunk: world.ChunkPos) {
+    let corner = world.BlockPos { x: chunk.x * 16, y: world.OVERWORLD_HEIGHT.end_y() - 1, z: chunk.z * 16 }
+    let biome = world.Biome { id: game.chunks.biome(corner) }
+    let weight = gamedata.spawn_weight(biome, .Creature)
+    if weight == 0 { return }
+    let random = terrain.Random.legacy_worldgen()
+    let _ = random.set_decoration_seed(game.config.world_seed, corner.x, corner.z)
+    while random.next_f32() < gamedata.animal_chance(biome) {
+        let roll = random.next_below(weight.to_i32()).to_u32()
+        let .Some(spawner) = gamedata.pick_spawner(biome, .Creature, roll) else { return }
+        game.settle_group(chunk, spawner, mut random)
+    }
+}
+
+/// Tries for each animal before giving up on it.
+priv const SETTLING_TRIES: u32 = 4
+
+priv fn Game.settle_group(
+    mut game: Game,
+    chunk: world.ChunkPos,
+    spawner: gamedata.Spawner,
+    mut random: terrain.Random,
+) {
+    let count = spawner.least.to_i32()
+    if spawner.most > spawner.least { count = random.next_between(count, spawner.most.to_i32()) }
+    let start_x = chunk.x * 16 + random.next_below(16)
+    let start_z = chunk.z * 16 + random.next_below(16)
+    let x = start_x
+    let z = start_z
+    let group: u32 = 0
+    for _ in 0..count {
+        for _ in 0..SETTLING_TRIES {
+            let outcome = game.settle_one(chunk, spawner.kind, x, z, group, mut random)
+            // Vanilla tries the same place again if the animal itself does not fit there.
+            if outcome is .NoRoom { continue }
+            // The next one stands nearby, still in this chunk.
+            x += random.next_below(5) - random.next_below(5)
+            z += random.next_below(5) - random.next_below(5)
+            while x >> 4 != chunk.x || z >> 4 != chunk.z {
+                x = start_x + random.next_below(5) - random.next_below(5)
+                z = start_z + random.next_below(5) - random.next_below(5)
+            }
+            if outcome is .Settled {
+                group += 1
+                break
+            }
+        }
+    }
+}
+
+priv enum Outcome { Settled, BadGround, NoRoom }
+
+priv fn Game.settle_one(
+    mut game: Game,
+    chunk: world.ChunkPos,
+    kind: gamedata.EntityType,
+    x: i32,
+    z: i32,
+    group: u32,
+    mut random: terrain.Random,
+) -> Outcome {
+    let .Some(top) = game.chunks.surface(x, z, .MotionBlockingNoLeaves) else { return .BadGround }
+    // Not so close to the edge that it would reach into a chunk that may not be there yet.
+    let width = kind.width().to_f64()
+    let place = world.Vec3 {
+        x: x.to_f64().clamp((chunk.x * 16).to_f64() + width, (chunk.x * 16 + 16).to_f64() - width)
+        y: top.to_f64()
+        z: z.to_f64().clamp((chunk.z * 16).to_f64() + width, (chunk.z * 16 + 16).to_f64() - width)
+    }
+    let .Some(habitat) = game.habitat_at(kind, world.BlockPos { x, y: top, z }) else { return .BadGround }
+    if !game.is_open(habitat, world.BlockPos { x, y: top, z }) { return .BadGround }
+    let body = physics.Body.at(place, width, kind.height().to_f64())
+    if !physics.is_free(game.chunks, body.bounds()) || !game.has_right_light(habitat, place.block()) { return .NoRoom }
+    let yaw = random.next_f32() * 360.0
+    // Vanilla lets the first animals stand in each other. They make room soon.
+    if !game.is_welcome(kind, place.block()) || !game.is_dry(kind, body) { return .BadGround }
+    let is_baby = group > 0 && game.has_baby(kind)
+    let .Some(id) = game.spawn_mob(kind, place, is_baby) else { return .BadGround }
+    if game.entities.find(id) is .Some(at) {
+        game.entities.list[at].rotation.yaw = yaw
+        game.entities.list[at].head_yaw = yaw
+    }
+    .Settled
+}
