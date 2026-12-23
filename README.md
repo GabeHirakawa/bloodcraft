@@ -4,6 +4,8 @@ A Minecraft Java Edition server written in [Blood](https://github.com/anomalyco/
 
 Target: Minecraft 26.4.1 (protocol 779, data version 5141). Early work in progress.
 
+Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.
+
 ## Build and run
 
 You need Linux x86-64 or arm64, or macOS 15+ on Apple Silicon, with Clang 16 or later.
@@ -59,5 +61,12 @@ unless you say otherwise. Blood's cryptography has had no security audit yet.
 Read [AGENTS.md](AGENTS.md) for the workflow and [docs/architecture.md](docs/architecture.md) for the
 package layout.
 
-Bloodcraft is not an official Minecraft product and is not approved by or associated with Mojang or
-Microsoft. The repository holds no Mojang code or assets.
+## What comes from Minecraft
+
+The repository holds none of Mojang's jars, textures, sounds or data pack files. The tables in the
+`generated` folders, such as block states, recipes and loot, are facts about the game that
+[tools/extract](tools/extract/run.sh) read from the official server and wrote in a form of our own.
+
+## License
+
+[MIT](LICENSE). It covers this project's own code, not what belongs to Mojang.
