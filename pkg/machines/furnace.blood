@@ -1,0 +1,190 @@
+/// Furnaces, blast furnaces and smokers. Fields are what clients and saves call by similar names.
+namespace machines
+
+@derive(Copy, Eq, Show)
+pub enum FurnaceKind { Furnace, BlastFurnace, Smoker }
+
+/// A furnace apart from its slots, which are `INPUT`, `FUEL` and `OUTPUT`. Times are in ticks.
+pub struct Furnace {
+    pub kind: FurnaceKind
+    /// How long it still burns, and how long that fuel burns in all.
+    pub lit_left: u32
+    pub lit_total: u32
+    /// How far it is with this item, and how long the item takes.
+    pub cooked: u32
+    pub cook_total: u32
+    speed: f32
+    /// How often it used each recipe since someone last took the experience.
+    used: Vec<(gamedata.Recipe, u32)>
+    /// What it was cooking in the last tick, and the recipe for that.
+    input: Option<items.ItemStack>
+    recipe: Option<gamedata.Recipe>
+}
+
+pub const FURNACE_SLOTS: u64 = 3
+pub const INPUT: u64 = 0
+priv const FUEL: u64 = 1
+pub const OUTPUT: u64 = 2
+/// The time that vanilla assumes while there is nothing that cooks.
+priv const USUAL_COOK_TICKS: u32 = 200
+
+pub fn Furnace.new(kind: FurnaceKind) -> Furnace {
+    Furnace {
+        kind
+        lit_left: 0
+        lit_total: 0
+        cooked: 0
+        cook_total: 0
+        speed: 1.0
+        used: []
+        input: .None
+        recipe: .None
+    }
+}
+
+pub fn FurnaceKind.recipes(kind: FurnaceKind) -> gamedata.RecipeKind {
+    match kind {
+        .Furnace => .Smelting,
+        .BlastFurnace => .Blasting,
+        .Smoker => .Smoking,
+    }
+}
+
+pub fn Furnace.is_lit(furnace: Furnace) -> bool { furnace.lit_left > 0 }
+
+/// The numbers that the window shows, in the order of the protocol.
+pub fn Furnace.numbers(furnace: Furnace) -> [u32; 4] {
+    [furnace.lit_left, furnace.lit_total, furnace.cooked, furnace.cook_total]
+}
+
+/// Works for a tick. What finds no place goes to `fallen`. Answers whether there is more to do: if
+/// not, nothing happens until the slots change.
+pub fn Furnace.tick(
+    mut furnace: Furnace, mut slots: Vec<Option<items.ItemStack>>, mut fallen: Vec<items.ItemStack>,
+) -> bool
+    requires slots.len() == FURNACE_SLOTS
+{
+    furnace.look_at(slots[INPUT])
+    if furnace.lit_left > 0 { furnace.lit_left -= 1 }
+    let has_input = slots[INPUT] is .Some(_)
+    if furnace.is_lit() || has_input && slots[FUEL] is .Some(_) {
+        if !has_input {
+            furnace.cooked = 0
+        } else if furnace.recipe is .Some(recipe) {
+            // Items without a recipe leave the progress alone, as in vanilla.
+            furnace.cook(recipe, mut slots, mut fallen)
+        }
+    } else if furnace.cooked > 0 {
+        furnace.cooked = std.num.min(if furnace.cooked > 2 { furnace.cooked - 2 } else { 0 }, furnace.cook_total)
+    }
+    furnace.is_lit() || furnace.cooked > 0
+}
+
+/// Starts over if other items were put in.
+priv fn Furnace.look_at(mut furnace: Furnace, input: Option<items.ItemStack>) {
+    let .Some(stack) = input else {
+        furnace.input = .None
+        return
+    }
+    let is_same = if furnace.input is .Some(before) { items.can_stack(before, stack) } else { false }
+    if is_same { return }
+    furnace.input = .Some(stack.clone())
+    furnace.recipe = menus.cooking_recipe(furnace.kind.recipes(), stack.item)
+    furnace.cook_total = match furnace.recipe {
+        .Some(recipe) => furnace.time_for(recipe),
+        .None => USUAL_COOK_TICKS,
+    }
+    furnace.cooked = 0
+}
+
+priv fn Furnace.time_for(furnace: Furnace, recipe: gamedata.Recipe) -> u32 {
+    (recipe.cook_ticks().to_f32() / furnace.speed).ceil().to_u32()
+}
+
+priv fn Furnace.cook(
+    mut furnace: Furnace,
+    recipe: gamedata.Recipe,
+    mut slots: Vec<Option<items.ItemStack>>,
+    mut fallen: Vec<items.ItemStack>,
+) {
+    let .Some(item) = recipe.result() else { return }
+    let made = items.ItemStack.new(item, recipe.result_count())
+    if !has_room(slots[OUTPUT], made) {
+        furnace.cooked = 0
+        return
+    }
+    if !furnace.is_lit() { furnace.light(recipe, mut slots, mut fallen) }
+    if !furnace.is_lit() {
+        furnace.cooked = 0
+        return
+    }
+    furnace.cooked += 1
+    if furnace.cooked < furnace.cook_total { return }
+    furnace.cooked = 0
+    furnace.cook_total = furnace.time_for(recipe)
+    let there: u8 = if slots[OUTPUT] is .Some(stack) { stack.count } else { 0 }
+    slots[OUTPUT] = .Some(items.ItemStack { count: there + made.count, ..made })
+    // The water of a sponge runs into a bucket in the fuel slot.
+    let is_sponge = slots[INPUT] is .Some(wet) && wet.item == gamedata.item.WET_SPONGE
+    if is_sponge && slots[FUEL] is .Some(bucket) && bucket.item == gamedata.item.BUCKET {
+        slots[FUEL] = .Some(items.ItemStack.new(gamedata.item.WATER_BUCKET))
+    }
+    let _ = items.take_from(mut slots[INPUT], 1)
+    furnace.count_use(recipe)
+}
+
+priv fn has_room(slot: Option<items.ItemStack>, made: items.ItemStack) -> bool {
+    let .Some(there) = slot else { return true }
+    items.can_stack(there, made) && there.count + made.count <= made.max_stack()
+}
+
+/// Burns the next piece of fuel, if that is what is in the slot.
+priv fn Furnace.light(
+    mut furnace: Furnace,
+    recipe: gamedata.Recipe,
+    mut slots: Vec<Option<items.ItemStack>>,
+    mut fallen: Vec<items.ItemStack>,
+) {
+    let .Some(fuel) = slots[FUEL].clone() else { return }
+    // The fast ones burn fuel twice as fast too, so that it cooks as many items.
+    let hurry: u32 = if furnace.kind is .Furnace { 1 } else { 2 }
+    furnace.lit_left = fuel.item.burn_ticks().to_u32() / hurry
+    furnace.lit_total = furnace.lit_left
+    furnace.speed = if furnace.lit_left > 0 { hurry.to_f32() } else { 1.0 }
+    if furnace.cook_total > 0 && furnace.cooked < furnace.cook_total {
+        // Another speed keeps the part that is done.
+        let done = furnace.cooked.to_f32() / furnace.cook_total.to_f32()
+        furnace.cook_total = furnace.time_for(recipe)
+        furnace.cooked = (done * furnace.cook_total.to_f32()).ceil().to_u32()
+    }
+    if furnace.lit_left > 0 { use_one(mut slots[FUEL], mut fallen) }
+}
+
+/// Takes one item, and leaves what remains of it, such as an empty bucket, there or beside the block.
+priv fn use_one(mut slot: Option<items.ItemStack>, mut fallen: Vec<items.ItemStack>) {
+    let .Some(used) = items.take_from(mut slot, 1) else { return }
+    let .Some(rest) = used.item.crafting_remainder() else { return }
+    if slot is .None { slot = .Some(items.ItemStack.new(rest)) } else { fallen.push(items.ItemStack.new(rest)) }
+}
+
+priv fn Furnace.count_use(mut furnace: Furnace, recipe: gamedata.Recipe) {
+    if furnace.used.find_index({ each => each.0 == recipe }) is .Some(at) {
+        furnace.used[at].1 += 1
+    } else {
+        furnace.used.push((recipe, 1))
+    }
+}
+
+/// Hands out the experience for what it cooked, one amount for each recipe.
+pub fn Furnace.take_experience(mut furnace: Furnace, mut random: std.rand.Rng) -> Vec<u32> {
+    let amounts: Vec<u32> = []
+    for (recipe, times) in furnace.used {
+        let earned = times.to_f32() * recipe.experience()
+        let whole = earned.floor()
+        // A part of a point is a chance of one.
+        let extra: u32 = if random.unit_f32() < earned - whole { 1 } else { 0 }
+        amounts.push(whole.to_u32() + extra)
+    }
+    furnace.used.clear()
+    amounts
+}

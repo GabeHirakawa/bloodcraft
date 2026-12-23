@@ -48,13 +48,14 @@ PROPERTIES = {
 
 #: Without properties, the state that a block has by default.
 BLOCKS = (
-    "air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box",
-    "water", "water[level=1]", "redstone_lamp", "redstone_lamp[lit=true]",
+    *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
+    *("brewing_stand", "water", "water[level=1]", "redstone_lamp", "redstone_lamp[lit=true]"),
 )
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
-    "lever redstone_lamp oak_door water_bucket"
+    "lever redstone_lamp oak_door water_bucket "
+    "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle"
 ).split()
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
@@ -139,7 +140,7 @@ def extract(directory: Path) -> None:
         "cover_states": states(COVER),
         "items": {name: registry("item", name) for name in ITEMS},
         "components": {"damage": registry("data_component_type", "damage")},
-        "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box")},
+        "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand")},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
         "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
         **{

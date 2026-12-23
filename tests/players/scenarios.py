@@ -225,15 +225,18 @@ async def players_see_each_other(target: Target) -> None:
 
 
 def _building_site(player: Player) -> Position:
-    """Solid ground within reach, away from anyone standing at spawn. Bare
-    ground if there is any, else ground under a small plant or snow."""
+    """Solid ground within reach, with nobody on it. Bare ground if there is any, else
+    ground under a small plant or snow."""
     assert player.position is not None
     px, py, pz = (int(part // 1) for part in player.position)
     ring = [(dx, dz) for r in (2, 3, 1) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r]
+    # Nothing can be built where a player or an animal stands, and that may be a wide one.
+    bodies = [e.position for e in player.entities.values() if e.kind != protocol.ITEM_ENTITY]
+    taken = lambda x, z: any(max(abs(x + 0.5 - body[0]), abs(z + 0.5 - body[2])) < 1.5 for body in bodies)
     # Search near the player's feet, since the top of the column may be a tree.
     solid = protocol.GROUND_STATES
     for bare in (True, False):
-        for x, z in ((px + dx, pz + dz) for dx, dz in ring):
+        for x, z in ((px + dx, pz + dz) for dx, dz in ring if not taken(px + dx, pz + dz)):
             for y in range(py + 1, py - 4, -1):
                 ground, cover, above = (player.block((x, y + up, z)) for up in range(3))
                 covers = protocol.AIR_STATES if bare else protocol.COVER_STATES
@@ -785,3 +788,44 @@ async def shulker_boxes(target: Target) -> None:
         for slot in (54, 55):
             player.click(slot, 0, QUICK_MOVE)
         await _expect_slots(player, {0: stack("stone", 10), 55: stack("shulker_box")})
+
+
+@scenario
+async def furnaces(target: Target) -> None:
+    """A blast furnace smelts iron, and shows how far it is."""
+    async with target.player("smith") as player:
+        await _clear(player)
+        spot = await _put(player, "blast_furnace")
+        player.set_creative(36, protocol.ITEMS["raw_iron"], 2)
+        player.set_creative(37, protocol.ITEMS["coal"], 1)
+        unlit = player.block(spot)
+        await _open(player, spot, "blast_furnace")
+        for slot in (30, 31):  # Where the hotbar starts in this window.
+            player.click(slot, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.windows[player.window][2] == stack("iron_ingot"), "an ingot", 15)
+        await player.wait_for(lambda: player.numbers.get(3) == 100, "the time that an ingot takes")
+        expect(player.numbers[1] == 800, f"coal burns for {player.numbers[1]} ticks in a blast furnace, not 800")
+        expect(600 < player.numbers[0] <= 705, f"{player.numbers[0]} of 800 ticks are left after one ingot")
+        expect(player.block(spot) != unlit, "the furnace does not glow")
+        await player.wait_for(lambda: player.windows[player.window][2] == stack("iron_ingot", 2), "the second ingot", 15)
+        player.click(2, 0, QUICK_MOVE)
+        await _expect_slots(player, {38: stack("iron_ingot", 2)})
+        player.dig(spot)
+        await player.wait_for(lambda: player.window == 0, "the window to close with its furnace")
+
+
+@scenario
+async def brewing_stands(target: Target) -> None:
+    """A brewing stand takes blaze powder and shows its bottles."""
+    async with target.player("brewer") as player:
+        await _clear(player)
+        spot = await _put(player, "brewing_stand")
+        player.set_creative(36, protocol.ITEMS["blaze_powder"], 3)
+        player.set_creative(37, protocol.ITEMS["glass_bottle"], 2)
+        empty = player.block(spot)
+        await _open(player, spot, "brewing_stand")
+        for slot in (32, 33):  # Where the hotbar starts in this window.
+            player.click(slot, 0, QUICK_MOVE)
+        await _expect_slots(player, {0: stack("glass_bottle"), 1: stack("glass_bottle"), 4: stack("blaze_powder", 2)})
+        await player.wait_for(lambda: player.numbers.get(1) == 20 and player.numbers.get(3) == 20, "twenty rounds of fuel")
+        await player.wait_for(lambda: player.block(spot) != empty, "the bottles to show")
