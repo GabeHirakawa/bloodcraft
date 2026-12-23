@@ -1,0 +1,116 @@
+namespace players
+
+/// What a server offers a player to type, as a tree of words and arguments.
+pub struct Commands { priv nodes: Vec<CommandNode>, priv root: u64 }
+
+@derive(Copy, Eq)
+priv enum NodeKind { Root, Literal, Argument }
+
+pub struct CommandNode {
+    priv kind: NodeKind
+    pub name: str
+    /// What an argument may be, such as `entity`. Empty for words.
+    pub argument: str
+    /// Whether the command may end here.
+    pub is_executable: bool
+    /// Whether the client asks the server how to complete the argument.
+    pub asks_server: bool
+    priv children: Vec<u64>
+    priv redirect: Option<u64>
+}
+
+pub fn Reader.commands(mut r: Reader) -> Commands fails { Trouble } {
+    let nodes: Vec<CommandNode> = []
+    for _ in 0..r.count()? { nodes.push(r.command_node()?) }
+    let root = r.count()?
+    for node in nodes {
+        for child in node.children { check_node(child, nodes.len())? }
+        if node.redirect is .Some(other) { check_node(other, nodes.len())? }
+    }
+    check_node(root, nodes.len())?
+    if nodes[root].kind != .Root { fail broken("a tree of commands whose root is no root") }
+    Commands { nodes, root }
+}
+
+priv fn check_node(index: u64, count: u64) fails { Trouble } {
+    if index >= count { fail broken("a pointer to command node $index of $count") }
+}
+
+/// Whether a command starts with this word.
+pub fn Commands.has(commands: Commands, name: str) -> bool { commands.child(commands.root, name) is .Some(_) }
+
+priv fn Commands.child(commands: Commands, at: u64, name: str) -> Option<u64> {
+    for child in commands.nodes[at].children {
+        if commands.nodes[child].name == name { return .Some(child) }
+    }
+    .None
+}
+
+/// The node that these words and names of arguments lead to.
+pub fn Commands.find(commands: Commands, path: str) -> CommandNode fails { Trouble } {
+    let at = commands.root
+    for name in path.split(" ") {
+        at = commands.nodes[at].redirect ?? at
+        let .Some(next) = commands.child(at, name) else { fail .Unmet { why: "there is no $name in the command $path" } }
+        at = next
+    }
+    commands.nodes[at].clone()
+}
+
+pub fn Reader.command_node(mut r: Reader) -> CommandNode fails { Trouble } {
+    let flags = r.u8()?
+    let kind = match flags & 3 {
+        0 => NodeKind.Root,
+        1 => NodeKind.Literal,
+        2 => NodeKind.Argument,
+        _ => fail broken("a command node with the flags $flags"),
+    }
+    if flags >= 64 { fail broken("a command node with the flags $flags") }
+    let node = CommandNode {
+        kind
+        name: ""
+        argument: ""
+        is_executable: flags & 4 != 0
+        asks_server: false
+        children: []
+        redirect: .None
+    }
+    for _ in 0..r.count()? { node.children.push(r.count()?) }
+    if flags & 8 != 0 { node.redirect = .Some(r.count()?) }
+    if kind != .Root { node.name = r.string()? }
+    if kind == .Argument {
+        node.argument = entry_name(gamedata.registry.COMMAND_ARGUMENT_TYPE, r.number()?)?
+        r.skip_properties(node.argument)?
+        if flags & 16 != 0 {
+            let source = entry_name(gamedata.registry.COMMAND_SUGGESTION_TYPE, r.number()?)?
+            node.asks_server = source == "ask_server"
+            if source == "literal" { for _ in 0..r.count()? { let _ = r.string()? } }
+        }
+    }
+    node
+}
+
+/// The name of an entry, without its namespace, in a registry that never changes.
+priv fn entry_name(registry: gamedata.Registry, id: u32) -> str fails { Trouble } {
+    if id >= registry.len().to_u32() { fail broken("entry $id of ${registry.name()}, which has ${registry.len()}") }
+    without_namespace(registry.entry_name(id.to_u16()))
+}
+
+/// Passes over what else the server says about an argument.
+pub fn Reader.skip_properties(mut r: Reader, argument: str) fails { Trouble } {
+    match argument {
+        "integer" | "float" | "time" => r.skip_bounds(4)?,
+        "long" | "double" => r.skip_bounds(8)?,
+        "entity" | "score_holder" => { let _ = r.u8()? }
+        "resource" | "resource_or_tag" | "resource_selector" => { let _ = r.string()? }
+        "vec2" | "vec3" => { let _ = r.boolean()? }
+        "loot_table" | "loot_predicate" | "loot_modifier" | "slot_source" => { let _ = r.number()? }
+        _ => if argument.starts_with("context_") { let _ = r.number()? },
+    }
+}
+
+pub fn Reader.skip_bounds(mut r: Reader, size: u64) fails { Trouble } {
+    let given = r.u8()?
+    if given & 1 != 0 { let _ = r.raw(size)? }
+    if given & 2 != 0 { let _ = r.raw(size)? }
+}

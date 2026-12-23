@@ -1,0 +1,157 @@
+/// Coming in, looking around and staying.
+namespace players
+
+/// The server list shows the version, the player count and a ping.
+priv fn status_ping(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let list = stage.connect(Player.asker())?
+    stage.wait(list, "the ping to come back") { player => player.pong is .Some(_) }?
+    expect(stage.players[list].pong == .Some(PING), "the ping came back as ${stage.players[list].pong}")?
+    let text = stage.players[list].status ?? ""
+    let status = std.json.decode<std.json.Value>(text) catch { _ => fail broken("the status is not JSON: $text") }
+    let version = number_at(status, "version", "protocol") ?? 0
+    expect(version == PROTOCOL_VERSION.to_i64(), "the status reports protocol $version")?
+    expect((number_at(status, "players", "max") ?? 0) > 0, "there is no room for players in $text")?
+    expect(status.get_view("description") is .Some(_), "the status has no description")?
+}
+
+priv fn number_at(value: std.json.Value, outer: str, inner: str) -> Option<i64> {
+    let .Some(part) = value.get_view(outer) else { return .None }
+    let .Some(number) = part.get_view(inner) else { return .None }
+    number.as_i64()
+}
+
+/// An outdated client is told why it cannot join, instead of being dropped.
+priv fn wrong_version(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let old = stage.connect(Player.joining(fresh_name("old")?, Client { version: PROTOCOL_VERSION - 1 }))?
+    let reason = stage.farewell(old)?
+    expect(!reason.is_empty(), "the server gave an empty reason")?
+}
+
+/// Nonsense ends that connection and leaves the server up for others.
+priv fn broken_packets(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let bystander = stage.join("bystander")?
+    let nonsense: Vec<(str, Vec<u8>)> = [
+        ("a frame length that never ends", b"\xff\xff\xff\xff\xff"),
+        ("an unknown packet id", b"\x01\x7f"),
+        ("a handshake cut short", b"\x03\x00\x8b\x06"),
+        // Complete apart from the length of -1 of the host, so nothing else is there to object to.
+        ("a negative length of text", b"\x0b\x00\x8b\x06\xff\xff\xff\xff\x0f\x63\xdd\x01"),
+    ]
+    for (what, bytes) in nonsense {
+        let sender = stage.connect(Player.sending(what, bytes))?
+        stage.wait_for_hang_up(sender, what)?
+    }
+    stage.settle(200)?
+    let list = stage.connect(Player.asker())?
+    stage.wait(list, "an answer after all the nonsense") { player => player.pong is .Some(_) }?
+    expect(stage.players[bystander].trouble is .None, "the bystander had to go too")?
+}
+
+/// A player logs in, gets registries and a position, and stands on something.
+priv fn join(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join("join")?
+    let player = stage.players[who]
+    expect(player.mode == 1, "the game mode is ${player.mode}; run the server in creative")?
+    expect(player.lists(player.name), "the player is not in their own list of players")?
+    for name in ["dimension_type", "worldgen/biome", "chat_type", "damage_type"] {
+        expect(player.registry_size(name) > 0, "there is no registry $name")?
+    }
+    expect(player.tagged.contains("block"), "blocks have no tags")?
+    let feet = player.at.block()
+    expect(player.top(feet.x, feet.z) is .Some(_), "there is nothing below the spawn position")?
+}
+
+/// A client without the game's own data gets all of it from the server.
+priv fn registries_in_full(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join("full", Client { has_pack: false })?
+    for registry in stage.players[who].registries {
+        for entry in registry.entries {
+            expect(entry.data is .Some(_), "${entry.name} of the registry ${registry.name} has no data")?
+        }
+    }
+}
+
+/// Every chunk in view arrives, makes sense, and is centered on the player.
+priv fn chunks(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join("chunks")?
+    let middle = stage.players[who].at.block().chunk()
+    stage.wait(who, "the chunks in view", { player => player.has_view(middle) }, 60)?
+    expect(stage.players[who].center == .Some(middle), "the view is centered on ${stage.players[who].center}, not $middle")?
+    expect(stage.players[who].batches > 0, "chunks came outside a batch")?
+}
+
+/// Whether every chunk is here that is certain to be in view.
+priv fn Player.has_view(player: Player, middle: world.ChunkPos) -> bool {
+    let reach = player.view_distance - 1
+    for dx in -reach..=reach {
+        for dz in -reach..=reach {
+            if dx * dx + dz * dz > reach * reach { continue }
+            if !player.chunks.contains(world.ChunkPos { x: middle.x + dx, z: middle.z + dz }) { return false }
+        }
+    }
+    true
+}
+
+/// Flying two chunks over moves the view, loads chunks and drops others.
+priv fn movement(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join("walker")?
+    let start = stage.players[who].at
+    let old = stage.players[who].center ?? start.block().chunk()
+    // Spawn may lie at the foot of a mountain.
+    let height = stage.find(who, "the chunks on the way", { player => player.highest_on_the_way(start) }, 30)? + 5
+    stage.rise(who, height.to_f64())?
+    stage.walk(who, world.Vec3 { x: start.x + 33.0, y: height.to_f64(), z: start.z }, 0.8)?
+    let center = world.ChunkPos { x: (start.x + 33.0).floor().to_i32() >> 4, z: old.z }
+    stage.wait(who, "the view to center on $center") { player => player.center == .Some(center) }?
+    let ahead = world.ChunkPos { x: center.x + stage.players[who].view_distance - 1, ..center }
+    stage.wait(who, "the chunk ahead", { player => player.chunks.contains(ahead) }, 20)?
+    stage.wait(who, "chunks behind to go") { player => player.count(.ForgetLevelChunk) > 0 }?
+}
+
+/// The highest block around the way that `movement` takes, once all of it is here.
+priv fn Player.highest_on_the_way(player: Player, start: world.Vec3) -> Option<i32> {
+    let feet = start.block()
+    let highest: i32 = -64
+    for x in feet.x - 8..feet.x + 36 {
+        for z in feet.z - 8..feet.z + 9 {
+            let .Some(top) = player.top(x, z) else { return .None }
+            highest = std.num.max(highest, top)
+        }
+    }
+    .Some(highest)
+}
+
+/// Joining, moving and leaving all show up for another player.
+priv fn players_see_each_other(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let watcher = stage.join("watcher")?
+    let mover = stage.join("mover")?
+    let uuid = stage.players[mover].uuid
+    let name = stage.players[mover].name.clone()
+    let shown = stage.find(watcher, "the other player to appear") { player => player.entity_of(uuid) }?
+    expect(shown.kind == gamedata.entity.PLAYER, "the other player shows as ${shown.kind.name()}")?
+    expect(stage.players[watcher].lists(name), "the other player is not in the list of players")?
+    let first = stage.players[watcher].uuid
+    stage.wait(mover, "the first player to appear") { player => player.entity_of(first) is .Some(_) }?
+    let start = stage.players[mover].at
+    stage.players[mover].fly()
+    // Clear of trees and slopes.
+    stage.walk(mover, world.Vec3 { y: start.y + 15.0, ..start })?
+    let goal = world.Vec3 { x: start.x + 3.0, y: start.y + 16.0, z: start.z - 2.0 }
+    stage.walk(mover, goal)?
+    stage.wait(watcher, "the other player to reach $goal") { player =>
+        if player.entity(shown.id) is .Some(entity) { is_near(entity.at, goal, 0.05) } else { false }
+    }?
+    stage.leave(mover)
+    stage.wait(watcher, "the other player to vanish") { player => player.entity(shown.id) is .None }?
+    stage.wait(watcher, "the list of players to drop the other") { player => !player.lists(name) }?
+}
+
+/// An idle player is kept for longer than a server's time-out.
+priv fn stays_connected(mut stage: Stage) needs { Outside } fails { Trouble } {
+    // The caretaker is mostly idle and has been here for a while.
+    let who = stage.caretaker ?? stage.join("idle")?
+    let deadline = stage.players[who].since + 35 * SECOND
+    while std.sys.Clock.now() < deadline { stage.settle(500)? }
+    let kept = stage.players[who].count(.KeepAlive)
+    expect(kept >= 2, "the server asked only $kept times in 35 s whether the player is still there")?
+}
