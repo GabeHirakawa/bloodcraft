@@ -2003,6 +2003,46 @@ async def frames_and_paintings(target: Target) -> None:
 
 
 @scenario
+async def armor_stands(target: Target) -> None:
+    """An armor stand is put down, dressed, undressed where it is clicked, and broken."""
+    async with target.player("tailor") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 2, z - 1.5)
+        player.look(0, 0)
+        await player.settle(0.1)
+        player.select(0)
+        player.hold(protocol.ITEMS["armor_stand"])
+        player.touch((x, ground, z), 1, 0.5, 1.0, 0.5)
+        spot = (x + 0.5, ground + 1.0, z + 0.5)
+        there = lambda: next((e for e in player.entities.values() if e.kind == protocol.STAND_ENTITY and e.position == spot), None)
+        stand = await player.wait_for(there, "the stand on the ground")
+        # What is as usual may go without saying.
+        expect(stand.looks.get(15, 0) == 0, f"a new stand looks like {stand.looks.get(15)}")
+        head = lambda: player.equipment.get(stand.id, {}).get(5)
+        player.hold(protocol.ITEMS["iron_helmet"])
+        player.use_on_entity(stand.id, 0.5)
+        await player.wait_for(lambda: head() == stack("iron_helmet"), "the helmet on the stand")
+        async with target.player("customer") as other:
+            worn = lambda: other.equipment.get(stand.id, {}).get(5)
+            await other.wait_for(lambda: worn() == stack("iron_helmet"), "the helmet for who comes later")
+        player.hold(protocol.ITEMS["stick"])
+        player.use_on_entity(stand.id, 0.5)
+        player.set_creative(36, 0, 0)
+        player.use_on_entity(stand.id, 1.0)
+        await player.settle(0.3)
+        expect(not player.equipment[stand.id].get(0), "a stand without arms holds a stick")
+        expect(head() is not None, "the helmet came off with a click on the chest")
+        player.use_on_entity(stand.id, 1.7)
+        in_hand = lambda: player.windows[0][36] == stack("iron_helmet")
+        await player.wait_for(lambda: head() is None and in_hand(), "the helmet back in the hand")
+        player.pick_entity(stand.id)
+        await player.wait_for(lambda: stack("armor_stand") in player.windows[0], "a stand from the pick block key")
+        player.attack(stand.id)
+        await player.wait_for(lambda: stand.id not in player.entities, "the stand to break")
+
+
+@scenario
 async def brewing_stands(target: Target) -> None:
     """A brewing stand takes blaze powder and shows its bottles."""
     async with target.player("brewer") as player:
