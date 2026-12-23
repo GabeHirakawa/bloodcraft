@@ -1,0 +1,203 @@
+/// Particles and what some kinds of them need to know.
+namespace protocol
+
+/// Colors have eight bits each for alpha, red, green and blue, from the highest.
+pub enum ParticleOptions {
+    Plain
+    Block { state: world.BlockState }
+    Dust { color: u32, scale: f32 }
+    FadingDust { from: u32, to: u32, scale: f32 }
+    Color { color: u32 }
+    /// The swirls of a potion.
+    Spell { color: u32, power: f32 }
+    /// One number, whose meaning is up to the particle.
+    Strength { value: f32 }
+    Delay { ticks: i32 }
+    Trail { target: world.Vec3, color: u32, ticks: u32 }
+    Vibration { target: world.BlockPos, ticks: i32 }
+    Item { stack: items.ItemStack }
+    /// How many blocks of water stand above the vent.
+    Geyser { depth: u32 }
+    GeyserBurst { depth: u32, impulse: f32 }
+}
+
+pub struct Particle {
+    pub kind: u16
+    pub options: ParticleOptions
+}
+
+/// Particles that appear together.
+pub struct ParticleCloud {
+    pub particle: Particle
+    pub at: world.Vec3
+    /// How far they spread, or which way a single one flies if `count` is 0.
+    pub spread: world.Vec3
+    pub speed: f32
+    pub count: u32
+    /// Has clients show them from far away, and even if the player asked for few particles.
+    pub force: bool
+}
+
+pub fn Packets.particles(mut out: Packets, cloud: ParticleCloud) {
+    begin(mut out, id.PlayClientbound.LevelParticles.index())
+    push_particle(mut out.body, cloud.particle)
+    push_bool(mut out.body, cloud.force)
+    // Whether to show them even to players who want the fewest. Vanilla never does for a command.
+    push_bool(mut out.body, false)
+    push_vec3(mut out.body, cloud.at)
+    for part in [cloud.spread.x, cloud.spread.y, cloud.spread.z] { push_float(mut out.body, part.to_f32()) }
+    for _ in 0..3 { push_float(mut out.body, cloud.speed) }
+    push_var(mut out.body, cloud.count)
+    // Spread like vanilla's own particles.
+    push_var(mut out.body, 0)
+    end(mut out)
+}
+
+priv fn push_particle(mut out: Vec<u8>, particle: Particle) {
+    push_var(mut out, particle.kind.to_u32())
+    match particle.options {
+        .Plain => (),
+        .Block(state) => push_var(mut out, state.id.to_u32()),
+        .Dust { color, scale } => {
+            out.push_u32_be(color)
+            push_float(mut out, scale)
+        }
+        .FadingDust { from, to, scale } => {
+            out.push_u32_be(from)
+            out.push_u32_be(to)
+            push_float(mut out, scale)
+        }
+        .Color(color) => out.push_u32_be(color),
+        .Spell { color, power } => {
+            out.push_u32_be(color)
+            push_float(mut out, power)
+        }
+        .Strength(value) => push_float(mut out, value),
+        .Delay(ticks) => push_var(mut out, ticks.to_u32()),
+        .Trail { target, color, ticks } => {
+            push_vec3(mut out, target)
+            out.push_u32_be(color)
+            push_var(mut out, ticks)
+        }
+        .Vibration { target, ticks } => {
+            // The other kind of target, an entity, is not for commands.
+            push_var(mut out, 0)
+            push_block_pos(mut out, target)
+            push_var(mut out, ticks.to_u32())
+        }
+        .Item(stack) => push_solid_item(mut out, stack),
+        .Geyser(depth) => out.push_u32_be(depth),
+        .GeyserBurst { depth, impulse } => {
+            out.push_u32_be(depth)
+            push_float(mut out, impulse)
+        }
+    }
+}
+
+/// Reads what someone wrote for a kind of particle, or nothing if it does not fit.
+pub fn read_particle(kind: u16, typed: nbt.Compound) -> Option<Particle> {
+    let options: ParticleOptions = match kind {
+        gamedata.particle.BLOCK | gamedata.particle.BLOCK_MARKER | gamedata.particle.FALLING_DUST
+        | gamedata.particle.DUST_PILLAR | gamedata.particle.BLOCK_CRUMBLE =>
+            .Block(read_state(typed.get_view("block_state")?)?),
+        gamedata.particle.DUST => .Dust { color: read_color(typed, "color", 3)?, scale: read_scale(typed)? },
+        gamedata.particle.DUST_COLOR_TRANSITION => .FadingDust {
+            from: read_color(typed, "from_color", 3)?
+            to: read_color(typed, "to_color", 3)?
+            scale: read_scale(typed)?
+        },
+        gamedata.particle.ENTITY_EFFECT | gamedata.particle.TINTED_LEAVES | gamedata.particle.FLASH =>
+            .Color(read_color(typed, "color", 4)?),
+        gamedata.particle.EFFECT | gamedata.particle.INSTANT_EFFECT => .Spell {
+            color: if typed.contains("color") { read_color(typed, "color", 3)? } else { 0xffffffff }
+            power: if typed.contains("power") { read_float(typed, "power")? } else { 1.0 }
+        },
+        gamedata.particle.DRAGON_BREATH =>
+            .Strength(if typed.contains("power") { read_float(typed, "power")? } else { 1.0 }),
+        gamedata.particle.SCULK_CHARGE => .Strength(read_float(typed, "roll")?),
+        gamedata.particle.CURRENT_DOWN => .Strength(within(read_float(typed, "radius")?, 0.0, std.f32.MAX)?),
+        gamedata.particle.BUBBLE_COLUMN_UP =>
+            .Strength(if typed.contains("pop_chance") { within(read_float(typed, "pop_chance")?, 0.0, 1.0)? } else { 0.0 }),
+        gamedata.particle.SHRIEK => .Delay(read_int(typed, "delay")?),
+        gamedata.particle.TRAIL => .Trail {
+            target: read_point(typed.get_list_view("target")?)?
+            color: read_color(typed, "color", 3)?
+            ticks: read_positive(typed, "duration")?
+        },
+        gamedata.particle.VIBRATION => .Vibration {
+            target: read_block_target(typed.get_compound_view("destination")?)?
+            ticks: read_int(typed, "arrival_in_ticks")?
+        },
+        gamedata.particle.ITEM => .Item(read_kind_or_stack(typed.get_view("item")?)?),
+        gamedata.particle.GEYSER | gamedata.particle.GEYSER_PLUME => .Geyser(read_positive(typed, "water_blocks")?),
+        gamedata.particle.GEYSER_BASE | gamedata.particle.GEYSER_POOF => .GeyserBurst {
+            depth: read_positive(typed, "water_blocks")?
+            impulse: read_float(typed, "burst_impulse_base")?
+        },
+        _ => .Plain,
+    }
+    .Some(Particle { kind, options })
+}
+
+/// A block by its name, or `{id:"oak_log",properties:{axis:"x"}}`. Vanilla passes over properties that
+/// do not fit.
+priv fn read_state(tag: nbt.Tag) -> Option<world.BlockState> {
+    if tag.as_str_view() is .Some(name) { return .Some(gamedata.Block.from_name(with_namespace(name))?.default_state()) }
+    let saved = tag.as_compound_view()?
+    let state = gamedata.Block.from_name(with_namespace(saved.get_str_view("id")?))?.default_state()
+    let .Some(properties) = saved.get_compound_view("properties") else { return .Some(state) }
+    for entry in properties.entries_view() {
+        if entry.tag.as_str_view() is .Some(value) {
+            state = gamedata.with_property(state, entry.name, value) ?? state
+        }
+    }
+    .Some(state)
+}
+
+priv fn read_kind_or_stack(tag: nbt.Tag) -> Option<items.ItemStack> {
+    if tag.as_str_view() is .Some(name) {
+        let item = gamedata.Item.from_name(with_namespace(name))?
+        return if item == gamedata.item.AIR { .None } else { .Some(items.ItemStack.new(item)) }
+    }
+    clean_stack(items.ItemStack.from_nbt(tag.as_compound_view()?)?)
+}
+
+/// A color as one number, or as `parts` shares of red, green, blue and alpha.
+priv fn read_color(typed: nbt.Compound, name: str, parts: u64) -> Option<u32> {
+    let tag = typed.get_view(name)?
+    if tag.as_i64() is .Some(whole) { return .Some(whole.to_u32()) }
+    let shares = tag.as_list_view()?
+    if shares.len != parts { return .None }
+    let bytes: [u32; 4] = [0, 0, 0, 255]
+    for i in 0..parts { bytes[i] = (shares[i].as_f64()? * 255.0).floor().to_i64().to_u32() & 255 }
+    .Some(bytes[3] << 24 | bytes[0] << 16 | bytes[1] << 8 | bytes[2])
+}
+
+priv fn read_float(typed: nbt.Compound, name: str) -> Option<f32> { .Some(typed.get_f64(name)?.to_f32()) }
+
+priv fn read_int(typed: nbt.Compound, name: str) -> Option<i32> { .Some(typed.get_f64(name)?.to_i32()) }
+
+priv fn read_positive(typed: nbt.Compound, name: str) -> Option<u32> {
+    let value = read_int(typed, name)?
+    if value > 0 { .Some(value.to_u32()) } else { .None }
+}
+
+priv fn read_scale(typed: nbt.Compound) -> Option<f32> { within(read_float(typed, "scale")?, 0.01, 4.0) }
+
+priv fn within(value: f32, least: f32, most: f32) -> Option<f32> {
+    if value >= least && value <= most { .Some(value) } else { .None }
+}
+
+priv fn read_point(parts: [nbt.Tag]) -> Option<world.Vec3> {
+    if parts.len != 3 { return .None }
+    .Some(world.Vec3 { x: parts[0].as_f64()?, y: parts[1].as_f64()?, z: parts[2].as_f64()? })
+}
+
+priv fn read_block_target(typed: nbt.Compound) -> Option<world.BlockPos> {
+    if with_namespace(typed.get_str_view("type")?) != "minecraft:block" { return .None }
+    if typed.get_ints_view("pos") is .Some(whole) {
+        return if whole.len == 3 { .Some(world.BlockPos { x: whole[0], y: whole[1], z: whole[2] }) } else { .None }
+    }
+    let at = read_point(typed.get_list_view("pos")?)?
+    .Some(world.BlockPos { x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() })
+}
