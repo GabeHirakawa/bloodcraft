@@ -82,6 +82,8 @@ trait over its chunks and keeps one `Rules` per dimension.
 - `Rules.set_block` is the one way to change a block with all that follows: neighbors, shapes,
   comparators, ticks. `CHANGE` is what a player or `/setblock` does. `SILENT` sets nothing off.
 - A click goes to `use_block`, then to whatever opens a screen, then to `use_item`, then to `place`.
+- Weather: go over `Rules.weather_columns`, find the highest block that stops rain in each, and call
+  `Rules.weather` above it with the climate of its biome from `terrain.BiomeWeather`.
 - `Rules.tick` runs what is due and the random ticks. `tick_moving` moves what pistons carry, after
   the entities.
 - What the rules want from the rest of the server waits in `rules.effects`, in order: items to drop,
@@ -112,7 +114,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `WorldgenData.from_server_jar` finds the files in the jar's bytes. Then make one `WorldGenerator`
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
-  `main.blood` is the one place that decides the seed.
+  `main.blood` is the one place that decides the seed. A world remembers its seed and whether it is
+  flat, so the server refuses to mix the two.
 - Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. All workers
   on a dimension also share one pool from `new_chunk_pool`, which holds the unfinished chunks around
   the ones being made. Making chunks next to each other is fastest. `generate_terrain` leaves out
@@ -121,6 +124,7 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
+- `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
 - `read_feature_kind` in `decoration_load.blood` lists the kinds of features that we can make. A
@@ -260,7 +264,9 @@ second and never waits for a socket or a disk.
 sockets <-> network task <-> channels <-> game task <-> channels <-> workers
             framing,                      ticks,                     terrain, disk,
             compression,                  rules                      chunk encoding
-            encryption
+            encryption                      ^
+                                            |
+                                         channels <-> disk task: saves
 ```
 
 - The network task turns bytes into typed packets and hands them over in order. It drops a connection
@@ -269,9 +275,16 @@ sockets <-> network task <-> channels <-> game task <-> channels <-> workers
   seconds. The session waits in between and the network task goes on.
 - Workers get owned values and give back owned values. The game task installs a loaded chunk at the
   start of a tick.
+- One disk task does every write in the order that the game asked, and reads players' saves, so whoever
+  leaves and comes straight back gets what was just written. Workers read chunks themselves; the
+  `ChunkMap` never asks for one that is still being saved.
+- Chunks with changes are saved in turn within 30 seconds and when nobody needs them any more. Players
+  are saved every 30 seconds and when they leave.
+- SIGINT, SIGTERM or `game.stopping = true` end the server: it sends everyone away and waits until the
+  world is saved.
 
 The code is in `apps/bloodcraft`: `network.blood` and `session.blood` for connections,
-`workers.blood` for jobs, `game.blood` for the tick, and `messages.blood` for all that passes between
+`workers.blood` and `disk.blood` for jobs, `game.blood` for the tick, and `messages.blood` for all that passes between
 tasks. `Game` does no I/O: tests hand it messages and read its outbox.
 
 ### Adding game rules
@@ -306,4 +319,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 - Build a packet once with `game.packets()` and append it to everyone who needs it. For what happens
   to an entity, `send_to_watchers` does that.
 - New packets go in `pkg/protocol`: clientbound ones as methods of `Packets`, in a file per subject.
+- What has to survive a restart goes in the save. A field of a chunk goes through `ChunkSystems` in
+  `chunks.blood`, one of a player through `Player.restore` and `Player.to_saved`, and one of the world
+  through `WorldState`.
 - Nothing in a tick may wait. Hand slow work to the workers as a `ChunkJob`.

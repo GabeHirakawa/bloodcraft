@@ -1,52 +1,73 @@
 /// Work on chunks that is too slow for the game loop.
 namespace bloodcraft
 
-/// Does jobs until the game closes `jobs`. Several workers may share the two channels.
+/// Does jobs until the game closes `jobs`. Several workers may share the two channels. `regions` is
+/// the directory of the dimension's region files.
 pub fn run_worker(
     jobs: std.sync.Channel<ChunkJob>,
     move results: std.sync.Sink<ChunkResult>,
+    regions: str,
     threshold: u32,
     source: ChunkSource,
     pool: Vec<std.sync.Mutex<terrain.PoolSlot>>,
-) {
+) needs { std.sys.Fs, std.sys.Stdio } {
     let maker = source.maker()
     defer std.sync.Sink.release(move results)
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let _ = results.try_send(do_job(move job, threshold, source, pool, mut maker))
+        let _ = results.try_send(do_job(move job, regions, threshold, source, pool, mut maker))
     }
 }
 
 priv fn do_job(
-    move job: ChunkJob, threshold: u32, source: ChunkSource, pool: Vec<std.sync.Mutex<terrain.PoolSlot>>, mut maker: ChunkMaker,
-) -> ChunkResult {
+    move job: ChunkJob,
+    regions: str,
+    threshold: u32,
+    source: ChunkSource,
+    pool: Vec<std.sync.Mutex<terrain.PoolSlot>>,
+    mut maker: ChunkMaker,
+) -> ChunkResult
+    needs { std.sys.Fs, std.sys.Stdio }
+{
     match move job {
-        .Load(pos) => {
-            let chunk = source.make(pool, mut maker, pos)
-            let packet = encode_chunk(chunk, threshold)
-            .Loaded { chunk, packet }
-        }
-        .Encode { chunk, version } => {
-            .Encoded { pos: chunk.pos, version, packet: encode_chunk(chunk, threshold) }
+        .Load(pos) => load_chunk(pos, regions, source, pool, mut maker),
+        .Encode(snapshot) => {
+            .Encoded {
+                pos: snapshot.chunk.pos, version: snapshot.version, wire: encode_chunk(snapshot, threshold)
+            }
         }
     }
+}
+
+priv fn load_chunk(
+    pos: world.ChunkPos,
+    regions: str,
+    source: ChunkSource,
+    pool: Vec<std.sync.Mutex<terrain.PoolSlot>>,
+    mut maker: ChunkMaker,
+) -> ChunkResult
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    try {
+        if anvil.load_chunk(regions, pos, world.OVERWORLD_HEIGHT)? is .Some(saved) {
+            return .Loaded(chunks.Prepared.from_saved(saved))
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot read the chunk at ${pos.x} ${pos.z} from $path: $kind")
+            return .Unread(pos)
+        }
+        // Like vanilla, rather a new piece of land than a hole that nobody can enter.
+        damage => std.sys.Stdio.eprintln(
+            "bloodcraft: the chunk at ${pos.x} ${pos.z} is damaged and is made anew: $damage",
+        )
+    }
+    .Loaded(chunks.Prepared.from_generated(source.make(pool, mut maker, pos)))
 }
 
 /// The chunk's packet as it goes on the wire.
-pub fn encode_chunk(chunk: world.Chunk, threshold: u32) -> Vec<u8> {
+pub fn encode_chunk(snapshot: ChunkSnapshot, threshold: u32) -> Vec<u8> {
     let out = protocol.Packets.new(.Some(threshold))
-    let heights = world.Heightmaps.from_chunk(chunk, stops_heightmap)
-    out.chunk(chunk, heights, light.light_chunk(chunk))
+    out.chunk(snapshot.chunk, snapshot.heightmaps, snapshot.light)
     out.take_wire()
-}
-
-/// Whether a heightmap of this kind ends at a block.
-pub fn stops_heightmap(state: world.BlockState, kind: world.HeightmapKind) -> bool {
-    let facts = gamedata.facts(state)
-    match kind {
-        .WorldSurface => !facts.has(.Air),
-        .OceanFloor => facts.has(.OceanFloor),
-        .MotionBlocking => facts.has(.MotionBlocking),
-        .MotionBlockingNoLeaves => facts.has(.MotionBlockingNoLeaves),
-    }
 }
