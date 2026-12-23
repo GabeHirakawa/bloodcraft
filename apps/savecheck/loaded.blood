@@ -1,0 +1,127 @@
+namespace savecheck
+
+/// Chunks in memory, with the light that this server gives them.
+pub struct Loaded {
+    pub chunks: Vec<anvil.SavedChunk>
+    priv lights: Vec<world.ChunkLight>
+    priv index: Map<world.ChunkPos, u64>
+}
+
+/// How much was compared, how much of it differs, and the first few differences.
+pub struct Findings {
+    pub checked: u64 = 0
+    pub wrong: u64 = 0
+    pub examples: Vec<str> = []
+}
+
+pub fn Loaded.new() -> Loaded { Loaded { chunks: [], lights: [], index: Map.new() } }
+
+pub fn Loaded.add(mut loaded: Loaded, move saved: anvil.SavedChunk) {
+    loaded.index.insert(saved.chunk.pos, loaded.chunks.len())
+    loaded.chunks.push(saved)
+}
+
+pub fn Loaded.index_of(loaded: Loaded, pos: world.ChunkPos) -> Option<u64> { loaded.index.get_cloned(pos) }
+
+priv fn section_of(pos: world.BlockPos) -> u64 { ((pos.y >> 4) - world.OVERWORLD_HEIGHT.min_section + 1).to_u64() }
+
+impl light.World for Loaded {
+    fn level(w: Loaded, kind: world.LightKind, pos: world.BlockPos) -> Option<u8> {
+        if pos.y < world.OVERWORLD_HEIGHT.min_y() - 16 || pos.y >= world.OVERWORLD_HEIGHT.end_y() + 16 { return .None }
+        let .Some(i) = w.index_of(pos.chunk()) else { return .None }
+        if i >= w.lights.len() { return .None }
+        .Some(w.lights[i].at(kind, section_of(pos), world.cell_index(pos.x, pos.y, pos.z)))
+    }
+
+    fn block(w: Loaded, pos: world.BlockPos) -> world.BlockState {
+        w.chunks[w.index_of(pos.chunk()) ?? 0].chunk.block(pos.x, pos.y, pos.z)
+    }
+
+    fn set_level(mut w: Loaded, kind: world.LightKind, pos: world.BlockPos, level: u8) {
+        if w.index_of(pos.chunk()) is .Some(i) {
+            w.lights[i].set(kind, section_of(pos), world.cell_index(pos.x, pos.y, pos.z), level)
+        }
+    }
+}
+
+priv fn Findings.add(mut findings: Findings, move example: str) {
+    findings.wrong += 1
+    if findings.examples.len() < 40 { findings.examples.push(example) }
+}
+
+/// Lights the world from its blocks alone, and compares that with the light that was saved. Skips chunks
+/// at the edge, whose light depends on chunks that were not finished.
+pub fn wrong_light(mut loaded: Loaded) -> Findings {
+    for i in 0..loaded.chunks.len() {
+        let own = light.light_chunk(loaded.chunks[i].chunk)
+        let pos = loaded.chunks[i].chunk.pos
+        loaded.lights.push(move own)
+        light.join_chunk(mut loaded, pos, world.OVERWORLD_HEIGHT)
+    }
+    let found = Findings {}
+    for i in 0..loaded.chunks.len() {
+        let chunk = loaded.chunks[i].chunk
+        if !loaded.is_inside(chunk.pos) { continue }
+        let .Some(saved) = loaded.chunks[i].light else { continue }
+        for kind in [world.LightKind.Sky, world.LightKind.Block] {
+            for section in 0..chunk.sections().len + 2 {
+                for cell in 0..world.SECTION_CELLS {
+                    found.checked += 1
+                    let want = saved.at(kind, section, cell)
+                    let got = loaded.lights[i].at(kind, section, cell)
+                    if want == got { continue }
+                    let x = chunk.pos.x * 16 + (cell & 15).to_i32()
+                    let y = chunk.height().min_y() - 16 + (section * 16 + (cell >> 8)).to_i32()
+                    let z = chunk.pos.z * 16 + ((cell >> 4) & 15).to_i32()
+                    let name = gamedata.block_of(chunk.block(x, y, z)).name()
+                    found.add("$kind light at $x $y $z in $name: Minecraft has $want, we have $got")
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether all eight chunks around `pos` are loaded.
+priv fn Loaded.is_inside(loaded: Loaded, pos: world.ChunkPos) -> bool {
+    for z in -1..2i32 {
+        for x in -1..2i32 {
+            if loaded.index_of(.{ x: pos.x + x, z: pos.z + z }) is .None { return false }
+        }
+    }
+    true
+}
+
+/// Compares the saved heightmaps with ones made from the blocks.
+pub fn wrong_heightmaps(loaded: Loaded) -> Findings {
+    let found = Findings {}
+    for saved in loaded.chunks {
+        let ours = world.Heightmaps.from_chunk(saved.chunk, anvil.stops_heightmap)
+        for kind in world.HEIGHTMAP_KINDS {
+            for z in 0..16i32 {
+                for x in 0..16i32 {
+                    found.checked += 1
+                    let want = saved.heightmaps.at(kind, x, z)
+                    let got = ours.at(kind, x, z)
+                    if want != got {
+                        found.add("$kind in ${saved.chunk.pos} at $x $z: Minecraft has $want, we have $got")
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn first_difference(a: world.Chunk, b: world.Chunk) -> Option<world.BlockPos> {
+    for y in a.height().min_y()..a.height().end_y() {
+        for z in 0..16i32 {
+            for x in 0..16i32 {
+                if a.block(x, y, z) != b.block(x, y, z) || a.biome(x, y, z) != b.biome(x, y, z) {
+                    return .Some(.{ x: a.pos.x * 16 + x, y, z: a.pos.z * 16 + z })
+                }
+            }
+        }
+    }
+    .None
+}

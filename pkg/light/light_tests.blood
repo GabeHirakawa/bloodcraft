@@ -1,0 +1,177 @@
+namespace light
+
+/// Two sections, so that the reference below stays quick.
+priv const LOW: world.Height = world.Height { min_section: 0, sections: 2 }
+
+/// A square of chunks around 0, 0 with their light.
+priv struct Loaded {
+    chunks: Vec<world.Chunk>
+    lights: Vec<world.ChunkLight>
+}
+
+priv const WIDE: i32 = 2
+
+priv fn index_of(pos: world.BlockPos) -> Option<u64> {
+    let chunk = pos.chunk()
+    if chunk.x < 0 || chunk.x >= WIDE || chunk.z < 0 || chunk.z >= WIDE { return .None }
+    .Some((chunk.z * WIDE + chunk.x).to_u64())
+}
+
+priv fn section_of(pos: world.BlockPos) -> u64 { ((pos.y >> 4) + 1).to_u64() }
+
+impl World for Loaded {
+    fn level(w: Loaded, kind: world.LightKind, pos: world.BlockPos) -> Option<u8> {
+        let .Some(i) = index_of(pos) else { return .None }
+        if i >= w.chunks.len() || pos.y < -16 || pos.y >= LOW.end_y() + 16 { return .None }
+        .Some(w.lights[i].at(kind, section_of(pos), world.cell_index(pos.x, pos.y, pos.z)))
+    }
+
+    fn block(w: Loaded, pos: world.BlockPos) -> world.BlockState {
+        w.chunks[index_of(pos) ?? 0].block(pos.x, pos.y, pos.z)
+    }
+
+    fn set_level(mut w: Loaded, kind: world.LightKind, pos: world.BlockPos, level: u8) {
+        if index_of(pos) is .Some(i) {
+            w.lights[i].set(kind, section_of(pos), world.cell_index(pos.x, pos.y, pos.z), level)
+        }
+    }
+}
+
+/// Blocks that each do something different to light.
+priv fn random_block(mut rng: std.rand.Rng) -> world.BlockState {
+    match rng.below(12) {
+        0 => gamedata.state.GLOWSTONE
+        1 => gamedata.state.TORCH
+        2 => gamedata.state.WATER
+        3 => gamedata.state.OAK_LEAVES
+        4 => gamedata.state.STONE_SLAB
+        5 => gamedata.state.GLASS
+        6 => gamedata.state.OAK_STAIRS
+        _ => gamedata.state.STONE
+    }
+}
+
+priv fn random_chunk(pos: world.ChunkPos, mut rng: std.rand.Rng) -> world.Chunk {
+    let chunk = world.Chunk.empty(pos, LOW, gamedata.biome.PLAINS)
+    for _ in 0..2500 {
+        let _ = chunk.set_block(
+            rng.below(16).to_i32(), rng.below(28).to_i32(), rng.below(16).to_i32(), random_block(mut rng),
+        )
+    }
+    chunk
+}
+
+/// Lights every chunk alone and joins them one by one, as a server does while it loads them.
+priv fn lit(move chunks: Vec<world.Chunk>) -> Loaded {
+    let w = Loaded { chunks: [], lights: [] }
+    for chunk in move chunks {
+        let pos = chunk.pos
+        w.lights.push(light_chunk(chunk))
+        w.chunks.push(move chunk)
+        join_chunk(mut w, pos, LOW)
+    }
+    w
+}
+
+priv fn four_chunks(seed: u64) -> Vec<world.Chunk> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<world.Chunk> = []
+    for z in 0..WIDE { for x in 0..WIDE { out.push(random_chunk(.{ x, z }, mut rng)) } }
+    out
+}
+
+/// The first cell without the brightest level that its neighbors, its own glow or the sky give it.
+/// Correct light has none.
+priv fn first_wrong(w: Loaded) -> Option<world.BlockPos> {
+    for kind in [world.LightKind.Sky, world.LightKind.Block] {
+        for y in -16..LOW.end_y() + 16 {
+            for z in 0..WIDE * 16 {
+                for x in 0..WIDE * 16 {
+                    let pos = world.BlockPos { x, y, z }
+                    let to = gamedata.facts(w.block(pos))
+                    let best = if kind == .Block { to.light } else if y == LOW.end_y() + 15 { FULL } else { 0 }
+                    for face in FACES {
+                        let from = pos.neighbor(opposite(face))
+                        let .Some(level) = w.level(kind, from) else { continue }
+                        let got = level_through(kind, level, gamedata.facts(w.block(from)), to, face)
+                        best = std.num.max(best, got)
+                    }
+                    if w.level(kind, pos) != .Some(best) { return .Some(pos) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "light in loaded chunks follows the rules everywhere, also across borders" {
+    for seed in 0..3u64 { assert first_wrong(lit(four_chunks(seed))) is .None }
+}
+
+test "changing blocks leaves the same light as lighting the world again" {
+    let w = lit(four_chunks(9))
+    let rng = std.rand.seeded(10)
+    for _ in 0..300 {
+        let pos = world.BlockPos {
+            x: rng.below(32).to_i32(), y: rng.below(32).to_i32(), z: rng.below(32).to_i32(),
+        }
+        let new = if rng.below(2) == 0 { world.AIR } else { random_block(mut rng) }
+        let .Some(i) = index_of(pos) else { assert false; return }
+        let old = w.chunks[i].set_block(pos.x, pos.y, pos.z, new)
+        if affects_light(old, new) { update_block(mut w, pos) }
+    }
+    let again = lit(w.chunks.clone())
+    for i in 0..4u64 { assert w.lights[i] == again.lights[i] }
+    assert first_wrong(w) is .None
+}
+
+priv fn alone(blocks: [(world.BlockPos, world.BlockState)]) -> world.ChunkLight {
+    let chunk = world.Chunk.empty(.{ x: 0, z: 0 }, LOW, gamedata.biome.PLAINS)
+    for b in blocks { let _ = chunk.set_block(b.0.x, b.0.y, b.0.z, b.1) }
+    light_chunk(chunk)
+}
+
+priv fn sky_at(light: world.ChunkLight, x: i32, y: i32, z: i32) -> u8 {
+    light.at(.Sky, ((y >> 4) + 1).to_u64(), world.cell_index(x, y, z))
+}
+
+priv fn block_at(light: world.ChunkLight, x: i32, y: i32, z: i32) -> u8 {
+    light.at(.Block, ((y >> 4) + 1).to_u64(), world.cell_index(x, y, z))
+}
+
+test "a torch gives 14 and loses one level a block" {
+    let light = alone([(.{ x: 8, y: 8, z: 8 }, gamedata.state.TORCH)])
+    assert block_at(light, 8, 8, 8) == 14
+    assert block_at(light, 8, 9, 8) == 13
+    assert block_at(light, 11, 10, 7) == 8
+    assert block_at(light, 0, 8, 0) == 0
+}
+
+test "open sky is full light all the way down, and water dims it" {
+    let light = alone([])
+    assert light.sky()[0].uniform_level() == .Some(15)
+
+    // A pool with stone all around, so that light comes only from above.
+    let blocks: Vec<(world.BlockPos, world.BlockState)> = []
+    for y in 0..8i32 {
+        for z in 0..16i32 {
+            for x in 0..16i32 {
+                let inside = x == 8 && z == 8
+                blocks.push((.{ x, y, z }, if inside { gamedata.state.WATER } else { gamedata.state.STONE }))
+            }
+        }
+    }
+    let pool = alone(blocks)
+    assert sky_at(pool, 8, 8, 8) == 15
+    assert sky_at(pool, 8, 7, 8) == 14
+    assert sky_at(pool, 8, 5, 8) == 12
+    assert sky_at(pool, 7, 7, 8) == 0
+}
+
+test "a floor of lower slabs keeps the sky out" {
+    let blocks: Vec<(world.BlockPos, world.BlockState)> = []
+    for z in 0..16i32 { for x in 0..16i32 { blocks.push((.{ x, y: 20, z }, gamedata.state.STONE_SLAB)) } }
+    let light = alone(blocks)
+    assert sky_at(light, 8, 20, 8) == 15
+    assert sky_at(light, 8, 19, 8) == 0
+}
