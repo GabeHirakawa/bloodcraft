@@ -134,12 +134,11 @@ async def movement(target: Target) -> None:
         assert player.position is not None
         x, y, z = player.position
         old_center = player.chunk_center
-        player.fly()
-        columns = [(int((x + dx) // 1), int((z + dz) // 1)) for dx in range(-1, 36) for dz in (-1, 0, 1)]
+        columns = [(int((x + dx) // 1), int((z + dz) // 1)) for dx in range(-8, 36) for dz in range(-8, 9)]
         await player.wait_for(lambda: all((cx >> 4, cz >> 4) in player.chunks for cx, cz in columns), "the way's chunks", 30)
         # Spawn may lie at the foot of a mountain.
         height = max(player.chunks[cx >> 4, cz >> 4].top(cx, cz) for cx, cz in columns) + 5
-        await player.walk_to(x, height, z, step=0.8)
+        await _rise(player, height)
         await player.walk_to(x + 33, height, z, step=0.8)
         assert old_center is not None
         expected = (int((x + 33) // 16), old_center[1])
@@ -267,12 +266,42 @@ def _clearing(player: Player) -> Position:
     raise AssertionError("no level ground near spawn")
 
 
+def _way_out(player: Player) -> list[tuple[int, int]]:
+    """The columns to pass, at the height where the player is, to stand under the open sky."""
+    assert player.position is not None
+    x, y, z = (int(part // 1) for part in player.position)
+    free = protocol.AIR_STATES | protocol.COVER_STATES
+    ways = [[(x, z)]]
+    seen = {(x, z)}
+    for way in ways:
+        cx, cz = way[-1]
+        chunk = player.chunks.get((cx >> 4, cz >> 4))
+        top = chunk.top(cx, cz) if chunk else None
+        if top is not None and top <= y:
+            return way
+        for column in ((cx + 1, cz), (cx - 1, cz), (cx, cz + 1), (cx, cz - 1)):
+            if column in seen or not all(player.block((column[0], level, column[1])) in free for level in (y, y + 1)):
+                continue
+            seen.add(column)
+            ways.append([*way, column])
+    raise AssertionError(f"no way to the open sky from {player.position}")
+
+
+async def _rise(player: Player, height: float) -> None:
+    """Straight up, once no tree hangs overhead."""
+    assert player.position is not None
+    player.fly()
+    y = player.position[1]
+    for x, z in _way_out(player):
+        await player.walk_to(x + 0.5, y, z + 0.5)
+    await player.walk_to(player.position[0], height, player.position[2], step=0.8)
+
+
 async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
     """Over the trees and hills, then down."""
     assert player.position is not None
     height = max(y, player.position[1]) + 25
-    player.fly()
-    await player.walk_to(player.position[0], height, player.position[2], step=0.9)
+    await _rise(player, height)
     await player.walk_to(x, height, z, step=0.9)
     await player.walk_to(x, y, z, step=0.9)
 
