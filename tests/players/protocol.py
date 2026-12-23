@@ -34,6 +34,7 @@ CLOUD_ENTITY: int = DATA["entity_types"]["area_effect_cloud"]
 FRAME_ENTITY: int = DATA["entity_types"]["item_frame"]
 PAINTING_ENTITY: int = DATA["entity_types"]["painting"]
 STAND_ENTITY: int = DATA["entity_types"]["armor_stand"]
+WOLF_ENTITY: int = DATA["entity_types"]["wolf"]
 FALLING_BLOCK_ENTITY: int = DATA["entity_types"]["falling_block"]
 #: What each number for a kind of command argument means.
 ARGUMENT_TYPES: dict[int, str] = {number: name for name, number in DATA["argument_types"].items()}
