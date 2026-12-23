@@ -1,0 +1,272 @@
+/// Attributes that differ from what a kind of being starts with: `/attribute`, their form in saves, and
+/// what follows from them.
+namespace bloodcraft
+
+/// How far the player reaches from their eyes. `base` is how far others do.
+pub fn Player.reach(player: Player, attribute: u16, base: f64) -> f64 {
+    let extra = player.mode_modifier(attribute)
+    player.attribute(attribute, base) + (if extra is .Some(more) { more.amount } else { 0.0 })
+}
+
+/// Creative players reach farther.
+pub fn Player.mode_modifier(player: Player, attribute: u16) -> Option<protocol.AttributeModifier> {
+    if !(player.mode is .Creative) { return .None }
+    let (id, amount): (str, f64) = match attribute {
+        gamedata.attribute.BLOCK_INTERACTION_RANGE => ("minecraft:creative_mode_block_range", 0.5),
+        gamedata.attribute.ENTITY_INTERACTION_RANGE => ("minecraft:creative_mode_entity_range", 2.0),
+        _ => return .None,
+    }
+    .Some(protocol.AttributeModifier { id, amount, operation: .AddValue })
+}
+
+/// Works the changed attributes into the traits, for what reads those alone. The attributes that effects
+/// change too stay as they are there: `Game.mob_attribute` puts all together. `usual` is what the
+/// species has.
+pub fn Mob.retune(mut mob: Mob, kind: gamedata.EntityType, usual: Traits) {
+    let own = mob.attributes
+    mob.traits.armor = fitted(own, kind, gamedata.attribute.ARMOR, usual.armor)
+    mob.traits.toughness = fitted(own, kind, gamedata.attribute.ARMOR_TOUGHNESS, usual.toughness)
+    mob.traits.steadiness = fitted(own, kind, gamedata.attribute.KNOCKBACK_RESISTANCE, usual.steadiness)
+    mob.traits.sight = fitted(own, kind, gamedata.attribute.FOLLOW_RANGE, usual.sight)
+    mob.traits.step_height = fitted(own, kind, gamedata.attribute.STEP_HEIGHT, usual.step_height)
+    mob.traits.gravity = fitted(own, kind, gamedata.attribute.GRAVITY, usual.gravity)
+    mob.traits.jump = fitted(own, kind, gamedata.attribute.JUMP_STRENGTH, usual.jump)
+}
+
+priv fn fitted(
+    own: combat.Attributes, kind: gamedata.EntityType, attribute: u16, usual: f64,
+) -> f64 {
+    if own.is_empty() || kind.attribute(attribute) is .None { return usual }
+    let value = combat.Attribute.of(own.base(attribute) ?? usual)
+    own.modify(attribute, mut value)
+    gamedata.fit_attribute(attribute, value.total())
+}
+
+priv fn operation_name(operation: gamedata.ModifierOperation) -> str {
+    match operation {
+        .AddValue => "add_value",
+        .AddMultipliedBase => "add_multiplied_base",
+        .AddMultipliedTotal => "add_multiplied_total",
+    }
+}
+
+priv fn operation_named(name: str) -> Option<gamedata.ModifierOperation> {
+    match name {
+        "add_value" => .Some(.AddValue),
+        "add_multiplied_base" => .Some(.AddMultipliedBase),
+        "add_multiplied_total" => .Some(.AddMultipliedTotal),
+        _ => .None,
+    }
+}
+
+/// Vanilla saves each attribute with its base value and its modifiers. Those left out are as usual.
+pub fn attributes_to_nbt(own: combat.Attributes, kind: gamedata.EntityType) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for attribute in 0..gamedata.registry.ATTRIBUTE.len() {
+        let modifiers: Vec<nbt.Tag> = []
+        for each in own.modifiers {
+            if each.attribute != attribute { continue }
+            let entry = nbt.Compound.new()
+            entry.push("id", .String(each.id.clone()))
+            entry.push("amount", .Double(each.amount))
+            entry.push("operation", .String(operation_name(each.operation)))
+            modifiers.push(.Compound(entry))
+        }
+        if modifiers.is_empty() && own.base(attribute) is .None { continue }
+        let entry = nbt.Compound.new()
+        entry.push("id", .String(gamedata.registry.ATTRIBUTE.entry_name(attribute)))
+        entry.push("base", .Double(own.base(attribute) ?? (kind.attribute(attribute) ?? 0.0)))
+        if !modifiers.is_empty() { entry.push("modifiers", .List(modifiers)) }
+        list.push(.Compound(entry))
+    }
+    .List(list)
+}
+
+/// Reads what `attributes_to_nbt` or vanilla wrote. Leaves out what makes no sense or changes nothing.
+pub fn attributes_from_nbt(saved: nbt.Compound, kind: gamedata.EntityType) -> combat.Attributes {
+    let own = combat.Attributes.new()
+    for tag in saved.get_list_view("attributes") ?? [] {
+        let .Compound(entry) = tag else { continue }
+        let .Some(name) = entry.get_str_view("id") else { continue }
+        let full = command.full_name(name.to_owned())
+        let .Some(attribute) = gamedata.registry.ATTRIBUTE.id_of(full) else { continue }
+        let .Some(usual) = kind.attribute(attribute) else { continue }
+        if entry.get_f64("base") is .Some(base) && base.is_finite() && base != usual {
+            own.set_base(attribute, .Some(base))
+        }
+        for each in entry.get_list_view("modifiers") ?? [] {
+            let .Compound(fields) = each else { continue }
+            let .Some(id) = fields.get_str_view("id") else { continue }
+            let .Some(amount) = fields.get_f64("amount") else { continue }
+            let .Some(operation) = operation_named((fields.get_str_view("operation") ?? "").to_owned()) else { continue }
+            if amount.is_finite() { let _ = own.add(combat.Modifier { attribute, id: id.to_owned(), amount, operation }) }
+        }
+    }
+    own
+}
+
+pub fn Game.command_attribute(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let target = game.any_targets(source, stage, "target")?[0]
+    let who = game.name_text(target)
+    let .Some(value) = stage.find("attribute") else { return }
+    let .Entry(attribute) = value else { return }
+    let .Some(body) = game.patient_of(target) else {
+        fail Refusal.new("commands.attribute.failed.entity", [who])
+    }
+    let path = gamedata.registry.ATTRIBUTE.entry_name(attribute).replace("minecraft:", "")
+    let name = protocol.Text.translated("attribute.name.$path")
+    let kind = game.kind_of_patient(body)
+    let .Some(usual) = kind.attribute(attribute) else {
+        fail Refusal.new("commands.attribute.failed.no_attribute", [who, name])
+    }
+    if stage.said("modifier") { return game.command_modifier(source, stage, body, attribute, [name, who])? }
+    let own = game.own_attributes(body)
+    let (key, shown) = if stage.said("set") {
+        let base = fraction(stage, "value", usual)
+        own.set_base(attribute, if base == usual { .None } else { .Some(base) })
+        ("base_value.set", base)
+    } else if stage.said("reset") {
+        own.set_base(attribute, .None)
+        ("base_value.reset", usual)
+    } else if stage.said("base") {
+        ("base_value.get", own.base(attribute) ?? usual)
+    } else {
+        ("value.get", game.attribute_of(body, attribute, usual))
+    }
+    if stage.said("get") {
+        game.result = (shown * fraction(stage, "scale", 1.0)).to_i32()
+        game.answer(source, protocol.Text.translated("commands.attribute.$key.success", [name, who, java_double(shown)]))
+        return
+    }
+    game.set_own_attributes(body, own)
+    game.report(source, protocol.Text.translated("commands.attribute.$key.success", [name, who, java_double(shown)]))
+}
+
+/// `names` are those of the attribute and of whose it is.
+priv fn Game.command_modifier(
+    mut game: Game, source: Source, stage: command.Stage, body: Patient, attribute: u16, names: Vec<protocol.Text>,
+) fails { Refusal } {
+    let id = typed_text(stage, "id")
+    let first: Vec<protocol.Text> = [protocol.Text.literal(id), names[0].clone(), names[1].clone()]
+    let last: Vec<protocol.Text> = [names[0].clone(), names[1].clone(), protocol.Text.literal(id)]
+    let there = game.modifiers_on(body, attribute)
+    let at = there.find_index { each => each.id == id }
+    let own = game.own_attributes(body)
+    if stage.said("add") {
+        if at is .Some(_) { fail Refusal.new("commands.attribute.failed.modifier_already_present", first) }
+        let operation = operation_named(stage.words[stage.words.len() - 1]) ?? gamedata.ModifierOperation.AddValue
+        let _ = own.add(combat.Modifier { attribute, id, amount: fraction(stage, "value", 0.0), operation })
+        game.set_own_attributes(body, own)
+        game.report(source, protocol.Text.translated("commands.attribute.modifier.add.success", first))
+        return
+    }
+    if stage.said("remove") {
+        // Vanilla also takes away those of items and effects, but they come back with the next change.
+        if !own.remove(attribute, id) { fail Refusal.new("commands.attribute.failed.no_modifier", last) }
+        game.set_own_attributes(body, own)
+        game.report(source, protocol.Text.translated("commands.attribute.modifier.remove.success", first))
+        return
+    }
+    let .Some(found) = at else { fail Refusal.new("commands.attribute.failed.no_modifier", last) }
+    let amount = there[found].amount
+    game.result = (amount * fraction(stage, "scale", 1.0)).to_i32()
+    first.push(java_double(amount))
+    game.answer(source, protocol.Text.translated("commands.attribute.modifier.value.get.success", first))
+}
+
+priv fn Game.own_attributes(game: Game, body: Patient) -> combat.Attributes {
+    match body {
+        .Player(who) => game.players[who].vitals.attributes.clone(),
+        .Mob(me) => game.entities.mobs[me.slot].attributes.clone(),
+    }
+}
+
+priv fn Game.set_own_attributes(mut game: Game, body: Patient, move own: combat.Attributes) {
+    match body {
+        .Player(who) => {
+            game.players[who].vitals.attributes = own
+            game.players[who].vitals.traits.outdated = true
+        }
+        .Mob(me) => {
+            let kind = game.entities.list[me.at].kind
+            game.entities.mobs[me.slot].attributes = own
+            if game.entities.species[kind.id.to_u64()].traits is .Some(usual) {
+                game.entities.mobs[me.slot].retune(kind, usual)
+                game.entities.list[me.at].body.step_height = game.traits(me).step_height
+            }
+        }
+    }
+    game.refresh_body(body)
+}
+
+/// What an attribute is with everything that changes it.
+priv fn Game.attribute_of(game: Game, body: Patient, attribute: u16, usual: f64) -> f64 {
+    let value = combat.Attribute.of(game.own_attributes(body).base(attribute) ?? usual)
+    for each in game.modifiers_on(body, attribute) { value.modify(each.operation, each.amount) }
+    gamedata.fit_attribute(attribute, value.total())
+}
+
+/// All that changes an attribute besides its base value.
+priv fn Game.modifiers_on(game: Game, body: Patient, attribute: u16) -> Vec<protocol.AttributeModifier> {
+    let me = match body {
+        .Player(who) => return game.players[who].modifiers_of(attribute),
+        .Mob(me) => me,
+    }
+    let found: Vec<protocol.AttributeModifier> = []
+    push_modifiers(game.entities.mobs[me.slot].effects, game.entities.mobs[me.slot].attributes, attribute, mut found)
+    found
+}
+
+/// Adds what effects and commands change about an attribute.
+pub fn push_modifiers(
+    effects: combat.Effects, own: combat.Attributes, attribute: u16, mut found: Vec<protocol.AttributeModifier>,
+) {
+    for active in effects.active {
+        for change in gamedata.effect_modifiers(active.now.id) {
+            if change.attribute != attribute { continue }
+            let amount = change.amount * (active.now.amplifier.to_f64() + 1.0)
+            found.push(protocol.AttributeModifier { id: change.id.clone(), amount, operation: change.operation })
+        }
+    }
+    for each in own.modifiers {
+        if each.attribute != attribute { continue }
+        found.push(protocol.AttributeModifier { id: each.id.clone(), amount: each.amount, operation: each.operation })
+    }
+}
+
+/// The ids of modifiers that commands or saves put on players and mobs, for completion.
+pub fn Game.modifier_ids(game: Game) -> Vec<str> {
+    let ids: Vec<str> = []
+    for player in game.players { add_ids(player.vitals.attributes, mut ids) }
+    for entity in game.entities.list {
+        if entity.what is .Mob { slot } { add_ids(game.entities.mobs[slot].attributes, mut ids) }
+    }
+    ids
+}
+
+priv fn add_ids(own: combat.Attributes, mut ids: Vec<str>) {
+    for each in own.modifiers { if !ids.contains(each.id) { ids.push(each.id.clone()) } }
+}
+
+/// A number as Java writes it, and with it vanilla's clients: `0.5`, `1.25E-5` or `1.2345678E7`.
+priv fn java_double(value: f64) -> protocol.Text { protocol.Text.literal(java_digits(value)) }
+
+pub fn java_digits(value: f64) -> str {
+    let size = value.abs()
+    if value == 0.0 { return "0.0" }
+    if size >= 0.001 && size < 1e7 { return if value == value.floor() { "${value.to_i64()}.0" } else { "$value" } }
+    let sign = if value < 0.0 { "-" } else { "" }
+    // The digits that tell the number apart from its neighbors, and the power of ten of the first one.
+    let parts = "$size".split("e")
+    let power: i64 = if parts.len() == 2 { std.text.parse_i64(parts[1]) ?? 0 } else { 0 }
+    let halves = parts[0].split(".")
+    let digits = "${halves[0]}${if halves.len() == 2 { halves[1] } else { "" }}"
+    power += halves[0].len().to_i64() - 1
+    while digits.len() > 1 && digits.starts_with("0") {
+        digits = digits[1..digits.len()].clone()
+        power -= 1
+    }
+    while digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let rest = if digits.len() > 1 { digits[1..digits.len()].clone() } else { "0" }
+    "$sign${digits[0..1]}.${rest}E$power"
+}
