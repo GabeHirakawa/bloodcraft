@@ -1,0 +1,252 @@
+namespace players
+
+/// Something other than a block that the server has shown.
+@derive(Eq)
+pub struct Entity {
+    pub id: i32
+    pub uuid: std.Uuid
+    pub kind: gamedata.EntityType
+    pub at: world.Vec3
+    /// Where relative moves start. Teleports leave it alone, so it can differ from `at`.
+    priv base: world.Vec3
+    /// Where it appeared. By the time that a scenario looks, it may have moved.
+    pub first: world.Vec3
+    /// How it moved when it appeared.
+    pub velocity: world.Vec3
+    /// What the server says besides. For projectiles, that is who shot them, and for frames and paintings
+    /// the side that they look to, as in `touch`.
+    pub data: i32
+    /// What it looks like, by the numbers that the game gives its fields.
+    priv looks: Map<u8, Look>
+}
+
+/// One thing about how an entity looks, of those that scenarios have needed.
+@derive(Eq)
+priv enum Look {
+    Whole { value: i32 }
+    Real { value: f32 }
+    Text { value: str }
+    Holding { stack: Option<Stack> }
+    Someone { uuid: Option<std.Uuid> }
+    Turned
+}
+
+/// The number in a field of how it looks. `.None` if the server never said, which means the usual.
+pub fn Entity.look(entity: Entity, field: u8) -> Option<i32> {
+    if entity.looks.get_view(field) is .Some(.Whole { value }) { .Some(value) } else { .None }
+}
+
+/// A fraction in a field of how it looks, such as its health.
+pub fn Entity.gauge(entity: Entity, field: u8) -> Option<f32> {
+    if entity.looks.get_view(field) is .Some(.Real { value }) { .Some(value) } else { .None }
+}
+
+/// Whom a field of how it looks names, such as the owner of a tame animal.
+pub fn Entity.someone(entity: Entity, field: u8) -> Option<std.Uuid> {
+    if entity.looks.get_view(field) is .Some(.Someone { uuid }) { uuid } else { .None }
+}
+
+/// The name on it, or nothing.
+pub fn Entity.name(entity: Entity) -> str {
+    if entity.looks.get_view(2) is .Some(.Text { value }) { value.clone() } else { "" }
+}
+
+/// The items that it shows: those that lie there, or that a frame holds.
+pub fn Entity.stack(entity: Entity) -> Option<Stack> {
+    let field: u8 = if entity.kind == gamedata.entity.ITEM { 8 } else { 9 }
+    if entity.looks.get_view(field) is .Some(.Holding { stack }) { stack.clone() } else { .None }
+}
+
+/// Whether these are items on the ground, in any number.
+pub fn Entity.is_dropped(entity: Entity, item: gamedata.Item) -> bool {
+    if entity.kind != gamedata.entity.ITEM { return false }
+    if entity.stack() is .Some(it) { it.item == item } else { false }
+}
+
+/// Whether two places are less than `distance` apart along each axis.
+pub fn is_near(a: world.Vec3, b: world.Vec3, distance: f64) -> bool {
+    (a.x - b.x).abs() < distance && (a.y - b.y).abs() < distance && (a.z - b.z).abs() < distance
+}
+
+pub fn Player.index_of(player: Player, number: i32) -> Option<u64> {
+    player.entities.find_index { entity => entity.id == number }
+}
+
+pub fn Player.entity(player: Player, number: i32) -> Option<Entity> {
+    player.entities.find { entity => entity.id == number }
+}
+
+/// The entity of this kind that is exactly there.
+pub fn Player.entity_at(player: Player, kind: gamedata.EntityType, at: world.Vec3) -> Option<Entity> {
+    player.entities.find { entity => entity.kind == kind && entity.at == at }
+}
+
+/// The entity that shows another player.
+pub fn Player.entity_of(player: Player, uuid: std.Uuid) -> Option<Entity> {
+    player.entities.find { entity => entity.uuid == uuid }
+}
+
+/// An entity of this kind that was not there when `known` was taken from `entity_ids`.
+pub fn Player.newcomer(player: Player, kind: gamedata.EntityType, known: Vec<i32>) -> Option<Entity> {
+    player.entities.find { entity => entity.kind == kind && !known.contains(entity.id) }
+}
+
+/// How many of an item lie around, in stacks that `known` does not name.
+pub fn Player.dropped(player: Player, item: gamedata.Item, known: Vec<i32>) -> i32 {
+    let count: i32 = 0
+    for entity in player.entities {
+        if entity.is_dropped(item) && !known.contains(entity.id) && entity.stack() is .Some(it) { count += it.count }
+    }
+    count
+}
+
+pub fn Player.entity_ids(player: Player) -> Vec<i32> { [entity.id for entity in player.entities] }
+
+pub fn Player.see_new_entity(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let uuid = r.uuid()?
+    let kind = r.number()?
+    if kind >= gamedata.registry.ENTITY_TYPE.len().to_u32() { fail broken("an entity of the unknown kind $kind") }
+    let at = r.point()?
+    let velocity = r.velocity()?
+    let _ = r.raw(3)? // Pitch, yaw and the head's yaw.
+    let entity = Entity {
+        id: number
+        uuid
+        kind: gamedata.EntityType { id: kind.to_u16() }
+        at
+        base: at
+        first: at
+        velocity
+        data: r.varint()?
+        looks: Map.new()
+    }
+    player.take_off(number)
+    player.entities.retain { other => other.id != number }
+    player.entities.push(entity)
+}
+
+pub fn Player.see_looks(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let .Some(at) = player.index_of(number) else {
+        r.skip_rest()
+        return
+    }
+    loop {
+        let field = r.u8()?
+        if field == 0xFF { return }
+        let look: Look = match r.number()? {
+            0 => .Whole { value: r.u8()?.to_i32() },
+            // A number, a direction, a pose, the looks and voices of cats and wolves, and the kind of a painting.
+            1 | 12 | 20 | 21 | 22 | 25 | 26 | 34 => .Whole { value: r.varint()? },
+            // A time.
+            2 => {
+                let _ = r.varlong()?
+                continue
+            }
+            3 => .Real { value: r.f32()? },
+            6 => .Text { value: if r.boolean()? { r.component()? } else { "" } },
+            7 => .Holding { stack: r.slot()? },
+            8 => .Whole { value: if r.boolean()? { 1 } else { 0 } },
+            9 => {
+                let _ = r.raw(12)?
+                .Turned
+            }
+            13 => .Someone { uuid: if r.boolean()? { .Some(r.uuid()?) } else { .None } },
+            17 => {
+                // The particles of its effects, whose layouts differ.
+                if r.count()? > 0 {
+                    r.skip_rest()
+                    return
+                }
+                continue
+            }
+            _ => {
+                // The others have layouts that no scenario has needed so far.
+                r.skip_rest()
+                return
+            }
+        }
+        player.entities[at].looks.insert(field, look)
+    }
+}
+
+pub fn Player.see_removed_entities(mut player: Player, mut r: Reader) fails { Trouble } {
+    for _ in 0..r.count()? {
+        let number = r.varint()?
+        player.entities.retain { entity => entity.id != number }
+        let _ = player.riders.remove(number)
+    }
+}
+
+pub fn Player.step_entity(mut player: Player, number: i32, mut r: Reader) fails { Trouble } {
+    let dx = r.i16()?.to_f64() / 4096.0
+    let dy = r.i16()?.to_f64() / 4096.0
+    let dz = r.i16()?.to_f64() / 4096.0
+    let .Some(at) = player.index_of(number) else { return }
+    let base = player.entities[at].base
+    let next = world.Vec3 { x: base.x + dx, y: base.y + dy, z: base.z + dz }
+    player.entities[at].base = next
+    player.entities[at].at = next
+}
+
+/// A move, or since 26.4 a path of several steps in one packet.
+pub fn Player.see_entity_move(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let steps = r.number()? >> 1 // The lowest bit says whether it is on the ground.
+    if steps == 0 {
+        player.step_entity(number, mut r)?
+        return
+    }
+    let _ = r.boolean()? // Whether to start at once.
+    for _ in 0..steps {
+        let _ = r.number()? // Ticks into the path.
+        player.step_entity(number, mut r)?
+    }
+}
+
+pub fn Player.see_entity_sync(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let next = match r.number()? {
+        0 => r.point()?,
+        1 => {
+            let count = r.count()?
+            if count == 0 { fail broken("a path without steps") }
+            let last = world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            for _ in 0..count {
+                last = r.point()?
+                let _ = r.number()?
+            }
+            let _ = r.boolean()?
+            last
+        }
+        other => fail broken("a path of the unknown kind $other"),
+    }
+    let _ = r.raw(12)? // Yaw, pitch and the head's yaw.
+    let _ = r.boolean()?
+    if player.index_of(number) is .Some(at) {
+        player.entities[at].at = next
+        player.entities[at].base = next
+    }
+}
+
+pub fn Player.see_entity_teleport(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let to = r.point()?
+    let _ = r.point()? // How it moves on.
+    let _ = r.raw(8)? // Where it looks.
+    let relative = r.u32()?
+    let _ = r.boolean()?
+    if player.index_of(number) is .Some(at) {
+        player.entities[at].at = moved(player.entities[at].at, to, relative)
+    }
+}
+
+/// The place `to`, in which the lowest bits of `relative` mark coordinates that count from `from_`.
+priv fn moved(from_: world.Vec3, to: world.Vec3, relative: u32) -> world.Vec3 {
+    world.Vec3 {
+        x: if relative & 1 != 0 { from_.x + to.x } else { to.x }
+        y: if relative & 2 != 0 { from_.y + to.y } else { to.y }
+        z: if relative & 4 != 0 { from_.z + to.z } else { to.z }
+    }
+}

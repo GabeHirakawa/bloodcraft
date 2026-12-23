@@ -2,17 +2,27 @@
 /// which the game goes on.
 namespace bloodcraft
 
+/// Who travels, and how they stood in the portal.
+@derive(Copy)
+pub struct Traveler {
+    /// An entity id.
+    pub who: u32
+    pub at: world.Vec3
+    pub width: f64
+    pub height: f64
+    pub is_alive: bool
+    /// Whether something is built for them if it is missing at the other end. Spectators change nothing.
+    pub creates: bool
+}
+
 /// Someone who is on their way.
 pub struct Journey {
-    /// The entity id of the traveler.
-    pub who: u32
+    pub traveler: Traveler
     pub from_: world.Dimension
     pub to: world.Dimension
     /// Where they would arrive if there were a portal just there.
     pub at: world.BlockPos
     pub way: Way
-    /// Whether something is built for them if it is missing at the other end. Spectators change nothing.
-    pub creates: bool
     /// The chunks at the other end that are kept loaded for them.
     held: Vec<world.ChunkPos>
 }
@@ -25,6 +35,8 @@ pub enum Way {
     NetherPortal { along_x: bool, place: world.Vec3, exit: Option<world.BlockPos> }
     /// An End portal in any dimension but the End.
     EndPortal
+    /// The exit portal of the End, for everything but players.
+    WorldSpawn
     /// An End gateway, usually to another place in the End.
     Gateway { search: ExitSearch }
 }
@@ -32,11 +44,22 @@ pub enum Way {
 /// The number of the sound that a traveler hears on arrival.
 priv const TRAVEL_SOUND: i32 = 1032
 
-/// Starts a journey, unless the player is on one already or rides something, which would have to travel first.
-pub fn Game.set_out(mut game: Game, who: u64, move journey: Journey) {
-    let entity = game.players[who].entity
-    if game.players[who].vehicle is .Some(_) || game.journeys.any({ other => other.who == entity }) { return }
-    game.journeys.push(journey)
+/// Starts a journey from the dimension that the game works on, unless the traveler is on one already.
+pub fn Game.set_out(mut game: Game, traveler: Traveler, to: world.Dimension, at: world.BlockPos, way: Way) -> bool {
+    if game.journeys.any({ other => other.traveler.who == traveler.who }) { return false }
+    game.journeys.push(Journey { traveler, from_: game.here, to, at, way, held: [] })
+    true
+}
+
+pub fn Player.as_traveler(player: Player) -> Traveler {
+    Traveler {
+        who: player.entity
+        at: player.position
+        width: gamedata.entity.PLAYER.width().to_f64()
+        height: gamedata.entity.PLAYER.height().to_f64()
+        is_alive: true
+        creates: !(player.mode is .Spectator)
+    }
 }
 
 /// Keeps the chunks within `reach` blocks of `at` loaded for a journey. Answers whether they all are.
@@ -58,6 +81,7 @@ pub fn Game.hold_around(mut game: Game, mut journey: Journey, at: world.BlockPos
 
 /// Takes every traveler on, and lets those arrive whose other end is ready.
 pub fn Game.tick_journeys(mut game: Game) {
+    game.drop_tickets()
     if game.journeys.is_empty() { return }
     let back = game.here
     let under_way: Vec<Journey> = []
@@ -76,33 +100,56 @@ pub fn Game.tick_journeys(mut game: Game) {
 
 /// Whether the journey goes on in the next tick.
 priv fn Game.advance(mut game: Game, mut journey: Journey) -> bool {
-    let who = game.find_player(journey.who) ?? return false
-    let player = game.players[who]
-    // They left, died, or went somewhere else on the way.
-    if player.vehicle is .Some(_) { return false }
-    if player.leaving || player.vitals.life.is_dead() || player.dimension != journey.from_ { return false }
-    let rotation = player.rotation
+    game.enter(journey.from_)
+    let who = game.find_player(journey.traveler.who)
+    let look = match who {
+        .Some(player) => game.look_of_leaver(player),
+        .None => game.look_of_waiting(journey.traveler.who),
+    }
+    // They died, or went somewhere else on the way.
+    let rotation = look ?? return false
     game.enter(journey.to)
     let end = match journey.way {
         .NetherPortal { .. } => game.find_exit(mut journey, rotation),
         .EndPortal => game.find_platform(mut journey, rotation),
+        .WorldSpawn => game.find_spawn(mut journey, rotation),
         .Gateway(_) => game.find_gateway_exit(mut journey, rotation),
     }
     let place = end ?? return true
     if place is .Some((to, turn)) {
-        if journey.to == journey.from_ {
-            // Without a new world, and without a sound.
-            game.get_up(who)
-            game.players[who].rotation = turn
-            game.players[who].vitals.life.fallen = 0.0
-            game.players[who].teleport_to(to, .Speed)
-            game.update_view(who)
-            return false
+        game.keep_loaded(to.block().chunk())
+        match who {
+            .Some(player) => game.deliver_player(player, journey, to, turn),
+            .None => game.deliver_entity(journey, to, turn),
         }
-        game.travel(who, journey.to, to, turn, true)
-        game.players[who].out.level_event(TRAVEL_SOUND, .{ x: 0, y: 0, z: 0 }, 0)
+    } else if who is .None {
+        game.enter(journey.from_)
+        game.stop_waiting(journey.traveler.who)
     }
     false
+}
+
+/// Which way a player looks who is still about to leave the dimension that the game works on.
+priv fn Game.look_of_leaver(game: Game, who: u64) -> Option<world.Rotation> {
+    let player = game.players[who]
+    // Or they got on something, which travels by itself.
+    if player.vehicle is .Some(_) { return .None }
+    if player.leaving || player.vitals.life.is_dead() || player.dimension != game.here { return .None }
+    .Some(player.rotation)
+}
+
+priv fn Game.deliver_player(mut game: Game, who: u64, journey: Journey, to: world.Vec3, turn: world.Rotation) {
+    if journey.to != journey.from_ {
+        game.travel(who, journey.to, to, turn, true)
+        game.players[who].out.level_event(TRAVEL_SOUND, .{ x: 0, y: 0, z: 0 }, 0)
+        return
+    }
+    // Without a new world, and without a sound.
+    game.get_up(who)
+    game.players[who].rotation = turn
+    game.players[who].vitals.life.fallen = 0.0
+    game.players[who].teleport_to(to, .Speed)
+    game.update_view(who)
 }
 
 /// Moves a living player to a place in another dimension, which the game enters too. They look the

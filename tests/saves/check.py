@@ -1,6 +1,6 @@
 """Checks saves and light against Mojang's own server.
 
-    python3 tests/saves/check.py WORK_DIR SAVECHECK BLOODCRAFT --accept-eula
+    python3 tests/saves/check.py WORK_DIR SAVECHECK BLOODCRAFT PLAYERS --accept-eula
 
 1. The official server generates a world, builds a few things in it and saves it.
 2. `savecheck read` loads that world, and compares its heightmaps with ours.
@@ -151,7 +151,7 @@ class Server:
             raise SystemExit(f"the official server stopped with status {self.process.returncode}")
 
 
-def play_on_bloodcraft(binary: Path, world: Path, scenarios: list[str]) -> None:
+def play_on_bloodcraft(binary: Path, players: Path, world: Path, scenarios: list[str]) -> None:
     """Runs test players on Bloodcraft in `world`, and stops it."""
     address = "127.0.0.1:25572"
     server = subprocess.Popen(
@@ -161,8 +161,8 @@ def play_on_bloodcraft(binary: Path, world: Path, scenarios: list[str]) -> None:
     only = [part for name in scenarios for part in ("--only", name)]
     try:
         subprocess.run(
-            [sys.executable, "-m", "tests.players", "--wait", "30", "--no-tidying", *only, address],
-            cwd=Path(__file__).parents[2], timeout=TIMEOUT, check=True,
+            [players.resolve(), address, "--wait", "30", "--no-tidying", *only],
+            timeout=TIMEOUT, check=True,
         )
     finally:
         server.send_signal(signal.SIGTERM)
@@ -204,6 +204,7 @@ def main() -> int:
     parser.add_argument("directory", type=Path)
     parser.add_argument("savecheck", type=Path)
     parser.add_argument("bloodcraft", type=Path)
+    parser.add_argument("players", type=Path)
     parser.add_argument("--accept-eula", action="store_true", help="you accept https://aka.ms/MinecraftEULA")
     options = parser.parse_args()
     if not options.accept_eula:
@@ -227,14 +228,14 @@ def main() -> int:
     checks.append(subprocess.run([options.savecheck.resolve(), "light", copy]).returncode)
 
     ours, before = options.directory / "ours", options.directory / "ours-before"
-    play_on_bloodcraft(options.bloodcraft, ours, ["movement", "block_changes"])
+    play_on_bloodcraft(options.bloodcraft, options.players, ours, ["movement", "block_changes"])
     shutil.copytree(ours, before)
     grass = ["execute if block 40 -61 40 minecraft:grass_block if block 40 -64 40 minecraft:bedrock run say land kept"]
     checks.append(problems(reopen(options.directory, ours.name, grass), ["land kept"]))
     checks.append(subprocess.run([options.savecheck.resolve(), "compare", before, ours]).returncode)
     checks.append(subprocess.run([options.savecheck.resolve(), "light", ours]).returncode)
     reopen(options.directory, ours.name, SUMMON)
-    play_on_bloodcraft(options.bloodcraft, ours, ["join", "chunks"])
+    play_on_bloodcraft(options.bloodcraft, options.players, ours, ["join", "chunks"])
     checks.append(problems(reopen(options.directory, ours.name, ENTITY_QUESTIONS), ENTITY_ANSWERS))
     return max(checks)
 

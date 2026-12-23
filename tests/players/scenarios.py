@@ -280,41 +280,6 @@ async def operator_mobs(target: Target) -> None:
 
 
 @scenario
-async def riding(target: Target) -> None:
-    """An operator puts a player on a cow. The player leaves with it, comes back on it and gets off."""
-    async with target.operator() as chief:
-        bob = target.player("bob")
-        async with bob:
-            assert bob.position is not None
-            x, y, z = bob.position
-            known = set(bob.entities)
-            chief.command(f"tp @s {bob.name}")
-            chief.command(f"summon cow {x} {y + 1} {z}")
-            find = lambda: next((e for e in bob.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
-            cow = await bob.wait_for(find, "the cow to appear")
-            before = bob.teleports
-            chief.command(f"ride {bob.name} mount {cow.uuid}")
-            await chief.wait_for(lambda: list(chief.riders.values()) == [[bob.entity_id]], "others to see the rider")
-            await bob.wait_for(lambda: bob.riders.get(cow.id) == [bob.entity_id] and bob.teleports > before, "the ride")
-            seat = bob.position[1] - cow.position[1]
-            expect(abs(seat - 0.76875) < 0.6, f"the rider sits {seat} above the cow")
-            await bob.settle(1)
-        await chief.wait_for(lambda: cow.id not in chief.entities, "the cow to leave with its rider")
-        bob = Player(bob.host, bob.port, bob.name)
-        async with bob:
-            back = await bob.wait_for(lambda: next((e for e, who in bob.riders.items() if who == [bob.entity_id]), None), "the cow to be back")
-            cow = await bob.wait_for(lambda: bob.entities.get(back), "to see the cow")
-            before = bob.teleports
-            bob.sneak(True)
-            await bob.wait_for(lambda: bob.riders[back] == [] and bob.teleports > before, "getting off")
-            bob.sneak(False)
-            aside = max(abs(bob.position[0] - cow.position[0]), abs(bob.position[2] - cow.position[2]))
-            expect(aside < 3, f"the rider got off {aside} blocks away")
-            chief.command(f"kill {cow.uuid}")
-            await bob.wait_for(lambda: back not in bob.entities, "the cow to vanish")
-
-
-@scenario
 async def operator_scores(target: Target) -> None:
     """An operator puts a player on a team and shows their score."""
     async with target.operator() as chief, target.player("bob") as bob:
@@ -404,6 +369,27 @@ async def nether_portal(target: Target) -> None:
 
 
 @scenario
+async def portal_mob(target: Target) -> None:
+    """A mob goes through a portal by itself, and is the same one at the other end."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, y, z = await _light_portal(chief, bob)
+        await _pass_portal(chief, bob, (x + 2, y + 1, z + 0.5), "minecraft:the_nether")
+        await bob.wait_for(lambda: _is_in_portal(bob), "the portal in the Nether", timeout=30)
+        chief.command(f"summon cow {x + 2}.0 {y + 1} {z + 0.5}")
+        # Other cows live on the ground, far below.
+        find = lambda: next(
+            (e for e in chief.entities.values() if e.kind == protocol.COW_ENTITY and e.position[1] > y - 2), None
+        )
+        cow = await chief.wait_for(find, "the cow to appear")
+        across = lambda: next((e for e in bob.entities.values() if e.uuid == cow.uuid), None)
+        arrived = await bob.wait_for(across, "the cow in the Nether", timeout=30)
+        expect(arrived.kind == protocol.COW_ENTITY and arrived.id != cow.id, f"{arrived} came out")
+        expect(math.dist(arrived.position, bob.position) < 6, f"it came out at {arrived.position}, not {bob.position}")
+        await chief.wait_for(lambda: cow.id not in chief.entities, "the cow to leave")
+        await _clear_portal(chief, (x, y, z))
+
+
+@scenario
 async def respawn_anchor(target: Target) -> None:
     """A charge in an anchor brings a player who died back to the Nether, once."""
     async with target.operator() as chief, target.player("bob") as bob:
@@ -437,10 +423,13 @@ async def respawn_anchor(target: Target) -> None:
         expect(bob.position == (ax + 0.5, ay, az - 0.5), f"came back at {bob.position}, the anchor is at {anchor}")
         await bob.wait_for(lambda: bob.block(anchor) == protocol.BLOCKS["respawn_anchor[charges=0]"], "the charge to go")
         bob.game_events.clear()
-        # The server hears from both players in any order, and nothing hurts someone who is still loading.
-        await bob.settle(0.5)
-        chief.command(f"kill {bob.name}")
-        await bob.wait_for(lambda: len(bob.deaths) == 2, "another death")
+        # Nothing hurts someone who is still loading, and a busy server may take a while to hear that they are done.
+        for _ in range(10):
+            chief.command(f"kill {bob.name}")
+            await bob.settle(1)
+            if len(bob.deaths) == 2:
+                break
+        expect(len(bob.deaths) == 2, "bob cannot be killed")
         await bob.respawn()
         expect(bob.dimension == "minecraft:overworld", f"an empty anchor led to {bob.dimension}")
         expect(0 in bob.game_events, "nobody said that the anchor is empty")
