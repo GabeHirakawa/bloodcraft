@@ -1,0 +1,162 @@
+/// The advancements that players see, and the names of those that hand out recipes.
+namespace datagen
+
+/// The data pack's advancements, in a folder for each tab of the screen.
+pub const ADVANCEMENT_FOLDER: str = "generated/data/minecraft/advancement"
+
+/// An advancement from the data pack, by its file's name.
+pub struct NamedAdvancement { pub name: str, pub json: std.json.Value }
+
+/// Every advancement but those for single recipes, in name order.
+pub fn load_advancements(work: str) -> Vec<NamedAdvancement>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad }
+{
+    let advancements: Vec<NamedAdvancement> = []
+    for folder in names_in(std.path.join(work, ADVANCEMENT_FOLDER))? {
+        let path = "$ADVANCEMENT_FOLDER/$folder"
+        // Of these, only the parent of all.
+        let files: Vec<str> = if path == UNLOCK_FOLDER { ["root.json"] } else { names_in(std.path.join(work, path))? }
+        for file in files {
+            advancements.push(NamedAdvancement {
+                name: "minecraft:$folder/${file.replace(".json", "")}"
+                json: load<std.json.Value>(work, "$path/$file")?
+            })
+        }
+    }
+    advancements
+}
+
+/// A row for each advancement, and one for each of its criteria.
+pub fn advancements_file(registries: Registries, advancements: Vec<NamedAdvancement>) -> Vec<u8>
+    fails { Unexpected }
+{
+    let rows: Vec<str> = []
+    let criteria: Vec<str> = []
+    for one in advancements {
+        let first = criteria.len()
+        push_criteria(one, mut criteria)?
+        let experience: u64 = 0
+        if one.json.get_view("rewards") is .Some(rewards) {
+            experience = number(rewards, "experience", 0)
+            if rewards.len() != 1 { fail Unexpected { message: "${one.name} has a new kind of reward" } }
+        }
+        let row = "AdvancementRow { name: \"${one.name}\", parent: \"${text(one.json, "parent")}\""
+        row.push(", display: ${display(registries, one)?}")
+        row.push(", first_criterion: $first, criterion_count: ${criteria.len() - first}")
+        row.push(", experience: $experience, telemetry: ${flag(one.json, "sends_telemetry_event", false)} }")
+        rows.push(move row)
+    }
+    let source = Source.new("advancements")
+    source.rows("ADVANCEMENTS", "AdvancementRow", rows)
+    source.rows("CRITERIA", "CriterionRow", criteria)
+    Source.finish(move source)
+}
+
+/// The folders and criteria of the advancements that hand out recipes, in the order of `recipes`. They have
+/// the names of their recipes.
+pub fn recipe_advancements_file(recipes: Vec<NamedRecipe>, unlocks: Vec<RecipeAdvancement>) -> Vec<u8>
+    fails { Unexpected }
+{
+    let order: Map<str, u64> = Map.new()
+    for i in 0..recipes.len() { order.insert(recipes[i].name.clone(), i) }
+    let rows: Vec<(u64, str)> = []
+    for one in unlocks {
+        let recipe = one.body.rewards.recipes[0].clone()
+        if recipe != "minecraft:${one.name}" {
+            fail Unexpected { message: "the advancement ${one.folder}/${one.name} hands out $recipe" }
+        }
+        let .Some(index) = order.lookup(recipe) else { fail Unexpected { message: "there is no recipe $recipe" } }
+        // The first is `has_the_recipe`, whatever the recipe. The others come in the order of its unlocks.
+        let names: str = ""
+        for i in 1..one.body.requirements[0].len() {
+            if i > 1 { names.push(" ") }
+            names.push(one.body.requirements[0][i])
+        }
+        if one.body.requirements[0][0] != "has_the_recipe" || names.contains("\"") {
+            fail Unexpected { message: "${one.name} has unusual criteria" }
+        }
+        rows.push((index, "RecipeRow { recipe: $index, folder: \"${one.folder}\", criteria: \"$names\" }"))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let source = Source.new("advancements")
+    source.rows("RECIPE_ADVANCEMENTS", "RecipeRow", [row.clone() for (_, row) in rows])
+    Source.finish(move source)
+}
+
+/// Adds the criteria in the order of the requirements.
+priv fn push_criteria(one: NamedAdvancement, mut rows: Vec<str>) fails { Unexpected } {
+    let (.Some(criteria), .Some(requirements)) = (one.json.get_view("criteria"), one.json.get_view("requirements")) else {
+        fail Unexpected { message: "${one.name} lacks criteria or requirements" }
+    }
+    let count: u64 = 0
+    for group in 0..requirements.len() {
+        let .Some(names) = requirements.at_view(group) else { continue }
+        for i in 0..names.len() {
+            let .Some(one_name) = names.at_view(i) else { continue }
+            let name = one_name.as_str() ?? ""
+            let .Some(criterion) = criteria.get_view(name) else { continue }
+            let conditions = match criterion.get_view("conditions") { .Some(found) => snbt(found)?, .None => "{}" }
+            rows.push(
+                "CriterionRow { name: \"$name\", requirement: $group, trigger: \"${text(criterion, "trigger")}\", conditions: \"$conditions\" }",
+            )
+            count += 1
+        }
+    }
+    // Else something is required twice or not at all.
+    if count != criteria.len() { fail Unexpected { message: "${one.name} has unusual requirements" } }
+}
+
+priv fn display(registries: Registries, one: NamedAdvancement) -> str fails { Unexpected } {
+    let .Some(found) = one.json.get_view("display") else { return "Option.None" }
+    let (.Some(title), .Some(description), .Some(icon)) =
+        (found.get_view("title"), found.get_view("description"), found.get_view("icon")) else
+    {
+        fail Unexpected { message: "${one.name} lacks a part of its display" }
+    }
+    let frame = match text(found, "frame") {
+        "" | "task" => "Task"
+        "goal" => "Goal"
+        "challenge" => "Challenge"
+        _ => fail Unexpected { message: "${one.name} has a new kind of frame" }
+    }
+    if title.len() != 1 || description.len() != 1 { fail Unexpected { message: "${one.name} has a styled title" } }
+    let components = match icon.get_view("components") { .Some(changed) => snbt(changed)?, .None => "" }
+    let row = "Option.Some(DisplayRow { title: \"${text(title, "translate")}\""
+    row.push(", description: \"${text(description, "translate")}\"")
+    row.push(", icon: ${registries.id("minecraft:item", text(icon, "id"))?}, components: \"$components\"")
+    row.push(", frame: Frame.$frame, background: \"${text(found, "background")}\"")
+    row.push(", toast: ${flag(found, "show_toast", true)}, announced: ${flag(found, "announce_to_chat", true)}")
+    row.push(", hidden: ${flag(found, "hidden", false)} })")
+    row
+}
+
+priv fn flag(json: std.json.Value, key: str, otherwise: bool) -> bool {
+    match json.get_view(key) { .Some(value) => value.as_bool() ?? otherwise, .None => otherwise }
+}
+
+/// JSON in the notation of commands, which fits in a string literal without escapes.
+priv fn snbt(json: std.json.Value) -> str fails { Unexpected } {
+    match json {
+        .Str(value) => {
+            if value.contains("'") || value.contains("\"") || value.contains("\\") || value.contains("$") {
+                fail Unexpected { message: "$value needs escapes" }
+            }
+            "'$value'"
+        }
+        .List { .. } => {
+            let parts: Vec<str> = []
+            for i in 0..json.len() { if json.at_view(i) is .Some(one) { parts.push(snbt(one)?) } }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..json.len() {
+                let key = std.buf.get(keys, i).clone()
+                let one: view std.json.Value = std.buf.get(values, i)
+                parts.push(if key.contains(":") || key.contains("/") { "'$key': ${snbt(one)?}" } else { "$key: ${snbt(one)?}" })
+            }
+            "{${std.text.join(parts, ", ")}}"
+        }
+        _ => json.encode()
+    }
+}

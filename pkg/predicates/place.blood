@@ -1,0 +1,240 @@
+/// Questions about blocks and places.
+namespace predicates
+
+pub struct BlockTest {
+    pub kinds: Option<Entries> = Option.None
+    pub state: StateTest = StateTest {}
+    data: Option<nbt.Tag> = Option.None
+    components: ComponentTest
+}
+
+/// What the properties of a block have to be.
+pub struct StateTest { properties: Vec<PropertyTest> = [] }
+
+priv struct PropertyTest { name: str, value: ValueTest }
+
+priv enum ValueTest { Is(str), Between { min: Option<str>, max: Option<str> } }
+
+/// How far something is from something else.
+pub struct DistanceTest {
+    x: Bounds = Bounds {}
+    y: Bounds = Bounds {}
+    z: Bounds = Bounds {}
+    horizontal: Bounds = Bounds {}
+    absolute: Bounds = Bounds {}
+}
+
+pub struct PlaceTest {
+    x: Bounds = Bounds {}
+    y: Bounds = Bounds {}
+    z: Bounds = Bounds {}
+    biomes: Option<Entries> = Option.None
+    /// Names, and tags with a `#`.
+    structures: Option<Vec<str>> = Option.None
+    /// Its name, as packs may name one that this server lacks.
+    dimension: Option<str> = Option.None
+    smoky: Option<bool> = Option.None
+    light: Option<Bounds> = Option.None
+    block: Option<BlockTest> = Option.None
+    fluid: Option<FluidTest> = Option.None
+    sees_sky: Option<bool> = Option.None
+}
+
+priv struct FluidTest { kinds: Option<Entries>, state: StateTest }
+
+pub fn read_block_test(tag: nbt.Tag) -> BlockTest fails { Malformed } {
+    let fields = read_compound(tag, "a block predicate")?
+    BlockTest {
+        kinds: optional<Entries, Malformed>(fields, "blocks") { it => read_entries(it, gamedata.registry.BLOCK)? }?
+        state: state_in(fields)?
+        data: optional<nbt.Tag, Malformed>(fields, "nbt") { it => read_nbt_test(it)? }?
+        components: read_component_test(fields)?
+    }
+}
+
+/// NBT may come as text, as in files, or as it is, as in commands.
+priv fn read_nbt_test(tag: nbt.Tag) -> nbt.Tag fails { Malformed } {
+    let .String(text) = tag else { return tag.clone() }
+    let (parsed, _) = nbt.read_snbt(text) catch { nbt.SyntaxError { .. } => fail malformed("nbt cannot be read") }
+    parsed
+}
+
+/// Reads the field `state`, or nothing to test if there is none.
+priv fn state_in(fields: nbt.Compound) -> StateTest fails { Malformed } {
+    match fields.get_view("state") { .Some(tag) => read_state_test(tag)?, .None => StateTest {} }
+}
+
+pub fn read_state_test(tag: nbt.Tag) -> StateTest fails { Malformed } {
+    let rule = StateTest {}
+    for entry in read_compound(tag, "state")?.entries_view() {
+        let value: ValueTest = match entry.tag {
+            .Compound(range) => .Between {
+                min: optional<str, Malformed>(range, "min") { it => read_str(it, "min")? }?
+                max: optional<str, Malformed>(range, "max") { it => read_str(it, "max")? }?
+            }
+            _ => .Is(read_str(entry.tag, entry.name)?)
+        }
+        rule.properties.push(PropertyTest { name: entry.name.clone(), value })
+    }
+    rule
+}
+
+pub fn read_distance_test(tag: nbt.Tag) -> DistanceTest fails { Malformed } {
+    let fields = read_compound(tag, "a distance")?
+    DistanceTest {
+        x: bounds_in(fields, "x")?
+        y: bounds_in(fields, "y")?
+        z: bounds_in(fields, "z")?
+        horizontal: bounds_in(fields, "horizontal")?
+        absolute: bounds_in(fields, "absolute")?
+    }
+}
+
+pub fn read_place_test(tag: nbt.Tag) -> PlaceTest fails { Malformed } {
+    let fields = read_compound(tag, "a location predicate")?
+    let rule = PlaceTest {
+        biomes: optional<Entries, Malformed>(fields, "biomes") { it => read_entries(it, gamedata.registry.BIOME)? }?
+        structures: optional<Vec<str>, Malformed>(fields, "structures") { it => read_structures(it)? }?
+        dimension: optional<str, Malformed>(fields, "dimension") { it => full_name(read_str(it, "dimension")?) }?
+        smoky: read_flag(fields, "smokey")?
+        light: optional<Bounds, Malformed>(fields, "light") { it => bounds_in(read_compound(it, "light")?, "light")? }?
+        block: optional<BlockTest, Malformed>(fields, "block") { it => read_block_test(it)? }?
+        fluid: optional<FluidTest, Malformed>(fields, "fluid") { it => read_fluid_test(it)? }?
+        sees_sky: read_flag(fields, "can_see_sky")?
+    }
+    if fields.get_view("position") is .Some(position) {
+        let axes = read_compound(position, "a position")?
+        rule.x = bounds_in(axes, "x")?
+        rule.y = bounds_in(axes, "y")?
+        rule.z = bounds_in(axes, "z")?
+    }
+    rule
+}
+
+priv fn read_structures(tag: nbt.Tag) -> Vec<str> fails { Malformed } {
+    let names: Vec<str> = []
+    for one in read_list(tag, "structures", true)? {
+        let name = read_str(one, "a structure")?
+        if name.starts_with("#") {
+            names.push("#${full_name(name[1..name.len()])}")
+        } else {
+            names.push(full_name(name))
+        }
+    }
+    names
+}
+
+priv fn read_fluid_test(tag: nbt.Tag) -> FluidTest fails { Malformed } {
+    let fields = read_compound(tag, "a fluid predicate")?
+    FluidTest {
+        kinds: optional<Entries, Malformed>(fields, "fluids") { it => read_entries(it, gamedata.registry.FLUID)? }?
+        state: state_in(fields)?
+    }
+}
+
+pub fn BlockTest.matches<S: Scene>(rule: BlockTest, scene: S, pos: world.BlockPos) -> bool {
+    let .Some(state) = scene.state_shown(pos) else { return false }
+    if !rule.matches_state(state) { return false }
+    if rule.is_about_state() { return true }
+    let .Some(data) = scene.block_data_shown(pos) else { return false }
+    let components = match data.get_compound_view("components") {
+        .Some(saved) => items.Components.from_nbt(saved)
+        .None => items.Components.new()
+    }
+    if !rule.components.matches(components) { return false }
+    match rule.data { .Some(wanted) => nbt_has(.Compound(data), wanted), .None => true }
+}
+
+pub fn BlockTest.matches_state(rule: BlockTest, state: world.BlockState) -> bool {
+    if rule.kinds is .Some(kinds) && !kinds.has(gamedata.block_of(state).id) { return false }
+    rule.state.matches(state)
+}
+
+pub fn StateTest.matches(rule: StateTest, state: world.BlockState) -> bool {
+    for property in rule.properties {
+        let .Some(value) = gamedata.property(state, property.name) else { return false }
+        let fits = match property.value {
+            .Is(wanted) => value == wanted
+            .Between { min, max } => is_between(state, property.name, value, min, max)
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Compares by the order that the values of the property have.
+priv fn is_between(state: world.BlockState, name: str, value: str, min: Option<str>, max: Option<str>) -> bool {
+    let block = gamedata.block_of(state)
+    for i in 0..block.property_count() {
+        let property = block.property_at(i)
+        if property.name() != name { continue }
+        let place = place_of_value(property, value)
+        if min is .Some(least) {
+            let from_ = place_of_value(property, least)
+            if from_ is .None || place < from_ { return false }
+        }
+        if max is .Some(most) {
+            let to = place_of_value(property, most)
+            if to is .None || place > to { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn place_of_value(property: gamedata.Property, value: str) -> Option<u8> {
+    for i in 0..property.value_count() { if property.value_at(i) == value { return .Some(i) } }
+    .None
+}
+
+pub fn DistanceTest.matches(rule: DistanceTest, from_: world.Vec3, to: world.Vec3) -> bool {
+    // In single precision, as in Minecraft.
+    let x = (from_.x - to.x).to_f32().abs()
+    let y = (from_.y - to.y).to_f32().abs()
+    let z = (from_.z - to.z).to_f32().abs()
+    rule.x.has(x.to_f64()) && rule.y.has(y.to_f64()) && rule.z.has(z.to_f64())
+        && rule.horizontal.has_root((x * x + z * z).to_f64())
+        && rule.absolute.has_root((x * x + y * y + z * z).to_f64())
+}
+
+pub fn PlaceTest.matches<S: Scene>(rule: PlaceTest, scene: S, at: world.Vec3) -> bool {
+    if !rule.x.has(at.x) || !rule.y.has(at.y) || !rule.z.has(at.z) { return false }
+    if rule.dimension is .Some(name) && scene.dimension_shown().name() != name { return false }
+    let pos = at.block()
+    if rule.biomes is .Some(biomes) {
+        let .Some(biome) = scene.biome_shown(pos) else { return false }
+        if !biomes.has(biome.id) { return false }
+    }
+    if rule.structures is .Some(names) && !scene.is_in_structure(pos, names) { return false }
+    if rule.smoky is .Some(smoky) && (scene.state_shown(pos) is .None || scene.is_smoky(pos) != smoky) { return false }
+    if rule.light is .Some(range) {
+        let .Some(light) = scene.light_shown(pos) else { return false }
+        if !range.has(light.to_f64()) { return false }
+    }
+    if rule.block is .Some(block) && !block.matches(scene, pos) { return false }
+    if rule.fluid is .Some(fluid) {
+        let .Some(state) = scene.state_shown(pos) else { return false }
+        if !fluid.matches(state) { return false }
+    }
+    match rule.sees_sky { .Some(sees) => scene.sees_sky(pos) == sees, .None => true }
+}
+
+priv fn FluidTest.matches(rule: FluidTest, state: world.BlockState) -> bool {
+    let facts = gamedata.facts(state)
+    if rule.kinds is .Some(kinds) && !kinds.has(facts.fluid.to_u16()) { return false }
+    for property in rule.state.properties {
+        // Only flowing fluids have a level, which goes from 1 to 8.
+        if property.name != "level" { return false }
+        let level = "${facts.fluid_level}"
+        let fits = match property.value {
+            .Is(wanted) => level == wanted
+            .Between { min, max } => (match min { .Some(least) => level >= least, .None => true })
+                && (match max { .Some(most) => level <= most, .None => true })
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Whether nothing but the state of the block matters.
+pub fn BlockTest.is_about_state(rule: BlockTest) -> bool { rule.data is .None && rule.components.is_empty() }
