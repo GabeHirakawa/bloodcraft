@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -49,8 +50,8 @@ PROPERTIES = {
     "pause-when-empty-seconds": "0",  # Never: an idle server must still tick.
 }
 
-# Work that Bloodcraft does not do yet. Turned off everywhere, so that no
-# server is praised for skipping it.
+# Work that Bloodcraft does not do, or did not when the benchmark began. Turned
+# off everywhere, so that no server is praised for skipping it.
 MATCHED_RULES = {
     "spawn_mobs": "false",
     "random_tick_speed": "0",
@@ -73,7 +74,9 @@ class Settings:
 def _download(url: str, path: Path, algorithm: str, digest: str) -> None:
     if path.exists() and hashlib.new(algorithm, path.read_bytes()).hexdigest() == digest:
         return
-    with urllib.request.urlopen(url, timeout=120) as response:
+    # PaperMC refuses Python's own user agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "server-benchmark/1.0"})
+    with urllib.request.urlopen(request, timeout=120) as response:
         data = response.read()
     if hashlib.new(algorithm, data).hexdigest() != digest:
         raise SystemExit(f"{url} has the wrong checksum")
@@ -131,6 +134,14 @@ class Server:
             except (OSError, client.Disconnected, asyncio.TimeoutError):
                 time.sleep(0.02)
         self.startup = time.perf_counter() - begun
+        if self.settings.matched:
+            for rule, value in MATCHED_RULES.items():
+                self._say(f"gamerule {rule} {value}")
+
+    def _say(self, command: str) -> None:
+        assert self.process.stdin is not None
+        self.process.stdin.write(command.encode() + b"\n")
+        self.process.stdin.flush()
 
     def write_properties(self) -> None:
         """Bloodcraft reads the original's settings file too."""
@@ -175,17 +186,6 @@ class JavaServer(Server):
         self.write_properties()
         (self.directory / "eula.txt").write_text("eula=true\n")
         return [_java(), f"-Xms{settings.heap}", f"-Xmx{settings.heap}", *self.flags, "-jar", self.jar, "nogui"]
-
-    def start(self) -> None:
-        super().start()
-        if self.settings.matched:
-            for rule, value in MATCHED_RULES.items():
-                self._say(f"gamerule {rule} {value}")
-
-    def _say(self, command: str) -> None:
-        assert self.process.stdin is not None
-        self.process.stdin.write(command.encode() + b"\n")
-        self.process.stdin.flush()
 
     def tick_times(self, patience: float) -> dict[str, float] | None:
         before = self.log.stat().st_size
@@ -232,13 +232,29 @@ class Paper(JavaServer):
         return super().prepare()
 
 
-class Bloodcraft(Server):
-    """Built from the working tree. It has none of the work that `matched` turns
-    off elsewhere."""
+class PaperTuned(Paper):
+    """Paper with a chunk generation thread for every core. Left alone, it uses
+    half of them, and only one on a machine with three or fewer."""
 
     def prepare(self) -> list[str]:
-        if not self.settings.matched:
-            raise SystemExit("Bloodcraft cannot run --stock yet: it lacks what that leaves on")
+        start = super().prepare()
+        self.name = "Paper, tuned"
+        threads = len(os.sched_getaffinity(0))
+        if self.settings.cpus:
+            # Not nproc, which OpenMP's variables can override.
+            count = "import os; print(len(os.sched_getaffinity(0)))"
+            command = ["taskset", "-c", self.settings.cpus, sys.executable, "-c", count]
+            threads = int(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
+        # Paper fills in the settings that a file leaves out.
+        (self.directory / "config").mkdir(exist_ok=True)
+        (self.directory / "config" / "paper-global.yml").write_text(f"chunk-system:\n  worker-threads: {threads}\n")
+        return start
+
+
+class Bloodcraft(Server):
+    """Built from the working tree."""
+
+    def prepare(self) -> list[str]:
         self.name = "Bloodcraft"
         self.version = subprocess.run(
             ["git", "describe", "--always", "--dirty"], cwd=REPOSITORY, check=True, capture_output=True, text=True
@@ -257,4 +273,4 @@ class Bloodcraft(Server):
         return command
 
 
-SERVERS: dict[str, type[Server]] = {"vanilla": Vanilla, "paper": Paper, "bloodcraft": Bloodcraft}
+SERVERS: dict[str, type[Server]] = {"vanilla": Vanilla, "paper": Paper, "paper-tuned": PaperTuned, "bloodcraft": Bloodcraft}

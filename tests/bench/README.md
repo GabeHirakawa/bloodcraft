@@ -18,7 +18,7 @@ accept the [Minecraft EULA](https://aka.ms/MinecraftEULA).
 | Crowd | the defaults | Everyone walks within sight of everyone, so moves sent grow with the square of the players |
 | Explore | `--roam 10000 --speed 1 --fly 100` | Everyone flies apart at 20 blocks a second into chunks that nobody has loaded |
 | Natural | `--world normal --roam 10000 --speed 1 --fly 200 --players 1,5,20` | The same over natural terrain, which costs far more to generate |
-| Stock | `--stock --world normal --fly 200` | Mojang's and Paper's own defaults on natural terrain. Bloodcraft lacks too much of that to run it |
+| Stock | `--stock --world normal --fly 200` | Every server's own game rules on natural terrain: mobs, growth, weather |
 
 ## What is measured
 
@@ -35,13 +35,23 @@ accept the [Minecraft EULA](https://aka.ms/MinecraftEULA).
 ## What makes it fair, and what does not
 
 All servers get the same cores, seed, view distance, compression threshold and bots, which take the
-same walks. Unless `--stock` is given, `servers.py` turns off what Bloodcraft lacks on the others: mobs,
-random ticks, weather, wandering traders and the locator bar. Java gets time to compile before each
-measurement. Vanilla runs with no JVM flags but the heap size, and Paper with the ones it recommends.
+same walks. Unless `--stock` is given, `servers.py` turns off mobs, random ticks, weather, wandering
+traders and the locator bar on all of them: Bloodcraft lacked these when the benchmark began. Java gets
+time to compile before each measurement. Vanilla runs with no JVM flags but the heap size, and Paper
+with the ones it recommends.
+
+Use `--server paper-tuned` for the natural scenario. By default Paper generates chunks on half the
+cores, and on one thread if there are three or fewer, so there it would lose for its settings rather
+than its speed.
+
+Add `--players 20 --warmup 45` to measure later in the flight, when players no longer share land. Paper
+26.4.1 build 83, an alpha, then stops sending chunks with either setting. Say so instead of presenting
+that as its speed.
 
 What cannot be turned off, so that **the Java servers still do more**:
 
-- they run their full chunk generator even for flat chunks, and natural terrain has structures;
+- they run their full chunk generator even for flat chunks, and their natural terrain has the
+  structures that Bloodcraft still lacks;
 - they check each move against blocks, let players push each other, and send footsteps;
 - they keep the Nether and the End running.
 

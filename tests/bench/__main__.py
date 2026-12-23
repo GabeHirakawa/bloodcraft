@@ -160,7 +160,7 @@ def main() -> None:
     parser.add_argument("--seconds", type=float, default=60, help="how long each step is measured")
     parser.add_argument("--warmup", type=float, default=30, help="seconds before each measurement, for Java to compile")
     parser.add_argument("--world", choices=("flat", "normal"), default="flat")
-    parser.add_argument("--stock", action="store_true", help="keep mobs, random ticks and weather, which Bloodcraft lacks")
+    parser.add_argument("--stock", action="store_true", help="keep each server's own game rules: mobs, random ticks, weather")
     parser.add_argument("--view", type=int, default=10)
     parser.add_argument("--compression", type=int, default=256, help="threshold in bytes, or -1 for none")
     parser.add_argument("--workers", type=int, default=1)
