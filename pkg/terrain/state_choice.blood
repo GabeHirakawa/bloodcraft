@@ -1,0 +1,200 @@
+/// Ways to choose the block that a feature places.
+namespace terrain
+
+pub enum StateChoice {
+    One { state: u16 }
+    Weighted { total: i32, options: Vec<(i32, u16)> }
+    /// Any of these blocks.
+    Block { states: Vec<u16> }
+    /// Patches of flowers: the noise chooses which.
+    Noise { noise: PatchNoise, states: Vec<u16> }
+    /// The slow noise picks a few kinds for an area, and the other one chooses among them.
+    TwoNoises { slow: PatchNoise, fewest: i32, most: i32, noise: PatchNoise, states: Vec<u16> }
+    Threshold { noise: PatchNoise, threshold: f32, high_chance: f32, other: u16, low: Vec<u16>, high: Vec<u16> }
+    /// Draws the value of a number property. `source` has one element.
+    Counted { source: Vec<StateChoice>, property: str, values: IntProvider }
+    /// Turns the block. `source` has one element.
+    Turned { source: Vec<StateChoice>, way: Option<world.Face> }
+    /// The first rule that holds and has a block. `other` has at most one element.
+    Rules { rules: Vec<(BlockPredicate, StateChoice)>, other: Vec<StateChoice> }
+    /// With the properties of the block that is there. `source` has one element.
+    LikeThere { source: Vec<StateChoice> }
+}
+
+pub struct PatchNoise { priv noise: OctaveNoise, priv scale: f32 }
+
+/// The block to place, or nothing where the choice has none.
+pub fn StateChoice.pick(c: StateChoice, land: Region, mut r: Random, at: world.BlockPos) -> Option<u16> {
+    match c {
+        .One { state } => .Some(state)
+        .Weighted { total, options } => .Some(options[weighted_index(options, total, mut r)].1)
+        .Block { states } => if states.is_empty() { .None } else { .Some(one_of(states, mut r)) }
+        .Noise { noise, states } => .Some(state_at(states, noise.at(at)))
+        .TwoNoises { slow, fewest, most, noise, states } => {
+            let t = std.num.min(std.num.max((slow.slow_at(at.x, at.y, at.z).to_f64() + 1.0) / 2.0, 0.0), 1.0)
+            let count = (fewest.to_f64() + t * (most + 1 - fewest).to_f64()).to_i32()
+            let few: Vec<u16> = []
+            for i in 0..count { few.push(state_at(states, slow.slow_at(at.x + i * 54545, at.y, at.z + i * 34234))) }
+            .Some(state_at(few, noise.at(at)))
+        }
+        .Threshold { noise, threshold, high_chance, other, low, high } => {
+            if noise.at(at) < threshold { return .Some(one_of(low, mut r)) }
+            .Some(if r.next_f32() < high_chance { one_of(high, mut r) } else { other })
+        }
+        .Counted { source, property, values } => {
+            let state = source[0].pick_or_same(land, mut r, at)
+            if gamedata.property(state, property) is .None { return .Some(state.id) }
+            let value = draw_int(values, mut r)
+            .Some((gamedata.with_property(state, property, "$value") ?? state).id)
+        }
+        .Turned { source, way } => {
+            let face = way ?? world.FACES[r.next_below(6).to_u64()]
+            let state = source[0].pick_or_same(land, mut r, at)
+            let axis = match face.axis() { .X => "x", .Y => "y", .Z => "z" }
+            .Some(blocks.with_facing(gamedata.with_property(state, "axis", axis) ?? state, face).id)
+        }
+        .Rules { rules, other } => {
+            for (check, then) in rules {
+                if !check.holds(land, at) { continue }
+                if then.pick(land, mut r, at) is .Some(state) { return .Some(state) }
+            }
+            if other.is_empty() { .None } else { other[0].pick(land, mut r, at) }
+        }
+        .LikeThere { source } => {
+            let there = world.BlockState { id: land.block(at) }
+            .Some(with_properties_of(source[0].pick_or_same(land, mut r, at), there).id)
+        }
+    }
+}
+
+/// The block to place, or the one that is there.
+pub fn StateChoice.pick_or_same(c: StateChoice, land: Region, mut r: Random, at: world.BlockPos) -> world.BlockState {
+    world.BlockState { id: c.pick(land, mut r, at) ?? land.block(at) }
+}
+
+priv fn with_properties_of(state: world.BlockState, other: world.BlockState) -> world.BlockState {
+    let made = state
+    let block = gamedata.block_of(other)
+    for i in 0..block.property_count() {
+        let name = block.property_at(i).name()
+        made = gamedata.with_property(made, name, gamedata.property(other, name) ?? "") ?? made
+    }
+    made
+}
+
+priv fn one_of(states: Vec<u16>, mut r: Random) -> u16 { states[r.next_below(states.len().to_i32()).to_u64()] }
+
+/// The place of a drawn option in a list with weights that come to `total`.
+priv fn weighted_index(options: Vec<(i32, u16)>, total: i32, mut r: Random) -> u64 {
+    let left = below(mut r, total)
+    for i in 0..options.len() {
+        left -= options[i].0
+        if left < 0 { return i }
+    }
+    0
+}
+
+priv fn PatchNoise.at(n: PatchNoise, at: world.BlockPos) -> f32 {
+    let scale = n.scale.to_f64()
+    n.noise.sample(at.x.to_f64() * scale, at.y.to_f64() * scale, at.z.to_f64() * scale)
+}
+
+/// Like `at`, but multiplied at single precision, as vanilla does for the slow noise.
+priv fn PatchNoise.slow_at(n: PatchNoise, x: i32, y: i32, z: i32) -> f32 {
+    n.noise.sample((x.to_f32() * n.scale).to_f64(), (y.to_f32() * n.scale).to_f64(), (z.to_f32() * n.scale).to_f64())
+}
+
+priv fn state_at(states: Vec<u16>, noise: f32) -> u16 {
+    states[(clamp((1.0 + noise) / 2.0, 0.0, 0.9999) * states.len().to_f32()).to_u64()]
+}
+
+/// Reads a block state, a way to choose one, or the name of a file with one.
+priv fn read_choice(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32 = 0) -> StateChoice fails { std.json.Bad, DataError } {
+    if depth > MOST_NESTING { fail unsupported("block state providers are nested too deeply") }
+    if json.kind()? == .Str {
+        let file = "block_state_provider/${local_name(json.as_str()?)}"
+        let root = data.open(file)?
+        return try { read_choice(data, root, heights, depth + 1)? } catch {
+            std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+            e => fail in_file(e, file)
+        }
+    }
+    let .Some(named) = json.opt_str("type")? else { return .One { state: read_state(json)? } }
+    let kind = local_name(named)
+    match kind {
+        "simple" => .One { state: read_state(json.field("state")?)? }
+        "weighted" => {
+            let options: Vec<(i32, u16)> = []
+            let total: i32 = 0
+            let items = json.field("entries")?
+            while items.next_elem()? is .Some(item) { options.push((read_weight(item, mut total)?, read_state(item.field("data")?)?)) }
+            some_weight(total)?
+            .Weighted { total, options }
+        }
+        "random_block" => {
+            let names = json.field("blocks")?
+            let states: Vec<u16> = []
+            let tag = if names.kind()? == .Str { names.as_str()?.clone() } else { "" }
+            if tag.starts_with("#") {
+                let .Some(found) = gamedata.registry.BLOCK.tag(tag.replace("#", "")) else { fail unsupported("unknown block tag $tag") }
+                for i in 0..found.len() { states.push(gamedata.Block { id: found.at(i) }.default_state().id) }
+            } else {
+                for name in read_name_list(names, "blocks")? { states.push(block_named(name)?.default_state().id) }
+            }
+            .Block { states }
+        }
+        "noise" => .Noise { noise: read_patch_noise(json, "noise", "scale")?, states: read_states(json, "states")? }
+        "dual_noise" => {
+            let ends = json.field("variety")?
+            let variety: Vec<i32> = []
+            while ends.next_elem()? is .Some(end) { variety.push(small_i32(end)?) }
+            if variety.len() != 2 || variety[0] < 1 || variety[1] < variety[0] || variety[1] > 64 { fail unsupported("variety is out of range") }
+            .TwoNoises {
+                slow: read_patch_noise(json, "slow_noise", "slow_scale")?, fewest: variety[0], most: variety[1]
+                noise: read_patch_noise(json, "noise", "scale")?, states: read_states(json, "states")?
+            }
+        }
+        "noise_threshold" => .Threshold {
+            noise: read_patch_noise(json, "noise", "scale")?
+            threshold: json_f32(json.field("threshold")?)?
+            high_chance: json_f32(json.field("high_chance")?)?
+            other: read_state(json.field("default_state")?)?
+            low: read_states(json, "low_states")?
+            high: read_states(json, "high_states")?
+        }
+        "randomized_int" => .Counted {
+            source: [read_choice(data, json.field("source")?, heights, depth + 1)?]
+            property: json.field("property")?.as_str()?.clone()
+            values: read_int_provider(json.field("values")?)?
+        }
+        "rotated" => .Turned {
+            source: [read_choice(data, json.field("state")?, heights, depth + 1)?]
+            way: if json.opt_field("direction")? is .Some(way) { .Some(read_face(way)?) } else { .None }
+        }
+        "rule_based" => {
+            let rules: Vec<(BlockPredicate, StateChoice)> = []
+            let items = json.field("rules")?
+            while items.next_elem()? is .Some(item) {
+                rules.push((read_predicate(item.field("if_true")?, heights)?, read_choice(data, item.field("then")?, heights, depth + 1)?))
+            }
+            let other: Vec<StateChoice> = []
+            if json.opt_field("fallback")? is .Some(fallback) { other.push(read_choice(data, fallback, heights, depth + 1)?) }
+            .Rules { rules, other }
+        }
+        "copy_properties" => .LikeThere { source: [read_choice(data, json.field("source")?, heights, depth + 1)?] }
+        _ => fail unsupported("unknown block state provider $kind")
+    }
+}
+
+priv fn read_states(json: std.json.Cursor, field: str) -> Vec<u16> fails { std.json.Bad, DataError } {
+    let states: Vec<u16> = []
+    let items = json.field(field)?
+    while items.next_elem()? is .Some(item) { states.push(read_state(item)?) }
+    if states.is_empty() { fail unsupported("$field is empty") }
+    states
+}
+
+priv fn read_patch_noise(json: std.json.Cursor, noise: str, scale: str) -> PatchNoise fails { std.json.Bad, DataError } {
+    let random = Random.legacy(json.field("seed")?.as_i64()?)
+    PatchNoise { noise: read_noise_settings(json.field(noise)?)?.create(mut random), scale: json_f32(json.field(scale)?)? }
+}
