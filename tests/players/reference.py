@@ -57,7 +57,7 @@ ITEMS = (
     "beef cow_spawn_egg diamond_sword "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
-    "comparator"
+    "comparator red_bed"
 ).split()
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
