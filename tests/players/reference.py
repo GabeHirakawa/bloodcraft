@@ -50,28 +50,33 @@ PROPERTIES = {
 BLOCKS = (
     *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
     *("brewing_stand", "sand", "tnt", "water", "water[level=1]", "lava", "redstone_lamp", "redstone_lamp[lit=true]"),
+    "copper_chest",
     *("nether_portal[axis=x]", "nether_portal[axis=z]", "end_portal", "obsidian"),
     *("respawn_anchor[charges=0]", "respawn_anchor[charges=1]"),
 )
 ITEMS = (
     "stone dirt armor_stand name_tag ender_pearl oak_log oak_planks stick torch crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
-    "oak_boat minecart chest_minecart rail powered_rail redstone_block beef cow_spawn_egg sheep_spawn_egg shears wind_charge trident pig_spawn_egg diamond_sword sand tnt flint_and_steel bow arrow "
+    "item_frame painting armor_stand "
+    "beef cow_spawn_egg enderman_spawn_egg sheep_spawn_egg shears wind_charge trident pig_spawn_egg diamond_sword sand tnt flint_and_steel bow arrow "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
     "comparator red_bed enchanting_table lapis_lazuli iron_sword anvil "
     "grindstone smithing_table stonecutter loom iron_pickaxe netherite_sword netherite_ingot "
     "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye "
+    "snow_block iron_block copper_block carved_pumpkin "
     "dispenser dropper crafter barrel lava_bucket bundle composter pumpkin_pie bone_meal "
     "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion "
     "oak_sign glow_ink_sac honeycomb "
     "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire "
     "item_frame painting diamond "
-    "wolf_spawn_egg bone blue_dye cat_spawn_egg cod"
+    "wolf_spawn_egg bone blue_dye cat_spawn_egg cod "
+    "oak_boat minecart chest_minecart rail powered_rail redstone_block"
 ).split()
 ENTITIES = (
     "player item cow sheep pig lightning_bolt tnt falling_block arrow ender_pearl area_effect_cloud trident "
-    "item_frame painting armor_stand wolf cat oak_boat minecart chest_minecart"
+    "item_frame painting armor_stand wolf cat oak_boat minecart chest_minecart "
+    "snow_golem iron_golem copper_golem enderman"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),

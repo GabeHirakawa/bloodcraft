@@ -964,6 +964,36 @@ async def trident_storm(target: Target) -> None:
 
 
 @scenario
+async def golems(target: Target) -> None:
+    """A pumpkin brings snow, iron and copper to life."""
+    async with target.player("sculptor") as sculptor:
+        x, ground, z = await _workshop(sculptor)
+        known = set(sculptor.entities)
+        new = lambda kind: next((e for e in sculptor.entities.values() if e.kind == kind and e.id not in known), None)
+
+        async def crown(top: Position, kind: int, name: str) -> None:
+            sculptor.hold(protocol.ITEMS["carved_pumpkin"])
+            sculptor.place_on(top)
+            await sculptor.wait_for(lambda: new(kind), name)
+
+        foot = await _put(sculptor, "iron_block", (x, ground, z))
+        chest = await _put(sculptor, "iron_block", foot)
+        for side in (x - 1, x + 1):
+            prop = await _put(sculptor, "stone", (side, ground, z))
+            await _put(sculptor, "iron_block", prop)
+            sculptor.dig(prop)
+            await sculptor.wait_for(lambda: sculptor.block(prop) in protocol.AIR_STATES, "the prop to break")
+        await crown(chest, protocol.IRON_GOLEM_ENTITY, "the iron golem")
+        await sculptor.wait_for(lambda: sculptor.block(chest) in protocol.AIR_STATES, "the iron to vanish")
+        # Away from the golem, which may stand in the way.
+        body = await _put(sculptor, "copper_block", await _workshop(sculptor))
+        await crown(body, protocol.COPPER_GOLEM_ENTITY, "the copper golem")
+        await sculptor.wait_for(lambda: sculptor.block(body) == protocol.BLOCKS["copper_chest"], "the chest of the copper golem")
+        snow = await _put(sculptor, "snow_block", await _put(sculptor, "snow_block", await _workshop(sculptor)))
+        await crown(snow, protocol.SNOW_GOLEM_ENTITY, "the snow golem")
+
+
+@scenario
 async def wolves(target: Target) -> None:
     """Bones tame a wolf. It sits when its owner says so, and wears a collar that they can dye."""
     async with target.player("shepherd") as owner:
@@ -1167,6 +1197,37 @@ async def archery(target: Target) -> None:
             await _shoot(archer, *_aim(archer, (cow.position[0], cow.position[1] + 0.7, cow.position[2])))
             await archer.settle(0.5)
         expect(is_hit(), f"no arrow hit the cow, only {archer.hits}")
+
+
+@scenario
+async def skittish_enderman(target: Target) -> None:
+    """An enderman teleports away before an arrow hits it."""
+    async with target.operator() as archer:
+        await archer.wait_for(lambda: archer.difficulty is not None, "the difficulty")
+        before = archer.difficulty or 0
+        x, ground, z = await _workshop(archer)
+        archer.command("difficulty easy")
+        await archer.wait_for(lambda: archer.difficulty == 1, "monsters to be allowed")
+        archer.set_creative(37, protocol.ITEMS["arrow"], 5)
+        known = set(archer.entities)
+        archer.hold(protocol.ITEMS["enderman_spawn_egg"])
+        archer.place_on((x, ground, z))
+        find = lambda: next((e for e in archer.entities.values() if e.kind == protocol.ENDERMAN_ENTITY and e.id not in known), None)
+        enderman = await archer.wait_for(find, "the enderman")
+        archer.hold(protocol.ITEMS["bow"])
+        left = lambda: (enderman.id, 46) in archer.events
+        for _ in range(8):
+            if left() or enderman.id not in archer.entities:
+                break
+            ex, ey, ez = enderman.position
+            await archer.walk_to(ex, ey + 6, ez)
+            await archer.settle(0.2)
+            await _shoot(archer, *_aim(archer, (ex, ey + 1.5, ez)))
+            await archer.settle(0.5)
+        expect(left(), "the enderman stayed where it was")
+        expect((enderman.id, "arrow", archer.entity_id) not in archer.hits, "the arrow hit the enderman")
+        archer.command(f"difficulty {('peaceful', 'easy', 'normal', 'hard')[before]}")
+        await archer.settle(0.3)
 
 
 @scenario
@@ -2066,6 +2127,33 @@ async def dispensers(target: Target) -> None:
         player.close_window()
         await _open(player, barrel, "generic_9x3")
         await player.wait_for(lambda: shown() == stack("stone"), "the stone in the barrel")
+
+
+@scenario
+async def dispenser_shot(target: Target) -> None:
+    """A dispenser shoots an arrow straight up."""
+    async with target.player("engineer") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 3.5, ground + 5, z + 1.5)
+        await _fly_to(player, x + 1.5, ground + 5, z + 1.5)
+        player.look(0, 90)
+        player.sneak(True)
+        await player.settle(0.1)
+        dispenser = await _put(player, "dispenser", (x, ground, z))
+        lever = await _put(player, "lever", (x - 1, ground, z))
+        player.sneak(False)
+        player.set_creative(36, protocol.ITEMS["arrow"], 2)
+        await _open(player, dispenser, "generic_3x3")
+        player.click(36, 0, QUICK_MOVE)
+        known = set(player.entities)
+        player.place_on(lever)
+        find = lambda: next((e for e in player.entities.values() if e.kind == protocol.ARROW_ENTITY and e.id not in known), None)
+        arrow = await player.wait_for(find, "the arrow")
+        expect(0.8 < arrow.velocity[1] < 1.4, f"the arrow left at {arrow.velocity}")
+        left = lambda: player.windows[player.window][0] == stack("arrow")
+        await player.wait_for(left, "one arrow to stay in the dispenser")
+        player.close_window()
 
 
 @scenario

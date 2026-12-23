@@ -307,6 +307,9 @@ class Player:
         self.hits: list[tuple[int, str, int | None]] = []
         #: Each swing, critical hit and the like: whose, and what.
         self.gestures: list[tuple[int, int]] = []
+        # The entities that something happened to, and Minecraft's numbers for what.
+        self.events: list[tuple[int, int]] = []
+        self.difficulty: int | None = None
         #: Who rides each entity, the one who steers first.
         self.riders: dict[int, list[int]] = {}
         #: What changes the player's own attributes now, by the name of the change.
@@ -747,6 +750,10 @@ class Player:
         name, _ = self.registries["minecraft:damage_type"][kind]
         self.hits.append((victim, name.removeprefix("minecraft:"), None if cause < 0 else cause))
 
+    def _play_change_difficulty(self, r: Reader) -> None:
+        self.difficulty = r.varint()
+        r.boolean()
+
     def _play_set_passengers(self, r: Reader) -> None:
         vehicle = r.varint()
         self.riders[vehicle] = [r.varint() for _ in range(r.varint())]
@@ -1075,6 +1082,7 @@ class Player:
 
     def _play_entity_event(self, r: Reader) -> None:
         entity, event = r.i32(), r.i8()
+        self.events.append((entity, event))
         if event == 55:  # Both hands swapped; the server need not send the items.
             worn = self.equipment.setdefault(entity, {})
             worn[0], worn[1] = worn.get(1), worn.get(0)

@@ -1,0 +1,267 @@
+/// Endermen: whom they notice, how they teleport, and the blocks that they carry around.
+namespace bloodcraft
+
+/// What an enderman remembers besides what every mob does.
+@derive(Copy)
+pub struct Haunt {
+    pub carried: Option<world.BlockState>
+    /// Whoever looked it in the eyes, and for how many looks more it bears that.
+    gazer: Option<u32>
+    patience: u32
+    /// Its mouth is open, because somebody looked at it.
+    pub stared_at: bool
+    /// Since when it has had a target.
+    angry_since: Option<u64>
+    /// Looks for which its target has been far away.
+    apart: u32
+}
+
+pub fn Haunt.new() -> Haunt {
+    Haunt { carried: .None, gazer: .None, patience: 0, stared_at: false, angry_since: .None, apart: 0 }
+}
+
+/// Looks, one every other tick, between a stare and the attack.
+priv const PATIENCE: u32 = 3
+/// How exactly someone has to look at its eyes. Less exactly the closer they are.
+priv const STARE: f64 = 0.025
+/// The squares of how near a player who stares may come, and of how far its target may be.
+priv const TOO_CLOSE: f64 = 16.0
+priv const TOO_FAR: f64 = 256.0
+/// Looks for which it lets its target be that far away.
+priv const APART: u32 = 15
+/// Ticks of anger during which daylight does not chase it away.
+priv const DEFIES_DAY: u64 = 600
+/// How far it teleports without a goal, in each direction.
+priv const ROAMS: f64 = 32.0
+/// How often it tries to get away from what flies at it.
+priv const DODGES: u32 = 64
+/// The world event for the sparks between two places. Its data is the way from one to the other.
+priv const TELEPORT_TRAIL: i32 = 2018
+/// How much faster it is with a target.
+pub const RAGE: f64 = 0.15000000596046448
+
+priv fn Game.haunt_of(game: Game, me: Me) -> Haunt { game.entities.mobs[me.slot].haunt }
+
+/// A look around for players who stare, and for blocks to take or leave.
+pub fn Game.haunt(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].mind.quarrel is .Stare {
+        game.chase(me)
+    } else {
+        game.notice_stares(me)
+    }
+    let has_target = game.entities.mobs[me.slot].target is .Some(_)
+    if !has_target {
+        game.entities.mobs[me.slot].haunt.angry_since = .None
+        if game.haunt_of(me).gazer is .None { game.entities.mobs[me.slot].haunt.stared_at = false }
+    } else if game.haunt_of(me).angry_since is .None {
+        game.entities.mobs[me.slot].haunt.angry_since = .Some(game.age)
+    }
+    if !game.rules.on(.MobGriefing) { return }
+    if game.haunt_of(me).carried is .Some(state) {
+        if game.entities.random.below(1000) == 0 { game.put_block_down(me, state) }
+    } else if game.entities.random.below(10) == 0 {
+        game.pick_block_up(me)
+    }
+}
+
+/// Stares back at whoever looks it in the eyes, and attacks them soon after.
+priv fn Game.notice_stares(mut game: Game, me: Me) {
+    if game.haunt_of(me).gazer is .Some(id) {
+        if !game.is_stared_at(me, id) {
+            game.entities.mobs[me.slot].haunt.gazer = .None
+            return
+        }
+        if game.being(id) is .Some(being) { game.entities.mobs[me.slot].legs.look_at(being.eyes) }
+        game.entities.mobs[me.slot].haunt.patience = std.u32.saturating_sub(game.haunt_of(me).patience, 1)
+        if game.haunt_of(me).patience == 0 {
+            game.entities.mobs[me.slot].haunt.gazer = .None
+            game.entities.mobs[me.slot].haunt.apart = 0
+            game.pick_quarrel(me, id, .Stare)
+        }
+        return
+    }
+    let sight = game.traits(me).sight
+    let nearest = sight * sight
+    for who in 0..game.players.len() {
+        let id = game.players[who].entity
+        let .Some(gap) = game.gap(me, id) else { continue }
+        if gap > nearest || !game.is_stared_at(me, id) { continue }
+        nearest = gap
+        game.entities.mobs[me.slot].haunt.gazer = .Some(id)
+    }
+    if game.haunt_of(me).gazer is .Some(_) {
+        game.entities.mobs[me.slot].haunt.patience = PATIENCE
+        game.entities.mobs[me.slot].haunt.stared_at = true
+    }
+}
+
+/// Keeps away from a target who still stares, and near one who does not.
+priv fn Game.chase(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(gap) = game.gap(me, target) else { return }
+    if game.is_stared_at(me, target) {
+        if gap < TOO_CLOSE { let _ = game.teleport_somewhere(me) }
+        game.entities.mobs[me.slot].haunt.apart = 0
+    } else if gap > TOO_FAR {
+        game.entities.mobs[me.slot].haunt.apart += 1
+        if game.haunt_of(me).apart > APART && game.teleport_towards(me, target) {
+            game.entities.mobs[me.slot].haunt.apart = 0
+        }
+    }
+}
+
+/// Whether a player looks right into its eyes, without a pumpkin on their head.
+pub fn Game.is_stared_at(game: Game, me: Me, id: u32) -> bool {
+    let .Some(who) = game.find_player(id) else { return false }
+    if !game.is_fair_game(id) { return false }
+    if game.players[who].worn(.Head) is .Some(hat) && gamedata.item_tag.GAZE_DISGUISE_EQUIPMENT.contains(hat.item.id) {
+        return false
+    }
+    let .Some(being) = game.being(id) else { return false }
+    let entity = game.entities.list[me.at]
+    let eyes = world.Vec3 { y: entity.body.position.y + entity.eye_height(), ..entity.body.position }
+    let way = physics.subtract(eyes, being.eyes)
+    let distance = physics.length_squared(way).sqrt()
+    if distance < physics.EPSILON { return false }
+    let look = look_along(game.players[who].rotation)
+    let aim = (look.x * way.x + look.y * way.y + look.z * way.z) / distance
+    aim > 1.0 - STARE / distance && physics.is_clear(game.chunks, being.eyes, eyes)
+}
+
+/// In the sun it forgets its anger and goes somewhere else.
+pub fn Game.shun_day(mut game: Game, me: Me) {
+    if game.haunt_of(me).angry_since is .Some(since) && game.age - since < DEFIES_DAY { return }
+    let entity = game.entities.list[me.at]
+    let position = entity.body.position
+    if !game.is_sunny(position.block()) { return }
+    let brightness = game.brightness(world.Vec3 { y: position.y + entity.eye_height(), ..position }.block())
+    if brightness <= 0.5 || game.entities.random.unit_f32() * 30.0 >= (brightness - 0.4) * 2.0 { return }
+    game.end_quarrel(me)
+    let _ = game.teleport_somewhere(me)
+}
+
+/// Gets out of the way of something that flies at it.
+pub fn Game.dodge(mut game: Game, me: Me) {
+    for _ in 0..DODGES { if game.teleport_somewhere(me) { return } }
+}
+
+/// Tries one place at random. Answers whether it went there.
+pub fn Game.teleport_somewhere(mut game: Game, me: Me) -> bool {
+    let at = game.entities.list[me.at].body.position
+    game.teleport_mob(me, world.Vec3 {
+        x: at.x + game.entities.random.range_f64(-ROAMS, ROAMS)
+        y: at.y + game.entities.random.below(64).to_f64() - ROAMS
+        z: at.z + game.entities.random.range_f64(-ROAMS, ROAMS)
+    })
+}
+
+priv fn Game.teleport_towards(mut game: Game, me: Me, target: u32) -> bool {
+    let .Some(being) = game.being(target) else { return false }
+    let body = game.entities.list[me.at].body
+    let middle = world.Vec3 { y: body.position.y + body.height / 2.0, ..body.position }
+    let way = physics.scale(physics.normalize(physics.subtract(being.eyes, middle)), 16.0)
+    game.teleport_mob(me, world.Vec3 {
+        x: body.position.x + game.entities.random.range_f64(-4.0, 4.0) + way.x
+        y: body.position.y + game.entities.random.below(16).to_f64() - 8.0 + way.y
+        z: body.position.z + game.entities.random.range_f64(-4.0, 4.0) + way.z
+    })
+}
+
+/// Teleports it to the first floor below a place, if there is one that is dry and has room for it.
+priv fn Game.teleport_mob(mut game: Game, me: Me, to: world.Vec3) -> bool {
+    let from_ = game.entities.list[me.at].body
+    let pos = to.block()
+    if !game.chunks.is_loaded(pos.chunk()) { return false }
+    let floor: Option<world.BlockState> = .None
+    let place = to
+    while pos.y > game.here.height().min_y() {
+        pos.y -= 1
+        let state = game.chunks.block(pos) ?? world.AIR
+        if gamedata.block_tag.ENTITIES_CAN_TELEPORT_TO.contains(gamedata.block_of(state).id) {
+            floor = .Some(state)
+            break
+        }
+        place.y -= 1.0
+    }
+    let .Some(state) = floor else { return false }
+    if shuns(state) || gamedata.facts(state).fluid.to_u16() == gamedata.fluid.WATER { return false }
+    let body = physics.Body { position: place, velocity: physics.ZERO, ..from_ }
+    let box = body.bounds()
+    let depth = body.depth(game.chunks, game.entities.list[me.at].eye_height())
+    if depth.water > 0.0 || depth.lava > 0.0 || !physics.is_free(game.chunks, box) { return false }
+    let (low, high) = (box.min.block(), box.max.block())
+    for y in low.y..high.y + 1 {
+        for x in low.x..high.x + 1 {
+            for z in low.z..high.z + 1 {
+                if shuns(game.chunks.block(world.BlockPos { x, y, z }) ?? world.AIR) { return false }
+            }
+        }
+    }
+    game.entities.list[me.at].body = body
+    game.entities.list[me.at].needs_sync = true
+    game.entities.mobs[me.slot].life.fallen = 0.0
+    game.entities.mobs[me.slot].legs.rest()
+    game.show_teleport(me, from_.position)
+    true
+}
+
+priv fn shuns(state: world.BlockState) -> bool {
+    gamedata.block_tag.ENDERMAN_DOES_NOT_TELEPORT_TO.contains(gamedata.block_of(state).id)
+}
+
+priv fn Game.show_teleport(mut game: Game, me: Me, from_: world.Vec3) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let was = from_.block()
+    let now = body.position.block()
+    let packets = game.packets()
+    packets.entity_event(id, .Teleported)
+    packets.level_event(TELEPORT_TRAIL, was, packed_way(was, now))
+    game.send_to_watchers(id, packets)
+    for at in [from_, body.position] {
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_ENDERMAN_TELEPORT, source: .Hostile, at })
+    }
+}
+
+/// The way between two blocks in one number, as clients unpack it: a byte for each axis, from 0 for
+/// 127 blocks back.
+priv fn packed_way(from_: world.BlockPos, to: world.BlockPos) -> i32 {
+    let x = std.num.clamp(to.x - from_.x, -127, 127) + 127
+    let y = std.num.clamp(to.y - from_.y, -127, 127) + 127
+    let z = std.num.clamp(to.z - from_.z, -127, 127) + 127
+    x << 16 | y << 8 | z
+}
+
+/// Takes a block nearby that it can reach, if it is one that endermen like.
+priv fn Game.pick_block_up(mut game: Game, me: Me) {
+    let at = game.entities.list[me.at].body.position
+    let pos = world.Vec3 {
+        x: at.x + game.entities.random.range_f64(-2.0, 2.0)
+        y: at.y + game.entities.random.range_f64(0.0, 3.0)
+        z: at.z + game.entities.random.range_f64(-2.0, 2.0)
+    }.block()
+    let block = gamedata.block_of(game.chunks.block(pos) ?? world.AIR)
+    if !gamedata.block_tag.ENDERMAN_HOLDABLE.contains(block.id) { return }
+    let feet = at.block()
+    let from_ = center_of(world.BlockPos { y: pos.y, ..feet })
+    if physics.cast(game.chunks, from_, center_of(pos)) is .Some(hit) && hit.pos != pos { return }
+    let _ = game.change_block(pos, world.AIR)
+    game.entities.mobs[me.slot].haunt.carried = .Some(block.default_state())
+}
+
+priv fn Game.put_block_down(mut game: Game, me: Me, state: world.BlockState) {
+    let at = game.entities.list[me.at].body.position
+    let pos = world.Vec3 {
+        x: at.x + game.entities.random.range_f64(-1.0, 1.0)
+        y: at.y + game.entities.random.range_f64(0.0, 2.0)
+        z: at.z + game.entities.random.range_f64(-1.0, 1.0)
+    }.block()
+    if !(game.chunks.block(pos) is .Some(there) && there.is_air()) { return }
+    let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+    if !gamedata.facts(floor).has(.FullCube) || gamedata.block_of(floor) == gamedata.block.BEDROCK { return }
+    let corner = physics.corner(pos)
+    let space = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    let own = game.entities.list[me.at].id
+    if game.entities_touching(space).any({ id => id != own }) || !blocks.survives(game, pos, state) { return }
+    let _ = game.change_block(pos, state)
+    game.entities.mobs[me.slot].haunt.carried = .None
+}

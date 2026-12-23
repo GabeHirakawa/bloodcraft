@@ -1,0 +1,277 @@
+/// Golems: building them, and what they do for whoever built them.
+namespace bloodcraft
+
+/// How far down each shape reaches from its head.
+priv const DOWNWARDS: [world.Face; 6] = [.Down, .North, .South, .West, .East, .Up]
+priv const INGOT_MENDS: f32 = 25.0
+/// How far an iron golem throws whom it hits into the air.
+priv const GOLEM_LIFT: f64 = 0.4
+/// Snow golems see and throw this far.
+priv const LOB_RANGE_SQUARED: f64 = 100.0
+priv const LOB_POWER: f64 = 1.6
+priv const LOB_SPREAD: f64 = 12.0
+priv const LOB_TURN: f32 = 30.0
+/// Ticks of seeing the target before a snow golem stops to throw.
+priv const LOB_AFTER: i32 = 5
+/// How far a snow golem steps to the sides, which is where it leaves snow.
+priv const SNOW_FEET: f64 = 0.25
+
+/// How copper golems call the stages of rust.
+pub const RUST: [str; 4] = ["unaffected", "exposed", "weathered", "oxidized"]
+
+/// Biomes in which snow golems melt.
+priv const TOO_WARM: [world.Biome; 7] = [
+    gamedata.biome.BADLANDS, gamedata.biome.DESERT, gamedata.biome.ERODED_BADLANDS, gamedata.biome.SAVANNA,
+    gamedata.biome.SAVANNA_PLATEAU, gamedata.biome.WINDSWEPT_SAVANNA, gamedata.biome.WOODED_BADLANDS,
+]
+
+/// Looks for a golem under the head at `pos` and brings it to life. It may lie or stand on its head.
+pub fn Game.build_golem(mut game: Game, pos: world.BlockPos) {
+    let head = game.chunks.block(pos) ?? return
+    let is_pumpkin = gamedata.block_of(head) == gamedata.block.CARVED_PUMPKIN
+        || gamedata.block_of(head) == gamedata.block.JACK_O_LANTERN
+    // Withers wait for a boss that fights.
+    if !is_pumpkin { return }
+    for down in DOWNWARDS {
+        let chest = pos.neighbor(down)
+        let foot = chest.neighbor(down)
+        if game.is_block(chest, gamedata.block.SNOW_BLOCK) && game.is_block(foot, gamedata.block.SNOW_BLOCK) {
+            game.take_apart([pos, chest, foot])
+            let _ = game.let_out(gamedata.entity.SNOW_GOLEM, in_block(foot, 0.5, 0.05, 0.5), 0.0, false)
+            return
+        }
+    }
+    for down in DOWNWARDS {
+        let chest = pos.neighbor(down)
+        let foot = chest.neighbor(down)
+        if !game.is_block(chest, gamedata.block.IRON_BLOCK) || !game.is_block(foot, gamedata.block.IRON_BLOCK) { continue }
+        for side in [world.Face.East, .South, .Up] {
+            if side == down || side.opposite() == down || !game.has_arms(pos, chest, foot, side) { continue }
+            game.take_apart([pos, chest, foot, chest.neighbor(side), chest.neighbor(side.opposite())])
+            if game.let_out(gamedata.entity.IRON_GOLEM, in_block(foot, 0.5, 0.05, 0.5), 0.0, false) is .Some(me) {
+                game.entities.mobs[me.slot].built = true
+            }
+            return
+        }
+    }
+    for down in DOWNWARDS {
+        let body = pos.neighbor(down)
+        let copper = game.chunks.block(body) ?? world.AIR
+        if !gamedata.block_tag.COPPER.contains(gamedata.block_of(copper).id) { continue }
+        let name = gamedata.block_of(copper).name()
+        game.take_apart([pos, body])
+        if copper_chest(name, blocks.facing_of(head)) is .Some(chest) { let _ = game.change_block(body, chest) }
+        if game.let_out(gamedata.entity.COPPER_GOLEM, in_block(pos, 0.5, 0.05, 0.5), 0.0, false) is .Some(me) {
+            game.entities.mobs[me.slot].rust = rust_of(name)
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_COPPER_GOLEM_SPAWN))
+        }
+        return
+    }
+}
+
+priv fn Game.is_block(game: Game, pos: world.BlockPos, wanted: gamedata.Block) -> bool {
+    game.chunks.block(pos) is .Some(state) && gamedata.block_of(state) == wanted
+}
+
+/// Whether an iron golem has arms on both sides of its chest, and air where its shape is open.
+priv fn Game.has_arms(
+    game: Game, head: world.BlockPos, chest: world.BlockPos, foot: world.BlockPos, side: world.Face,
+) -> bool {
+    for way in [side, side.opposite()] {
+        if !game.is_block(chest.neighbor(way), gamedata.block.IRON_BLOCK) { return false }
+        for gap in [head.neighbor(way), foot.neighbor(way)] {
+            if !(game.chunks.block(gap) is .Some(state) && state.is_air()) { return false }
+        }
+    }
+    true
+}
+
+/// Removes the blocks of a golem. They all vanish before anything around them reacts.
+priv fn Game.take_apart(mut game: Game, parts: [world.BlockPos]) {
+    let rules = game.chunks.lend_rules()
+    for pos in parts {
+        let old = game.chunks.block(pos) ?? continue
+        let packets = game.packets()
+        packets.block_break_effect(pos, old)
+        game.send_to_viewers(pos.chunk(), packets)
+        let _ = rules.set_block(mut game, pos, world.AIR, blocks.QUIET)
+    }
+    for pos in parts { rules.update_neighbors(mut game, pos, gamedata.block.AIR) }
+    game.finish_rules(rules)
+}
+
+/// The chest that is left where a copper golem had its body.
+priv fn copper_chest(copper: str, facing: world.Face) -> Option<world.BlockState> {
+    let plain = std.text.strip_suffix(copper, "_block") catch { std.NotFound => copper.clone() }
+    let chest = gamedata.Block.from_name("${plain}_chest")?
+    .Some(blocks.with_facing(chest.default_state(), facing))
+}
+
+/// How far copper has rusted, from 0 to 3, by the name of its block.
+priv fn rust_of(copper: str) -> u8 {
+    for i in 1..RUST.len { if copper.contains(RUST[i]) { return i.to_u8() } }
+    0
+}
+
+/// What an iron golem does instead of an ordinary blow: a strong one that throws the victim up.
+pub fn Game.swing_arms(mut game: Game, me: Me, target: u32) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .GolemSwings)
+    game.send_to_watchers(id, packets)
+    let strength = game.mob_attribute(me, gamedata.attribute.ATTACK_DAMAGE, game.traits(me).damage)
+    let luck = if strength >= 1.0 { game.entities.random.below(strength.to_u64()).to_f64() } else { strength / 2.0 }
+    let hit = Damage {
+        kind: gamedata.damage.MOB_ATTACK
+        amount: (strength / 2.0 + luck).to_f32()
+        cause: .Some(id)
+        from_: .Some(game.entities.list[me.at].body.position)
+    }
+    if game.hurt(target, hit) {
+        game.lift(target, GOLEM_LIFT)
+        game.after_blow(target, hit)
+    }
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_IRON_GOLEM_ATTACK))
+}
+
+/// Mends an iron golem with an ingot. Nothing happens to one that is whole.
+pub fn Game.mend_golem(mut game: Game, who: u64, me: Me, hand: protocol.Hand) {
+    let before = game.entities.mobs[me.slot].life.health
+    game.entities.mobs[me.slot].life.heal(INGOT_MENDS)
+    if game.entities.mobs[me.slot].life.health == before { return }
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_IRON_GOLEM_REPAIR))
+    game.take_held(who, hand)
+    game.swing_hand(who, hand)
+}
+
+/// The cracks in an iron golem, from 0 to 3.
+pub fn cracks(life: combat.Life) -> i32 {
+    let left = life.health / life.most_health
+    if left < 0.25 { 3 } else if left < 0.5 { 2 } else if left < 0.75 { 1 } else { 0 }
+}
+
+/// A tick of being a snow golem: it melts where it is warm and leaves snow where it is cold enough.
+pub fn Game.tick_snow_golem(mut game: Game, me: Me) {
+    let position = game.entities.list[me.at].body.position
+    let biome = game.chunks.biome(position.block())
+    if TOO_WARM.any({ warm => warm.id == biome }) {
+        let _ = game.hurt_mob(me, Damage { kind: gamedata.damage.ON_FIRE, amount: 1.0 })
+    }
+    if !game.rules.on(.MobGriefing) { return }
+    let snow = gamedata.block.SNOW.default_state()
+    for (x, z) in [(-SNOW_FEET, -SNOW_FEET), (SNOW_FEET, -SNOW_FEET), (-SNOW_FEET, SNOW_FEET), (SNOW_FEET, SNOW_FEET)] {
+        let pos = physics.add(position, world.Vec3 { x, y: 0.0, z }).block()
+        if !(game.chunks.block(pos) is .Some(there) && there.is_air()) || !blocks.survives(game, pos, snow) { continue }
+        let _ = game.change_block(pos, snow)
+    }
+}
+
+/// A tick of keeping a target in reach and throwing something at it.
+pub fn Game.lob(mut game: Game, me: Me, pace: f64, wait: i32) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    let sees = game.sees_being(me, being)
+    let aim = game.entities.mobs[me.slot].mind.aim
+    aim.seen = if sees { aim.seen + 1 } else { 0 }
+    aim.wait -= 1
+    if gap <= LOB_RANGE_SQUARED && aim.seen >= LOB_AFTER {
+        game.entities.mobs[me.slot].legs.rest()
+    } else {
+        let _ = game.go_to(me, being.position.block(), 1, pace)
+    }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, LOB_TURN)
+    if aim.wait < 0 || aim.wait == 0 && sees {
+        if aim.wait == 0 {
+            if game.entities.list[me.at].kind == gamedata.entity.WITCH {
+                game.throw_brew(me, target, being)
+            } else {
+                game.throw_snowball(me, being)
+            }
+        }
+        aim.wait = wait
+    }
+    game.entities.mobs[me.slot].mind.aim = aim
+}
+
+priv fn Game.throw_snowball(mut game: Game, me: Me, target: Being) {
+    let entity = game.entities.list[me.at]
+    let id = entity.id
+    let position = entity.body.position
+    let from_ = world.Vec3 { y: position.y + entity.eye_height() - HAND_BELOW_EYES, ..position }
+    let way = physics.subtract(target.eyes, position)
+    // It aims below the eyes, and higher the farther away the target is.
+    way.y = target.eyes.y - 1.1 - from_.y + (way.x * way.x + way.z * way.z).sqrt() * 0.2
+    let velocity = game.shot_velocity(way, LOB_POWER, LOB_SPREAD)
+    let _ = game.launch(gamedata.entity.SNOWBALL, from_, velocity, .Thrown(Thrown {
+        shooter: Shooter { id: .Some(id), is_past: false }
+        stack: items.ItemStack.new(gamedata.item.SNOWBALL)
+    }))
+    let pitch = 0.4 / (game.entities.random.unit_f32() * 0.4 + 0.8)
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_SNOW_GOLEM_SHOOT, source: .Neutral, at: position, pitch })
+}
+
+/// The nearest monster that a golem would fight.
+pub fn Game.find_foe(game: Game, me: Me) -> Option<u32> {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let sight = game.traits(me).sight
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: sight, y: 4.0, z: sight })) {
+        let .Some(other) = game.mob_at(at) else { continue }
+        let foe = game.entities.list[at]
+        if !game.traits(other).is_monster || spares(kind, foe.kind) { continue }
+        let gap = physics.distance_squared(foe.body.position, body.position)
+        if gap >= nearest || gap > sight * sight { continue }
+        let .Some(being) = game.being(foe.id) else { continue }
+        // Iron golems know where monsters are.
+        if kind != gamedata.entity.IRON_GOLEM && !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(foe.id)
+    }
+    found
+}
+
+/// Iron golems leave creepers alone.
+pub fn spares(kind: gamedata.EntityType, foe: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.IRON_GOLEM && foe == gamedata.entity.CREEPER
+}
+
+/// Kinds that some monsters hunt besides players.
+pub fn is_hunted(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.IRON_GOLEM || kind == gamedata.entity.TURTLE
+}
+
+/// The nearest golem or young turtle that a monster can see, if its kind hunts them.
+pub fn Game.find_quarry(game: Game, me: Me) -> Option<u32> {
+    if game.entities.hunted.is_empty() { return .None }
+    let kind = game.entities.list[me.at].kind
+    if !hunts_golems(kind) { return .None }
+    let at = game.entities.list[me.at].body.position
+    let sight = game.traits(me).sight
+    let nearest = sight * sight
+    let found: Option<u32> = .None
+    for id in game.entities.hunted {
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, at)
+        if gap > nearest || !game.is_prey_of(kind, id) || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+priv fn hunts_golems(kind: gamedata.EntityType) -> bool {
+    is_zombie(kind) && kind != gamedata.entity.ZOMBIFIED_PIGLIN || is_spider(kind) || kind == gamedata.entity.SLIME
+        || gamedata.entity_tag.SKELETONS.contains(kind.id)
+}
+
+/// Turtles are only hunted while they are young and on land, and only by the undead.
+priv fn Game.is_prey_of(game: Game, hunter: gamedata.EntityType, id: u32) -> bool {
+    let .Some(at) = game.entities.find(id) else { return false }
+    if game.entities.list[at].kind == gamedata.entity.IRON_GOLEM { return true }
+    if is_spider(hunter) || hunter == gamedata.entity.SLIME { return false }
+    let .Some(me) = game.mob_at(at) else { return false }
+    let feet = game.entities.list[at].body.position.block()
+    game.entities.mobs[me.slot].youth > 0 && physics.fluid_at(game.chunks, feet) is .None
+}
