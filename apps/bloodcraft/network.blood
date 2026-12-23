@@ -1,0 +1,324 @@
+/// The network task: owns every socket and turns bytes into messages for the game and back.
+namespace bloodcraft
+
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+/// Wakes the network task when the game has sent it something.
+pub const GAME_WAKE: std.sys.Token = std.sys.Token { raw: 1 }
+/// Connection ids double as poll tokens, so they start above the two others.
+priv const FIRST_CONNECTION: u64 = 2
+
+priv const READ_SIZE: u64 = 0x1_0000
+/// Reads per connection before the others get their turn.
+priv const READS_PER_TURN: u64 = 4
+/// A client that lets this much pile up has stopped reading.
+priv const MAX_WAITING: u64 = 0x400_0000
+/// More than any honest client sends. Vanilla sends about 40, or 60 while building fast.
+priv const MAX_PACKETS_PER_SECOND: u64 = 1000
+priv const SECOND: u64 = 1_000_000_000
+/// How long a client may take from connecting to being in the game.
+priv const LOBBY_TIME: u64 = 60 * SECOND
+/// How long a closed connection may take to read its last packets.
+priv const CLOSING_TIME: u64 = 5 * SECOND
+priv const ACCEPT_PAUSE: std.time.Duration = std.time.Duration { ns: 10_000_000 }
+priv const MAX_CONNECTIONS: u64 = 4096
+
+priv linear struct Connection {
+    id: ConnectionId
+    fd: std.os.Fd
+    session: Session
+    outbox: std.bytes.Bytes
+    /// How much of `outbox` the socket took already.
+    sent: u64
+    /// Whether the poller reports when the socket can take more.
+    awaits_room: bool
+    closing: bool
+    /// When to cut the connection off, unless the player is in the game.
+    deadline: u64
+    packets_this_second: u64
+}
+
+priv linear struct Network {
+    poller: std.sys.Poller
+    /// In order of their ids.
+    connections: Vec<Connection>
+    next_id: u64
+    lobby: Lobby
+    game: std.sync.Sink<ToGame>
+    /// Reused by every read.
+    input: std.bytes.Bytes
+    events: Vec<SessionEvent>
+}
+
+/// Serves connections until the game closes `orders`. Hands the game a waker through `ready`, to use
+/// after putting something in `orders`.
+pub fn run_network(
+    listener: std.os.Fd,
+    config: Config,
+    orders: std.sync.Channel<ToNetwork>,
+    move game: std.sync.Sink<ToGame>,
+    move ready: std.sync.Sink<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    defer std.sync.Sink.release(move ready)
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sync.Sink.release(move game)
+            fail e
+        }
+    }
+    let network = Network {
+        poller
+        connections: Vec.new_linear()
+        next_id: FIRST_CONNECTION
+        lobby: Lobby.new(config)
+        game
+        input: std.bytes.Bytes.new()
+        events: []
+    }
+    defer Network.close(move network)
+    std.sys.Poll.register_fd(mut network.poller, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    match move ready.try_send(network.poller.waker(GAME_WAKE)?) {
+        .Ok(_) => (),
+        .Err(refused) => match move refused {
+            .Full(waker) | .Closed(waker) => std.sys.Waker.release(move waker),
+        },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let next_sweep = std.sys.Clock.now() + SECOND
+    while !orders.is_closed() {
+        let _ = std.sys.Poll.wait(mut network.poller, mut events, .Some(SECOND))?
+        for event in events {
+            if event.token == LISTENER {
+                network.accept(listener)
+            } else if event.token != GAME_WAKE {
+                network.serve(ConnectionId { raw: event.token.raw }, event)
+            }
+        }
+        network.obey(orders)
+        let now = std.sys.Clock.now()
+        if now >= next_sweep {
+            next_sweep = now + SECOND
+            network.sweep(now)
+        }
+    }
+    // The reasons for disconnecting that the game sent last.
+    network.obey(orders)
+}
+
+priv fn Network.close(move network: Network) needs { std.sys.Net, std.sys.Poll } {
+    let Network { poller, connections, game, .. } = move network
+    connections.drain_with { move connection => Connection.close(move connection) }
+    std.sync.Sink.release(move game)
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn Connection.close(move connection: Connection) needs { std.sys.Net } {
+    let Connection { fd, .. } = move connection
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Takes every connection that waits.
+priv fn Network.accept(mut network: Network, listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                // Out of file descriptors, most likely. The listener stays ready, so without a pause
+                // this would spin.
+                if !(e.kind is std.sys.IoKind.WouldBlock) { std.sys.Clock.sleep(ACCEPT_PAUSE) }
+                return
+            }
+        }
+        if network.connections.len() >= MAX_CONNECTIONS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let id = ConnectionId { raw: network.next_id }
+        let watched = try std.sys.Poll.register_fd(
+            mut network.poller, fd.borrow(), std.sys.Token { raw: id.raw }, std.sys.Interest.of(.Readable),
+        )
+        if watched is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        network.next_id += 1
+        network.connections.push_linear(Connection {
+            id
+            fd: move fd
+            session: Session.new()
+            outbox: std.bytes.Bytes.new()
+            sent: 0
+            awaits_room: false
+            closing: false
+            deadline: std.sys.Clock.now() + LOBBY_TIME
+            packets_this_second: 0
+        })
+    }
+}
+
+/// Where the connection is in the list, if it is still open.
+priv fn Network.find(network: Network, id: ConnectionId) -> Option<u64> {
+    let low: u64 = 0
+    let high = network.connections.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if network.connections[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < network.connections.len() && network.connections[low].id == id { .Some(low) } else { .None }
+}
+
+priv fn Network.serve(mut network: Network, id: ConnectionId, event: std.sys.PollEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    // It may have closed earlier in this round.
+    let .Some(at) = network.find(id) else { return }
+    if event.readable || event.hangup || event.error {
+        if !network.read(at) {
+            network.drop(at)
+            return
+        }
+    }
+    network.push_out(at)
+}
+
+/// Reads and handles what the client sent. Answers false once the connection is gone.
+priv fn Network.read(mut network: Network, at: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    for _ in 0..READS_PER_TURN {
+        network.input.clear()
+        let count = std.sys.Net.recv_upto(network.connections[at].fd, mut network.input, READ_SIZE) catch {
+            e => return e.kind is std.sys.IoKind.WouldBlock
+        }
+        if count == 0 { return false }
+        if network.connections[at].closing { continue }
+        let session_id = std.Uuid.v4() catch { std.os.Errno { .. } => return false }
+        network.connections[at].session.receive(network.input, network.lobby, session_id, mut network.events)
+        network.report(at)
+    }
+    true
+}
+
+/// Passes on what a session made of its client's bytes.
+priv fn Network.report(mut network: Network, at: u64) needs { std.sys.Clock } {
+    let events: Vec<SessionEvent> = []
+    std.mem.swap(mut events, mut network.events)
+    let from_ = network.connections[at].id
+    network.connections[at].packets_this_second += events.len()
+    for event in move events {
+        let message: ToGame = match move event {
+            .Joined { profile, settings } => {
+                .Joined(NewPlayer { connection: from_, profile, settings })
+            }
+            .Packet(packet) => .Packet { from_, packet },
+        }
+        // It fails only once the game has stopped, and then this task stops too.
+        let _ = network.game.try_send(move message)
+    }
+    if network.connections[at].packets_this_second > MAX_PACKETS_PER_SECOND {
+        network.connections[at].session.refuse(protocol.Text.translated("disconnect.spam"))
+    }
+    if network.connections[at].session.is_closed() { network.begin_close(at) }
+}
+
+/// Stops listening to the client but still sends what waits for it.
+priv fn Network.begin_close(mut network: Network, at: u64) needs { std.sys.Clock } {
+    if network.connections[at].closing { return }
+    network.connections[at].closing = true
+    network.connections[at].deadline = std.sys.Clock.now() + CLOSING_TIME
+}
+
+/// Sends as much as the socket takes, and closes the connection if that was the last of it.
+priv fn Network.push_out(mut network: Network, at: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let wire = network.connections[at].session.out.take_wire()
+    network.connections[at].outbox.push_bytes(wire)
+    while network.connections[at].sent < network.connections[at].outbox.len() {
+        let sent = network.connections[at].sent
+        let sending = try std.sys.Net.send_from(network.connections[at].fd, network.connections[at].outbox, sent)
+        match sending {
+            .Ok(count) => { network.connections[at].sent += count }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                network.drop(at)
+                return
+            }
+        }
+    }
+    let waiting = network.connections[at].outbox.len() - network.connections[at].sent
+    if waiting == 0 {
+        network.connections[at].outbox.clear()
+        network.connections[at].sent = 0
+        if network.connections[at].closing {
+            network.drop(at)
+            return
+        }
+    } else if waiting > MAX_WAITING {
+        network.drop(at)
+        return
+    } else if network.connections[at].sent >= READ_SIZE {
+        let sent = network.connections[at].sent
+        network.connections[at].outbox.consume(sent)
+        network.connections[at].sent = 0
+    }
+    if network.connections[at].awaits_room != (waiting > 0) {
+        network.connections[at].awaits_room = waiting > 0
+        let interest = std.sys.Interest.of(.Readable)
+        if waiting > 0 { interest = interest.with(.Writable) }
+        let token = std.sys.Token { raw: network.connections[at].id.raw }
+        let changed = try std.sys.Poll.modify_fd(
+            mut network.poller, network.connections[at].fd.borrow(), token, interest,
+        )
+        if changed is .Err(_) { network.drop(at) }
+    }
+}
+
+/// Closes a connection at once and tells the game if a player was on it.
+priv fn Network.drop(mut network: Network, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let connection = network.connections.try_remove(at)
+    match move connection {
+        .Some(gone) => {
+            let _ = try std.sys.Poll.deregister_fd(mut network.poller, gone.fd.borrow())
+            if gone.session.has_joined() { let _ = network.game.try_send(.Left(gone.id)) }
+            Connection.close(move gone)
+        }
+        .None => (),
+    }
+}
+
+/// Does what the game asked since the last round.
+priv fn Network.obey(mut network: Network, orders: std.sync.Channel<ToNetwork>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let received: Vec<ToNetwork> = []
+    let _ = orders.drain(mut received)
+    for order in move received {
+        match move order {
+            .Send { to, wire } => {
+                if network.find(to) is .Some(at) {
+                    network.connections[at].outbox.push_bytes(wire)
+                    network.push_out(at)
+                }
+            }
+            .Close(who) => {
+                if network.find(who) is .Some(at) {
+                    network.begin_close(at)
+                    network.push_out(at)
+                }
+            }
+            .Online(count) => { network.lobby.online = count }
+        }
+    }
+}
+
+/// Cuts off clients that take too long.
+priv fn Network.sweep(mut network: Network, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let at = network.connections.len()
+    while at > 0 {
+        at -= 1
+        network.connections[at].packets_this_second = 0
+        let playing = network.connections[at].session.is_playing() && !network.connections[at].closing
+        if !playing && now > network.connections[at].deadline { network.drop(at) }
+    }
+}

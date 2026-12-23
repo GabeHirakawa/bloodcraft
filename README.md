@@ -15,8 +15,12 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 blood test
 blood build bloodcraft.main -o bloodcraft
-./bloodcraft
+./bloodcraft 0.0.0.0:25565
 ```
+
+The address is optional. Players can join, move, chat, and break and place blocks in creative mode on
+a flat world. The server runs in offline mode: it does not check who players are, so do not open it to
+the internet yet. Nothing is saved.
 
 ## Contributing
 

@@ -1,0 +1,129 @@
+/// Which chunks a client has, and which it should get next.
+namespace bloodcraft
+
+/// Chunks a tick until the client says how many it can take, and the most it may ask for. Both are
+/// vanilla's.
+priv const FIRST_RATE: f32 = 9.0
+priv const MAX_RATE: f32 = 64.0
+/// Batches that may be on their way at once after the client answered the first.
+priv const MAX_UNANSWERED: u32 = 10
+
+pub struct View {
+    pub center: world.ChunkPos
+    pub radius: u32
+    has: Set<world.ChunkPos>
+    /// Chunks to send, the nearest last.
+    missing: Vec<world.ChunkPos>
+    rate: f32
+    /// Parts of chunks that earlier ticks left over.
+    allowance: f32
+    unanswered: u32
+    max_unanswered: u32
+}
+
+pub fn View.new(center: world.ChunkPos, radius: u32) -> View {
+    let view = View {
+        center
+        radius
+        has: []
+        missing: []
+        rate: FIRST_RATE
+        allowance: 0.0
+        unanswered: 0
+        max_unanswered: 1
+    }
+    view.plan()
+    view
+}
+
+pub fn View.contains(view: View, pos: world.ChunkPos) -> bool {
+    in_range(view.center, view.radius, pos)
+}
+
+/// Whether the client has the chunk, so that changes in it matter.
+pub fn View.has(view: View, pos: world.ChunkPos) -> bool { view.has.contains(pos) }
+
+/// Moves or resizes the view, and tells the client which chunks to drop.
+pub fn View.change(
+    mut view: View,
+    center: world.ChunkPos,
+    radius: u32,
+    mut out: protocol.Packets,
+) {
+    if center == view.center && radius == view.radius { return }
+    if center != view.center { out.view_center(center) }
+    if radius != view.radius { out.view_distance(radius) }
+    view.center = center
+    view.radius = radius
+    for pos in view.has.items() {
+        if !view.contains(pos) {
+            view.has.remove(pos)
+            out.forget_chunk(pos)
+        }
+    }
+    view.plan()
+}
+
+/// The client took a batch and says how many chunks a tick it can take.
+pub fn View.answered(mut view: View, rate: f32) {
+    if view.unanswered > 0 { view.unanswered -= 1 }
+    view.rate = std.num.clamp(rate, 0.01, MAX_RATE)
+    if view.unanswered == 0 { view.allowance = 1.0 }
+    view.max_unanswered = MAX_UNANSWERED
+}
+
+/// Sends the nearest missing chunks that are ready, as many as the client can take.
+pub fn View.send_chunks(mut view: View, mut store: ChunkStore, mut out: protocol.Packets) {
+    if view.missing.is_empty() || view.unanswered >= view.max_unanswered { return }
+    view.allowance = std.num.min(view.allowance + view.rate, std.num.max(view.rate, 1.0))
+    let batch: Vec<Vec<u8>> = []
+    let at = view.missing.len()
+    while at > 0 && view.allowance >= 1.0 {
+        at -= 1
+        let pos = view.missing[at]
+        // Nearer chunks that are not ready must not hold up the others.
+        let .Some(packet) = store.packet(pos) else {
+            view.allowance -= 1.0
+            continue
+        }
+        view.allowance -= 1.0
+        batch.push(packet)
+        view.has.insert(pos)
+        let _ = view.missing.try_remove(at)
+    }
+    if batch.is_empty() { return }
+    out.chunk_batch_start()
+    for packet in batch { out.append_wire(packet) }
+    out.chunk_batch_finished(batch.len().to_u32())
+    view.unanswered += 1
+}
+
+/// Lists what the client lacks, the farthest first.
+priv fn View.plan(mut view: View) {
+    let missing: Vec<world.ChunkPos> = []
+    let r = view.radius.to_i32() + 1
+    for x in -r..r + 1 {
+        for z in -r..r + 1 {
+            let pos = world.ChunkPos { x: view.center.x + x, z: view.center.z + z }
+            if view.contains(pos) && !view.has.contains(pos) { missing.push(pos) }
+        }
+    }
+    let center = view.center
+    missing.sort_by { a, b => distance(center, b).cmp(distance(center, a)) }
+    view.missing = missing
+}
+
+/// Squared, in chunks.
+priv fn distance(a: world.ChunkPos, b: world.ChunkPos) -> i64 {
+    let x = a.x.to_i64() - b.x.to_i64()
+    let z = a.z.to_i64() - b.z.to_i64()
+    x * x + z * z
+}
+
+/// Vanilla's round view. It holds the ring of chunks around those that clients draw, because they
+/// draw a chunk only once they have all its neighbors.
+priv fn in_range(center: world.ChunkPos, radius: u32, pos: world.ChunkPos) -> bool {
+    let x = std.num.max((pos.x.to_i64() - center.x.to_i64()).abs() - 2, 0)
+    let z = std.num.max((pos.z.to_i64() - center.z.to_i64()).abs() - 2, 0)
+    x * x + z * z < radius.to_i64() * radius.to_i64()
+}

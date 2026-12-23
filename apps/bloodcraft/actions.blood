@@ -1,0 +1,131 @@
+/// What happens when a player's packet arrives.
+namespace bloodcraft
+
+/// The farthest a player may be from the middle of the world, as in vanilla.
+priv const MAX_HORIZONTAL: f64 = 30_000_000.0
+priv const MAX_VERTICAL: f64 = 20_000_000.0
+/// The square of the most blocks that one move may cover. Vanilla's limit, for the fastest honest way
+/// to travel.
+priv const MAX_MOVE_SQUARED: f64 = 300.0
+
+/// Acts on a packet from `game.players[who]`.
+pub fn Game.handle(mut game: Game, who: u64, move packet: protocol.PlayPacket, now_ms: u64) {
+    match move packet {
+        .TeleportAccepted(id) => {
+            if game.players[who].teleport == .Some(id) { game.players[who].teleport = .None }
+        }
+        .Move(move_) => game.move_player(who, move_),
+        .Input(input) => game.set_posture(who, protocol.Posture {
+            sneaking: input.sneaking()
+            sprinting: game.players[who].posture.sprinting
+        }),
+        .SetSprinting(sprinting) => game.set_posture(who, protocol.Posture {
+            sneaking: game.players[who].posture.sneaking
+            sprinting
+        }),
+        .SetFlying(flying) => {
+            game.players[who].flying = flying && game.players[who].mode is .Creative | .Spectator
+        }
+        .Swing => {
+            let packets = game.packets()
+            packets.swing(game.players[who].entity, .Main)
+            game.send_to_watchers(game.players[who].entity, packets)
+        }
+        .Chat(message) => game.chat(who, message),
+        .Command(line) => game.run_command(who, line),
+        .KeepAlive(token) => {
+            let ping = game.players[who].ping
+            if !ping.waiting || token != ping.sent_ms { return }
+            let latency_ms = std.num.min(now_ms - ping.sent_ms, 60_000).to_u32()
+            game.players[who].ping = Ping { waiting: false, latency_ms, ..ping }
+            let packets = game.packets()
+            packets.list_latency(game.players[who].profile.id, latency_ms)
+            for player in mut game.players { player.out.append(packets) }
+        }
+        .Ping(token) => game.players[who].out.pong(token),
+        .ChunkBatchReceived(rate) => game.players[who].view.answered(rate),
+        .Settings(settings) => game.change_settings(who, move settings),
+        .SelectSlot(slot) => {
+            game.players[who].slot = slot
+            game.show_held_item(who)
+        }
+        .SetCreativeSlot { slot, item } => game.set_creative_slot(who, slot, item),
+        .BlockAction { action, pos, sequence, .. } => game.break_block(who, action, pos, sequence),
+        .UseItemOn(use_) => game.use_item_on(who, use_),
+        // Nothing to do yet: these need health, items on the ground or item use.
+        .Attack(_) | .DropItem(_) | .ReleaseItem | .SwapHands | .UseItem { .. } | .Respawn
+            | .Loaded | .Ignored(_) => (),
+    }
+}
+
+/// Clients move themselves, so this only refuses what no honest client does.
+priv fn Game.move_player(mut game: Game, who: u64, move_: protocol.Movement) {
+    // What it sent before it heard of the teleport.
+    if game.players[who].teleport is .Some(_) { return }
+    if move_.position is .Some(asked) {
+        let to = world.Vec3 {
+            x: std.num.clamp(asked.x, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+            y: std.num.clamp(asked.y, -MAX_VERTICAL, MAX_VERTICAL)
+            z: std.num.clamp(asked.z, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+        }
+        let from_ = game.players[who].position
+        let x = to.x - from_.x
+        let y = to.y - from_.y
+        let z = to.z - from_.z
+        if x * x + y * y + z * z > MAX_MOVE_SQUARED {
+            game.players[who].teleport_to(from_)
+            return
+        }
+        // Below the world there is nothing to land on.
+        if to.y < world.OVERWORLD_HEIGHT.min_y().to_f64() - 64.0 {
+            game.players[who].teleport_to(FLAT_SPAWN)
+        } else {
+            game.players[who].position = to
+        }
+    }
+    if move_.rotation is .Some(rotation) { game.players[who].rotation = rotation }
+    game.players[who].on_ground = move_.on_ground
+    game.update_view(who)
+}
+
+priv fn Game.update_view(mut game: Game, who: u64) {
+    let center = game.players[who].position.block().chunk()
+    let radius = view_radius(game.players[who].settings, game.view_distance())
+    game.players[who].change_view(center, radius)
+}
+
+priv fn Game.set_posture(mut game: Game, who: u64, posture: protocol.Posture) {
+    if game.players[who].posture == posture { return }
+    game.players[who].posture = posture
+    let entity = game.players[who].entity
+    let packets = game.packets()
+    packets.posture(entity, posture)
+    game.send_to_watchers(entity, packets)
+}
+
+priv fn Game.chat(mut game: Game, who: u64, message: str) {
+    for b in std.bytes.of_str(message) {
+        // Control characters. The section sign, which clients also refuse to type, colors text.
+        if b < ' ' || b == 0x7F {
+            game.kick(who, protocol.Text.translated("multiplayer.disconnect.illegal_characters"))
+            return
+        }
+    }
+    if message.contains("§") {
+        game.kick(who, protocol.Text.translated("multiplayer.disconnect.illegal_characters"))
+        return
+    }
+    if message.trim().is_empty() { return }
+    let name = protocol.Text.literal(game.players[who].profile.name)
+    game.announce(protocol.Text.translated("chat.type.text", [name, protocol.Text.literal(message)]))
+}
+
+priv fn Game.change_settings(mut game: Game, who: u64, move settings: protocol.ClientSettings) {
+    let entity = game.players[who].entity
+    let packets = game.packets()
+    packets.skin_parts(entity, settings.skin_parts)
+    game.players[who].out.append(packets)
+    game.send_to_watchers(entity, packets)
+    game.players[who].settings = settings
+    game.update_view(who)
+}
