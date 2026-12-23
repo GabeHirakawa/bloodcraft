@@ -133,6 +133,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   decorated are a `blocks.Level`.
 - `read_feature_kind` in `decoration_load.blood`, `read_landform` in `landform_load.blood` and
   `read_cavern` in `cavern_load.blood` list the kinds of features that we can make. A feature with a part of another kind is left out as a whole.
+- `template.blood` puts buildings from the game's structure files into the land, `processor.blood` ages
+  them and `turn.blood` turns and mirrors any block state. Structures will build on these.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 

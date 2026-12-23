@@ -1,0 +1,217 @@
+/// Buildings from the game's structure files, and putting them into the land.
+namespace terrain
+
+/// What a structure file holds, apart from its entities.
+pub struct Template {
+    width: i32
+    height: i32
+    depth: i32
+    /// The same building in different materials. Each has its blocks in the order in which they go down:
+    /// first full ones, then others, then those with data, and each of these from the bottom up.
+    palettes: Vec<Vec<TemplateBlock>>
+}
+
+@derive(Copy)
+pub struct TemplateBlock {
+    /// Seen from the building's corner.
+    at: world.BlockPos
+    state: u16
+    /// Whether the file has more to say about it, such as what a chest holds.
+    has_data: bool
+}
+
+/// More than the largest structure file unpacks to.
+const MOST_TEMPLATE: u64 = 16_777_216
+/// Vanilla's structure blocks save at most 48 blocks each way, and its own files stay within that.
+const MOST_WIDTH: i64 = 64
+
+/// Reads a structure file, named as in data packs.
+priv fn load_template(data: WorldgenData, name: str) -> Template fails { DataError } {
+    let file = "structure/${local_name(name)}.nbt"
+    let .Some(packed) = data.templates.get_view(local_name(name)) else { fail .Missing { file } }
+    let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed.view_of(), MOST_TEMPLATE)
+    let .Some(raw) = unpacked else { fail .Invalid { file, reason: "it cannot be unpacked" } }
+    let decoded = nbt.decode_named(raw) catch { _ => fail .Invalid { file, reason: "it is not NBT" } }
+    read_template(decoded.value) catch { e => fail in_file(e, file) }
+}
+
+priv fn read_template(root: nbt.Compound) -> Template fails { DataError } {
+    let (width, height, depth) = read_place(root, "size")?
+    let palettes: Vec<Vec<u16>> = []
+    if root.get_list_view("palettes") is .Some(all) {
+        for palette in all {
+            let .Some(states) = palette.as_list_view() else { fail unsupported("a palette is not a list") }
+            palettes.push(read_palette(states)?)
+        }
+    } else {
+        let .Some(states) = root.get_list_view("palette") else { fail unsupported("there is no palette") }
+        palettes.push(read_palette(states)?)
+    }
+    let .Some(blocks) = root.get_list_view("blocks") else { fail unsupported("there are no blocks") }
+    let sorted: Vec<Vec<TemplateBlock>> = []
+    for palette in palettes {
+        let groups: [Vec<TemplateBlock>; 3] = [[], [], []]
+        for tag in blocks {
+            let .Some(block) = tag.as_compound_view() else { fail unsupported("a block is not a compound") }
+            let (x, y, z) = read_place(block, "pos")?
+            let index = block.get_i64("state") ?? 0
+            let state = if index >= 0 && index.to_u64() < palette.len() { palette[index.to_u64()] } else { AIR }
+            let has_data = block.contains("nbt")
+            let group: u64 = if has_data { 2 } else if is_laid_first(state) { 0 } else { 1 }
+            groups[group].push(TemplateBlock { at: world.BlockPos { x, y, z }, state, has_data })
+        }
+        let all: Vec<TemplateBlock> = []
+        for i in 0..groups.len {
+            groups[i].sort_by_key { b => (b.at.y, b.at.x, b.at.z) }
+            all.append_copy(groups[i])
+        }
+        sorted.push(all)
+    }
+    Template { width, height, depth, palettes: sorted }
+}
+
+priv fn read_palette(tags: [nbt.Tag]) -> Vec<u16> fails { DataError } {
+    let states: Vec<u16> = []
+    for tag in tags {
+        let .Some(entry) = tag.as_compound_view() else { fail unsupported("a block state is not a compound") }
+        let .Some(name) = entry.get_str_view("id") else { fail unsupported("a block state has no name") }
+        let state = block_named(name.to_owned())?.default_state()
+        if entry.get_compound_view("properties") is .Some(properties) {
+            for property in properties.entries_view() {
+                // Vanilla passes over what a block does not have.
+                let .Some(value) = property.tag.as_str_view() else { continue }
+                state = gamedata.with_property(state, property.name, value) ?? state
+            }
+        }
+        states.push(state.id)
+    }
+    states
+}
+
+priv fn read_place(from: nbt.Compound, name: str) -> (i32, i32, i32) fails { DataError } {
+    let .Some(tags) = from.get_list_view(name) else { fail unsupported("$name is missing") }
+    if tags.len != 3 { fail unsupported("$name does not have three numbers") }
+    let place: [i32; 3] = [0, 0, 0]
+    for i in 0..place.len {
+        let value = tags[i].as_i64() ?? -1
+        if value < 0 || value > MOST_WIDTH { fail unsupported("$name is out of range") }
+        place[i] = value.to_i32()
+    }
+    (place[0], place[1], place[2])
+}
+
+/// Whether a block goes down before others because it always fills its place, unlike a shulker box.
+priv fn is_laid_first(state: u16) -> bool {
+    if gamedata.block_tag.SHULKER_BOXES.contains(gamedata.block_of(world.BlockState { id: state }).id) { return false }
+    let shape = gamedata.facts(world.BlockState { id: state }).collision
+    if shape.len() != 1 { return false }
+    let whole = shape.box_at(0)
+    whole.min.x == 0.0 && whole.min.y == 0.0 && whole.min.z == 0.0 && whole.max.x == 1.0 && whole.max.y == 1.0 && whole.max.z == 1.0
+}
+
+/// Where a building goes in the land.
+@derive(Copy)
+pub struct Placing {
+    stance: Stance
+    /// Nothing outside of it changes.
+    min: world.BlockPos
+    max: world.BlockPos
+}
+
+/// Puts a building's corner at `at`, before turning. Blocks that can hold water take it from the land.
+pub fn place_template(
+    t: Template, how: Placing, processors: Vec<Processor>, mut land: Region, mut r: Random, at: world.BlockPos,
+) -> bool {
+    if t.palettes.is_empty() { return false }
+    let blocks = t.palettes[r.next_below(t.palettes.len().to_i32()).to_u64()]
+    if blocks.is_empty() || t.width < 1 || t.height < 1 || t.depth < 1 { return false }
+    let kept: Vec<TemplateBlock> = []
+    for block in blocks {
+        let place = how.stance.move_place(block.at)
+        let moved_block = TemplateBlock { at: moved(at, place.x, place.y, place.z), ..block }
+        if !how.holds(moved_block.at) { continue }
+        if process_block(processors, land, mut r, moved_block) is .Some(result) { kept.push(result) }
+    }
+    let placed: Vec<world.BlockPos> = []
+    let dry: Vec<world.BlockPos> = []
+    let sources = PosSet {}
+    for block in kept {
+        let state = how.stance.move_state(block.state)
+        let old = land.block(block.at)
+        land.set(block.at, state)
+        placed.push(block.at)
+        if block.has_data && draws_loot(state) { let _ = r.next_i64() }
+        if is_source(state) {
+            sources.add(block.at)
+        } else if takes_water(state) {
+            let_water_in(mut land, block.at, old)
+            if !is_source(old) { dry.push(block.at) }
+        }
+    }
+    soak(mut land, move dry, sources)
+    settle_blocks(placed, mut land)
+    true
+}
+
+priv fn Placing.holds(p: Placing, at: world.BlockPos) -> bool {
+    at.x >= p.min.x && at.x <= p.max.x && at.y >= p.min.y && at.y <= p.max.y && at.z >= p.min.z && at.z <= p.max.z
+}
+
+/// Has the blocks at the edge and then all of them look at what is around them.
+priv fn settle_blocks(placed: Vec<world.BlockPos>, mut land: Region) {
+    let .Some(shape) = shape_around(placed.view_of()) else { return }
+    for at in placed { shape.add(at) }
+    settle_edges(shape, mut land)
+    let rules = blocks.Rules.new(blocks.Options {}, 0)
+    for at in placed { land.set(at, rules.settle(land, at, world.BlockState { id: land.block(at) }).id) }
+}
+
+/// Whether placing the block draws a number for what it holds.
+priv fn draws_loot(state: u16) -> bool {
+    let block = gamedata.block_of(world.BlockState { id: state })
+    LOOT_HOLDERS.any { holder => holder == block } || gamedata.block_tag.SHULKER_BOXES.contains(block.id)
+        || gamedata.block_tag.COPPER_CHESTS.contains(block.id)
+}
+
+const LOOT_HOLDERS: [gamedata.Block; 8] = [
+    gamedata.block.CHEST, gamedata.block.TRAPPED_CHEST, gamedata.block.BARREL, gamedata.block.DISPENSER
+    gamedata.block.DROPPER, gamedata.block.HOPPER, gamedata.block.CRAFTER, gamedata.block.DECORATED_POT
+]
+
+priv fn is_source(state: u16) -> bool { gamedata.facts(world.BlockState { id: state }).fluid_level == SOURCE_LEVEL }
+
+/// Whether water can get into a block, as far as the block is concerned.
+priv fn takes_water(state: u16) -> bool {
+    blocks.has_prop(world.BlockState { id: state }, .Waterlogged)
+}
+
+/// Lets the fluid of `from` into a block that can hold it: only water from a source gets in.
+priv fn let_water_in(mut land: Region, at: world.BlockPos, from: u16) {
+    if !is_source(from) || !gamedata.fluid_tag.WATER.contains(gamedata.facts(world.BlockState { id: from }).fluid.to_u16()) { return }
+    let state = world.BlockState { id: land.block(at) }
+    if !blocks.has_prop(state, .Waterlogged) || gamedata.property(state, "type") is .Some("double") { return }
+    state = blocks.with_on(state, .Waterlogged, true)
+    // Water puts out candles and campfires.
+    if blocks.has_prop(state, .Lit) { state = blocks.with_on(state, .Lit, false) }
+    land.set(at, state.id)
+}
+
+/// Spreads water from the land through blocks of the building that can hold it, but not from water that
+/// came with the building.
+priv fn soak(mut land: Region, move dry: Vec<world.BlockPos>, sources: PosSet) {
+    let sides: [world.Face; 5] = [.Up, .North, .East, .South, .West]
+    loop {
+        let left: Vec<world.BlockPos> = []
+        for at in dry {
+            let from = land.block(at)
+            for side in sides {
+                if is_source(from) { break }
+                let beside = at.neighbor(side)
+                if is_source(land.block(beside)) && !sources.contains(beside) { from = land.block(beside) }
+            }
+            if is_source(from) { let_water_in(mut land, at, from) } else { left.push(at) }
+        }
+        if left.len() == dry.len() { return }
+        dry = left
+    }
+}
