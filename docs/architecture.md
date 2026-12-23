@@ -150,7 +150,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `landmark.blood` plans and places structures of one or a few buildings that vanilla's code puts
   together, such as igloos and shipwrecks. Their height comes from the land when they are placed, and
   `landmark_load.blood` names their buildings. `portal.blood` does the same for ruined portals, and
-  spreads netherrack around them. `city.blood` grows end cities from such buildings.
+  spreads netherrack around them. `city.blood` grows end cities from such buildings. `mansion_plan.blood`
+  divides the floors of a woodland mansion into rooms, and `mansion.blood` chooses the buildings for them.
 - `grown.blood` grows single features in a finished world, for saplings and bone meal. The caller gives
   it copies of 3x3 chunks and gets the changed blocks back, so nothing here touches the loaded world.
 - Structures that vanilla builds block by block share the tools of `site.blood`: places counted from a
@@ -158,8 +159,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
   two in `stronghold_rooms.blood` and `fortress_rooms.blood`. `temple.blood` places what is a single
   building: desert pyramids, jungle temples and swamp huts. `monument.blood` lays out the maze in an ocean
-  monument, and `monument_rooms.blood` has its parts. Woodland mansions are missing (`Plan.Unknown`), and
-  so are the villagers and what is in the chests.
+  monument, and `monument_rooms.blood` has its parts. Those who live in structures and what is in the
+  chests are missing.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
