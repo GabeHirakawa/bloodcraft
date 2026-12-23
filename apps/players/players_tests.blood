@@ -1,0 +1,209 @@
+namespace players
+
+priv fn bytes_of(hex: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(hex)? }
+
+test "varints match the examples in the protocol's documentation" {
+    let examples: Vec<(i32, str)> = [
+        (0, "00"), (127, "7f"), (128, "8001"), (255, "ff01"), (25565, "ddc701"), (2097151, "ffff7f"),
+        (2147483647, "ffffffff07"), (-1, "ffffffff0f"), (-2147483648, "8080808008"),
+    ]
+    for (value, hex) in examples {
+        let body = Body.empty()
+        body.varint(value)
+        assert std.enc.hex_str(body.view_of()) == hex
+        let r = Reader.new(bytes_of(hex)?)
+        assert r.varint()? == value
+        r.finish()?
+    }
+}
+
+test "a varint that never ends is refused" {
+    let r = Reader.new(b"\xff\xff\xff\xff\xff\xff")
+    assert (try r.varint()) is .Err(.Broken { .. })
+}
+
+test "block positions match the example in the protocol's documentation" {
+    let pos = world.BlockPos { x: 18357644, y: 831, z: -20882616 }
+    let bytes = bytes_of("4607632c15b4833f")?
+    let r = Reader.new(bytes)
+    assert r.block_pos()? == pos
+    let body = Body.empty()
+    body.block_pos(pos)
+    assert body.view_of() == bytes
+}
+
+test "lengths are checked and nothing may be left over" {
+    let r = Reader.new(b"\xff\xff\xff\xff\x07")
+    assert (try r.byte_array()) is .Err(.Broken { .. })
+    let r = Reader.new(b"\x01\x02")
+    let _ = r.u8()?
+    assert (try r.finish()) is .Err(.Broken { .. })
+}
+
+test "NBT in packets has no name for the whole" {
+    let r = Reader.new(b"\x0a\x08\x00\x04text\x00\x02hi\x01\x00\x01b\x01\x00")
+    let .Some(tree) = r.nbt()? else { assert false; return }
+    r.finish()?
+    assert plain_text(tree) == "hi"
+    assert tree.get("b") is .Some(.Whole { value: 1 })
+}
+
+test "NBT lengths cannot be negative" {
+    for start in ["07", "0901", "0b", "0c"] {
+        let r = Reader.new(bytes_of("${start}ffffffff")?)
+        assert (try r.nbt()) is .Err(.Broken { .. })
+    }
+}
+
+test "Java's text holds emoji as two halves" {
+    let r = Reader.new(b"\x08\x00\x08\xed\xa0\xbd\xed\xb8\x80\xc0\x80")
+    assert r.component()? == "\u{1f600}\u{0}"
+}
+
+priv fn text(value: str) -> Nbt { .Text { value: value.clone() } }
+
+test "plain text keeps what goes into a translation" {
+    let extra = Nbt.Many { values: [text("b"), .Tree { entries: [Named { name: "", value: text("c") }] }] }
+    let part = Nbt.Tree { entries: [Named { name: "text", value: text("a") }, Named { name: "extra", value: extra }] }
+    let component = Nbt.Tree {
+        entries: [
+            Named { name: "translate", value: text("chat.type.text") }
+            Named { name: "with", value: .Many { values: [text("bob"), part] } }
+        ]
+    }
+    assert plain_text(component) == "chat.type.text bob abc"
+}
+
+test "entries of a section do not straddle its numbers" {
+    // The example in the protocol's documentation, with 5 bits to an entry.
+    let container = Container { bits: 5, palette: [], longs: [0x0020_8631_4841_8841, 0x0101_8A72_60F6_8C87] }
+    let expected: Vec<u32> = [1, 2, 2, 3, 4, 4, 5, 6, 6, 4, 8, 0, 7, 4, 3, 13, 15, 16, 9, 14, 10, 12, 0, 2]
+    for i in 0..expected.len() { assert container.at(i) == expected[i] }
+}
+
+/// A container with two values in its palette and `count` equal numbers.
+priv fn container_bytes(bits: u8, long: str, count: u64) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = [bits, 2, 7, 3]
+    for _ in 0..count { out.push_bytes(bytes_of(long)?) }
+    out
+}
+
+test "a section has one entry for each block" {
+    let r = Reader.new(container_bytes(1, "0000000000000002", 64)?)
+    let container = r.container("biome", 1, 8)?
+    r.finish()?
+    assert container.at(0) == 7 && container.at(1) == 3 && container.at(2) == 7 && container.at(4033) == 3
+}
+
+test "a section with a single value has no numbers" {
+    let r = Reader.new(b"\x00\x09")
+    let container = r.container("block state", 4, 16)?
+    r.finish()?
+    assert container.at(0) == 9 && container.at(4095) == 9
+}
+
+test "a section cannot point outside its palette or the registry" {
+    let r = Reader.new(container_bytes(4, "2222222222222222", 256)?)
+    assert (try r.container("block state", 4, 16)) is .Err(.Broken { .. })
+    let r = Reader.new(container_bytes(1, "0000000000000002", 64)?)
+    assert (try r.container("biome", 1, 7)) is .Err(.Broken { .. })
+}
+
+/// What a server puts on the wire for a packet, without compression.
+priv fn framed(number: u64, body: Body) -> std.bytes.Bytes {
+    let wire = Wire.new()
+    wire.send(number, body)
+    wire.outgoing.clone()
+}
+
+test "packets survive being cut anywhere, with and without compression" {
+    let long = Body.empty()
+    for i in 0u64..600 { long.u8((i % 7).to_u8()) }
+    for threshold in [Option<u64>.None, .Some(256), .Some(4096)] {
+        let sender = Wire.new()
+        sender.threshold = threshold
+        sender.send(5, long)
+        sender.send(6, Body.empty())
+        let receiver = Wire.new()
+        receiver.threshold = threshold
+        let sizes: Vec<u64> = []
+        let packet: Vec<u8> = []
+        for i in 0..sender.outgoing.len() {
+            receiver.feed(sender.outgoing.view_range(i, i + 1))
+            while receiver.next(mut packet)? { sizes.push(packet.len()) }
+        }
+        assert sizes == [601, 1]
+    }
+}
+
+test "a packet that unpacks to another size than it announced is refused" {
+    let packed = std.compress.deflate.deflate_zlib(b"hello")
+    for size in [4u8, 6] {
+        let wire = Wire.new()
+        wire.threshold = .Some(1)
+        wire.feed([(packed.len() + 1).to_u8(), size])
+        wire.feed(packed)
+        let packet: Vec<u8> = []
+        assert (try wire.next(mut packet)) is .Err(.Broken { .. })
+    }
+}
+
+test "the reason for a refusal gets through" {
+    let player = Player.joining("test")
+    let body = Body.empty()
+    body.string("\"time to go\"")
+    player.receive(framed(id.LoginClientbound.LoginDisconnect.index(), body))
+    assert player.trouble == .Some(Trouble.Refused { reason: "\"time to go\"" })
+}
+
+test "a teleport does not move the start of relative moves" {
+    let player = Player.joining("test")
+    let spawn = Body.empty()
+    spawn.varint(7)
+    spawn.uuid(std.Uuid.nil())
+    spawn.varint(1)
+    spawn.point(world.Vec3 { x: 10.0, y: 64.0, z: 10.0 })
+    spawn.raw([0, 0, 0, 0])
+    spawn.varint(0)
+    let r = Reader.new(spawn.view_of())
+    player.see_new_entity(mut r)?
+    r.finish()?
+
+    let far = world.Vec3 { x: 50.0, y: 64.0, z: 50.0 }
+    let teleport = Body.empty()
+    teleport.varint(7)
+    teleport.point(far)
+    teleport.point(world.Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    teleport.raw([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let r = Reader.new(teleport.view_of())
+    player.see_entity_teleport(mut r)?
+    r.finish()?
+    assert player.entities[0].at == far
+
+    let step = Body.empty()
+    step.varint(7)
+    step.varint(0)
+    step.i16(4096)
+    step.i16(0)
+    step.i16(0)
+    let r = Reader.new(step.view_of())
+    player.see_entity_move(mut r)?
+    r.finish()?
+    assert player.entities[0].at == world.Vec3 { x: 11.0, y: 64.0, z: 10.0 }
+}
+
+test "leaves carry a building but not a door" {
+    assert is_firm(gamedata.state.OAK_LOG) && is_ground(gamedata.state.OAK_LOG)
+    assert is_ground(gamedata.state.DARK_OAK_LEAVES) && !is_firm(gamedata.state.DARK_OAK_LEAVES)
+    assert !is_ground(gamedata.state.WATER) && !is_ground(gamedata.state.STRIPPED_OAK_LOG)
+}
+
+test "scenarios have the names that people type" {
+    assert Scenario.StatusPing.name() == "status_ping"
+    assert all_scenarios().len() == LAST_SCENARIO.index() + 1
+}
+
+test "operators get the ids of a server that verifies no accounts" {
+    // As in the file that Mojang's server wrote for this name.
+    assert operators_file().contains("30c1090e-1e6b-3020-a086-af317480e4fa")
+}

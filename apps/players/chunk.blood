@@ -1,0 +1,167 @@
+namespace players
+
+/// The entries of a section, for blocks and for biomes.
+priv const SECTION_SIZE: u64 = 4096
+
+/// The state or biome of every block in a section. It stays packed, because a view of chunks holds
+/// millions of them and a scenario looks at few.
+pub struct Container {
+    bits: u32
+    /// What the entries stand for, or nothing if they are the values.
+    palette: Vec<u32>
+    /// Entries never straddle two of them, and the spare high bits stay unused.
+    longs: Vec<u64>
+}
+
+pub fn Container.at(container: Container, index: u64) -> u32 {
+    if container.bits == 0 { return container.palette[0] }
+    let in_each = 64 / container.bits.to_u64()
+    let shift = index % in_each * container.bits.to_u64()
+    let entry = container.longs[index / in_each] >> shift & ((1u64 << container.bits) - 1)
+    if container.palette.is_empty() { entry.to_u32() } else { container.palette[entry] }
+}
+
+/// The fewest bits that can number `count` things.
+priv fn bits_for(count: u64) -> u32 {
+    let bits: u32 = 0
+    while (count - 1) >> bits > 0 { bits += 1 }
+    bits
+}
+
+/// Reads a container of numbers below `count`. Its array has no length, because the bits imply it.
+pub fn Reader.container(mut r: Reader, what: str, least_bits: u32, count: u64) -> Container fails { Trouble } {
+    let bits = r.u8()?.to_u32()
+    let container = Container { bits, palette: [], longs: [] }
+    if bits <= 8 {
+        let length = if bits == 0 { 1 } else {
+            container.bits = std.num.max(bits, least_bits)
+            r.count(1u64 << container.bits)?
+        }
+        for _ in 0..length {
+            let value = r.number()?
+            if value.to_u64() >= count { fail broken("$what $value, where $count exist") }
+            container.palette.push(value)
+        }
+        if bits == 0 { return container }
+        if length == 0 { fail broken("an empty palette of $what") }
+    } else {
+        container.bits = bits_for(count)
+    }
+    let in_each = 64 / container.bits.to_u64()
+    let longs = Reader.new(r.raw((SECTION_SIZE + in_each - 1) / in_each * 8)?)
+    while longs.remaining() > 0 { container.longs.push(longs.u64()?) }
+    let limit = if container.palette.is_empty() { count } else { container.palette.len() }
+    let mask = (1u64 << container.bits) - 1
+    let left = SECTION_SIZE
+    for long in container.longs {
+        let rest = long
+        for _ in 0..std.num.min(in_each, left) {
+            if rest & mask >= limit { fail broken("entry ${rest & mask} of $what, where $limit exist") }
+            rest = rest >> container.bits
+        }
+        left -= std.num.min(in_each, left)
+    }
+    container
+}
+
+/// A column of the world as the server sent it.
+pub struct Chunk {
+    pub pos: world.ChunkPos
+    pub min_y: i32
+    priv sections: Vec<Container>
+    priv biomes: Vec<Container>
+}
+
+/// The state of a block at world coordinates. Air outside the range that can be built in.
+pub fn Chunk.block(chunk: Chunk, pos: world.BlockPos) -> world.BlockState {
+    if pos.y < chunk.min_y || pos.y > chunk.max_y() { return world.AIR }
+    let height = (pos.y - chunk.min_y).to_u64()
+    world.BlockState { id: chunk.sections[height / 16].at(place(pos, height)).to_u16() }
+}
+
+/// The number of a block's biome in the registry that the server sent.
+pub fn Chunk.biome(chunk: Chunk, pos: world.BlockPos) -> Option<u32> {
+    if pos.y < chunk.min_y || pos.y > chunk.max_y() { return .None }
+    let height = (pos.y - chunk.min_y).to_u64()
+    .Some(chunk.biomes[height / 16].at(place(pos, height)))
+}
+
+priv fn place(pos: world.BlockPos, height: u64) -> u64 {
+    height % 16 << 8 | (pos.z & 15).to_u64() << 4 | (pos.x & 15).to_u64()
+}
+
+/// The highest y at which a block can be.
+pub fn Chunk.max_y(chunk: Chunk) -> i32 { chunk.min_y + chunk.sections.len().to_i32() * 16 - 1 }
+
+/// How many states all blocks have together.
+priv fn block_state_count() -> u64 {
+    let last = gamedata.Block { id: gamedata.registry.BLOCK.len() - 1 }
+    last.first_state().id.to_u64() + last.state_count().to_u64()
+}
+
+/// What the server says about a block beyond its state, such as the words on a sign.
+pub struct BlockData { pub pos: world.BlockPos, pub data: Option<Nbt> }
+
+/// Reads a chunk as strictly as a real client would, or more so.
+pub fn Reader.chunk(mut r: Reader, biome_count: u64, min_y: i32, mut block_data: Vec<BlockData>) -> Chunk fails { Trouble } {
+    let x = r.i32()?
+    let pos = world.ChunkPos { x, z: r.i32()? }
+    for _ in 0..r.count(6)? {
+        let _ = r.number()?
+        for _ in 0..r.count(512)? { let _ = r.u64()? }
+    }
+    let chunk = Chunk { pos, min_y, sections: [], biomes: [] }
+    let states = block_state_count()
+    let data = Reader.new(r.byte_array()?)
+    while data.remaining() > 0 {
+        let announced = data.i16()?
+        let _ = data.i16()? // The blocks with fluids in them.
+        let blocks = data.container("block state", 4, states)?
+        let present: i16 = 0
+        for index in 0..SECTION_SIZE {
+            if !(world.BlockState { id: blocks.at(index).to_u16() }).is_air() { present += 1 }
+        }
+        // Clients skip sections that claim to be empty, so players would see holes where this is wrong.
+        if announced != present { fail broken("section ${chunk.sections.len()} claims $announced blocks and has $present") }
+        chunk.sections.push(move blocks)
+        // One for each block since 26.4. Older versions had one for 64 of them.
+        chunk.biomes.push(data.container("biome", 1, biome_count)?)
+    }
+    for _ in 0..r.count(0x1_0000)? {
+        let inside = r.u8()?.to_i32()
+        let y = r.i16()?.to_i32()
+        let _ = r.number()? // The kind of block entity.
+        let at = world.BlockPos { x: x * 16 + (inside >> 4), y, z: pos.z * 16 + (inside & 15) }
+        block_data.push(BlockData { pos: at, data: r.nbt()? })
+    }
+    r.light()?
+    chunk
+}
+
+/// Checks the light of a chunk: which sections have some, which are dark, and an array for each that has.
+pub fn Reader.light(mut r: Reader) fails { Trouble } {
+    let sky = r.byte_array(256)?.to_vec()
+    let block = r.byte_array(256)?.to_vec()
+    let no_sky = r.byte_array(256)?.to_vec()
+    let no_block = r.byte_array(256)?.to_vec()
+    r.light_arrays("sky", sky, no_sky)?
+    r.light_arrays("block", block, no_block)?
+}
+
+pub fn Reader.light_arrays(mut r: Reader, what: str, lit: [u8], dark: [u8]) fails { Trouble } {
+    let wanted: u64 = 0
+    for i in 0..lit.len() {
+        let bits = lit[i]
+        if i < dark.len() && bits & dark[i] != 0 { fail broken("$what light is both there and empty in a section") }
+        while bits != 0 {
+            wanted += 1
+            bits = bits & (bits - 1)
+        }
+    }
+    let count = r.count(64)?
+    if count != wanted { fail broken("$count arrays of $what light for $wanted sections") }
+    for _ in 0..count {
+        let length = r.byte_array(2048)?.len()
+        if length != 2048 { fail broken("$length bytes of $what light in a section") }
+    }
+}

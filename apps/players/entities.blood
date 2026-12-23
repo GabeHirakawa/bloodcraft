@@ -1,0 +1,144 @@
+namespace players
+
+/// Something other than a block that the server has shown.
+@derive(Copy, Eq)
+pub struct Entity {
+    pub id: i32
+    pub uuid: std.Uuid
+    pub kind: gamedata.EntityType
+    pub at: world.Vec3
+    /// Where relative moves start. Teleports leave it alone, so it can differ from `at`.
+    priv base: world.Vec3
+    /// Where it appeared. By the time that a scenario looks, it may have moved.
+    pub first: world.Vec3
+    /// How it moved when it appeared.
+    pub velocity: world.Vec3
+    /// What the server says besides. For projectiles, that is who shot them.
+    pub data: i32
+}
+
+/// Whether two places are less than `distance` apart along each axis.
+pub fn is_near(a: world.Vec3, b: world.Vec3, distance: f64) -> bool {
+    (a.x - b.x).abs() < distance && (a.y - b.y).abs() < distance && (a.z - b.z).abs() < distance
+}
+
+pub fn Player.index_of(player: Player, number: i32) -> Option<u64> {
+    player.entities.find_index { entity => entity.id == number }
+}
+
+pub fn Player.entity(player: Player, number: i32) -> Option<Entity> {
+    player.entities.find { entity => entity.id == number }
+}
+
+/// The entity that shows another player.
+pub fn Player.entity_of(player: Player, uuid: std.Uuid) -> Option<Entity> {
+    player.entities.find { entity => entity.uuid == uuid }
+}
+
+/// An entity of this kind that was not there when `known` was taken from `entity_ids`.
+pub fn Player.newcomer(player: Player, kind: gamedata.EntityType, known: Vec<i32>) -> Option<Entity> {
+    player.entities.find { entity => entity.kind == kind && !known.contains(entity.id) }
+}
+
+pub fn Player.entity_ids(player: Player) -> Vec<i32> { [entity.id for entity in player.entities] }
+
+pub fn Player.see_new_entity(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let uuid = r.uuid()?
+    let kind = r.number()?
+    if kind >= gamedata.registry.ENTITY_TYPE.len().to_u32() { fail broken("an entity of the unknown kind $kind") }
+    let at = r.point()?
+    let velocity = r.velocity()?
+    let _ = r.raw(3)? // Pitch, yaw and the head's yaw.
+    let entity = Entity {
+        id: number
+        uuid
+        kind: gamedata.EntityType { id: kind.to_u16() }
+        at
+        base: at
+        first: at
+        velocity
+        data: r.varint()?
+    }
+    player.entities.retain { other => other.id != number }
+    player.entities.push(entity)
+}
+
+pub fn Player.see_removed_entities(mut player: Player, mut r: Reader) fails { Trouble } {
+    for _ in 0..r.count()? {
+        let number = r.varint()?
+        player.entities.retain { entity => entity.id != number }
+    }
+}
+
+pub fn Player.step_entity(mut player: Player, number: i32, mut r: Reader) fails { Trouble } {
+    let dx = r.i16()?.to_f64() / 4096.0
+    let dy = r.i16()?.to_f64() / 4096.0
+    let dz = r.i16()?.to_f64() / 4096.0
+    let .Some(at) = player.index_of(number) else { return }
+    let base = player.entities[at].base
+    let next = world.Vec3 { x: base.x + dx, y: base.y + dy, z: base.z + dz }
+    player.entities[at].base = next
+    player.entities[at].at = next
+}
+
+/// A move, or since 26.4 a path of several steps in one packet.
+pub fn Player.see_entity_move(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let steps = r.number()? >> 1 // The lowest bit says whether it is on the ground.
+    if steps == 0 {
+        player.step_entity(number, mut r)?
+        return
+    }
+    let _ = r.boolean()? // Whether to start at once.
+    for _ in 0..steps {
+        let _ = r.number()? // Ticks into the path.
+        player.step_entity(number, mut r)?
+    }
+}
+
+pub fn Player.see_entity_sync(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let next = match r.number()? {
+        0 => r.point()?,
+        1 => {
+            let count = r.count()?
+            if count == 0 { fail broken("a path without steps") }
+            let last = world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            for _ in 0..count {
+                last = r.point()?
+                let _ = r.number()?
+            }
+            let _ = r.boolean()?
+            last
+        }
+        other => fail broken("a path of the unknown kind $other"),
+    }
+    let _ = r.raw(12)? // Yaw, pitch and the head's yaw.
+    let _ = r.boolean()?
+    if player.index_of(number) is .Some(at) {
+        player.entities[at].at = next
+        player.entities[at].base = next
+    }
+}
+
+pub fn Player.see_entity_teleport(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let to = r.point()?
+    let _ = r.point()? // How it moves on.
+    let _ = r.raw(8)? // Where it looks.
+    let relative = r.u32()?
+    let _ = r.boolean()?
+    if player.index_of(number) is .Some(at) {
+        player.entities[at].at = moved(player.entities[at].at, to, relative)
+    }
+}
+
+/// The place `to`, in which the lowest bits of `relative` mark coordinates that count from `from_`.
+priv fn moved(from_: world.Vec3, to: world.Vec3, relative: u32) -> world.Vec3 {
+    world.Vec3 {
+        x: if relative & 1 != 0 { from_.x + to.x } else { to.x }
+        y: if relative & 2 != 0 { from_.y + to.y } else { to.y }
+        z: if relative & 4 != 0 { from_.z + to.z } else { to.z }
+    }
+}

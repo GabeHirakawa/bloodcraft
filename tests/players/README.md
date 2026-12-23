@@ -3,7 +3,10 @@
 Headless Minecraft 26.4.1 clients that join a server over the network and check what a player would
 see: the server list, login, registries, chunks, movement, chat, other players and block changes.
 
-CI runs them against Bloodcraft on every pull request. They need Python 3.11 or later and nothing else. They are not written in Blood and share no code with
+These scenarios are moving to Blood, in [`apps/players`](../../apps/players/README.md). Write new ones there if
+its client can already read what they need.
+
+CI runs them against Bloodcraft on every pull request. They need Python 3.11 or later and nothing else. They share no code with
 the server on purpose: a misreading of the protocol in `pkg/protocol` cannot hide in the tests.
 
 ## Run them

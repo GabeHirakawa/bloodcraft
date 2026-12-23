@@ -1,0 +1,268 @@
+/// The players of a run and their connections to the server.
+namespace players
+
+/// What a scenario needs from this computer.
+pub bundle Outside = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+pub const SECOND: u64 = 1_000_000_000
+priv const TICK: u64 = 50_000_000
+priv const READ_SIZE: u64 = 0x1_0000
+/// Reads from one connection before the others get their turn.
+priv const READS_PER_TURN: u64 = 16
+priv const CONNECT_TIME: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
+
+/// Everyone who takes part. Nothing happens in the background: the players only read, answer and move
+/// while a scenario waits for something, so a scenario needs no tasks and no locks.
+pub linear struct Stage {
+    address: std.sys.SocketAddr
+    poller: std.sys.Poller
+    /// By the number that `join` answers. Those who left stay, so that a scenario can look back.
+    pub players: Vec<Player>
+    /// The socket of each player, unless it was closed.
+    sockets: Vec<Option<std.os.Fd>>
+    /// Who tidies up between scenarios. See `caretaker.blood`.
+    pub caretaker: Option<u64>
+    next_tick: u64
+    events: Vec<std.sys.PollEvent>
+    input: std.bytes.Bytes
+}
+
+pub fn Stage.open(address: std.sys.SocketAddr) -> Stage needs { Outside } fails { Trouble } {
+    Stage {
+        address
+        poller: std.sys.Poll.open() catch { e => fail failure("polling", e) }
+        players: []
+        sockets: Vec.new_linear()
+        caretaker: .None
+        next_tick: std.sys.Clock.now() + TICK
+        events: []
+        input: std.bytes.Bytes.new()
+    }
+}
+
+priv fn failure(what: str, e: std.sys.IoError) -> Trouble { .System { why: "$what: ${e.kind}" } }
+
+pub fn Stage.close(move stage: Stage) needs { Outside } {
+    for who in 0..stage.players.len() { stage.leave(who) }
+    let Stage { poller, sockets, .. } = move stage
+    sockets.drain_with { move socket => if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Lets go of everyone from the player with this number on, once a scenario is over.
+pub fn Stage.dismiss(mut stage: Stage, first: u64) needs { Outside } {
+    while stage.players.len() > first {
+        stage.leave(stage.players.len() - 1)
+        let _ = try stage.players.pop()
+        let socket = stage.sockets.pop_linear() ?? .None
+        if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+/// Connects a client that is about to speak, and answers its number.
+pub fn Stage.connect(mut stage: Stage, move player: Player) -> u64 needs { Outside } fails { Trouble } {
+    let fd = std.sys.Net.connect(stage.address, .Some(CONNECT_TIME)) catch { e => fail failure("connecting", e) }
+    let who = stage.players.len()
+    let watched = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(
+            mut stage.poller, fd.borrow(), std.sys.Token { raw: who }, std.sys.Interest.of(.Readable),
+        )?
+    }
+    if watched is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail failure("watching a connection", e)
+    }
+    stage.sockets.push_linear(.Some(move fd))
+    stage.players.push(move player)
+    stage.players[who].since = std.sys.Clock.now()
+    stage.flush(who)
+    who
+}
+
+/// Closes a player's connection, as when someone closes their game.
+pub fn Stage.leave(mut stage: Stage, who: u64) needs { Outside } {
+    let socket: Option<std.os.Fd> = .None
+    std.mem.swap(mut socket, mut stage.sockets[who])
+    if move socket is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut stage.poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Sends what a player has to say, as much as the socket takes now.
+priv fn Stage.flush(mut stage: Stage, who: u64) needs { Outside } {
+    let sent: u64 = 0
+    while sent < stage.players[who].wire.outgoing.len() {
+        let .Some(fd) = stage.sockets[who] else { return }
+        let sending = try std.sys.Net.send_from(fd, stage.players[who].wire.outgoing, sent)
+        match sending {
+            .Ok(count) => { sent += count }
+            // What went wrong shows when reading, after what the server sent before that.
+            .Err(_) => break,
+        }
+    }
+    stage.players[who].wire.outgoing.consume(sent)
+}
+
+priv fn Stage.read(mut stage: Stage, who: u64) needs { Outside } {
+    for _ in 0..READS_PER_TURN {
+        let .Some(fd) = stage.sockets[who] else { return }
+        stage.input.clear()
+        let count = std.sys.Net.recv_upto(fd, mut stage.input, READ_SIZE) catch {
+            e => {
+                if e.kind is .WouldBlock { return }
+                0
+            }
+        }
+        if count == 0 {
+            if stage.players[who].trouble is .None { stage.players[who].trouble = .Some(.HungUp) }
+            stage.leave(who)
+            return
+        }
+        stage.players[who].receive(stage.input)
+        if stage.players[who].trouble is .Some(_) { stage.leave(who) }
+    }
+}
+
+/// Lets everybody read, answer and move, until something happens or the time is up.
+pub fn Stage.pass(mut stage: Stage, until: u64) needs { Outside } fails { Trouble } {
+    for who in 0..stage.players.len() { stage.flush(who) }
+    let now = std.sys.Clock.now()
+    let wake = std.num.min(until, stage.next_tick)
+    let events: Vec<std.sys.PollEvent> = []
+    std.mem.swap(mut events, mut stage.events)
+    let waited = try std.sys.Poll.wait(mut stage.poller, mut events, .Some(if wake > now { wake - now } else { 0 }))
+    if waited is .Err(e) { fail failure("polling", e) }
+    for event in events { stage.read(event.token.raw) }
+    std.mem.swap(mut events, mut stage.events)
+    if std.sys.Clock.now() >= stage.next_tick {
+        for player in mut stage.players { player.tick() }
+        // After a stall, real clients do not catch up either: servers take that for cheating.
+        stage.next_tick = std.num.max(stage.next_tick + TICK, std.sys.Clock.now() + TICK / 2)
+    }
+    for who in 0..stage.players.len() { stage.flush(who) }
+}
+
+/// Fails if somebody's connection has ended without `leave`.
+pub fn Stage.check(stage: Stage) fails { Trouble } {
+    for player in stage.players {
+        if player.trouble is .Some(trouble) { fail trouble.at(player.name) }
+    }
+}
+
+/// Waits until `ready` answers something, and answers that. `what` names it for the report if it takes
+/// longer than `seconds`.
+pub fn Stage.find<T>(mut stage: Stage, who: u64, what: str, ready: Player -> Option<T>, seconds: u64 = 10) -> T
+    needs { Outside } fails { Trouble }
+{
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    loop {
+        if ready(stage.players[who]) is .Some(found) { return found }
+        stage.check()?
+        if std.sys.Clock.now() >= deadline {
+            fail .Unmet { why: "${stage.players[who].name} waited $seconds s for $what" }
+        }
+        stage.pass(deadline)?
+    }
+}
+
+/// Waits until something holds for a player.
+pub fn Stage.wait(mut stage: Stage, who: u64, what: str, ready: Player -> bool, seconds: u64 = 10)
+    needs { Outside } fails { Trouble }
+{
+    stage.find(who, what, { player => if ready(player) { .Some(()) } else { .None } }, seconds)?
+}
+
+/// Gives the server time to react, and fails if it ends a connection meanwhile.
+pub fn Stage.settle(mut stage: Stage, milliseconds: u64) needs { Outside } fails { Trouble } {
+    let deadline = std.sys.Clock.now() + milliseconds * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        stage.pass(deadline)?
+        stage.check()?
+    }
+}
+
+/// Waits for the server to send a player away, and answers the reason that it gives.
+pub fn Stage.farewell(mut stage: Stage, who: u64, seconds: u64 = 10) -> str needs { Outside } fails { Trouble } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    while stage.players[who].trouble is .None {
+        if std.sys.Clock.now() >= deadline {
+            fail .Unmet { why: "${stage.players[who].name} was not sent away within $seconds s" }
+        }
+        stage.pass(deadline)?
+    }
+    let trouble: Option<Trouble> = .None
+    std.mem.swap(mut trouble, mut stage.players[who].trouble)
+    match trouble {
+        .Some(.Refused { reason }) => reason.clone(),
+        .Some(other) => fail other.at(stage.players[who].name),
+        .None => "",
+    }
+}
+
+/// Waits for the server to end a connection, whatever it says before.
+pub fn Stage.wait_for_hang_up(mut stage: Stage, who: u64, what: str) needs { Outside } fails { Trouble } {
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    while stage.players[who].trouble is .None {
+        if std.sys.Clock.now() >= deadline { fail .Unmet { why: "the server kept a connection that sent $what" } }
+        stage.pass(deadline)?
+    }
+    stage.players[who].trouble = .None
+}
+
+/// Brings in a new player and waits until they stand in the world. The name is `role` and a random
+/// part, because servers remember where a player left.
+pub fn Stage.join(mut stage: Stage, role: str, client: Client = Client {}) -> u64 needs { Outside } fails { Trouble } {
+    stage.join_as(fresh_name(role)?, client)?
+}
+
+pub fn fresh_name(role: str) -> str needs { std.sys.Random } fails { Trouble } {
+    let bytes = std.sys.Random.bytes(3) catch { _ => fail .System { why: "no random numbers" } }
+    "${role}_${std.enc.hex_str(bytes)}"
+}
+
+/// Like `join`, for a player whose name matters.
+pub fn Stage.join_as(mut stage: Stage, name: str, client: Client = Client {}) -> u64 needs { Outside } fails { Trouble } {
+    let who = stage.connect(Player.joining(name, client))?
+    stage.wait(who, "the ground at the spawn position", { player => player.can_start() }, 30)?
+    stage.players[who].start()
+    who
+}
+
+/// Moves in a straight line, `step` blocks in each tick. `lands` claims that the way ends on the ground.
+pub fn Stage.walk(mut stage: Stage, who: u64, to: world.Vec3, step: f64 = 0.4, lands: bool = false)
+    needs { Outside } fails { Trouble }
+{
+    // A server that stalls for half a second gets the moves of that time in one tick, takes them for
+    // one that is too fast and sends the player back. A real client then goes on from there. Mojang's
+    // server can say so twice, when it catches up faster than the answer arrives. A server that refuses
+    // the way itself does so every time.
+    for _ in 0..3 {
+        if stage.try_walk(who, to, step, lands)? { return }
+    }
+    let player = stage.players[who]
+    fail broken("the server moved ${player.name} back to ${player.at} on the way to $to")
+}
+
+/// Whether the server lets the player go all the way.
+pub fn Stage.try_walk(mut stage: Stage, who: u64, to: world.Vec3, step: f64 = 0.4, lands: bool = false) -> bool
+    needs { Outside } fails { Trouble }
+{
+    let start = stage.players[who].at
+    let teleports = stage.players[who].teleports
+    let far = std.num.max((to.x - start.x).abs(), std.num.max((to.y - start.y).abs(), (to.z - start.z).abs()))
+    let steps = std.num.max((far / step).ceil().to_u64(), 1)
+    let route = [between(start, to, (steps - i).to_f64() / steps.to_f64()) for i in 0..steps]
+    stage.players[who].route = route
+    stage.players[who].lands = lands
+    stage.wait(who, "the walk to end", { player => player.route.is_empty() || player.teleports != teleports }, steps / 6 + 5)?
+    stage.settle(200)?
+    stage.players[who].route.clear()
+    stage.players[who].teleports == teleports
+}
+
+priv fn between(a: world.Vec3, b: world.Vec3, share: f64) -> world.Vec3 {
+    if share == 1.0 { return b }
+    world.Vec3 { x: a.x + (b.x - a.x) * share, y: a.y + (b.y - a.y) * share, z: a.z + (b.z - a.z) * share }
+}

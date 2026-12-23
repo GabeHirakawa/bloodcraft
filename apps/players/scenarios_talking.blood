@@ -1,0 +1,153 @@
+/// Chat and commands.
+namespace players
+
+/// Both players see a message once, with its sender's name.
+priv fn chat(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let alice = stage.join("alice")?
+    let bob = stage.join("bob")?
+    let text = "${fresh_name("hello")?} \u{e9}\u{4e16}"
+    let sender = stage.players[alice].name.clone()
+    stage.players[alice].say(text, std.sys.Clock.wall().ns / 1_000_000)
+    for who in [alice, bob] {
+        stage.wait(who, "the message") { player => player.heard(text) > 0 }?
+        let line = stage.players[who].line_with(text)
+        expect("${line.sender}${line.text}".contains(sender), "the message ${line.text} has no sender")?
+    }
+    stage.settle(300)?
+    let times = stage.players[bob].heard(text)
+    expect(times == 1, "bob saw the message $times times")?
+}
+
+/// The first line of the chat that contains this text.
+priv fn Player.line_with(player: Player, text: str) -> ChatLine {
+    player.chat.find { line => line.text.contains(text) } ?? ChatLine { kind: .System, sender: "", text: "" }
+}
+
+/// Whether one line of the chat contains all of these.
+priv fn Player.heard_all(player: Player, texts: [str]) -> bool {
+    player.chat.any { line => line.contains_all(texts) }
+}
+
+priv fn ChatLine.contains_all(line: ChatLine, texts: [str]) -> bool {
+    for text in texts { if !line.text.contains(text) { return false } }
+    true
+}
+
+/// A private message reaches its target and nobody else.
+priv fn private_message(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let alice = stage.join("alice")?
+    let bob = stage.join("bob")?
+    let eve = stage.join("eve")?
+    let text = fresh_name("secret")?
+    let sender = stage.players[alice].name.clone()
+    stage.players[alice].command("msg ${stage.players[bob].name} $text")
+    stage.wait(bob, "the message") { player => player.heard(text) > 0 }?
+    let line = stage.players[bob].line_with(text)
+    expect("${line.sender}${line.text}".contains(sender), "the message ${line.text} has no sender")?
+    stage.wait(alice, "a copy for the sender") { player => player.heard(text) > 0 }?
+    stage.settle(300)?
+    expect(stage.players[eve].heard(text) == 0, "a private message reached someone else")?
+}
+
+/// A player without permissions is offered, and may run, only everyone's commands.
+priv fn offered_commands(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let alice = stage.join("alice")?
+    let bob = stage.join("bob")?
+    stage.wait(alice, "the list of commands") { player => player.commands is .Some(_) }?
+    let .Some(tree) = stage.players[alice].commands.clone() else { return }
+    for name in ["help", "list", "me", "msg"] { expect(tree.has(name), "the command $name is missing")? }
+    for name in ["op", "gamemode", "stop"] { expect(!tree.has(name), "a usual player is offered $name")? }
+    // Clients complete such an argument with the names in their list of players.
+    expect(tree.find("msg targets")?.argument == "entity", "msg does not take a player")?
+    expect(tree.find("tell targets message")?.is_executable, "tell does not lead to msg")?
+    let names = [stage.players[alice].name.clone(), stage.players[bob].name.clone()]
+    stage.players[alice].command("list")
+    stage.wait(alice, "the list of players") { player => player.heard_all(names) }?
+    let before = stage.players[alice].chat.len()
+    stage.players[alice].command("gamemode survival")
+    stage.wait(alice, "a refusal") { player => player.chat.len() > before }?
+    stage.settle(200)?
+    expect(stage.players[alice].mode == 1, "a player without permissions changed their game mode")?
+}
+
+/// An operator changes a player's game mode, moves them and sends them away.
+priv fn operator_players(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let name = stage.players[bob].name.clone()
+    let place = world.Vec3 { x: 100.5, y: 150.0, z: -20.5 }
+    stage.players[chief].command("tp $name 100.5 150 -20.5")
+    stage.wait(bob, "being teleported") { player => player.at == place }?
+    stage.players[chief].command("gamemode spectator $name")
+    stage.wait(bob, "spectator mode") { player => player.mode == 3 }?
+    stage.players[chief].command("kick $name time to go")
+    let reason = stage.farewell(bob)?
+    expect(reason.contains("time to go"), "the reason is $reason")?
+}
+
+/// An operator places and copies blocks, which everyone sees.
+priv fn operator_blocks(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let site = stage.players[bob].building_site()?
+    let (x, y, z) = (site.x, site.y + 20, site.z)
+    let low = above(site, 20)
+    let high = above(site, 22)
+    let beside = world.BlockPos { x: x + 1, ..high }
+    let stone = gamedata.state.STONE
+    stage.players[chief].command("tp @s ${stage.players[bob].name}")
+    stage.players[chief].command("fill $x $y $z ${x + 1} $y $z stone")
+    stage.wait(bob, "two blocks of stone") { player => player.sees(stone, low) }?
+    stage.players[chief].command("clone $x $y $z ${x + 1} $y $z $x ${y + 2} $z replace move")
+    stage.wait(bob, "the moved stone") { player => player.sees(stone, beside) }?
+    stage.wait(bob, "the stone to leave its place") { player => player.sees_air(low) }?
+    stage.players[chief].command("setblock $x ${y + 2} $z air")
+    stage.wait(bob, "the stone to vanish") { player => player.sees_air(high) }?
+    stage.players[chief].command("fill $x ${y + 2} $z ${x + 1} ${y + 2} $z air")
+    stage.wait(bob, "the rest to vanish") { player => player.sees_air(beside) }?
+}
+
+/// An operator makes a cow, moves it and takes it away.
+priv fn operator_mobs(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let feet = stage.players[bob].at.block()
+    let known = stage.players[bob].entity_ids()
+    // High up, away from other cows. It falls, so only its way across counts.
+    let (x, y, z) = (feet.x, feet.y + 40, feet.z)
+    stage.players[chief].command("tp @s ${stage.players[bob].name}")
+    stage.players[chief].command("summon cow $x.5 $y $z.5")
+    let cow = stage.find(bob, "the cow to appear") { player => player.newcomer(gamedata.entity.COW, known) }?
+    stage.players[chief].command("tp ${cow.uuid.text()} ${x + 6} $y $z")
+    // A whole number stands for the middle of a block.
+    let goal = x.to_f64() + 6.5
+    stage.wait(bob, "the cow to move") { player =>
+        if player.entity(cow.id) is .Some(now) { (now.at.x - goal).abs() < 1.0 } else { false }
+    }?
+    stage.players[chief].command("kill ${cow.uuid.text()}")
+    stage.wait(bob, "the cow to vanish") { player => player.entity(cow.id) is .None }?
+}
+
+/// An operator puts a player on a team and shows their score.
+priv fn operator_scores(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let name = stage.players[bob].name.clone()
+    let goal = "g$name"
+    let team = "t$name"
+    stage.players[chief].command("team add $team")
+    stage.players[chief].command("team join $team $name")
+    stage.wait(bob, "the team to form") { player => (player.team(team) ?? []).contains(name) }?
+    stage.players[chief].command("scoreboard objectives add $goal dummy")
+    stage.players[chief].command("scoreboard players set $name $goal 5")
+    stage.players[chief].command("scoreboard objectives setdisplay sidebar $goal")
+    stage.wait(bob, "the objective to show") { player => player.shows(1, goal) }?
+    stage.wait(bob, "the score") { player => player.score(name, goal) == .Some(5) }?
+    stage.players[chief].command("scoreboard players add @a[team=$team,scores={$goal=5}] $goal 2")
+    stage.wait(bob, "the score to rise") { player => player.score(name, goal) == .Some(7) }?
+    stage.players[chief].command("scoreboard players reset $name")
+    stage.wait(bob, "the score to go") { player => player.score(name, goal) is .None }?
+    stage.players[chief].command("scoreboard objectives remove $goal")
+    stage.players[chief].command("team remove $team")
+    stage.wait(bob, "the team to go") { player => player.team(team) is .None }?
+}
