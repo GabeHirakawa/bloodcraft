@@ -983,6 +983,51 @@ async def death_and_return(target: Target) -> None:
         await watcher.wait_for(find, "the player to come back")
 
 
+#: Kinds of damage and their messages, which take a victim and maybe a killer.
+#: Clients show a template as it is, `%2$s` and all, when it wants more names than it got.
+DEATHS = (
+    ("generic", "death.attack.generic {victim}"),
+    ("arrow", "death.attack.arrow {victim} {killer}"),
+    ("player_explosion", "death.attack.explosion.player {victim} {killer}"),
+)
+
+
+@survival_scenario
+async def death_messages(target: Target) -> None:
+    """Whatever kills, the death screen and the chat name everybody whom the message is about."""
+    async with target.operator() as chief, target.player("victim") as victim:
+        await victim.settle(1)
+
+        async def dies(message: str) -> None:
+            count = len(victim.deaths)
+            await victim.wait_for(lambda: len(victim.deaths) > count, f"the death screen with {message!r}")
+            expect(victim.deaths[-1] == message, f"the death screen says {victim.deaths[-1]!r}, not {message!r}")
+            await chief.wait_for(lambda: any(line.text == message for line in chief.chat), f"{message!r} in the chat")
+            await victim.respawn()
+            await victim.wait_for(lambda: victim.vitals[-1][0] == 20, "full health")
+            # Nothing hurts players in the three seconds after they appear.
+            await victim.settle(3.5)
+
+        chief.command("gamemode creative")
+        await chief.wait_for(lambda: chief.game_mode == 1, "creative mode")
+        await victim.settle(3)
+        for kind, message in DEATHS:
+            by = " by @s" if "{killer}" in message else ""
+            chief.command(f"damage {victim.name} 1000 {kind}{by}")
+            await dies(message.format(victim=victim.name, killer=chief.name))
+
+        # Creepers are gone by the time that their explosion kills.
+        chief.command("gamerule mob_griefing false")
+        try:
+            chief.command(f"damage {victim.name} 16 generic")
+            await victim.wait_for(lambda: victim.vitals[-1][0] <= 4, "little health")
+            chief.command(f"execute at {victim.name} run summon creeper ~ ~ ~1")
+            await dies(f"death.attack.explosion.player {victim.name} entity.minecraft.creeper")
+        finally:
+            chief.command("gamerule mob_griefing true")
+            await chief.settle(0.3)
+
+
 #: Runs beside the others, since it mostly waits.
 BACKGROUND = {"stays_connected"}
 
