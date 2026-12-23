@@ -604,7 +604,8 @@ async def a_cows_life(target: Target) -> None:
         farmer.place_on((x, ground, z))
         find = lambda: next((e for e in farmer.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
         cow = await farmer.wait_for(find, "the cow to appear")
-        expect(cow.first == (x + 0.5, ground + 1, z + 0.5), f"the cow hatched at {cow.first}")
+        # It may take its first step before anyone hears of it.
+        expect(math.dist(cow.first, (x + 0.5, ground + 1, z + 0.5)) < 0.3, f"the cow hatched at {cow.first}")
 
         def away() -> float:
             assert farmer.position is not None
@@ -745,17 +746,27 @@ async def splash_potions(target: Target) -> None:
         expect(abs(cloud.position[1] - ground - 1) < 0.5, f"the cloud is at {cloud.position}")
 
 
+async def _put(player: Player, block: str, below: Position) -> None:
+    """Places a block on another, again if someone stands in its way."""
+    x, y, z = below
+    player.hold(protocol.ITEMS[block])
+    for _ in range(10):
+        await player.settle(0.2)
+        player.place_on(below)
+        await player.settle(0.3)
+        if player.block((x, y + 1, z)) == protocol.BLOCKS[block]:
+            return
+    raise AssertionError(f"no {block} at {(x, y + 1, z)}, but {player.block((x, y + 1, z))}")
+
+
 @scenario
 async def falling_sand(target: Target) -> None:
     """Sand that loses its support falls as an entity and lies down as a block."""
     async with target.player("digger") as digger:
         x, ground, z = await _workshop(digger)
         for item, height in (("stone", 0), ("stone", 1), ("sand", 2)):
-            digger.hold(protocol.ITEMS[item])
-            await digger.settle(0.2)
-            digger.place_on((x, ground + height, z))
+            await _put(digger, item, (x, ground + height, z))
         sand, air = protocol.BLOCKS["sand"], protocol.AIR_STATES
-        await digger.wait_for(lambda: digger.block((x, ground + 3, z)) == sand, "the sand on the stones")
         known = set(digger.entities)
         digger.dig((x, ground + 2, z))
         falling = lambda: any(
@@ -772,9 +783,7 @@ async def tnt(target: Target) -> None:
     """Lit TNT waits for four seconds and digs a hole."""
     async with target.player("miner") as miner:
         x, ground, z = await _workshop(miner)
-        miner.hold(protocol.ITEMS["tnt"])
-        miner.place_on((x, ground, z))
-        await miner.wait_for(lambda: miner.block((x, ground + 1, z)) == protocol.BLOCKS["tnt"], "the TNT")
+        await _put(miner, "tnt", (x, ground, z))
         known = set(miner.entities)
         miner.hold(protocol.ITEMS["flint_and_steel"])
         await miner.settle(0.2)
