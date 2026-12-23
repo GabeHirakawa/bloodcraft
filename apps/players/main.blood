@@ -1,0 +1,164 @@
+namespace players
+
+priv const USAGE: str = """
+    usage: players [HOST:PORT] [--survival] [--only NAME]... [--part N/COUNT]
+                   [--wait SECONDS] [--no-tidying]
+           players list
+           players operators DIR
+           players packet-ids PACKETS_JSON
+
+    Plays every scenario on a server that gives new players creative mode, or with --survival those for
+    survival mode. --only names single ones, and --part 2/3 plays every third, from the second on, so
+    that several servers can share the work. The server must not verify accounts, and needs the ops.json
+    that `players operators DIR` writes into the directory that it runs in. --wait gives it time to start. --no-tidying leaves items where
+    they lie, for a world that has to stay as it is, and needs no operators.
+    """
+
+priv struct Run {
+    address: std.sys.SocketAddr
+    scenarios: Vec<Scenario>
+    /// Seconds.
+    wait: u64
+    tidies: bool
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    try {
+        match std.sys.Env.arg(0) ?? "" {
+            "list" => {
+                for scenario in all_scenarios() { say(scenario.name())? }
+                0
+            }
+            "operators" => {
+                let path = std.path.join(argument(1)?, "ops.json")
+                std.sys.write_text(path, operators_file())?
+                0
+            }
+            "packet-ids" => {
+                say(write_packet_ids(std.sys.Fs.read_text(argument(1)?)?)?.trim())?
+                0
+            }
+            _ => play_all(read_arguments()?)?,
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("players: $path: $kind")
+            2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("players: the file is not text")
+            2
+        }
+        trouble => {
+            std.sys.Stdio.eprintln("players: ${trouble.text()}")
+            2
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Trouble } {
+    std.sys.Stdio.write_out("$line\n") catch { e => fail failure("writing the report", e) }
+}
+
+priv fn argument(index: u64) -> str needs { std.sys.Env } fails { Trouble } {
+    let .Some(text) = std.sys.Env.arg(index) else { fail .Unmet { why: USAGE } }
+    text
+}
+
+priv fn read_arguments() -> Run needs { std.sys.Env } fails { Trouble } {
+    let run = Run { address: std.sys.SocketAddr.localhost(25565), scenarios: [], wait: 0, tidies: true }
+    let mode = Mode.Creative
+    let part: u64 = 1
+    let parts: u64 = 1
+    let next: u64 = 0
+    while std.sys.Env.arg(next) is .Some(option) {
+        next += 1
+        if option == "--no-tidying" {
+            run.tidies = false
+        } else if option == "--survival" {
+            mode = .Survival
+        } else if option == "--only" {
+            let name = argument(next)?
+            let named = all_scenarios().find { scenario => scenario.name() == name }
+            let .Some(scenario) = named else { fail .Unmet { why: "there is no scenario $name; see `players list`" } }
+            run.scenarios.push(scenario)
+            next += 1
+        } else if option == "--part" {
+            let (first, count) = read_part(argument(next)?)?
+            part = first
+            parts = count
+            next += 1
+        } else if option == "--wait" {
+            run.wait = std.num.parse_u64(argument(next)?) catch { _ => fail .Unmet { why: USAGE } }
+            next += 1
+        } else {
+            run.address = std.sys.SocketAddr.parse(option) catch { _ => fail .Unmet { why: USAGE } }
+        }
+    }
+    if run.scenarios.is_empty() { run.scenarios = scenarios_in(mode) }
+    let named = run.scenarios
+    run.scenarios = [named[i] for i in 0..named.len() if i % parts == part - 1]
+    run
+}
+
+/// Such as `2/3`.
+priv fn read_part(text: str) -> (u64, u64) fails { Trouble } {
+    let numbers: Vec<u64> = []
+    for piece in text.split("/") { numbers.push(std.num.parse_u64(piece) catch { _ => fail .Unmet { why: USAGE } }) }
+    if numbers.len() != 2 || numbers[0] == 0 || numbers[0] > numbers[1] { fail .Unmet { why: USAGE } }
+    (numbers[0], numbers[1])
+}
+
+/// Answers the exit status: 0 if every scenario passed.
+priv fn play_all(run: Run) -> u8 needs { Outside, std.sys.Stdio } fails { Trouble } {
+    let stage = Stage.open(run.address)?
+    let result = try play_on(mut stage, run)
+    Stage.close(move stage)
+    result?
+}
+
+priv fn play_on(mut stage: Stage, run: Run) -> u8 needs { Outside, std.sys.Stdio } fails { Trouble } {
+    stage.wait_until_ready(run.wait)?
+    if run.tidies { stage.hire_caretaker()? }
+    let residents = stage.players.len()
+    let failures: u64 = 0
+    for scenario in run.scenarios {
+        let started = std.sys.Clock.now()
+        let outcome = try scenario.play(mut stage)
+        let guests = [player.name.clone() for player in stage.players[residents..stage.players.len()]]
+        stage.dismiss(residents)
+        let tidied = try stage.tidy(guests)
+        let failed = if outcome is .Err(_) { outcome.err() } else { tidied.err() }
+        let tenths = (std.sys.Clock.now() - started) / 100_000_000
+        let took = "${tenths / 10}.${tenths % 10} s"
+        match failed {
+            .None => say("PASS ${scenario.name()} ($took)")?,
+            .Some(trouble) => {
+                failures += 1
+                say("FAIL ${scenario.name()} ($took): ${trouble.text()}")?
+            }
+        }
+    }
+    say("${run.scenarios.len() - failures} of ${run.scenarios.len()} scenarios passed")?
+    if failures == 0 { 0 } else { 1 }
+}
+
+/// Waits for a server that is starting. An open port is not enough, because Mojang's server listens
+/// before it answers.
+priv fn Stage.wait_until_ready(mut stage: Stage, seconds: u64) needs { Outside } fails { Trouble } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    loop {
+        let answer = try stage.ask_once()
+        stage.dismiss(0)
+        if answer is .Ok(_) { return }
+        if std.sys.Clock.now() >= deadline { fail .Unmet { why: "the server did not answer within $seconds s" } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+    }
+}
+
+priv fn Stage.ask_once(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let list = stage.connect(Player.asker())?
+    stage.wait(list, "an answer") { player => player.pong is .Some(_) }?
+}

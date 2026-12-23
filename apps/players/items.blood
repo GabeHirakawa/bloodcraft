@@ -1,0 +1,177 @@
+/// Stacks of items as the network carries them.
+namespace players
+
+/// Some of one item. Built with `stack`, and with `Stack { damage: 5, ..stack(item) }` for more.
+@derive(Eq)
+pub struct Stack {
+    pub item: gamedata.Item
+    pub count: i32
+    pub damage: i32 = 0
+    /// What an anvil named it.
+    pub name: str = ""
+    /// What anvils add to their price for it.
+    pub repair_cost: i32 = 0
+    /// Numbers in the registry and levels, in order, also for those that a book holds.
+    pub enchantments: Vec<(i32, i32)> = []
+    /// The patterns of a banner from the bottom, as numbers in the registry, and their dyes.
+    pub layers: Vec<(i32, i32)> = []
+    /// What is in a bundle, the newest first.
+    pub contents: Vec<Stack> = []
+    /// The potion in a bottle.
+    pub potion: Option<i32> = .None
+    /// The number of a map.
+    pub map: Option<i32> = .None
+    /// What a cartography table is about to do to a map.
+    pub map_work: Option<MapWork> = .None
+    /// What is written in a book.
+    pub pages: Vec<str> = []
+    /// Who signed a book, and as what.
+    pub signed: Option<Signature> = .None
+}
+
+@derive(Copy, Eq)
+pub enum MapWork { Lock, Enlarge }
+
+@derive(Eq)
+pub struct Signature { pub title: str, pub author: str }
+
+pub fn stack(item: gamedata.Item, count: i32 = 1) -> Stack { Stack { item, count } }
+
+/// How to call what is in a slot in a report.
+pub fn told(slot: Option<Stack>) -> str { if slot is .Some(it) { it.told() } else { "nothing" } }
+
+pub fn Stack.told(it: Stack) -> str {
+    let text = "${it.count} ${it.item.name()}"
+    if it.damage != 0 { text.push(" with damage ${it.damage}") }
+    if !it.name.is_empty() { text.push(" named ${it.name}") }
+    if it.repair_cost != 0 { text.push(" with repair cost ${it.repair_cost}") }
+    if !it.enchantments.is_empty() { text.push(" with the enchantments ${it.enchantments}") }
+    if !it.layers.is_empty() { text.push(" with the patterns ${it.layers}") }
+    if !it.contents.is_empty() { text.push(" holding ${it.contents.len()} stacks") }
+    if it.map is .Some(map) { text.push(" of map $map") }
+    if !it.pages.is_empty() { text.push(" with the pages ${it.pages}") }
+    text
+}
+
+/// A slot or a hand, which may be empty.
+pub fn Reader.slot(mut r: Reader) -> Option<Stack> fails { Trouble } {
+    let count = r.varint()?
+    if count == 0 { return .None }
+    let item = r.item()?
+    .Some(r.stack_of(item, count, 0)?)
+}
+
+pub fn Reader.item(mut r: Reader) -> gamedata.Item fails { Trouble } {
+    let id = r.number()?
+    if id >= gamedata.registry.ITEM.len().to_u32() { fail broken("the unknown item $id") }
+    gamedata.Item { id: id.to_u16() }
+}
+
+/// The item and what sets it apart from others of its kind.
+priv fn Reader.stack_of(mut r: Reader, item: gamedata.Item, count: i32, depth: u32) -> Stack fails { Trouble } {
+    if count < 0 { fail broken("a stack of $count") }
+    if depth > MOST_DEPTH { fail broken("bundles nested deeper than $MOST_DEPTH") }
+    let it = stack(item, count)
+    let added = r.count(256)?
+    let removed = r.count(256)?
+    for _ in 0..added {
+        let component = r.number()?
+        match component.to_u16() {
+            gamedata.component.DAMAGE => { it.damage = r.varint()? }
+            gamedata.component.CUSTOM_NAME => { it.name = r.component()? }
+            gamedata.component.REPAIR_COST => { it.repair_cost = r.varint()? }
+            gamedata.component.ENCHANTMENTS | gamedata.component.STORED_ENCHANTMENTS => {
+                for _ in 0..r.count(256)? {
+                    let kind = r.varint()?
+                    it.enchantments.push((kind, r.varint()?))
+                }
+                it.enchantments.sort_by_key { pair => pair.0 }
+            }
+            gamedata.component.BANNER_PATTERNS => for _ in 0..r.count(256)? {
+                // They count from 1, because 0 would be a pattern that is described in full.
+                let pattern = r.varint()? - 1
+                it.layers.push((pattern, r.varint()?))
+            },
+            gamedata.component.POTION_CONTENTS => {
+                if r.boolean()? { it.potion = .Some(r.varint()?) }
+                if r.boolean()? { let _ = r.i32()? } // A color of its own.
+                if r.count()? > 0 { fail broken("a potion with effects of its own, which these players cannot read") }
+                if r.boolean()? { let _ = r.string()? } // A name of its own.
+            }
+            gamedata.component.BUNDLE_CONTENTS => for _ in 0..r.count(256)? {
+                // Unlike in a slot, the item comes first.
+                let inner = r.item()?
+                let size = r.varint()?
+                it.contents.push(r.stack_of(inner, size, depth + 1)?)
+            },
+            gamedata.component.MAP_ID => { it.map = .Some(r.varint()?) }
+            gamedata.component.MAP_POST_PROCESSING => {
+                it.map_work = .Some(if r.varint()? == 0 { .Lock } else { .Enlarge })
+            }
+            gamedata.component.WRITABLE_BOOK_CONTENT => for _ in 0..r.count(100)? {
+                it.pages.push(r.string()?)
+                if r.boolean()? { let _ = r.string()? } // Again without bad words.
+            },
+            gamedata.component.WRITTEN_BOOK_CONTENT => {
+                let title = r.string()?
+                if r.boolean()? { let _ = r.string()? }
+                it.signed = .Some(Signature { title, author: r.string()? })
+                let _ = r.varint()? // How often it was copied.
+                for _ in 0..r.count(100)? {
+                    it.pages.push(r.component()?)
+                    if r.boolean()? { let _ = r.nbt()? }
+                }
+                let _ = r.boolean()? // Whether names in it were filled in.
+            }
+            other => fail broken("an item with component $other, which these players cannot read"),
+        }
+    }
+    for _ in 0..removed { let _ = r.varint()? }
+    it
+}
+
+/// A stack as creative players make it: with the size of each component in front.
+pub fn Body.new_stack(mut body: Body, it: Stack) {
+    body.varint(it.count)
+    if it.count == 0 { return }
+    body.number(it.item.id.to_u32())
+    let components: Vec<(u16, Body)> = []
+    if !it.name.is_empty() {
+        let value = Body.empty()
+        // As NBT: a text and its length.
+        value.u8(8)
+        value.u16(it.name.len().to_u16())
+        value.raw(std.bytes.of_str(it.name))
+        components.push((gamedata.component.CUSTOM_NAME, move value))
+    }
+    if it.damage != 0 {
+        let value = Body.empty()
+        value.varint(it.damage)
+        components.push((gamedata.component.DAMAGE, move value))
+    }
+    if !it.enchantments.is_empty() {
+        let value = Body.empty()
+        value.number(it.enchantments.len().to_u32())
+        for (kind, level) in it.enchantments {
+            value.varint(kind)
+            value.varint(level)
+        }
+        components.push((gamedata.component.ENCHANTMENTS, move value))
+    }
+    if it.potion is .Some(potion) {
+        let value = Body.empty()
+        value.boolean(true)
+        value.varint(potion)
+        value.boolean(false) // No color,
+        value.varint(0) // no effects
+        value.boolean(false) // and no name of its own.
+        components.push((gamedata.component.POTION_CONTENTS, move value))
+    }
+    body.number(components.len().to_u32())
+    body.varint(0) // None taken away.
+    for (kind, value) in components {
+        body.number(kind.to_u32())
+        body.number(value.view_of().len().to_u32())
+        body.raw(value.view_of())
+    }
+}
