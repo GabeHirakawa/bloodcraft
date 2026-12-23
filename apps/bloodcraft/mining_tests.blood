@@ -1,0 +1,121 @@
+/// Breaking blocks as a survival player. The ticks, drops and wear were measured on Mojang's 26.4.1
+/// server with the same blocks and tools.
+namespace bloodcraft
+
+priv const TARGET: world.BlockPos = world.BlockPos { x: 2, y: -60, z: 2 }
+
+priv fn miner(state: world.BlockState, move tool: Option<items.ItemStack>) -> Game {
+    let game = two_players()
+    let _ = game.chunks.set_block(TARGET, state)
+    game.players[0].mode = .Survival
+    game.players[0].on_ground = true
+    game.players[0].inventory[36] = tool
+    step(mut game, [])
+    game.outbox.clear()
+    game
+}
+
+priv fn digs(action: protocol.BlockAction) -> ToGame {
+    says(2, .BlockAction { action, pos: TARGET, face: .Up, sequence: 1 })
+}
+
+/// Ticks from the start until the block is gone, for a client that claims to be done at once.
+priv fn ticks_to_break(mut game: Game) -> u32 {
+    step(mut game, [digs(.StartBreaking)])
+    let ticks = 0u32
+    while game.chunks.block(TARGET) != .Some(world.AIR) {
+        assert ticks < 1000
+        step(mut game, if ticks == 0 { [digs(.FinishBreaking)] } else { [] })
+        ticks += 1
+    }
+    ticks
+}
+
+priv fn lying(game: Game) -> Vec<(gamedata.Item, u8)> {
+    let found: Vec<(gamedata.Item, u8)> = []
+    for entity in game.entities.list {
+        if entity.what is .Item(item) { found.push((item.stack.item, item.stack.count)) }
+    }
+    found
+}
+
+priv fn damage_of(slot: Option<items.ItemStack>) -> u32 {
+    if slot is .Some(stack) { stack.damage() } else { 0 }
+}
+
+test "blocks take as long as on the official server, wear the tool and drop the same" {
+    let cases: [(world.BlockState, gamedata.Item, u32, gamedata.Item, u32); 10] = [
+        (gamedata.state.STONE, gamedata.item.WOODEN_PICKAXE, 22, gamedata.item.COBBLESTONE, 1),
+        (gamedata.state.DIRT, gamedata.item.AIR, 14, gamedata.item.DIRT, 0),
+        (gamedata.state.OAK_LOG, gamedata.item.AIR, 59, gamedata.item.OAK_LOG, 0),
+        (gamedata.state.STONE, gamedata.item.AIR, 149, gamedata.item.AIR, 0),
+        (gamedata.state.IRON_ORE, gamedata.item.STONE_PICKAXE, 22, gamedata.item.RAW_IRON, 1),
+        (gamedata.state.IRON_ORE, gamedata.item.WOODEN_PICKAXE, 149, gamedata.item.AIR, 1),
+        (gamedata.state.COAL_ORE, gamedata.item.WOODEN_PICKAXE, 44, gamedata.item.COAL, 1),
+        (gamedata.state.COBWEB, gamedata.item.IRON_SWORD, 7, gamedata.item.STRING, 2),
+        (gamedata.state.OAK_LEAVES, gamedata.item.SHEARS, 0, gamedata.item.OAK_LEAVES, 1),
+        (gamedata.state.TORCH, gamedata.item.WOODEN_PICKAXE, 0, gamedata.item.TORCH, 0),
+    ]
+    for (state, tool, ticks, drop, wear) in cases {
+        let held: Option<items.ItemStack> = if tool == gamedata.item.AIR { .None } else { holding(tool, 1) }
+        let game = miner(state, held)
+        assert ticks_to_break(mut game) == ticks
+        assert lying(game) == (if drop == gamedata.item.AIR { [] } else { [(drop, 1u8)] })
+        assert damage_of(game.players[0].inventory[36]) == wear
+    }
+}
+
+test "a client may finish a little early and others see the cracks" {
+    let game = miner(gamedata.state.DIRT, .None)
+    step(mut game, [digs(.StartBreaking)])
+    for _ in 0..9 { step(mut game, []) }
+    assert game.chunks.block(TARGET) == .Some(gamedata.state.DIRT)
+    assert sent_to(mut game, 3).contains(number(.BlockDestruction))
+    step(mut game, [digs(.FinishBreaking)])
+    assert game.chunks.block(TARGET) == .Some(world.AIR)
+}
+
+test "who stops mining starts over" {
+    let game = miner(gamedata.state.DIRT, .None)
+    step(mut game, [digs(.StartBreaking)])
+    for _ in 0..12 { step(mut game, []) }
+    step(mut game, [digs(.AbortBreaking)])
+    // A late claim about a block that nobody mines any more counts for nothing.
+    step(mut game, [digs(.FinishBreaking)])
+    for _ in 0..20 { step(mut game, []) }
+    assert game.chunks.block(TARGET) == .Some(gamedata.state.DIRT)
+    assert ticks_to_break(mut game) == 14
+}
+
+test "tools break, and swords do not break blocks in creative mode" {
+    let old = items.ItemStack.new(gamedata.item.WOODEN_PICKAXE)
+    old.set_damage(58)
+    let game = miner(gamedata.state.STONE, .Some(old))
+    let _ = ticks_to_break(mut game)
+    assert game.players[0].inventory[36] is .None
+    assert sent_to(mut game, 2).contains(number(.EntityEvent))
+
+    let fencer = miner(gamedata.state.STONE, holding(gamedata.item.IRON_SWORD, 1))
+    fencer.players[0].mode = .Creative
+    step(mut fencer, [digs(.StartBreaking)])
+    assert fencer.chunks.block(TARGET) == .Some(gamedata.state.STONE)
+}
+
+test "silk touch, block drops and bedrock" {
+    let silk = items.ItemStack.new(gamedata.item.IRON_PICKAXE)
+    silk.set_enchantments([items.Enchantment { id: gamedata.enchantment.SILK_TOUCH, level: 1 }])
+    let game = miner(gamedata.state.DIAMOND_ORE, .Some(silk))
+    let _ = ticks_to_break(mut game)
+    // The ore itself and no experience.
+    assert lying(game) == [(gamedata.item.DIAMOND_ORE, 1u8)] && game.entities.list.len() == 1
+
+    let ore = miner(gamedata.state.DIAMOND_ORE, holding(gamedata.item.IRON_PICKAXE, 1))
+    let _ = ticks_to_break(mut ore)
+    assert lying(ore) == [(gamedata.item.DIAMOND, 1u8)] && ore.entities.list.len() > 1
+
+    let bedrock = miner(gamedata.state.BEDROCK, .None)
+    step(mut bedrock, [digs(.StartBreaking)])
+    for _ in 0..200 { step(mut bedrock, []) }
+    step(mut bedrock, [digs(.FinishBreaking)])
+    assert bedrock.chunks.block(TARGET) == .Some(gamedata.state.BEDROCK)
+}
