@@ -17,6 +17,7 @@ pub enum Target {
 /// Where a target is, for commands that only ask for that.
 @derive(Copy)
 pub struct Whereabouts {
+    pub dimension: world.Dimension
     pub position: world.Vec3
     pub rotation: world.Rotation
     /// How far the eyes are above the feet.
@@ -27,14 +28,24 @@ pub fn Game.whereabouts(game: Game, target: Target) -> Whereabouts {
     match target {
         .Player(who) => {
             let player = game.players[who]
-            Whereabouts { position: player.position, rotation: player.rotation, eye_height: player.eye_height() }
+            Whereabouts {
+                dimension: player.dimension
+                position: player.position
+                rotation: player.rotation
+                eye_height: player.eye_height()
+            }
         }
         .Thing(id) => {
-            let .Some(at) = game.entities.place_of(id) else {
-                return Whereabouts { position: game.spawn, rotation: world.Rotation { yaw: 0.0, pitch: 0.0 }, eye_height: 0.0 }
+            let .Some(entity) = game.thing(id) else {
+                let rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+                return Whereabouts { dimension: game.spawn_dimension, position: game.spawn, rotation, eye_height: 0.0 }
             }
-            let entity = game.entities.list[at]
-            Whereabouts { position: entity.body.position, rotation: entity.rotation, eye_height: entity.eye_height() }
+            Whereabouts {
+                dimension: game.dimension_of(id) ?? game.here
+                position: entity.body.position
+                rotation: entity.rotation
+                eye_height: entity.eye_height()
+            }
         }
     }
 }
@@ -59,9 +70,8 @@ pub fn Game.name_text(game: Game, target: Target) -> protocol.Text {
                 .with_hover(.ShowEntity { kind: gamedata.entity.PLAYER, id: player.profile.id, name: Box.new(name) })
                 .with_insertion(player.profile.name)
         }
-        .Thing(id) => match game.entities.place_of(id) {
-            .Some(at) => {
-                let entity = game.entities.list[at]
+        .Thing(id) => match game.thing(id) {
+            .Some(entity) => {
                 game.teamed("${entity.uuid}", entity.bare_name())
                     .with_hover(.ShowEntity { kind: entity.kind, id: entity.uuid, name: Box.new(entity.bare_name()) })
                     .with_insertion("${entity.uuid}")
@@ -103,8 +113,8 @@ priv fn Entity.plain_name(entity: Entity) -> str {
 pub fn Game.plain_name(game: Game, target: Target) -> str {
     match target {
         .Player(who) => game.players[who].profile.name.clone(),
-        .Thing(id) => match game.entities.place_of(id) {
-            .Some(at) => game.entities.list[at].plain_name(),
+        .Thing(id) => match game.thing(id) {
+            .Some(entity) => entity.plain_name(),
             .None => "",
         },
     }
@@ -197,9 +207,11 @@ pub fn Game.select(mut game: Game, source: Source, selector: command.Selector) -
         z: selector.z ?? source.position.z
     }
     let found: Vec<Target> = []
+    let is_local = selector.is_local()
     for i in 0..game.players.len() {
         let player = game.players[i]
         if player.leaving { continue }
+        if is_local && selector.who is .Players | .Entities && player.dimension != source.dimension { continue }
         let wanted = match selector.who {
             .Named(name) => {
                 std.text.ascii_lower_str(name) == std.text.ascii_lower_str(player.profile.name)
@@ -214,26 +226,20 @@ pub fn Game.select(mut game: Game, source: Source, selector: command.Selector) -
     match selector.who {
         .Named(_) | .Players => (),
         .Self_ => {
-            if source.who is .Some(target) && target is .Thing(id) && game.entities.find(id) is .Some(at) {
-                let entity = game.entities.list[at]
-                if entity.passes(selector, from_) && game.is_marked(selector, "${entity.uuid}") { found.push(target) }
+            if source.who is .Some(target) && target is .Thing(id) && game.thing(id) is .Some(entity) {
+                if !entity.gone && entity.passes(selector, from_) && game.is_marked(selector, "${entity.uuid}") {
+                    found.push(target)
+                }
             }
         }
-        .Exactly(id) => {
-            for entity in game.entities.list {
-                if entity.uuid == id && !entity.gone { found.push(.Thing(entity.id)) }
-            }
-        }
+        .Exactly(id) => if game.with_id(id) is .Some(one) { found.push(.Thing(one)) },
         .Entities => if !selector.only_players() {
-            for at in 0..game.entities.list.len() {
-                let entity = game.entities.list[at]
-                if entity.gone || !entity.passes(selector, from_) { continue }
-                if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() { continue }
-                // Writing out the UUID takes time.
-                let asks = !selector.teams.is_empty() || selector.scores is .Some(_)
-                if asks && !game.is_marked(selector, "${entity.uuid}") { continue }
-                found.push(.Thing(entity.id))
+            for dimension in world.DIMENSIONS {
+                if is_local && dimension != source.dimension { continue }
+                game.enter(dimension)
+                game.select_here(selector, from_, mut found)
             }
+            game.enter(source.dimension)
         }
     }
     match selector.sort {
@@ -247,6 +253,37 @@ pub fn Game.select(mut game: Game, source: Source, selector: command.Selector) -
     }
     if selector.limit is .Some(limit) { found.truncate(limit.to_u64()) }
     found
+}
+
+/// Adds the entities of the dimension that the game works on, without players.
+priv fn Game.select_here(game: Game, selector: command.Selector, from_: world.Vec3, mut found: Vec<Target>) {
+    // Writing out the UUID takes time.
+    let asks = !selector.teams.is_empty() || selector.scores is .Some(_)
+    for at in 0..game.entities.list.len() {
+        let entity = game.entities.list[at]
+        if entity.gone || !entity.passes(selector, from_) { continue }
+        if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() { continue }
+        if asks && !game.is_marked(selector, "${entity.uuid}") { continue }
+        found.push(.Thing(entity.id))
+    }
+}
+
+/// The entity with this UUID that is no player, in any dimension.
+pub fn Game.with_id(game: Game, uuid: std.Uuid) -> Option<u32> {
+    for entity in game.entities.list { if entity.uuid == uuid && !entity.gone { return .Some(entity.id) } }
+    for dimension in world.DIMENSIONS {
+        if dimension == game.here { continue }
+        for entity in game.parked[dimension.index()].entities.list {
+            if entity.uuid == uuid && !entity.gone { return .Some(entity.id) }
+        }
+    }
+    .None
+}
+
+/// Whether a selector asks for a place, and so only finds who is in the dimension that it runs in.
+priv fn command.Selector.is_local(selector: command.Selector) -> bool {
+    let parts = [selector.x, selector.y, selector.z, selector.dx, selector.dy, selector.dz]
+    selector.distance is .Some(_) || parts.any({ part => part is .Some(_) })
 }
 
 /// Whether someone has the team and the scores that a selector asks for.

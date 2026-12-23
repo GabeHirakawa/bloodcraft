@@ -134,6 +134,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
   and `ChunkSource.find_spawn` in the app looks from there on.
+- `locate.blood` finds the nearest structure or biome, for `/locate`, maps and eyes of ender, in chunks that
+  were never made. It needs only a `ChunkScratch`, and can take seconds, so call it on a worker thread.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
@@ -548,6 +550,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 - `game.players` holds everyone. `player.is_here` says whether they are in the dimension that the game
   works on, and `is_present`, `is_active` and `has_chunk` include that. A loop over the players that is about
   a place has to ask one of them.
+- `Source.dimension` is where a command runs. Selectors look in every dimension, so whatever acts on a target
+  calls `Game.visit` first.
 - `Game.cross` moves a player over. Positions, packets and windows are up to its caller.
 - Jobs and results of the workers and the disk name their dimension, and `Vec`s with something for each
   dimension go by `Dimension.index`.
