@@ -4,6 +4,7 @@ the official server and against Bloodcraft."""
 from __future__ import annotations
 
 import asyncio
+import math
 import secrets
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -370,9 +371,9 @@ async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, f
     raise AssertionError(f"the entity still moves, at {entity.position}")
 
 
-async def _clearing(player: Player) -> Position:
+async def _clearing(player: Player, suits: Callable[[Position], bool] = lambda _: True) -> Position:
     """The nearest three by three blocks of level, firm ground under the sky, out of reach of the
-    players who stand around."""
+    players who stand around, among those that suit."""
     assert player.position is not None
     px, _, pz = (int(part // 1) for part in player.position)
     around = [((px >> 4) + dx, (pz >> 4) + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
@@ -393,8 +394,29 @@ async def _clearing(player: Player) -> Position:
         y = top(x, z)
         square = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
         if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.FIRM_STATES for at in square):
-            return x, y, z
+            if suits((x, y, z)):
+                return x, y, z
     raise AssertionError("no level ground near spawn")
+
+
+def _open_side(player: Player, spot: Position, steps: int) -> tuple[int, int] | None:
+    """A side of `spot` where cattle can walk so far, and a player can fly above them."""
+    x, ground, z = spot
+
+    def top(x: int, z: int) -> int | None:
+        chunk = player.chunks.get((x >> 4, z >> 4))
+        y = chunk.top(x, z) if chunk else None
+        return y if y is not None and player.block((x, y, z)) in protocol.FIRM_STATES else None
+
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        for wide in (-1, 0, 1):
+            lane = [ground] + [top(x + dx * step + dz * wide, z + dz * step + dx * wide) for step in range(1, steps + 1)]
+            # One block at a time, and never far up or down.
+            if any(b is None or abs(b - ground) > 1 or a is None or abs(b - a) > 1 for a, b in zip(lane, lane[1:])):
+                break
+        else:
+            return dx, dz
+    return None
 
 
 def _way_out(player: Player) -> list[tuple[int, int]] | None:
@@ -461,6 +483,50 @@ async def dropped_items(target: Target) -> None:
         await thrower.wait_for(lambda: any(taken[0] == item.id for taken in thrower.pickups), "the pickup")
         expect((item.id, catcher.entity_id, 5) in thrower.pickups, f"the pickup shows as {thrower.pickups}")
         await thrower.wait_for(lambda: item.id not in thrower.entities, "the item to vanish")
+
+
+@scenario
+async def a_cows_life(target: Target) -> None:
+    """A cow hatches from an egg, comes for wheat, and dies by the sword, leaving beef."""
+    async with target.player("farmer") as farmer:
+        assert farmer.position is not None and farmer.entity_id is not None
+        cx, cz = int(farmer.position[0] // 16), int(farmer.position[2] // 16)
+        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+        await farmer.wait_for(lambda: all(pos in farmer.chunks for pos in around), "the chunks around", 30)
+        x, ground, z = await _clearing(farmer, lambda spot: _open_side(farmer, spot, 6) is not None)
+        dx, dz = _open_side(farmer, (x, ground, z), 6) or (0, 0)
+        await _fly_to(farmer, x + 0.5, ground + 4, z + 0.5)
+        # Others may live here already.
+        known = set(farmer.entities)
+        farmer.hold(protocol.ITEMS["cow_spawn_egg"])
+        farmer.place_on((x, ground, z))
+        find = lambda: next((e for e in farmer.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+        cow = await farmer.wait_for(find, "the cow to appear")
+        expect(cow.position == (x + 0.5, ground + 1, z + 0.5), f"the cow hatched at {cow.position}")
+
+        def away() -> float:
+            assert farmer.position is not None
+            return math.hypot(farmer.position[0] - cow.position[0], farmer.position[2] - cow.position[2])
+
+        farmer.hold(protocol.ITEMS["wheat"])
+        await farmer.walk_to(x + 0.5 + 6 * dx, ground + 4, z + 0.5 + 6 * dz)
+        before = away()
+        await farmer.wait_for(lambda: away() < before - 2, "the cow to come for the wheat", 20)
+
+        farmer.hold(protocol.ITEMS["diamond_sword"])
+        hits = 0
+        while cow.id in farmer.entities and hits < 8:
+            # It flees at the first blow.
+            await farmer.walk_to(cow.position[0], cow.position[1] + 3, cow.position[2])
+            await farmer.settle(0.7)
+            farmer.attack(cow.id)
+            hits += 1
+            await farmer.settle(0.3)
+            if sum(hit == (cow.id, "player_attack", farmer.entity_id) for hit in farmer.hits) >= 2:
+                break
+        await farmer.wait_for(lambda: cow.id not in farmer.entities, "the cow to die")
+        beef = protocol.ITEMS["beef"]
+        await farmer.wait_for(lambda: any(e.stack and e.stack[1] == beef for e in farmer.entities.values()), "the beef")
 
 
 @scenario

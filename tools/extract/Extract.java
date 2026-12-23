@@ -63,6 +63,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockSetType;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.pathfinder.PathComputationType;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -228,6 +229,7 @@ public final class Extract {
         for (Direction side : Direction.values()) {
             flag(flags, "sturdy_" + side.getSerializedName(), state.isFaceSturdy(VOID, ORIGIN, side));
         }
+        flag(flags, "walk_through", state.isPathfindable(PathComputationType.LAND));
         var fluid = state.getFluidState();
         JsonObject o = new JsonObject();
         o.add("flags", flags);

@@ -10,6 +10,7 @@ A package may depend only on packages above it in this table.
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses, and the text form that commands take | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
+| `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
 | `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
@@ -252,6 +253,20 @@ health, absorption, air, fire, and the half second after a blow in which only a 
 - Clients move their own players. A push from the server waits in `Vitals.push` until the end of the
   tick and then goes to that player alone.
 
+## Mobs
+
+A mob is an `Entity` whose `What` names a place in `game.entities.mobs`, where its health, legs and mind
+are. `Me` holds both places for the length of a tick.
+
+- `species.blood` says what each kind is like: its goals by rank, whom it attacks, what it eats, its
+  voice. Numbers such as health and speed come from `gamedata`. A new kind starts there.
+- `minds.blood` picks goals. A more urgent goal takes the legs or the eyes from a less urgent one, as
+  in vanilla, and most goals think every other tick.
+- `walking.blood` moves the body along a path from `pathing`, with vanilla's acceleration and turns.
+- `mobs.blood` is the rest of a tick: what hurts a mob, its death and loot, and when it vanishes.
+- `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
+  and mobs alike.
+
 ## Commands
 
 `pkg/command` reads a line and says what was typed; `apps/bloodcraft` acts on it. A `Tree` is built
@@ -323,6 +338,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob` |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
