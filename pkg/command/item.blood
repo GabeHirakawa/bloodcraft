@@ -1,0 +1,195 @@
+/// Items as commands spell them, such as `diamond_sword[damage=5,!lore]` and `#logs[count~{min:3}]`.
+namespace command
+
+/// Which stacks a command is about.
+pub struct ItemPattern {
+    /// Any item if `.None`.
+    pub items: Option<gamedata.Matcher>
+    /// A stack has to pass one test of every group.
+    priv groups: Vec<Vec<ItemTest>>
+}
+
+priv struct ItemTest { wanted: Wanted, negated: bool }
+
+priv enum Wanted {
+    Count { least: i64, most: i64 }
+    Present { component: u16 }
+    Equal { component: items.Component }
+}
+
+pub fn ItemPattern.matches(pattern: ItemPattern, stack: items.ItemStack) -> bool {
+    if pattern.items is .Some(kinds) && !kinds.matches(stack.item.id) { return false }
+    pattern.groups.all { group => (group.any { each => each.wanted.accepts(stack) != each.negated }) }
+}
+
+priv fn Wanted.accepts(wanted: Wanted, stack: items.ItemStack) -> bool {
+    match wanted {
+        .Count { least, most } => {
+            let count = stack.count.to_i64()
+            least <= count && count <= most
+        }
+        .Present(id) => component_of(stack, id) is .Some(_),
+        .Equal(component) => component_of(stack, component.id()) == .Some(component.clone()),
+    }
+}
+
+/// The component as it applies to the stack. Knows the defaults of only the most used ones.
+priv fn component_of(stack: items.ItemStack, id: u16) -> Option<items.Component> {
+    if stack.components.get_view(id) is .Some(found) { return .Some(found.to_owned()) }
+    if stack.components.is_removed(id) { return .None }
+    match id {
+        gamedata.component.MAX_STACK_SIZE => .Some(.MaxStackSize(stack.max_stack())),
+        gamedata.component.MAX_DAMAGE => .Some(.MaxDamage(stack.max_damage()?)),
+        gamedata.component.DAMAGE => {
+            let _ = stack.max_damage()?
+            .Some(.Damage(0))
+        }
+        gamedata.component.ENCHANTMENTS => .Some(.Enchantments([])),
+        gamedata.component.LORE => .Some(.Lore([])),
+        gamedata.component.REPAIR_COST => .Some(.RepairCost(0)),
+        _ => .None,
+    }
+}
+
+priv fn Reader.item(mut r: Reader) -> gamedata.Item fails { SyntaxError } {
+    let start = r.at
+    let name = r.identifier()?
+    gamedata.Item.from_name(name) ?? {
+        r.at = start
+        fail r.error("argument.item.id.invalid", [protocol.Text.literal(name)])
+    }
+}
+
+/// One item, with the components in which it differs from a plain one.
+pub fn Reader.stack(mut r: Reader) -> items.ItemStack fails { SyntaxError } {
+    let stack = items.ItemStack.new(r.item()?)
+    if !r.eat('[') { return stack }
+    let seen: Vec<u16> = []
+    r.skip_spaces()
+    while r.peek() != ']' {
+        let removed = r.eat('!')
+        let start = r.at
+        let id = r.component()?
+        if seen.contains(id) {
+            r.at = start
+            fail r.error("arguments.item.component.repeated", [component_name(id)])
+        }
+        seen.push(id)
+        if removed {
+            // Vanilla forgets about taking away what the item never had.
+            if component_of(stack, id) is .Some(_) { stack.components.remove(id) }
+        } else {
+            r.skip_spaces()
+            r.expect('=')?
+            r.skip_spaces()
+            let value_at = r.at
+            stack.components.set(r.component_value(id)?)
+            stack = protocol.clean_stack(stack) ?? {
+                r.at = value_at
+                fail r.unfit(id)
+            }
+        }
+        r.skip_spaces()
+        if !r.eat(',') { break }
+        r.skip_spaces()
+    }
+    r.expect(']')?
+    stack
+}
+
+/// An item, a tag or `*`, with tests: `,` stands for and, `|` for or, `!` for not.
+pub fn Reader.item_pattern(mut r: Reader) -> ItemPattern fails { SyntaxError } {
+    let pattern = ItemPattern { items: .None, groups: [] }
+    if !r.eat('*') { pattern.items = .Some(r.item_or_tag()?) }
+    if !r.eat('[') { return pattern }
+    r.skip_spaces()
+    while r.peek() != ']' {
+        let group: Vec<ItemTest> = []
+        loop {
+            r.skip_spaces()
+            let negated = r.eat('!')
+            r.skip_spaces()
+            group.push(ItemTest { wanted: r.item_test()?, negated })
+            r.skip_spaces()
+            if !r.eat('|') { break }
+        }
+        pattern.groups.push(group)
+        if !r.eat(',') { break }
+        r.skip_spaces()
+    }
+    r.expect(']')?
+    pattern
+}
+
+priv fn Reader.item_or_tag(mut r: Reader) -> gamedata.Matcher fails { SyntaxError } {
+    let start = r.at
+    if !r.eat('#') { return .One(r.item()?.id) }
+    let name = r.identifier()?
+    let tag = gamedata.registry.ITEM.tag(name) ?? {
+        r.at = start
+        fail r.error("arguments.item.tag.unknown", [protocol.Text.literal(name)])
+    }
+    .Tagged(tag)
+}
+
+priv fn Reader.item_test(mut r: Reader) -> Wanted fails { SyntaxError } {
+    let name = r.identifier()?
+    if name == "minecraft:count" {
+        r.skip_spaces()
+        let is_range = r.eat('~')
+        if !is_range && !r.eat('=') { return .Count { least: 0, most: std.i32.MAX.to_i64() } }
+        let tag = r.value()?
+        return count_range(tag, is_range) ?? {
+            fail r.error("arguments.item.predicate.malformed", [
+                protocol.Text.literal(name), protocol.Text.literal(UNFIT),
+            ])
+        }
+    }
+    // Unlike for stacks, vanilla puts these errors after what is wrong.
+    let id = gamedata.registry.DATA_COMPONENT_TYPE.id_of(name) ?? {
+        fail r.error("arguments.item.component.unknown", [protocol.Text.literal(name)])
+    }
+    r.skip_spaces()
+    if !r.eat('=') { return .Present(id) }
+    let tag = r.value()?
+    .Equal(items.Component.from_nbt(id, tag) ?? { fail r.unfit(id) })
+}
+
+/// `3`, or with `is_range`, also `{min:1,max:3}`.
+priv fn count_range(tag: nbt.Tag, is_range: bool) -> Option<Wanted> {
+    if tag.as_i64() is .Some(count) { return .Some(.Count { least: count, most: count }) }
+    if !is_range { return .None }
+    let range = tag.as_compound_view()?
+    let least = if range.get_view("min") is .Some(min) { min.as_i64()? } else { 0 }
+    let most = if range.get_view("max") is .Some(max) { max.as_i64()? } else { std.i32.MAX.to_i64() }
+    .Some(.Count { least, most })
+}
+
+/// What stands for the reason in vanilla's message about a value of the wrong kind.
+priv const UNFIT: str = "this value does not fit"
+
+priv fn Reader.component(mut r: Reader) -> u16 fails { SyntaxError } {
+    let start = r.at
+    let name = r.identifier()?
+    gamedata.registry.DATA_COMPONENT_TYPE.id_of(name) ?? {
+        r.at = start
+        fail r.error("arguments.item.component.unknown", [protocol.Text.literal(name)])
+    }
+}
+
+priv fn component_name(id: u16) -> protocol.Text {
+    protocol.Text.literal(gamedata.registry.DATA_COMPONENT_TYPE.entry_name(id))
+}
+
+priv fn Reader.component_value(mut r: Reader, id: u16) -> items.Component fails { SyntaxError } {
+    let start = r.at
+    let tag = r.value()?
+    items.Component.from_nbt(id, tag) ?? {
+        r.at = start
+        fail r.unfit(id)
+    }
+}
+
+priv fn Reader.unfit(r: Reader, id: u16) -> SyntaxError {
+    r.error("arguments.item.component.malformed", [component_name(id), protocol.Text.literal(UNFIT)])
+}
