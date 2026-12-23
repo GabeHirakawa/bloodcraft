@@ -1,0 +1,106 @@
+/// Maces: falling onto someone hurts them more the longer the fall was, throws those around and saves
+/// the attacker from the landing.
+namespace bloodcraft
+
+priv const SHOCK_RANGE: f64 = 3.5
+/// The dust that a smash throws up, and how much of it.
+priv const SMASH_DUST: i32 = 2013
+priv const DUST_AMOUNT: i32 = 750
+/// Falls of more than this many blocks throw those around twice as far, and sound like it.
+priv const HEAVY_FALL: f64 = 5.0
+priv const BURST_POWER: f32 = 3.5
+
+/// What the player's fall adds to a blow with a mace. 0 for other weapons.
+pub fn Game.smash_of(game: Game, who: u64) -> f32 {
+    let .Some(weapon) = game.players[who].fights_with() else { return 0.0 }
+    if weapon.item != gamedata.item.MACE { return 0.0 }
+    let density = weapon.enchantment_level(gamedata.enchantment.DENSITY)
+    combat.smash_damage(game.players[who].vitals.life.fallen, density)
+}
+
+/// The smash hits: the attacker stops in the air, and those around the victim fly off.
+pub fn Game.smash_down(mut game: Game, who: u64, victim: u32) {
+    let Player { entity, position, .. } = game.players[who]
+    let fallen = game.players[who].vitals.life.fallen
+    let takes_off_at = match game.players[who].vitals.leap {
+        .Some(height) => std.f64.min(height, position.y),
+        .None => position.y,
+    }
+    game.players[who].vitals.take_off(takes_off_at)
+    game.players[who].out.entity_velocity(entity, world.Vec3 { x: 0.0, y: 0.01, z: 0.0 })
+    let .Some((center, on_ground)) = game.stand_of(victim) else { return }
+    let sound = if !on_ground {
+        gamedata.sound.ITEM_MACE_SMASH_AIR
+    } else if fallen > HEAVY_FALL {
+        gamedata.sound.ITEM_MACE_SMASH_GROUND_HEAVY
+    } else {
+        gamedata.sound.ITEM_MACE_SMASH_GROUND
+    }
+    game.play_sound(protocol.Sound { sound, source: .Players, at: position })
+    let floor = below(center)
+    let packets = game.packets()
+    packets.level_event(SMASH_DUST, floor, DUST_AMOUNT)
+    game.send_to_viewers(floor.chunk(), packets)
+    game.shake_off(who, victim, center, if fallen > HEAVY_FALL { 2.0 } else { 1.0 })
+}
+
+/// Where a player or an entity stands, and whether on the ground.
+priv fn Game.stand_of(game: Game, id: u32) -> Option<(world.Vec3, bool)> {
+    if game.find_player(id) is .Some(who) { return .Some((game.players[who].position, game.players[who].on_ground)) }
+    let at = game.entities.find(id)?
+    let body = game.entities.list[at].body
+    .Some((body.position, body.on_ground))
+}
+
+/// Throws everyone around the victim up and away.
+priv fn Game.shake_off(mut game: Game, who: u64, victim: u32, center: world.Vec3, times: f64) {
+    let range = world.Vec3 { x: SHOCK_RANGE, y: SHOCK_RANGE, z: SHOCK_RANGE }
+    let around = physics.inflated(gamedata.Box { min: center, max: center }, range)
+    for near in game.entities_touching(around) {
+        if near == victim || near == game.players[who].entity { continue }
+        let .Some(being) = game.being(near) else { continue }
+        let way = physics.subtract(being.position, center)
+        let distance = physics.length_squared(way).sqrt()
+        if distance > SHOCK_RANGE { continue }
+        let force = (SHOCK_RANGE - distance) * 0.7 * times * (1.0 - game.steadiness_of(near))
+        if force <= 0.0 { continue }
+        let flat = if distance < 0.0001 { physics.ZERO } else { physics.scale(way, force / distance) }
+        let push = world.Vec3 { y: 0.7, ..flat }
+        if game.find_player(near) is .Some(them) {
+            if game.players[them].mode is .Creative && game.players[them].flying { continue }
+            let before = game.players[them].vitals.push ?? physics.ZERO
+            game.players[them].vitals.push = .Some(physics.add(before, push))
+        } else if game.entities.find(near) is .Some(at) {
+            game.entities.list[at].body.velocity = physics.add(game.entities.list[at].body.velocity, push)
+            game.entities.list[at].needs_sync = true
+        }
+    }
+}
+
+priv fn Game.steadiness_of(game: Game, id: u32) -> f64 {
+    if game.find_player(id) is .Some(who) {
+        return game.players[who].attribute(gamedata.attribute.KNOCKBACK_RESISTANCE, 0.0)
+    }
+    let .Some(at) = game.entities.find(id) else { return 0.0 }
+    let .Some(me) = game.mob_at(at) else { return 0.0 }
+    game.traits(me).steadiness
+}
+
+/// A mace with Wind Burst throws whoever smashed with it back up.
+pub fn Game.burst(mut game: Game, who: u64) {
+    let level = match game.players[who].fights_with() {
+        .Some(weapon) => weapon.enchantment_level(gamedata.enchantment.WIND_BURST),
+        .None => 0,
+    }
+    if level == 0 || game.players[who].flying || game.players[who].vitals.life.fallen < combat.SMASHES_AFTER { return }
+    let push = if level == 1 {
+        1.2
+    } else if level == 2 {
+        1.75
+    } else if level == 3 {
+        2.2
+    } else {
+        1.5 + (level.to_f64() - 1.0) * 0.35
+    }
+    game.explode(Blast { at: game.players[who].position, power: BURST_POWER, kind: .Wind, push })
+}

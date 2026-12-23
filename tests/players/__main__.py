@@ -59,13 +59,19 @@ def main() -> int:
         "--no-tidying", action="store_true",
         help="leave items where they lie, for a world that has to stay as it is; needs no operators",
     )
+    parser.add_argument("--skip", default="", metavar="NAMES", help="scenarios to leave out, with spaces or line ends between them")
     options = parser.parse_args()
     scenarios = MODES[options.mode]
     if options.list:
         for name, check in scenarios.items():
             print(f"{name:24} {(check.__doc__ or '').splitlines()[0]}")
         return 0
-    return asyncio.run(run(options.only or list(scenarios), scenarios, parse_address(options.server), options.wait, not options.no_tidying))
+    skipped = options.skip.split()
+    names = [name for name in options.only or scenarios if name not in skipped]
+    if not names:
+        print("there is no scenario to run")
+        return 0
+    return asyncio.run(run(names, scenarios, parse_address(options.server), options.wait, not options.no_tidying))
 
 
 if __name__ == "__main__":

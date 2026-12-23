@@ -1,0 +1,408 @@
+/// What the server sends during the game.
+namespace players
+
+pub fn Player.see_play(mut player: Player, kind: id.PlayClientbound, mut r: Reader) fails { Trouble } {
+    match kind {
+        .Disconnect => fail .Refused { reason: r.component()? },
+        .CookieRequest => player.send(.CookieResponse, no_cookie(mut r)?),
+        .KeepAlive => {
+            let body = Body.empty()
+            body.i64(r.i64()?)
+            player.send(.KeepAlive, body)
+        }
+        .Ping => {
+            let body = Body.empty()
+            body.raw(r.raw(4)?)
+            player.send(.Pong, body)
+        }
+        .Login => player.see_arrival(mut r)?,
+        .Respawn => {
+            player.see_dimension(mut r)?
+            let _ = r.u8()? // What the client keeps.
+            player.is_placed = false
+            player.chunks.clear()
+            player.changes.clear()
+            player.block_data.clear()
+            player.block_kinds.clear()
+            player.entities.clear()
+        }
+        .GameEvent => {
+            let event = r.u8()?
+            let value = r.f32()?
+            player.announcements.push(event)
+            if event == 3 { player.mode = value.to_i32() }
+            if event == 12 { player.has_limited_crafting = value == 1.0 }
+        }
+        .PlayerPosition => player.see_position(mut r)?,
+        .SetChunkCacheCenter => {
+            let x = r.varint()?
+            player.center = .Some(world.ChunkPos { x, z: r.varint()? })
+        }
+        .SetChunkCacheRadius => { player.view_distance = r.varint()? }
+        .ChunkBatchStart => { player.in_batch = 0 }
+        .LevelChunkWithLight => player.see_chunk(mut r)?,
+        .ChunkBatchFinished => {
+            let size = r.count()?
+            if size != player.in_batch { fail broken("a batch of ${player.in_batch} chunks that announced $size") }
+            player.batches += 1
+            let body = Body.empty()
+            body.f32(25.0) // Chunks that this client wants in a tick.
+            player.send(.ChunkBatchReceived, body)
+        }
+        .ForgetLevelChunk => {
+            // As one number with z in the upper half.
+            let z = r.i32()?
+            player.forget_chunk(world.ChunkPos { x: r.i32()?, z })
+        }
+        .BlockUpdate => {
+            let pos = r.block_pos()?
+            player.see_block(pos, r.number()?)?
+        }
+        .SectionBlocksUpdate => {
+            let section = r.u64()?
+            let x = signed(section >> 42, 22) * 16
+            let y = signed(section, 20) * 16
+            let z = signed(section >> 20, 22) * 16
+            for _ in 0..r.count(SECTION_SIZE)? {
+                let change = r.varlong()?
+                let pos = world.BlockPos {
+                    x: x + (change >> 8 & 15).to_i32()
+                    y: y + (change & 15).to_i32()
+                    z: z + (change >> 4 & 15).to_i32()
+                }
+                player.see_block(pos, (change >> 12).to_u32())?
+            }
+        }
+        .BlockEntityData => {
+            let pos = r.block_pos()?
+            let _ = r.number()?
+            if r.nbt()? is .Some(data) { player.block_data.insert(pos, data.clone()) }
+        }
+        .BlockChangedAck => { player.acknowledged = r.varint()? }
+        .PlayerInfoUpdate => player.see_listed(mut r)?,
+        .PlayerInfoRemove => for _ in 0..r.count()? {
+            let uuid = r.uuid()?
+            player.tab_list.retain { listed => listed.uuid != uuid }
+        },
+        .AddEntity => player.see_new_entity(mut r)?,
+        .RemoveEntities => player.see_removed_entities(mut r)?,
+        .MoveEntityPos => player.see_entity_move(mut r)?,
+        .MoveEntityPosRot => {
+            player.see_entity_move(mut r)?
+            let _ = r.raw(2)?
+        }
+        .EntityPositionSync => player.see_entity_sync(mut r)?,
+        .TeleportEntity => player.see_entity_teleport(mut r)?,
+        .SetEntityData => player.see_looks(mut r)?,
+        .SetEquipment => player.see_equipment(mut r)?,
+        .EntityEvent => {
+            let entity = r.i32()?
+            // Of these, clients show most by themselves.
+            if r.i8()? == 55 { player.swap_equipment(entity) }
+        }
+        .TakeItemEntity => {
+            let item = r.varint()?
+            let by = r.varint()?
+            player.pickups.push(Pickup { item, by, count: r.varint()? })
+        }
+        .SetHealth => {
+            let health = r.f32()?
+            let food = r.varint()?
+            player.vitals.push(Vitals { health, food, saturation: r.f32()? })
+        }
+        .SetExperience => {
+            let _ = r.f32()? // How full the bar is.
+            player.levels = r.varint()?
+            let _ = r.varint()? // All points together.
+        }
+        .UpdateMobEffect => {
+            let entity = r.varint()?
+            let effect = r.varint()?
+            let amplifier = r.varint()?
+            let ticks = r.varint()?
+            let _ = r.u8()? // How to show it.
+            if entity == player.entity { player.effects.insert(effect, Effect { amplifier, ticks }) }
+        }
+        .RemoveMobEffect => {
+            let entity = r.varint()?
+            let effect = r.varint()?
+            if entity == player.entity { let _ = player.effects.remove(effect) }
+        }
+        .UpdateAttributes => player.see_attributes(mut r)?,
+        .SetEntityMotion => {
+            let entity = r.varint()?
+            let velocity = r.velocity()?
+            if entity == player.entity { player.pushes.push(velocity) }
+        }
+        .Sound => {
+            // From 1, because 0 would be a sound that is described in full.
+            let sound = r.number()?
+            if sound > 0 { player.sounds.push((sound - 1).to_u16()) }
+            r.skip_rest() // Where it is and how loud.
+        }
+        .DamageEvent => player.see_hit(mut r)?,
+        .Animate => {
+            let entity = r.varint()?
+            player.gestures.push((entity, r.u8()?))
+        }
+        .Explode => player.see_explosion(mut r)?,
+        .PlayerCombatKill => {
+            let _ = r.varint()?
+            player.deaths.push(r.component()?)
+        }
+        .OpenScreen => {
+            player.window = r.varint()?
+            player.menu = .Some(r.number()?.to_u16())
+            let _ = r.component()?
+            player.numbers.clear()
+        }
+        .ContainerClose => {
+            let _ = r.varint()?
+            player.window = 0
+            player.menu = .None
+        }
+        .ContainerSetContent => player.see_window(mut r)?,
+        .ContainerSetSlot => player.see_slot(mut r)?,
+        .SetCursorItem => { player.carried = r.slot()? }
+        .ContainerSetData => {
+            let window = r.varint()?
+            let index = r.i16()?
+            let value = r.i16()?
+            if window == player.window { player.numbers.insert(index, value) }
+        }
+        .RecipeBookSettings => player.books = [BookState { is_open: r.boolean()?, filters: r.boolean()? } for _ in 0..4],
+        .RecipeBookAdd => {
+            let entries = [r.book_entry()? for _ in 0..r.count()?]
+            if r.boolean()? { player.recipes.clear() }
+            for entry in entries {
+                player.recipes.retain { other => other.number != entry.number }
+                player.recipes.push(entry)
+            }
+        }
+        .RecipeBookRemove => for _ in 0..r.count()? {
+            let number = r.varint()?
+            player.recipes.retain { entry => entry.number != number }
+        },
+        .PlaceGhostRecipe => {
+            let _ = r.varint()? // The window.
+            player.ghost = r.recipe()?
+        }
+        .MapItemData => player.see_map(mut r)?,
+        .OpenSignEditor => {
+            let pos = r.block_pos()?
+            player.editor = .Some((pos, r.boolean()?))
+        }
+        .OpenBook => {
+            let _ = r.varint()? // The hand.
+            player.books_opened += 1
+        }
+        .Commands => { player.commands = .Some(r.commands()?) }
+        .PlayerChat => player.see_player_chat(mut r)?,
+        .DisguisedChat => {
+            let text = r.component()?
+            let sender = player.chat_type(mut r)?
+            player.chat.push(ChatLine { kind: .Disguised, sender, text })
+        }
+        .SystemChat => {
+            let text = r.component()?
+            let _ = r.boolean()? // Whether above the hotbar.
+            player.chat.push(ChatLine { kind: .System, sender: "", text })
+        }
+        .SetDisplayObjective => {
+            let place = r.varint()?
+            player.displays.insert(place, r.string()?)
+        }
+        .SetScore => {
+            let holder = r.string()?
+            let objective = r.string()?
+            let value = r.varint()?
+            r.skip_rest() // How to show it.
+            player.scores.retain { score => score.holder != holder || score.objective != objective }
+            player.scores.push(Score { holder, objective, value })
+        }
+        .ResetScore => {
+            let holder = r.string()?
+            let objective = if r.boolean()? { r.string()? } else { "" }
+            player.scores.retain { score =>
+                score.holder != holder || !objective.is_empty() && score.objective != objective
+            }
+        }
+        .SetPlayerTeam => player.see_team(mut r)?,
+        // Nothing that a scenario has needed so far. Its layout goes unchecked.
+        _ => r.skip_rest(),
+    }
+    r.finish()?
+}
+
+pub fn Player.see_arrival(mut player: Player, mut r: Reader) fails { Trouble } {
+    player.entity = r.i32()?
+    let _ = r.boolean()? // Hardcore.
+    let worlds: Vec<str> = []
+    for _ in 0..r.count()? { worlds.push(r.name()?) }
+    let _ = r.varint()? // The most players.
+    player.view_distance = r.varint()?
+    let _ = r.varint()? // Simulation distance.
+    let _ = r.boolean()? // Whether to hide coordinates.
+    let _ = r.boolean()? // Whether to show a death screen.
+    let _ = r.boolean()? // Whether recipes have to be found first.
+    player.see_dimension(mut r)?
+    if !worlds.contains(player.dimension) {
+        fail broken("the player is in ${player.dimension}, which is not among the worlds")
+    }
+    let _ = r.boolean()? // Whether the server verifies accounts.
+    let _ = r.boolean()? // Whether chat must be signed.
+}
+
+pub fn Player.see_dimension(mut player: Player, mut r: Reader) fails { Trouble } {
+    let kind = r.number()?
+    if kind.to_u64() >= player.registry_size("dimension_type") { fail broken("dimension type $kind, which is not in the registry") }
+    player.dimension = r.name()?
+    player.mode = r.varint()?
+    let _ = r.varint()? // The game mode before, or 0.
+    let _ = r.boolean()? // Whether the world is flat.
+    if r.boolean()? {
+        // Where the player died last.
+        let _ = r.string()?
+        let _ = r.block_pos()?
+    }
+    let _ = r.varint()? // Ticks until portals work again.
+    let _ = r.varint()? // Sea level.
+}
+
+pub fn Player.see_position(mut player: Player, mut r: Reader) fails { Trouble } {
+    let teleport = r.varint()?
+    let to = r.point()?
+    let _ = r.point()? // How the player moves on.
+    let yaw = r.f32()?
+    let pitch = r.f32()?
+    let relative = r.u32()?
+    player.at = moved(player.at, to, relative)
+    player.yaw = if relative & 8 != 0 { player.yaw + yaw } else { yaw }
+    player.pitch = if relative & 16 != 0 { player.pitch + pitch } else { pitch }
+    player.is_placed = true
+    player.teleports += 1
+    let answer = Body.empty()
+    answer.varint(teleport)
+    answer.point(player.at)
+    answer.f32(player.yaw)
+    answer.f32(player.pitch)
+    player.send(.AcceptTeleportation, answer)
+}
+
+pub fn Player.see_chunk(mut player: Player, mut r: Reader) fails { Trouble } {
+    let (min_y, height) = match player.dimension {
+        "overworld" => (-64i32, 384i32),
+        "the_nether" | "the_end" => (0i32, 256i32),
+        other => fail broken("a chunk of the unknown world $other"),
+    }
+    let block_data: Vec<BlockData> = []
+    let chunk = r.chunk(player.registry_size("worldgen/biome"), min_y, mut block_data)?
+    if chunk.max_y() + 1 - min_y != height {
+        fail broken("a chunk ${chunk.max_y() + 1 - min_y} blocks high, but ${player.dimension} has $height")
+    }
+    let pos = chunk.pos
+    player.forget_chunk(pos)
+    player.chunks.insert(pos, move chunk)
+    for block in block_data {
+        player.block_kinds.insert(block.pos, block.kind)
+        if block.data is .Some(data) { player.block_data.insert(block.pos, data.clone()) }
+    }
+    player.in_batch += 1
+}
+
+pub fn Player.forget_chunk(mut player: Player, pos: world.ChunkPos) {
+    if player.chunks.remove(pos) is .None { return }
+    for block in player.changes.keys() {
+        if block.chunk() == pos { let _ = player.changes.remove(block) }
+    }
+    for block in player.block_data.keys() {
+        if block.chunk() == pos { let _ = player.block_data.remove(block) }
+    }
+    for block in player.block_kinds.keys() {
+        if block.chunk() == pos { let _ = player.block_kinds.remove(block) }
+    }
+}
+
+pub fn Player.see_block(mut player: Player, pos: world.BlockPos, state: u32) fails { Trouble } {
+    if state.to_u64() >= block_state_count() { fail broken("block state $state, which does not exist") }
+    if player.chunks.contains(pos.chunk()) { player.changes.insert(pos, world.BlockState { id: state.to_u16() }) }
+}
+
+pub fn Player.see_listed(mut player: Player, mut r: Reader) fails { Trouble } {
+    let told = r.u8()?
+    for _ in 0..r.count()? {
+        let uuid = r.uuid()?
+        if told & 1 != 0 {
+            let name = r.string(16)?
+            r.skip_properties_of_profile()?
+            player.tab_list.retain { listed => listed.uuid != uuid }
+            player.tab_list.push(Listed { uuid, name })
+        }
+        if told & 2 != 0 && r.boolean()? {
+            // The key that signs the player's chat.
+            let _ = r.raw(24)?
+            let _ = r.byte_array(512)?
+            let _ = r.byte_array(4096)?
+        }
+        if told & 4 != 0 { let _ = r.varint()? } // Game mode.
+        if told & 8 != 0 { let _ = r.boolean()? } // Whether to list them.
+        if told & 16 != 0 { let _ = r.varint()? } // Latency.
+        if told & 32 != 0 && r.boolean()? { let _ = r.nbt()? } // The name to show.
+        if told & 64 != 0 { let _ = r.varint()? } // Their place in the list.
+        if told & 128 != 0 { let _ = r.boolean()? } // Whether they wear a hat.
+    }
+}
+
+/// Reads how a message looks and answers who sent it.
+pub fn Player.chat_type(player: Player, mut r: Reader) -> str fails { Trouble } {
+    let kind = r.number()? // 0 would describe a new one.
+    if kind == 0 || kind.to_u64() > player.registry_size("chat_type") {
+        fail broken("chat type $kind, which is not in the registry")
+    }
+    let sender = r.component()?
+    if r.boolean()? { let _ = r.nbt()? } // To whom.
+    sender
+}
+
+pub fn Player.see_player_chat(mut player: Player, mut r: Reader) fails { Trouble } {
+    let _ = r.varint()? // Its number on this server.
+    let _ = r.uuid()?
+    let _ = r.varint()? // Its number from this sender.
+    if r.boolean()? { let _ = r.raw(256)? } // The signature.
+    let text = r.string(256)?
+    let _ = r.raw(16)? // The time and a random number.
+    for _ in 0..r.count(20)? {
+        // Messages that the sender had seen.
+        if r.varint()? == 0 { let _ = r.raw(256)? }
+    }
+    if r.boolean()? {
+        let shown = r.component()?
+        if !shown.is_empty() { text = shown }
+    }
+    if r.varint()? == 2 { let _ = r.byte_array()? } // Which characters a filter hides.
+    let sender = player.chat_type(mut r)?
+    player.chat.push(ChatLine { kind: .Player, sender, text })
+}
+
+pub fn Player.see_team(mut player: Player, mut r: Reader) fails { Trouble } {
+    let name = r.string()?
+    let action = r.u8()?
+    match action {
+        // The looks of a new team come before its members, and no scenario looks at them.
+        0 => player.teams.push(Team { name, members: [] }),
+        1 => player.teams.retain { team => team.name != name },
+        3 | 4 => {
+            let .Some(at) = player.teams.find_index { team => team.name == name } else {
+                fail broken("members for the team $name, which does not exist")
+            }
+            for _ in 0..r.count()? {
+                let member = r.string()?
+                let is_in = player.teams[at].members.find_index { other => other == member }
+                if is_in is .Some(place) { let _ = try player.teams[at].members.remove(place) }
+                if action == 3 { player.teams[at].members.push(member) }
+            }
+        }
+        _ => (),
+    }
+    r.skip_rest()
+}

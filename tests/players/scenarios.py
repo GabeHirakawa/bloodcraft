@@ -369,6 +369,27 @@ async def nether_portal(target: Target) -> None:
 
 
 @scenario
+async def portal_mob(target: Target) -> None:
+    """A mob goes through a portal by itself, and is the same one at the other end."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, y, z = await _light_portal(chief, bob)
+        await _pass_portal(chief, bob, (x + 2, y + 1, z + 0.5), "minecraft:the_nether")
+        await bob.wait_for(lambda: _is_in_portal(bob), "the portal in the Nether", timeout=30)
+        chief.command(f"summon cow {x + 2}.0 {y + 1} {z + 0.5}")
+        # Other cows live on the ground, far below.
+        find = lambda: next(
+            (e for e in chief.entities.values() if e.kind == protocol.COW_ENTITY and e.position[1] > y - 2), None
+        )
+        cow = await chief.wait_for(find, "the cow to appear")
+        across = lambda: next((e for e in bob.entities.values() if e.uuid == cow.uuid), None)
+        arrived = await bob.wait_for(across, "the cow in the Nether", timeout=30)
+        expect(arrived.kind == protocol.COW_ENTITY and arrived.id != cow.id, f"{arrived} came out")
+        expect(math.dist(arrived.position, bob.position) < 6, f"it came out at {arrived.position}, not {bob.position}")
+        await chief.wait_for(lambda: cow.id not in chief.entities, "the cow to leave")
+        await _clear_portal(chief, (x, y, z))
+
+
+@scenario
 async def respawn_anchor(target: Target) -> None:
     """A charge in an anchor brings a player who died back to the Nether, once."""
     async with target.operator() as chief, target.player("bob") as bob:
@@ -402,10 +423,13 @@ async def respawn_anchor(target: Target) -> None:
         expect(bob.position == (ax + 0.5, ay, az - 0.5), f"came back at {bob.position}, the anchor is at {anchor}")
         await bob.wait_for(lambda: bob.block(anchor) == protocol.BLOCKS["respawn_anchor[charges=0]"], "the charge to go")
         bob.game_events.clear()
-        # The server hears from both players in any order, and nothing hurts someone who is still loading.
-        await bob.settle(0.5)
-        chief.command(f"kill {bob.name}")
-        await bob.wait_for(lambda: len(bob.deaths) == 2, "another death")
+        # Nothing hurts someone who is still loading, and a busy server may take a while to hear that they are done.
+        for _ in range(10):
+            chief.command(f"kill {bob.name}")
+            await bob.settle(1)
+            if len(bob.deaths) == 2:
+                break
+        expect(len(bob.deaths) == 2, "bob cannot be killed")
         await bob.respawn()
         expect(bob.dimension == "minecraft:overworld", f"an empty anchor led to {bob.dimension}")
         expect(0 in bob.game_events, "nobody said that the anchor is empty")
@@ -869,6 +893,73 @@ async def _click_until(owner: Player, animal: Entity, done: Callable[[], bool], 
         if done():
             return
     raise AssertionError(what)
+
+
+@scenario
+async def wind_charge(target: Target) -> None:
+    """The wind that bursts out of a wind charge pulls a lever."""
+    async with target.player("breezy") as player:
+        x, ground, z = await _workshop(player)
+        lever = (x, ground + 1, z)
+        player.hold(protocol.ITEMS["lever"])
+        player.place_on((x, ground, z))
+        await player.wait_for(lambda: player.block(lever) not in protocol.AIR_STATES, "the lever")
+        before = player.block(lever)
+        player.hold(protocol.ITEMS["wind_charge"])
+        await player.settle(0.2)
+        player.use(0, 90)
+        await player.wait_for(lambda: player.block(lever) != before, "the wind to pull the lever")
+        expect(player.block(lever) not in protocol.AIR_STATES, "the wind broke the lever")
+        expect(len(player.explosions) == 1, f"there were {len(player.explosions)} bursts")
+
+
+@scenario
+async def trident_storm(target: Target) -> None:
+    """In a thunderstorm, a trident calls lightning onto a pig and returns."""
+    async with target.operator() as fisher:
+        # Servers only tell of thunder that changes, and it may be there without rain.
+        fisher.command("weather clear")
+        await fisher.settle(1)
+        fisher.command("weather thunder")
+        try:
+            x, ground, z = await _workshop(fisher)
+            known = set(fisher.entities)
+            new = lambda kind: next((e for e in fisher.entities.values() if e.kind == kind and e.id not in known), None)
+            # Before digging, since a trident left in hand breaks no blocks in creative mode.
+            fisher.hold(protocol.ITEMS["pig_spawn_egg"])
+            # In a pit, for a pig that wanders off may hide behind a hill.
+            await fisher.walk_to(x + 0.5, ground + 2, z + 0.5)
+            for depth in range(2):
+                pit = (x, ground - depth, z)
+                fisher.dig(pit)
+                await fisher.wait_for(lambda: fisher.block(pit) in protocol.AIR_STATES, "the pit")
+            fisher.place_on((x, ground - 2, z))
+            # Pigs of the world may come into view just now.
+            in_pit = lambda pig: math.dist(pig.position, (x + 0.5, ground - 1, z + 0.5)) < 1.5
+            pigs = lambda: [e for e in fisher.entities.values() if e.kind == protocol.PIG_ENTITY and e.id not in known and in_pit(e)]
+            pig = (await fisher.wait_for(pigs, "the pig"))[0]
+            fisher.hold_enchanted(protocol.ITEMS["trident"], loyalty=3, channeling=1)
+            # Lightning only answers a trident once the storm has come up, which takes five seconds or more.
+            await fisher.wait_for(lambda: fisher.rain * fisher.thunder > 0.95, "the thunder", 30)
+            struck = False
+            is_hit = lambda: (pig.id, "trident", fisher.entity_id) in fisher.hits
+            for _ in range(8):
+                if is_hit():
+                    break
+                await _shoot(fisher, *_aim(fisher, (pig.position[0], pig.position[1] + 0.5, pig.position[2])))
+                # The bolt stays for a few ticks only.
+                for _ in range(20):
+                    # Not those that strike somewhere by chance.
+                    near = lambda e: e.kind == protocol.LIGHTNING_ENTITY and e.id not in known and math.dist(e.position, pig.position) < 2
+                    struck = struck or is_hit() and any(near(e) for e in fisher.entities.values())
+                    await fisher.settle(0.05)
+            expect(is_hit(), f"no trident hit the pig at {pig.position} from {fisher.position}, only {fisher.hits}")
+            expect(struck, "no lightning struck the pig")
+            await fisher.wait_for(lambda: not new(protocol.TRIDENT_ENTITY), "the trident to come back")
+        finally:
+            # Later scenarios want no rain.
+            fisher.command("weather clear")
+            await fisher.settle(0.2)
 
 
 @scenario

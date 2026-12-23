@@ -1,0 +1,143 @@
+/// What happens before the game: the list of servers, logging in, and agreeing on registries.
+namespace players
+
+/// The number that comes back with a ping.
+pub const PING: i64 = 0x1122_3344_5566_7788
+
+pub fn Player.see_status(mut player: Player, kind: id.StatusClientbound, mut r: Reader) fails { Trouble } {
+    match kind {
+        .StatusResponse => {
+            player.status = .Some(r.string()?)
+            let ping = Body.empty()
+            ping.i64(PING)
+            player.wire.send(id.StatusServerbound.PingRequest.index(), ping)
+        }
+        .PongResponse => { player.pong = .Some(r.i64()?) }
+    }
+    r.finish()?
+}
+
+/// Reads a cookie's name and answers that there is no such cookie.
+priv fn no_cookie(mut r: Reader) -> Body fails { Trouble } {
+    let body = Body.empty()
+    body.string(r.string()?)
+    body.boolean(false)
+    body
+}
+
+pub fn Player.see_login(mut player: Player, kind: id.LoginClientbound, mut r: Reader) fails { Trouble } {
+    match kind {
+        .LoginDisconnect => {
+            let reason = r.string(262_144)?
+            // Real clients take JSON here. Its strings hold all there is to see.
+            fail .Refused { reason }
+        }
+        .Key => fail .System { why: "the server wants to verify accounts; run it with online mode off" },
+        .CustomQuery => {
+            let answer = Body.empty()
+            answer.varint(r.varint()?)
+            answer.boolean(false)
+            let _ = r.string()?
+            r.skip_rest()
+            player.wire.send(id.LoginServerbound.CustomQueryAnswer.index(), answer)
+        }
+        .CookieRequest => player.wire.send(id.LoginServerbound.CookieResponse.index(), no_cookie(mut r)?),
+        // It only names the size. Compression begins after `login_finished`.
+        .SetupCompression => { player.threshold = r.number()?.to_u64() }
+        .ApplyOptions => r.skip_rest(),
+        .LoginFinished => {
+            player.uuid = r.uuid()?
+            let name = r.string(16)?
+            if name != player.name { fail broken("logged in as $name, not ${player.name}") }
+            r.skip_properties_of_profile()?
+            let _ = r.uuid()? // The server's session.
+            let options = r.u8()?
+            player.wire.send(id.LoginServerbound.LoginAcknowledged.index(), Body.empty())
+            if options & 2 != 0 { player.wire.threshold = .Some(player.threshold) }
+            player.phase = .Configuration
+            player.introduce()
+        }
+    }
+    r.finish()?
+}
+
+/// The signed properties of an account, such as its skin.
+pub fn Reader.skip_properties_of_profile(mut r: Reader) fails { Trouble } {
+    for _ in 0..r.count(16)? {
+        let _ = r.string(64)?
+        let _ = r.string()?
+        if r.boolean()? { let _ = r.string(1024)? }
+    }
+}
+
+/// Tells the server which client this is and how it is set up.
+pub fn Player.introduce(mut player: Player) {
+    let brand = Body.empty()
+    brand.string("minecraft:brand")
+    brand.string("vanilla")
+    player.wire.send(id.ConfigurationServerbound.CustomPayload.index(), brand)
+    let settings = Body.empty()
+    settings.string("en_us")
+    settings.u8(8) // View distance.
+    settings.varint(0) // All chat.
+    settings.boolean(true) // Colors in it.
+    settings.u8(0x7F) // Every part of the skin.
+    settings.varint(1) // Right-handed.
+    settings.boolean(false) // No filter for text.
+    settings.boolean(true) // May be listed.
+    settings.varint(0) // All particles.
+    player.wire.send(id.ConfigurationServerbound.ClientInformation.index(), settings)
+}
+
+pub fn Player.see_configuration(mut player: Player, kind: id.ConfigurationClientbound, mut r: Reader) fails { Trouble } {
+    match kind {
+        .Disconnect => fail .Refused { reason: r.component()? },
+        .CookieRequest => player.wire.send(id.ConfigurationServerbound.CookieResponse.index(), no_cookie(mut r)?),
+        .KeepAlive => {
+            let body = Body.empty()
+            body.i64(r.i64()?)
+            player.wire.send(id.ConfigurationServerbound.KeepAlive.index(), body)
+        }
+        .Ping => {
+            let body = Body.empty()
+            body.raw(r.raw(4)?)
+            player.wire.send(id.ConfigurationServerbound.Pong.index(), body)
+        }
+        .SelectKnownPacks => {
+            let count = r.count(64)?
+            let answer = Body.empty()
+            answer.number(if player.has_pack { count.to_u32() } else { 0 })
+            for _ in 0..count * 3 {
+                let part = r.string()?
+                if player.has_pack { answer.string(part) }
+            }
+            player.wire.send(id.ConfigurationServerbound.SelectKnownPacks.index(), answer)
+        }
+        .RegistryData => {
+            let registry = Registry { name: r.name()?, entries: [] }
+            for _ in 0..r.count()? {
+                let name = r.name()?
+                registry.entries.push(RegistryEntry { name, data: if r.boolean()? { r.nbt()? } else { .None } })
+            }
+            player.registries.push(move registry)
+        }
+        .UpdateTags => {
+            for _ in 0..r.count()? {
+                let registry = r.name()?
+                let count = r.count()?
+                for _ in 0..count {
+                    let _ = r.string()?
+                    for _ in 0..r.count()? { let _ = r.number()? }
+                }
+                if count > 0 { player.tagged.push(registry) }
+            }
+        }
+        .UpdateEnabledFeatures => for _ in 0..r.count()? { let _ = r.string()? },
+        .FinishConfiguration => {
+            player.wire.send(id.ConfigurationServerbound.FinishConfiguration.index(), Body.empty())
+            player.phase = .Play
+        }
+        _ => r.skip_rest(),
+    }
+    r.finish()?
+}

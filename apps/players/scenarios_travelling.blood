@@ -1,0 +1,190 @@
+/// Going to the Nether and the End, and coming back.
+namespace players
+
+/// Whether the player's feet are in a Nether portal.
+priv fn Player.is_in_portal(player: Player) -> bool { player.is_portal(player.at.block()) }
+
+priv fn Player.is_portal(player: Player, pos: world.BlockPos) -> bool {
+    let .Some(state) = player.block(pos) else { return false }
+    gamedata.block_of(state) == gamedata.block.NETHER_PORTAL
+}
+
+/// Has an operator build a Nether portal high in the air, near which both fly. Answers its lower corner.
+priv fn Stage.light_portal(mut stage: Stage, chief: u64, bob: u64) -> world.BlockPos needs { Outside } fails { Trouble } {
+    let corner = world.BlockPos { y: 150, ..stage.players[bob].building_site()? }
+    let (x, y, z) = (corner.x, corner.y, corner.z)
+    stage.players[bob].fly()
+    stage.players[chief].fly()
+    let name = stage.players[bob].name.clone()
+    stage.players[chief].command("tp @s $name")
+    stage.players[chief].command("fill $x $y $z ${x + 3} ${y + 4} $z obsidian")
+    stage.players[chief].command("fill ${x + 1} ${y + 1} $z ${x + 2} ${y + 3} $z air")
+    stage.players[chief].command("setblock ${x + 1} ${y + 1} $z fire")
+    let top = world.BlockPos { x: x + 2, y: y + 3, z }
+    stage.wait(bob, "the portal to light up") { player => player.is_portal(top) }?
+    corner
+}
+
+/// Takes a portal away again, or the next run would come back out of it.
+priv fn Stage.clear_portal(mut stage: Stage, chief: u64, corner: world.BlockPos) needs { Outside } fails { Trouble } {
+    let (x, y, z) = (corner.x, corner.y, corner.z)
+    stage.players[chief].command("fill $x $y $z ${x + 3} ${y + 4} $z air")
+    let top = world.BlockPos { x: x + 2, y: y + 3, z }
+    stage.wait(chief, "the portal to go") { player => !player.is_portal(top) }?
+    // Players rest for ten ticks after a portal, also across a new login. Whoever enters the next one
+    // sooner has to leave it first.
+    stage.settle(700)?
+}
+
+/// A place as commands take it. Whole numbers would mean the middle of a block.
+priv fn exactly(at: world.Vec3) -> str {
+    "${at.x} ${at.y} ${at.z}"
+}
+
+/// Waits until a player is in another world and sees the ground there.
+priv fn Stage.arrive(mut stage: Stage, who: u64, dimension: str) needs { Outside } fails { Trouble } {
+    stage.wait(who, dimension, { player => player.dimension == dimension }, 30)?
+    stage.finish_loading(who)?
+}
+
+/// Has an operator put a player into a portal, and waits until they are through.
+priv fn Stage.pass_portal(mut stage: Stage, chief: u64, who: u64, at: world.Vec3, dimension: str)
+    needs { Outside } fails { Trouble }
+{
+    let name = stage.players[who].name.clone()
+    stage.players[chief].command("tp $name ${exactly(at)}")
+    stage.arrive(who, dimension)?
+}
+
+/// Moves in one go, at most a few blocks. Unlike `walk`, this does not go on if the server takes the
+/// player elsewhere, as a portal does.
+priv fn Stage.step(mut stage: Stage, who: u64, to: world.Vec3) needs { Outside } fails { Trouble } {
+    let _ = stage.try_walk(who, to, 10.0)?
+}
+
+/// A lit portal takes a player to the Nether, and the one that they come out of back again.
+priv fn nether_portal(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let corner = stage.light_portal(chief, bob)?
+    let entry = world.Vec3 { x: corner.x.to_f64() + 2.0, y: 151.0, z: corner.z.to_f64() + 0.5 }
+    let front = world.Vec3 { z: entry.z + 2.0, ..entry }
+    stage.players[chief].command("tp ${stage.players[bob].name} ${exactly(front)}")
+    stage.wait(bob, "being teleported") { player => player.at == front }?
+    stage.step(bob, entry)?
+    stage.arrive(bob, "the_nether")?
+    stage.wait(bob, "the portal in the Nether", { player => player.is_in_portal() }, 30)?
+    let there = stage.players[bob].at
+    // One block here is worth eight there, and a new portal is up to 16 blocks off.
+    let off = std.num.max((there.x - entry.x / 8.0).abs(), (there.z - entry.z / 8.0).abs())
+    expect(off < 18.0, "arrived at $there")?
+    // Nobody goes back before they left the portal. That needs a second or so.
+    stage.players[bob].fly()
+    let beside = world.Vec3 { z: there.z + 1.0, ..there }
+    stage.settle(500)?
+    stage.step(bob, beside)?
+    stage.settle(1000)?
+    stage.step(bob, there)?
+    stage.arrive(bob, "overworld")?
+    stage.wait(bob, "the first portal", { player => player.is_in_portal() }, 30)?
+    let back = stage.players[bob].at
+    expect(back.y == entry.y && (back.z - entry.z).abs() < 0.01, "came back at $back")?
+    stage.clear_portal(chief, corner)?
+}
+
+/// A charge in an anchor brings a player who died back to the Nether, once.
+priv fn respawn_anchor(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let name = stage.players[bob].name.clone()
+    let corner = stage.light_portal(chief, bob)?
+    let entry = world.Vec3 { x: corner.x.to_f64() + 2.0, y: 151.0, z: corner.z.to_f64() + 0.5 }
+    for who in [chief, bob] { stage.pass_portal(chief, who, entry, "the_nether")? }
+    stage.wait(chief, "the portal in the Nether", { player => player.is_in_portal() }, 30)?
+    let way_back = stage.players[chief].at
+    // Nobody goes through a portal again before they were out of it for a moment.
+    stage.players[chief].fly()
+    stage.step(chief, world.Vec3 { z: way_back.z + 1.0, ..way_back })?
+    let anchor = world.BlockPos { x: way_back.block().x + 8, y: 100, z: way_back.block().z }
+    let (x, z) = (anchor.x, anchor.z)
+    stage.players[chief].command("fill ${x - 2} 99 ${z - 2} ${x + 2} 99 ${z + 2} obsidian")
+    stage.players[chief].command("fill ${x - 2} 100 ${z - 2} ${x + 2} 103 ${z + 2} air")
+    stage.players[chief].command("setblock $x 100 $z respawn_anchor[charges=1]")
+    let beside = world.Vec3 { x: over(anchor, 0.0).x + 2.0, ..over(anchor, 0.0) }
+    stage.players[chief].command("tp $name ${exactly(beside)}")
+    stage.wait(bob, "the anchor", { player => player.property(anchor, "charges") == "1" }, 30)?
+    stage.wait(bob, "being teleported") { player => player.at == beside }?
+    stage.players[bob].select(8)
+    stage.settle(500)?
+    let _ = stage.players[bob].place_on(anchor)
+    stage.wait(bob, "the new respawn point") { player => player.reads("block.minecraft.set_spawn") }?
+    stage.players[chief].command("kill $name")
+    stage.wait(bob, "death") { player => player.deaths.len() == 1 }?
+    stage.respawn(bob)?
+    let now = stage.players[bob].at
+    expect(stage.players[bob].dimension == "the_nether", "came back in ${stage.players[bob].dimension}")?
+    let north = world.Vec3 { z: over(anchor, 0.0).z - 1.0, ..over(anchor, 0.0) }
+    expect(now == north, "came back at $now, and the anchor is at $anchor")?
+    stage.wait(bob, "the charge to go") { player => player.property(anchor, "charges") == "0" }?
+    stage.players[bob].announcements.clear()
+    // The server hears from both players in any order, and nothing hurts someone who is still loading.
+    stage.settle(500)?
+    stage.players[chief].command("kill $name")
+    stage.wait(bob, "another death") { player => player.deaths.len() == 2 }?
+    stage.respawn(bob)?
+    expect(stage.players[bob].dimension == "overworld", "an empty anchor led to ${stage.players[bob].dimension}")?
+    expect(stage.players[bob].announcements.contains(NO_RESPAWN_POINT), "nobody said that the anchor is empty")?
+    stage.pass_portal(chief, chief, way_back, "overworld")?
+    stage.clear_portal(chief, corner)?
+}
+
+/// What the server announces when a respawn point is gone, and when a player has won.
+priv const NO_RESPAWN_POINT: u8 = 0
+priv const CREDITS: u8 = 4
+
+/// An End portal leads to the platform in the End. The way back shows the credits first.
+priv fn end_portal(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let entry = world.BlockPos { y: 160, ..stage.players[bob].building_site()? }
+    let portal = gamedata.state.END_PORTAL
+    for who in [chief, bob] { stage.players[who].fly() }
+    stage.players[chief].command("tp @s ${stage.players[bob].name}")
+    stage.players[chief].command("setblock ${entry.x} 160 ${entry.z} end_portal")
+    stage.wait(bob, "the portal") { player => player.sees(portal, entry) }?
+    for who in [bob, chief] { stage.pass_portal(chief, who, over(entry, 0.4), "the_end")? }
+    let there = stage.players[bob].at
+    expect(there == (world.Vec3 { x: 100.5, y: 49.0, z: 0.5 }), "arrived at $there")?
+    expect(stage.players[bob].yaw == 90.0, "arrived looking to ${stage.players[bob].yaw}")?
+    stage.wait(bob, "the platform", { player => player.sees_platform() }, 30)?
+    // The next one to arrive clears this away.
+    let exit = world.BlockPos { x: 102, y: 49, z: 0 }
+    stage.players[chief].command("setblock 102 49 0 end_portal")
+    stage.wait(bob, "the way back") { player => player.sees(portal, exit) }?
+    stage.players[bob].fly()
+    stage.step(bob, over(exit, 0.4))?
+    stage.wait(bob, "the credits") { player => player.announcements.contains(CREDITS) }?
+    stage.settle(500)?
+    expect(stage.players[bob].dimension == "the_end", "did not wait for the end of the credits")?
+    stage.respawn(bob)?
+    expect(stage.players[bob].dimension == "overworld", "came back in ${stage.players[bob].dimension}")?
+    // The operator may have seen them in an earlier run.
+    stage.players[chief].command("tp @s ${exactly(over(exit, 0.4))}")
+    stage.wait(chief, "the operator to leave") { player =>
+        player.announcements.contains(CREDITS) || player.dimension == "overworld"
+    }?
+    if stage.players[chief].dimension != "overworld" { stage.respawn(chief)? }
+    stage.players[chief].command("tp @s ${stage.players[bob].name}")
+    stage.players[chief].command("setblock ${entry.x} 160 ${entry.z} air")
+    stage.wait(bob, "the portal to go") { player => player.sees_air(entry) }?
+}
+
+/// Whether the platform where players arrive in the End is whole.
+priv fn Player.sees_platform(player: Player) -> bool {
+    for x in 98i32..103 {
+        for z in -2i32..3 {
+            if !player.sees(gamedata.state.OBSIDIAN, world.BlockPos { x, y: 48, z }) { return false }
+        }
+    }
+    true
+}
