@@ -1,0 +1,380 @@
+namespace terrain
+
+/// The buffers and caches that sampling needs. Each worker has its own.
+pub struct Scratch {
+    priv cells: Vec<CacheCell> = []
+    priv spare: Vec<Vec<f32>> = []
+}
+
+priv struct CacheCell {
+    /// None until the first volume.
+    volume: Option<Volume> = .None
+    values: Vec<f32> = []
+    point: Option<CachedPoint> = .None
+}
+
+@derive(Copy)
+priv struct CachedPoint { x: i32, y: i32, z: i32, value: f32 }
+
+/// A scratch for the functions optimized so far.
+pub fn DensityGraph.new_scratch(g: DensityGraph) -> Scratch {
+    let cells: Vec<CacheCell> = []
+    for _ in 0..g.cell_count { cells.push(CacheCell {}) }
+    Scratch { cells }
+}
+
+/// Lends a buffer whose values are left over from earlier use.
+pub fn Scratch.take(mut s: Scratch, len: u64) -> Vec<f32> {
+    let .Some(buffer) = s.spare.try_pop() else { return Vec.filled(len, 0.0) }
+    if buffer.len() > len { buffer.truncate(len) }
+    buffer.reserve(len - buffer.len())
+    while buffer.len() < len { buffer.push(0.0) }
+    move buffer
+}
+
+pub fn Scratch.give(mut s: Scratch, move buffer: Vec<f32>) { s.spare.push(move buffer) }
+
+/// Writes `d` at every point of `volume` to `out`, in the volume's order.
+///
+/// `d` comes from `optimize`. This and `sample` can differ in the last bit, as in vanilla.
+pub fn DensityGraph.sample_volume(g: DensityGraph, mut s: Scratch, d: Density, mut out: [f32], volume: Volume) {
+    match g.node(d) {
+        .Constant { value } => std.slice.fill(mut out, value)
+        .Noise { noise, xz_scale, y_scale } => {
+            std.slice.fill(mut out, 0.0)
+            g.noises[noise.to_u64()].add_to_volume(mut out, volume, xz_scale, y_scale, 1.0)
+        }
+        .ShiftedNoise { noise, xz_scale, y_scale, x, y, z } => {
+            let shift_y = s.take(volume.len())
+            let shift_z = s.take(volume.len())
+            g.sample_volume(mut s, x, mut out, volume)
+            g.sample_volume(mut s, y, mut shift_y, volume)
+            g.sample_volume(mut s, z, mut shift_z, volume)
+            let source = g.noises[noise.to_u64()]
+            each_block(volume) { (i: u64, bx: i32, by: i32, bz: i32) -> () =>
+                let nx = bx.to_f64() * xz_scale + out[i].to_f64()
+                let ny = by.to_f64() * y_scale + shift_y[i].to_f64()
+                let nz = bz.to_f64() * xz_scale + shift_z[i].to_f64()
+                out[i] = source.sample(nx, ny, nz)
+            }
+            s.give(move shift_y)
+            s.give(move shift_z)
+        }
+        .ShiftB { noise } => {
+            let turned = Volume {
+                size_x: volume.size_z, size_y: volume.size_x, size_z: 1
+                min_x: volume.min_z, min_y: volume.min_x, min_z: 0
+                step_x: volume.step_z, step_y: volume.step_x, step_z: 1
+            }
+            let values = s.take(turned.len())
+            std.slice.fill(mut values, 0.0)
+            g.noises[noise.to_u64()].add_to_volume(mut values, turned, 0.25, 0.25, 4.0)
+            for x in 0..volume.size_x {
+                for z in 0..volume.size_z {
+                    let start = volume.index(x, 0, z)
+                    std.slice.fill(mut out[start..start + volume.size_y], values[turned.index(z, x, 0)])
+                }
+            }
+            s.give(move values)
+        }
+        .EndIslands | .Distance { .. } | .Gradient { .. } => {
+            each_block(volume) { (i: u64, x: i32, y: i32, z: i32) -> () => out[i] = g.sample(mut s, d, x, y, z) }
+        }
+        .Unary { op, input } => {
+            g.sample_volume(mut s, input, mut out, volume)
+            for x in mut out { x = apply_unary(op, x) }
+        }
+        .Binary { op, left, right } => g.binary_volume(mut s, op, left, right, mut out, volume)
+        .Clamp { input, min, max } => {
+            g.sample_volume(mut s, input, mut out, volume)
+            for x in mut out { x = clamp(x, min, max) }
+        }
+        .Lerp { alpha, first, second } => {
+            let a = s.take(volume.len())
+            let b = s.take(volume.len())
+            g.sample_volume(mut s, alpha, mut out, volume)
+            g.sample_volume(mut s, first, mut a, volume)
+            g.sample_volume(mut s, second, mut b, volume)
+            for i in 0..out.len() { out[i] = mix(out[i], a[i], b[i]) }
+            s.give(move a)
+            s.give(move b)
+        }
+        .RangeChoice { input, min, max, inside, outside } => {
+            let from = s.take(volume.len())
+            g.sample_volume(mut s, input, mut from, volume)
+            for x in mut from { x = if x >= min && x < max { 0.0 } else { 1.0 } }
+            g.select_volume(mut s, from, [inside, outside], mut out, volume)
+            s.give(move from)
+        }
+        .IntervalSelect { input, thresholds, list } => {
+            let from = s.take(volume.len())
+            g.sample_volume(mut s, input, mut from, volume)
+            for x in mut from { x = interval(g.thresholds[thresholds.to_u64()], x).to_f32() }
+            g.select_volume(mut s, from, g.lists[list.to_u64()], mut out, volume)
+            s.give(move from)
+        }
+        .Spline { spline, list } => {
+            let read = SplineInputs.new(g, list, .Volume { volume, index: 0 })
+            for i in 0..out.len() {
+                read.at = .Volume { volume, index: i }
+                out[i] = sample_spline(g.splines[spline.to_u64()], g, mut read, mut s)
+            }
+            for buffer in move read.buffers { if !buffer.is_empty() { s.give(move buffer) } }
+        }
+        .Cache { cell, input } => {
+            let c = cell.to_u64()
+            if s.cells[c].volume != Option.Some(volume) {
+                let values = std.mem.take(mut s.cells[c].values)
+                s.cells[c].volume = .None
+                s.give(move values)
+                let fresh = s.take(volume.len())
+                g.sample_volume(mut s, input, mut fresh, volume)
+                s.cells[c].values = move fresh
+                s.cells[c].volume = .Some(volume)
+            }
+            let _ = std.slice.copy_from(mut out, s.cells[c].values)
+        }
+        .Upscale { input, x, y, z } => g.upscale_volume(mut s, input, (x, y, z), mut out, volume)
+        .Slice { axis, coordinate, input } => g.pinned_volume(mut s, input, axis_mask(axis), coordinate, mut out, volume)
+        .Flatten { axes, input } => g.pinned_volume(mut s, input, axes, 0, mut out, volume)
+        .FindTopSurface { density, upper, lower, cell } => {
+            let flat = Volume { size_y: 1, min_y: 0, step_y: 1, ..volume }
+            let tops = s.take(flat.len())
+            g.sample_volume(mut s, upper, mut tops, flat)
+            each_block(flat) { (i: u64, x: i32, _: i32, z: i32) -> () =>
+                let top = g.top_surface(mut s, density, x, z, tops[i], lower, cell)
+                std.slice.fill(mut out[i * volume.size_y..(i + 1) * volume.size_y], top)
+            }
+            s.give(move tops)
+        }
+    }
+}
+
+/// Calls `f` with the index and position of every point.
+@inline(always)
+priv fn each_block(v: Volume, f: (u64, i32, i32, i32) -> ()) {
+    let i: u64 = 0
+    for x in 0..v.size_x {
+        for z in 0..v.size_z {
+            for y in 0..v.size_y {
+                f(i, v.block_x(x), v.block_y(y), v.block_z(z))
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn DensityGraph.binary_volume(
+    g: DensityGraph, mut s: Scratch, op: BinaryOp, left: Density, right: Density, mut out: [f32], volume: Volume,
+) {
+    if g.constant_of(right) is .Some(b) {
+        g.sample_volume(mut s, left, mut out, volume)
+        // Vanilla multiplies by the reciprocal, which rounds differently.
+        let (kind, by) = if op == .Div { (BinaryOp.Mul, 1.0 / b) } else { (op, b) }
+        for x in mut out { x = apply_binary(kind, x, by) }
+        return
+    }
+    if g.constant_of(left) is .Some(a) {
+        g.sample_volume(mut s, right, mut out, volume)
+        for x in mut out { x = apply_binary(op, a, x) }
+        return
+    }
+    let b = s.take(volume.len())
+    g.sample_volume(mut s, left, mut out, volume)
+    g.sample_volume(mut s, right, mut b, volume)
+    for i in 0..out.len() { out[i] = apply_binary(op, out[i], b[i]) }
+    s.give(move b)
+}
+
+/// Fills each point from the function that `choice` numbers, and samples only the functions chosen.
+pub fn DensityGraph.select_volume(
+    g: DensityGraph, mut s: Scratch, choice: [f32], from: [Density], mut out: [f32], volume: Volume,
+) {
+    let first = choice[0].to_u64()
+    g.sample_volume(mut s, from[first], mut out, volume)
+    for option in 0..from.len() {
+        let number = option.to_f32()
+        if option == first || !choice.any({ c => c == number }) { continue }
+        let values = s.take(volume.len())
+        g.sample_volume(mut s, from[option], mut values, volume)
+        for i in 0..out.len() { if choice[i] == number { out[i] = values[i] } }
+        s.give(move values)
+    }
+}
+
+priv fn interval(thresholds: [f32], x: f32) -> u64 {
+    for i in 0..thresholds.len() { if x < thresholds[i] { return i } }
+    thresholds.len()
+}
+
+/// Samples `input` at one coordinate of `axes`, and repeats it along them.
+pub fn DensityGraph.pinned_volume(
+    g: DensityGraph, mut s: Scratch, input: Density, axes: u8, at: i32, mut out: [f32], volume: Volume,
+) {
+    let small = volume
+    if axes & AXIS_X != 0 {
+        small.size_x = 1
+        small.min_x = at
+        small.step_x = 1
+    }
+    if axes & AXIS_Y != 0 {
+        small.size_y = 1
+        small.min_y = at
+        small.step_y = 1
+    }
+    if axes & AXIS_Z != 0 {
+        small.size_z = 1
+        small.min_z = at
+        small.step_z = 1
+    }
+    if small.len() == volume.len() {
+        g.sample_volume(mut s, input, mut out, small)
+        return
+    }
+    let values = s.take(small.len())
+    g.sample_volume(mut s, input, mut values, small)
+    let start: u64 = 0
+    for x in 0..volume.size_x {
+        for z in 0..volume.size_z {
+            let from = small.index(if small.size_x == 1 { 0 } else { x }, 0, if small.size_z == 1 { 0 } else { z })
+            if small.size_y == 1 { std.slice.fill(mut out[start..start + volume.size_y], values[from]) } else {
+                let _ = std.slice.copy_from(mut out[start..start + volume.size_y], values[from..from + volume.size_y])
+            }
+            start += volume.size_y
+        }
+    }
+    s.give(move values)
+}
+
+@overflow(wrap)
+pub fn DensityGraph.top_surface(
+    g: DensityGraph, mut s: Scratch, density: Density, x: i32, z: i32, upper: f32, lower: i32, cell: i32,
+) -> f32 {
+    let y = std.f32.floor(upper / cell.to_f32()).to_i32() * cell
+    while y > lower {
+        if g.sample(mut s, density, x, y, z) > 0.0 { return y.to_f32() }
+        y -= cell
+    }
+    lower.to_f32()
+}
+
+/// The value of `d` at one block. `d` comes from `optimize`.
+/// Coordinates from a data pack can be anything, and wrap around like Java's.
+@overflow(wrap)
+pub fn DensityGraph.sample(g: DensityGraph, mut s: Scratch, d: Density, x: i32, y: i32, z: i32) -> f32 {
+    match g.node(d) {
+        .Constant { value } => value
+        .Noise { noise, xz_scale, y_scale } =>
+            g.noises[noise.to_u64()].sample(x.to_f64() * xz_scale, y.to_f64() * y_scale, z.to_f64() * xz_scale)
+        .ShiftedNoise { noise, xz_scale, y_scale, x: shift_x, y: shift_y, z: shift_z } => {
+            let nx = x.to_f64() * xz_scale + g.sample(mut s, shift_x, x, y, z).to_f64()
+            let ny = y.to_f64() * y_scale + g.sample(mut s, shift_y, x, y, z).to_f64()
+            let nz = z.to_f64() * xz_scale + g.sample(mut s, shift_z, x, y, z).to_f64()
+            g.noises[noise.to_u64()].sample(nx, ny, nz)
+        }
+        .ShiftB { noise } => g.noises[noise.to_u64()].sample(z.to_f64() * 0.25, x.to_f64() * 0.25, 0.0) * 4.0
+        .EndIslands => if g.islands is .Some(islands) { end_island_density(islands, x, z) } else { 0.0 }
+        .Distance { x: px, y: py, z: pz, metric } => metric.measure((px - x).to_f32(), (py - y).to_f32(), (pz - z).to_f32())
+        .Gradient { axis, tiling, from, to, from_value, to_value } => {
+            let at = match axis { .X => x, .Y => y, .Z => z }
+            let range = to - from
+            let steps = match tiling {
+                .Clamp => (if from < to { clamp_i32(at, from, to) } else { clamp_i32(at, to, from) }) - from
+                .Repeat => floor_mod(at - from, range)
+                .Mirror => {
+                    let part = floor_mod(at - from, range)
+                    if floor_div(at - from, range) % 2 == 0 { part } else { range - part }
+                }
+            }
+            from_value + steps.to_f32() * ((to_value - from_value) / range.to_f32())
+        }
+        .Unary { op, input } => apply_unary(op, g.sample(mut s, input, x, y, z))
+        .Binary { op, left, right } => {
+            let a = g.sample(mut s, left, x, y, z)
+            // Skips the right side when it cannot matter.
+            if a == 0.0 && (op == .Mul || op == .Div) { return 0.0 }
+            if op == .Div && g.constant_of(right) is .Some(b) { return a * (1.0 / b) }
+            apply_binary(op, a, g.sample(mut s, right, x, y, z))
+        }
+        .Clamp { input, min, max } => clamp(g.sample(mut s, input, x, y, z), min, max)
+        .Lerp { alpha, first, second } => {
+            let t = g.sample(mut s, alpha, x, y, z)
+            if t == 0.0 { return g.sample(mut s, first, x, y, z) }
+            let b = g.sample(mut s, second, x, y, z)
+            if t == 1.0 { b } else { lerp(t, g.sample(mut s, first, x, y, z), b) }
+        }
+        .RangeChoice { input, min, max, inside, outside } => {
+            let from = g.sample(mut s, input, x, y, z)
+            g.sample(mut s, if from >= min && from < max { inside } else { outside }, x, y, z)
+        }
+        .IntervalSelect { input, thresholds, list } => {
+            let from = g.sample(mut s, input, x, y, z)
+            g.sample(mut s, g.lists[list.to_u64()][interval(g.thresholds[thresholds.to_u64()], from)], x, y, z)
+        }
+        .Spline { spline, list } => {
+            let read = SplineInputs.new(g, list, .Point { x, y, z })
+            sample_spline(g.splines[spline.to_u64()], g, mut read, mut s)
+        }
+        .Cache { cell, input } => {
+            let c = cell.to_u64()
+            if s.cells[c].point is .Some(p) && p.x == x && p.y == y && p.z == z { return p.value }
+            if s.cells[c].volume is .Some(v) && v.index_of_block(x, y, z) is .Some(i) { return s.cells[c].values[i] }
+            let value = g.sample(mut s, input, x, y, z)
+            s.cells[c].point = .Some(CachedPoint { x, y, z, value })
+            value
+        }
+        .Upscale { input, x: by_x, y: by_y, z: by_z } => g.upscale_point(mut s, input, (by_x, by_y, by_z), x, y, z)
+        .Slice { axis, coordinate, input } => match axis {
+            .X => g.sample(mut s, input, coordinate, y, z)
+            .Y => g.sample(mut s, input, x, coordinate, z)
+            .Z => g.sample(mut s, input, x, y, coordinate)
+        }
+        .Flatten { axes, input } => {
+            let px = if axes & AXIS_X != 0 { 0 } else { x }
+            let py = if axes & AXIS_Y != 0 { 0 } else { y }
+            let pz = if axes & AXIS_Z != 0 { 0 } else { z }
+            g.sample(mut s, input, px, py, pz)
+        }
+        .FindTopSurface { density, upper, lower, cell } => {
+            let from = g.sample(mut s, upper, x, 0, z)
+            g.top_surface(mut s, density, x, z, from, lower, cell)
+        }
+    }
+}
+
+@inline(always)
+priv fn clamp_i32(x: i32, min: i32, max: i32) -> i32 { if x < min { min } else if x > max { max } else { x } }
+
+@derive(Copy, Eq, std.Hash) priv enum Metric { Euclidean, EuclideanSquared, Manhattan, Chebyshev }
+
+priv fn Metric.measure(m: Metric, x: f32, y: f32, z: f32) -> f32 {
+    let (ax, ay, az) = (std.f32.abs(x), std.f32.abs(y), std.f32.abs(z))
+    match m {
+        .Euclidean => std.f64.sqrt((x * x + y * y + z * z).to_f64()).to_f32()
+        .EuclideanSquared => x * x + y * y + z * z
+        .Manhattan => ax + ay + az
+        .Chebyshev => std.f32.max(std.f32.max(ax, ay), az)
+    }
+}
+
+/// The islands far out in the End: each lies in an 8-block cell where a noise is low,
+/// at least 64 of the 16-block chunks from the center.
+priv fn end_island_density(islands: Simplex, x: i32, z: i32) -> f32 {
+    let (cell_x, cell_z) = (x / 8, z / 8)
+    let highest: f32 = -100.0
+    for ox in -12..=12i32 {
+        for oz in -12..=12i32 {
+            let cx = (cell_x / 2 + ox).to_i64()
+            let cz = (cell_z / 2 + oz).to_i64()
+            if cx * cx + cz * cz <= 4096 || islands.sample_2d(cx.to_f64(), cz.to_f64()) >= -0.9 { continue }
+            let spread = std.f32.abs(cx.to_f32()) * 3439.0 + std.f32.abs(cz.to_f32()) * 147.0
+            // Always a whole number, so the remainder can be taken exactly.
+            let slope = (spread.to_i64() % 13).to_f32() + 9.0
+            let dx = (cell_x % 2 - ox * 2).to_f32()
+            let dz = (cell_z % 2 - oz * 2).to_f32()
+            let height = clamp(100.0 - std.f64.sqrt((dx * dx + dz * dz).to_f64()).to_f32() * slope, -100.0, 80.0)
+            highest = std.f32.max(highest, height)
+        }
+    }
+    (highest - 8.0) / 128.0
+}

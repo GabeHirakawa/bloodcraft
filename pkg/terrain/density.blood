@@ -1,0 +1,266 @@
+/// Density functions: the arithmetic over noise that shapes the terrain.
+///
+/// A graph holds every function of one world generator. Loading adds functions as
+/// written; `optimize` then adds an equivalent that avoids repeated work, and only
+/// that one is sampled.
+namespace terrain
+
+/// A function in a `DensityGraph`.
+@derive(Copy, Eq, std.Hash)
+pub struct Density { priv id: u32 }
+
+@derive(Copy, Eq, std.Hash) priv enum Axis { X, Y, Z }
+
+/// Sets of axes that a function varies along.
+const AXIS_X: u8 = 1
+const AXIS_Y: u8 = 2
+const AXIS_Z: u8 = 4
+const ALL_AXES: u8 = 7
+
+priv fn axis_mask(a: Axis) -> u8 {
+    match a { .X => AXIS_X, .Y => AXIS_Y, .Z => AXIS_Z }
+}
+
+@derive(Copy, Eq, std.Hash) priv enum Tiling { Clamp, Repeat, Mirror }
+@derive(Copy, Eq, std.Hash)
+priv enum UnaryOp { Abs, Square, Cube, Sqrt, HalfNegative, QuarterNegative, Reciprocal, Negate, Squeeze, Log, Sign }
+@derive(Copy, Eq, std.Hash) priv enum BinaryOp { Add, Sub, Mul, Div, Min, Max }
+
+/// `noise` fields index the graph's noises, and `list` fields its lists of functions.
+@derive(Copy, Eq, std.Hash)
+priv enum Node {
+    Constant { value: f32 }
+    Noise { noise: u32, xz_scale: f64, y_scale: f64 }
+    ShiftedNoise { noise: u32, xz_scale: f64, y_scale: f64, x: Density, y: Density, z: Density }
+    /// Samples a noise at (z, x, 0), four times as coarse and as strong.
+    ShiftB { noise: u32 }
+    EndIslands
+    Distance { x: i32, y: i32, z: i32, metric: Metric }
+    Gradient { axis: Axis, tiling: Tiling, from: i32, to: i32, from_value: f32, to_value: f32 }
+    Unary { op: UnaryOp, input: Density }
+    Binary { op: BinaryOp, left: Density, right: Density }
+    Clamp { input: Density, min: f32, max: f32 }
+    Lerp { alpha: Density, first: Density, second: Density }
+    RangeChoice { input: Density, min: f32, max: f32, inside: Density, outside: Density }
+    /// Picks from `list` by how many of the ascending thresholds `input` reaches.
+    IntervalSelect { input: Density, thresholds: u32, list: u32 }
+    Spline { spline: u32, list: u32 }
+    /// Remembers the last volume and the last point.
+    Cache { cell: u32, input: Density }
+    Upscale { input: Density, x: Upscaling, y: Upscaling, z: Upscaling }
+    Slice { axis: Axis, coordinate: i32, input: Density }
+    /// Samples at 0 on `axes`, along which the input does not vary.
+    Flatten { axes: u8, input: Density }
+    /// The highest multiple of `cell` below `upper` where `density` is positive, or `lower`.
+    FindTopSurface { density: Density, upper: Density, lower: i32, cell: i32 }
+}
+
+pub struct DensityGraph {
+    priv nodes: Vec<Node> = []
+    /// The axes that each node varies along.
+    priv axes: Vec<u8> = []
+    priv ids: Map<Node, u32>
+    priv optimized: Map<Density, Density>
+    priv noises: Vec<OctaveNoise> = []
+    priv splines: Vec<Spline> = []
+    priv thresholds: Vec<Vec<f32>> = []
+    priv lists: Vec<Vec<Density>> = []
+    priv islands: Option<Simplex> = .None
+    priv cell_count: u32 = 0
+}
+
+pub fn DensityGraph.new() -> DensityGraph { DensityGraph { ids: Map.new(), optimized: Map.new() } }
+
+@inline pub fn DensityGraph.node(g: DensityGraph, d: Density) -> Node { g.nodes[d.id.to_u64()] }
+
+@inline priv fn DensityGraph.axes_of(g: DensityGraph, d: Density) -> u8 { g.axes[d.id.to_u64()] }
+
+pub fn DensityGraph.constant_of(g: DensityGraph, d: Density) -> Option<f32> {
+    if g.node(d) is .Constant { value } { .Some(value) } else { .None }
+}
+
+/// Adds a function, or finds the equal one that is already there.
+pub fn DensityGraph.add(mut g: DensityGraph, node: Node) -> Density {
+    if g.simplified(node) is .Some(simpler) { return simpler }
+    if g.ids.lookup(node) is .Some(id) { return Density { id } }
+    let id = g.nodes.len().to_u32()
+    let axes = g.domain(node)
+    g.nodes.push(node)
+    g.axes.push(axes)
+    g.ids.insert(node, id)
+    Density { id }
+}
+
+pub fn DensityGraph.constant(mut g: DensityGraph, value: f32) -> Density { g.add(Node.Constant { value }) }
+
+/// Finds an existing function that equals `node`. The constants of blending make these
+/// common: this server never blends with chunks from older versions.
+priv fn DensityGraph.simplified(mut g: DensityGraph, node: Node) -> Option<Density> {
+    match node {
+        .Unary { op, input } => if g.constant_of(input) is .Some(x) { .Some(g.constant(apply_unary(op, x))) } else { .None }
+        .Binary { op, left, right } => {
+            let a = g.constant_of(left)
+            let b = g.constant_of(right)
+            if a is .Some(x) && b is .Some(y) { return .Some(g.constant(apply_binary(op, x, y))) }
+            if op == .Add && a is .Some(x) && x == 0.0 { return .Some(right) }
+            if op == .Add && b is .Some(y) && y == 0.0 { return .Some(left) }
+            .None
+        }
+        .Lerp { alpha, first, second } => {
+            let .Some(a) = g.constant_of(alpha) else { return .None }
+            if a == 0.0 { .Some(first) } else if a == 1.0 { .Some(second) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn DensityGraph.list_axes(g: DensityGraph, list: u32) -> u8 {
+    let axes: u8 = 0
+    for d in g.lists[list.to_u64()] { axes |= g.axes_of(d) }
+    axes
+}
+
+priv fn DensityGraph.domain(g: DensityGraph, node: Node) -> u8 {
+    match node {
+        .Constant { .. } => 0
+        .Noise { xz_scale, y_scale, .. } => noise_axes(xz_scale, y_scale)
+        .ShiftedNoise { xz_scale, y_scale, x, y, z, .. } =>
+            noise_axes(xz_scale, y_scale) | g.axes_of(x) | g.axes_of(y) | g.axes_of(z)
+        .ShiftB { .. } | .EndIslands => AXIS_X | AXIS_Z
+        .Distance { .. } => ALL_AXES
+        .Gradient { axis, .. } => axis_mask(axis)
+        .Unary { input, .. } | .Clamp { input, .. } | .Cache { input, .. } | .Upscale { input, .. } => g.axes_of(input)
+        .Binary { left, right, .. } => g.axes_of(left) | g.axes_of(right)
+        .Lerp { alpha, first, second } => g.axes_of(alpha) | g.axes_of(first) | g.axes_of(second)
+        .RangeChoice { input, inside, outside, .. } => g.axes_of(input) | g.axes_of(inside) | g.axes_of(outside)
+        .IntervalSelect { input, list, .. } => g.axes_of(input) | g.list_axes(list)
+        .Spline { list, .. } => g.list_axes(list)
+        .Slice { axis, input, .. } => g.axes_of(input) & ~axis_mask(axis)
+        .Flatten { axes, input } => g.axes_of(input) & ~axes
+        .FindTopSurface { density, upper, .. } => (g.axes_of(density) | g.axes_of(upper)) & ~AXIS_Y
+    }
+}
+
+priv fn noise_axes(xz_scale: f64, y_scale: f64) -> u8 {
+    (if xz_scale == 0.0 { 0u8 } else { AXIS_X | AXIS_Z }) | (if y_scale == 0.0 { 0u8 } else { AXIS_Y })
+}
+
+/// Adds a version of `d` that samples each input only along the axes it varies along,
+/// and gives every `Cache` its own cell.
+pub fn DensityGraph.optimize(mut g: DensityGraph, d: Density) -> Density { g.optimize_within(d, ALL_AXES) }
+
+/// `around` holds the axes that the function using `d` varies along.
+priv fn DensityGraph.optimize_within(mut g: DensityGraph, d: Density, around: u8) -> Density {
+    let own = g.axes_of(d)
+    if own == 0 && g.constant_of(d).is_some() { return d }
+    let body = g.optimized.lookup(d) ?? {
+        let made = g.optimize_node(g.node(d), own)
+        g.optimized.insert(d, made)
+        made
+    }
+    let unused = around & ~own
+    if unused == 0 { body } else { g.add(.Flatten { axes: unused, input: body }) }
+}
+
+priv fn DensityGraph.optimize_node(mut g: DensityGraph, node: Node, own: u8) -> Density {
+    let changed: Node = match node {
+        .Constant { .. } | .Noise { .. } | .ShiftB { .. } | .EndIslands | .Distance { .. } | .Gradient { .. } | .Flatten { .. } => node
+        .ShiftedNoise { noise, xz_scale, y_scale, x, y, z } => {
+            let sx = g.optimize_within(x, own)
+            let sy = g.optimize_within(y, own)
+            let sz = g.optimize_within(z, own)
+            .ShiftedNoise { noise, xz_scale, y_scale, x: sx, y: sy, z: sz }
+        }
+        .Unary { op, input } => .Unary { op, input: g.optimize_within(input, own) }
+        .Binary { op, left, right } => {
+            let a = g.optimize_within(left, own)
+            let b = g.optimize_within(right, own)
+            .Binary { op, left: a, right: b }
+        }
+        .Clamp { input, min, max } => .Clamp { input: g.optimize_within(input, own), min, max }
+        .Lerp { alpha, first, second } => {
+            let t = g.optimize_within(alpha, own)
+            let a = g.optimize_within(first, own)
+            let b = g.optimize_within(second, own)
+            .Lerp { alpha: t, first: a, second: b }
+        }
+        .RangeChoice { input, min, max, inside, outside } => {
+            let from = g.optimize_within(input, own)
+            let a = g.optimize_within(inside, own)
+            let b = g.optimize_within(outside, own)
+            .RangeChoice { input: from, min, max, inside: a, outside: b }
+        }
+        .IntervalSelect { input, thresholds, list } => {
+            let from = g.optimize_within(input, own)
+            .IntervalSelect { input: from, thresholds, list: g.optimize_list(list, own) }
+        }
+        .Spline { spline, list } => .Spline { spline, list: g.optimize_list(list, own) }
+        .Cache { input, .. } => {
+            // Functions with different shapes share the cell, so its input is not cut to one of them.
+            let shared = g.optimize_within(input, ALL_AXES)
+            let cell = g.cell_count
+            g.cell_count += 1
+            .Cache { cell, input: shared }
+        }
+        .Upscale { input, x, y, z } => .Upscale { input: g.optimize_within(input, own), x, y, z }
+        .Slice { axis, coordinate, input } => .Slice { axis, coordinate, input: g.optimize_within(input, own) }
+        .FindTopSurface { density, upper, lower, cell } => {
+            let a = g.optimize_within(density, own)
+            let b = g.optimize_within(upper, own)
+            .FindTopSurface { density: a, upper: b, lower, cell }
+        }
+    }
+    g.add(changed)
+}
+
+priv fn DensityGraph.optimize_list(mut g: DensityGraph, list: u32, own: u8) -> u32 {
+    let inputs = g.lists[list.to_u64()].clone()
+    let changed: Vec<Density> = []
+    for d in inputs { changed.push(g.optimize_within(d, own)) }
+    g.add_list(move changed)
+}
+
+pub fn DensityGraph.add_list(mut g: DensityGraph, move list: Vec<Density>) -> u32 {
+    g.lists.push(move list)
+    (g.lists.len() - 1).to_u32()
+}
+
+@inline(always)
+priv fn apply_unary(op: UnaryOp, x: f32) -> f32 {
+    match op {
+        .Abs => std.f32.abs(x)
+        .Square => x * x
+        .Cube => x * x * x
+        .Sqrt => std.f32.sqrt(x)
+        .HalfNegative => if x > 0.0 { x } else { x * 0.5 }
+        .QuarterNegative => if x > 0.0 { x } else { x * 0.25 }
+        .Reciprocal => 1.0 / x
+        .Negate => -x
+        .Squeeze => {
+            let c = clamp(x, -1.0, 1.0)
+            c / 2.0 - c * c * c / 24.0
+        }
+        .Log => std.f64.ln(x.to_f64()).to_f32()
+        .Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+    }
+}
+
+@inline(always)
+priv fn apply_binary(op: BinaryOp, a: f32, b: f32) -> f32 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => a / b
+        // Not a number wins from either side, as in Java.
+        .Min => if b < a || std.f32.is_nan(b) { b } else { a }
+        .Max => if b > a || std.f32.is_nan(b) { b } else { a }
+    }
+}
+
+@inline(always)
+priv fn clamp(x: f32, min: f32, max: f32) -> f32 { if x < min { min } else if x > max { max } else { x } }
+
+/// `lerp`, but exact at both ends.
+@inline(always)
+priv fn mix(t: f32, a: f32, b: f32) -> f32 { if t == 0.0 { a } else if t == 1.0 { b } else { lerp(t, a, b) } }
