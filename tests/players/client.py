@@ -15,6 +15,7 @@ from typing import Any, Callable, TypeVar
 from . import protocol
 from .chunk import OVERWORLD_SECTIONS, Chunk, read_chunk
 from .commands import Commands
+from .recipes import BookEntry, read_display, read_entry
 from .wire import Reader, WireError, Writer, plain_text
 
 T = TypeVar("T")
@@ -248,6 +249,12 @@ class Player:
         #: What a furnace or brewing stand shows of its progress, by index.
         self.numbers: dict[int, int] = {}
         self.carried: Stack | None = None
+        #: The recipe book, by the numbers that the server gives its entries.
+        self.recipes: dict[int, BookEntry] = {}
+        #: Whether the book of each kind of window is open, and whether it filters.
+        self.book_settings: list[tuple[bool, bool]] = []
+        #: The item that the recipe shown in the grid would make.
+        self.ghost: int | None = None
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
         self._sequence = 0
@@ -808,6 +815,23 @@ class Player:
         slot = r.i16()
         self.windows[window][slot] = self._item(r)
 
+    def _play_recipe_book_settings(self, r: Reader) -> None:
+        self.book_settings = [(r.boolean(), r.boolean()) for _ in range(4)]
+
+    def _play_recipe_book_add(self, r: Reader) -> None:
+        entries = r.many(lambda: read_entry(r))
+        if r.boolean():
+            self.recipes.clear()
+        self.recipes.update((entry.number, entry) for entry in entries)
+
+    def _play_recipe_book_remove(self, r: Reader) -> None:
+        for number in r.many(r.varint):
+            self.recipes.pop(number, None)
+
+    def _play_place_ghost_recipe(self, r: Reader) -> None:
+        r.varint()
+        self.ghost = read_display(r)
+
     def _play_set_cursor_item(self, r: Reader) -> None:
         self.carried = self._item(r)
 
@@ -866,6 +890,23 @@ class Player:
     def point_in_bundle(self, slot: int, index: int) -> None:
         """Scroll to an item in the bundle in a slot, or to none with -1."""
         self.connection.send("bundle_item_selected", Writer().varint(slot).varint(index & 0xFFFFFFFF))
+
+    def recipe_for(self, item: int) -> BookEntry | None:
+        """The first entry of the recipe book that makes an item."""
+        return next((entry for entry in self.recipes.values() if entry.makes == item), None)
+
+    def place_recipe(self, entry: BookEntry, everything: bool = False) -> None:
+        """Click a recipe in the book, with shift for as many as possible."""
+        body = Writer().varint(self.window).varint(entry.number).boolean(everything)
+        self.connection.send("place_recipe", body)
+
+    def leave_book(self, kind: int, is_open: bool, filters: bool) -> None:
+        """Open or shut the book of one kind of window."""
+        body = Writer().varint(kind).boolean(is_open).boolean(filters)
+        self.connection.send("recipe_book_change_settings", body)
+
+    def see_recipe(self, entry: BookEntry) -> None:
+        self.connection.send("recipe_book_seen_recipe", Writer().varint(entry.number))
 
     def switch_cell(self, slot: int, opened: bool) -> None:
         """Open or shut a cell of a crafter."""

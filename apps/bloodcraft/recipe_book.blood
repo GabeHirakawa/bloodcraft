@@ -1,0 +1,185 @@
+/// The recipes that players know, what unlocks them, and crafting from the book.
+namespace bloodcraft
+
+priv const KNOWN: u8 = 1
+/// Unlocked, but the player has not looked at it yet.
+priv const NEW: u8 = 2
+
+/// The saved names of `BookSettings.open` and `filtering`, by `protocol.BookKind`.
+priv const SETTING_NAMES: [(str, str); 4] = [
+    ("isGuiOpen", "isFilteringCraftable"),
+    ("isFurnaceGuiOpen", "isFurnaceFilteringCraftable"),
+    ("isBlastingFurnaceGuiOpen", "isBlastingFurnaceFilteringCraftable"),
+    ("isSmokerGuiOpen", "isSmokerFilteringCraftable"),
+]
+
+pub struct RecipeBook {
+    /// `KNOWN` and `NEW`, by the recipe's index.
+    marks: Vec<u8>
+    /// By `protocol.BookKind`.
+    pub settings: Vec<protocol.BookSettings>
+    /// The item in each slot when recipes were last unlocked, plus 1. 0 for an empty one.
+    seen: Vec<u32>
+    /// Whether the player got what everybody knows.
+    began: bool
+}
+
+pub fn RecipeBook.new() -> RecipeBook {
+    RecipeBook {
+        marks: Vec.filled(gamedata.recipe_count().to_u64(), 0)
+        settings: Vec.filled(protocol.BOOK_KINDS.to_u64(), protocol.BookSettings { open: false, filtering: false })
+        seen: Vec.filled(menus.INVENTORY_SLOTS, 0)
+        began: false
+    }
+}
+
+/// Reads the field `recipeBook` of a saved player. Leaves out recipes that this version lacks.
+pub fn RecipeBook.load(saved: nbt.Compound) -> RecipeBook {
+    let book = RecipeBook.new()
+    for (field, mark) in [("recipes", KNOWN), ("toBeDisplayed", NEW)] {
+        for tag in saved.get_list_view(field) ?? [] {
+            let .String(name) = tag else { continue }
+            if gamedata.Recipe.from_name(name) is .Some(recipe) && recipe.display_count() > 0 {
+                book.marks[recipe.index.to_u64()] |= mark
+            }
+        }
+    }
+    for i in 0..SETTING_NAMES.len() {
+        let (open, filtering) = SETTING_NAMES[i].clone()
+        book.settings[i] = protocol.BookSettings {
+            open: saved.get_bool(open) ?? false, filtering: saved.get_bool(filtering) ?? false,
+        }
+    }
+    book
+}
+
+pub fn RecipeBook.save(book: RecipeBook) -> nbt.Compound {
+    let saved = nbt.Compound.new()
+    for (field, mark) in [("recipes", KNOWN), ("toBeDisplayed", NEW)] {
+        saved.insert(field.clone(), .List([.String(recipe.name()) for recipe in book.marked(mark)]))
+    }
+    for i in 0..SETTING_NAMES.len() {
+        let (open, filtering) = SETTING_NAMES[i].clone()
+        saved.insert(open, nbt.Tag.from_bool(book.settings[i].open))
+        saved.insert(filtering, nbt.Tag.from_bool(book.settings[i].filtering))
+    }
+    saved
+}
+
+priv fn RecipeBook.marked(book: RecipeBook, mark: u8) -> Vec<gamedata.Recipe> {
+    [gamedata.Recipe { index: i.to_u16() } for i in 0..book.marks.len() if book.marks[i] & mark != 0]
+}
+
+pub fn RecipeBook.knows(book: RecipeBook, recipe: gamedata.Recipe) -> bool {
+    book.marks[recipe.index.to_u64()] & KNOWN != 0
+}
+
+/// The player looked at the recipe.
+pub fn RecipeBook.see(mut book: RecipeBook, recipe: gamedata.Recipe) {
+    if book.knows(recipe) { book.marks[recipe.index.to_u64()] = KNOWN }
+}
+
+/// Tells a client that just joined all about the book.
+pub fn RecipeBook.send(book: RecipeBook, mut out: protocol.Packets) {
+    out.book_settings(book.settings)
+    let entries = [
+        protocol.BookEntry { recipe, announced: false, highlighted: book.marks[recipe.index.to_u64()] & NEW != 0 }
+        for recipe in book.marked(KNOWN)
+    ]
+    out.add_recipes(entries, true)
+}
+
+/// Adds recipes to a player's book. Answers how many entries are new.
+pub fn Player.learn(mut player: Player, recipes: [gamedata.Recipe]) -> u32 {
+    let entries: Vec<protocol.BookEntry> = []
+    let count: u32 = 0
+    for recipe in recipes {
+        if recipe.display_count() == 0 || player.book.knows(recipe) { continue }
+        player.book.marks[recipe.index.to_u64()] = KNOWN | NEW
+        entries.push(protocol.BookEntry { recipe, announced: recipe.is_announced(), highlighted: true })
+        count += recipe.display_count().to_u32()
+    }
+    if !entries.is_empty() { player.out.add_recipes(entries, false) }
+    count
+}
+
+/// What unlocks recipes, turned around so that a new item leads to its recipes.
+pub struct Unlocks {
+    /// The recipes of item `i` are `recipes` from `starts[i]` to `starts[i + 1]`.
+    starts: Vec<u64>
+    recipes: Vec<gamedata.Recipe>
+    /// By everything but items.
+    events: Vec<(gamedata.UnlockEvent, gamedata.Recipe)>
+}
+
+pub fn Unlocks.new() -> Unlocks {
+    let by_item: Vec<Vec<gamedata.Recipe>> = [[] for _ in 0..gamedata.registry.ITEM.len()]
+    let events: Vec<(gamedata.UnlockEvent, gamedata.Recipe)> = []
+    for index in 0..gamedata.recipe_count() {
+        let recipe = gamedata.Recipe { index }
+        if !(recipe.unlock_event() is .Never) { events.push((recipe.unlock_event(), recipe)) }
+        for i in 0..recipe.unlock_count() {
+            let matcher = recipe.unlocked_by(i)
+            for at in 0..matcher.len() { by_item[matcher.at(at).to_u64()].push(recipe) }
+        }
+    }
+    let starts: Vec<u64> = [0]
+    let recipes: Vec<gamedata.Recipe> = []
+    for one in by_item {
+        for recipe in one { recipes.push(recipe) }
+        starts.push(recipes.len())
+    }
+    Unlocks { starts, recipes, events }
+}
+
+priv fn Unlocks.add_event(unlocks: Unlocks, event: gamedata.UnlockEvent, mut found: Vec<gamedata.Recipe>) {
+    for (by, recipe) in unlocks.events { if by == event { found.push(recipe) } }
+}
+
+/// Unlocks what players' new items and surroundings show them.
+pub fn Game.unlock_recipes(mut game: Game) {
+    for who in 0..game.players.len() {
+        if game.players[who].leaving { continue }
+        let found: Vec<gamedata.Recipe> = []
+        let filled: u64 = 0
+        let changed = false
+        // Not the crafting grid, which is no part of the inventory in vanilla.
+        for slot in menus.ARMOR_START..menus.INVENTORY_SLOTS {
+            let item: u32 = match game.players[who].inventory[slot] { .Some(stack) => stack.item.id.to_u32() + 1, .None => 0 }
+            if item != 0 { filled += 1 }
+            if item == game.players[who].book.seen[slot] { continue }
+            game.players[who].book.seen[slot] = item
+            changed = true
+            if item == 0 { continue }
+            let at = item.to_u64() - 1
+            for i in game.unlocks.starts[at]..game.unlocks.starts[at + 1] { found.push(game.unlocks.recipes[i]) }
+        }
+        if changed && filled >= gamedata.CROWDED_SLOTS { game.unlocks.add_event(.FillingSlots, mut found) }
+        if !game.players[who].book.began {
+            game.players[who].book.began = true
+            game.unlocks.add_event(.Joining, mut found)
+        }
+        if game.block_at(game.players[who].position.block()) == .Some(gamedata.block.WATER) {
+            game.unlocks.add_event(.EnteringWater, mut found)
+        }
+        if !found.is_empty() { let _ = game.players[who].learn(found) }
+    }
+}
+
+/// Fills the grid or furnace that a player looks at with what a recipe takes.
+pub fn Game.place_recipe(mut game: Game, who: u64, window: u32, display: u32, all: bool) {
+    if window != game.players[who].window.number || game.players[who].mode is .Spectator { return }
+    if !game.window_stands(who) { return }
+    let .Some(recipe) = gamedata.Recipe.from_display(display) else { return }
+    if !game.players[who].book.knows(recipe) { return }
+    game.borrow_slots(who)
+    let owner = game.players[who].owner()
+    let placing = game.players[who].window.menu.place_recipe(mut game.players[who].inventory, recipe, all, owner)
+    game.return_slots(who)
+    if placing.is_missing {
+        let shown = (display - recipe.first_display().to_u32()).to_u8()
+        game.players[who].out.ghost_recipe(window, recipe, shown)
+    }
+    game.settle_window(who)
+    for stack in move placing.fallen { let _ = game.throw_item(who, stack) }
+}
