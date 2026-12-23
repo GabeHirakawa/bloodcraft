@@ -849,6 +849,9 @@ class Player:
         """Throws a new stack, as creative players do from the inventory window."""
         self.set_creative(-1, item, count)
 
+    def sneak(self, on: bool) -> None:
+        self.connection.send("player_input", Writer().u8(0x20 if on else 0))
+
     def place_on(self, pos: Position) -> int:
         """Use the held item on the top face of a block."""
         self._sequence += 1

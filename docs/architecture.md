@@ -16,7 +16,7 @@ A package may depend only on packages above it in this table.
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
-| `pkg/machines` | Furnaces and brewing stands: what a tick of work does to their slots | none | Add inventories and crafting |
+| `pkg/machines` | Furnaces and brewing stands: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
@@ -206,6 +206,9 @@ ender chest shows `player.ender_chest`.
 - Whoever changes what a block holds calls `Game.slots_changed` with its position. That has the chunk
   saved, and wakes a furnace or brewing stand that had nothing to do. `Game.tick_machines` runs only
   those that are awake.
+- Hoppers (`hoppers.blood`) are always awake, from the moment that `ChunkStore.set_block` puts one in the
+  world. They work in the order in which they came, as in vanilla, because that decides how fast rows of
+  them are.
 - `container_saves.blood` takes `block_entities` out of a loaded chunk and gives them back when it is
   saved. Those that no system here knows, and unknown fields of the others, stay as they were.
 - A chest with a loot table fills up in `Game.unpack_loot`, when a player opens it or it breaks.
@@ -333,7 +336,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `chest_loot.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
