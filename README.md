@@ -66,3 +66,7 @@ package layout.
 The repository holds none of Mojang's jars, textures, sounds or data pack files. The tables in the
 `generated` folders, such as block states, recipes and loot, are facts about the game that
 [tools/extract](tools/extract/run.sh) read from the official server and wrote in a form of our own.
+
+## License
+
+[MIT](LICENSE). It covers this project's own code, not what belongs to Mojang.
