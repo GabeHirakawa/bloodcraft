@@ -23,8 +23,8 @@ Nothing is saved.
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
-is only read, never run. The same seed gives the same land, caves and ores as in vanilla. Plants and
-structures are still to come.
+is only read, never run. The same seed gives the same land, caves, ores and small plants as in vanilla.
+Trees and structures are still to come.
 
 ```sh
 ./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026
@@ -38,6 +38,8 @@ Type commands in the server's terminal, without the slash. `op NAME` makes a pla
 can then use commands in the game.
 
 Without `--seed`, the server picks one and prints it.
+
+New players start in creative mode, or in survival with `--survival`.
 
 Mojang's session server confirms every player's account, and connections are encrypted. `--offline`
 turns both off and lets anyone join under any name, so use it only for tests and trusted networks.
