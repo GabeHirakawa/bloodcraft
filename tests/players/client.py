@@ -211,6 +211,10 @@ class Stack:
     map: int | None = None
     #: What a cartography table is about to do to a map: 0 locks it and 1 enlarges it.
     map_work: int | None = None
+    #: What is written in a book, by pages.
+    pages: tuple[str, ...] = ()
+    #: The title and the author of a signed book.
+    signed: tuple[str, str] | None = None
 
 
 @dataclass
@@ -281,6 +285,8 @@ class Player:
         self.maps: dict[int, Map] = {}
         #: The last sign that the server opened for writing, and whether that was its front.
         self.editor: tuple[Position, bool] | None = None
+        #: How often the server had this player open the book in their hand.
+        self.books_opened = 0
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
         self._sequence = 0
@@ -291,6 +297,10 @@ class Player:
         self.vitals: list[tuple[float, int, float]] = []
         #: Each hit that the client saw: the victim, the kind of damage and who dealt it.
         self.hits: list[tuple[int, str, int | None]] = []
+        #: Each swing, critical hit and the like: whose, and what.
+        self.gestures: list[tuple[int, int]] = []
+        #: What changes the player's own attributes now, by the name of the change.
+        self.modifiers: dict[str, float] = {}
         #: Each push of the player's own body.
         self.pushes: list[tuple[float, float, float]] = []
         #: Each explosion: where, its power and how many blocks it reached.
@@ -595,6 +605,10 @@ class Player:
     def _play_open_sign_editor(self, r: Reader) -> None:
         self.editor = (r.block_pos(), r.boolean())
 
+    def _play_open_book(self, r: Reader) -> None:
+        r.varint()
+        self.books_opened += 1
+
     def _play_section_blocks_update(self, r: Reader) -> None:
         x, y, z = r.section_pos()
         for _ in range(r.count(4096)):
@@ -677,6 +691,17 @@ class Player:
         r.varint(), r.optional(r.vec3)
         name, _ = self.registries["minecraft:damage_type"][kind]
         self.hits.append((victim, name.removeprefix("minecraft:"), None if cause < 0 else cause))
+
+    def _play_animate(self, r: Reader) -> None:
+        self.gestures.append((r.varint(), r.u8()))
+
+    def _play_update_attributes(self, r: Reader) -> None:
+        entity = r.varint()
+        for _ in range(r.varint()):
+            r.varint(), r.f64()
+            for name, amount, _ in r.many(lambda: (r.string(), r.f64(), r.varint())):
+                if entity == self.entity_id:
+                    self.modifiers[name.removeprefix("minecraft:")] = amount
 
     def _play_set_entity_motion(self, r: Reader) -> None:
         entity, velocity = r.varint(), r.packed_velocity()
@@ -891,11 +916,25 @@ class Player:
                 stack = replace(stack, map=r.varint())
             elif component == known["map_post_processing"]:
                 stack = replace(stack, map_work=r.varint())
+            elif component == known["writable_book_content"]:
+                stack = replace(stack, pages=tuple(r.many(lambda: self._filtered(r, r.string))))
+            elif component == known["written_book_content"]:
+                signed = self._filtered(r, r.string), r.string()
+                r.varint()  # How often it was copied.
+                stack = replace(stack, signed=signed, pages=tuple(r.many(lambda: self._filtered(r, r.nbt))))
+                r.boolean()
             else:
                 raise WireError(f"test players cannot read component {component}")
         for _ in range(removed):
             r.varint()
         return stack
+
+    def _filtered(self, r: Reader, read: Callable[[], Any]) -> Any:
+        """Text that may come once more, without bad words."""
+        value = read()
+        if r.boolean():
+            read()
+        return value
 
     def _play_container_set_content(self, r: Reader) -> None:
         window = r.varint()
@@ -1096,6 +1135,17 @@ class Player:
         self.connection.send("set_creative_mode_slot", body)
         self.select(0)
 
+    def hold_enchanted(self, item: int, **levels: int) -> None:
+        """Like `hold`, with enchantments, whose ids depend on the server's registry."""
+        names = [name.removeprefix("minecraft:") for name, _ in self.registries["minecraft:enchantment"]]
+        contents = Writer().varint(len(levels))
+        for name, level in levels.items():
+            contents.varint(names.index(name)).varint(level)
+        body = Writer().i16(36).varint(1).varint(item).varint(1).varint(0)
+        body.varint(protocol.COMPONENTS["enchantments"]).varint(len(contents.bytes())).raw(contents.bytes())
+        self.connection.send("set_creative_mode_slot", body)
+        self.select(0)
+
     def throw(self, item: int, count: int) -> None:
         """Throws a new stack, as creative players do from the inventory window."""
         self.set_creative(-1, item, count)
@@ -1109,6 +1159,12 @@ class Player:
         body = Writer().varint(0).block_pos(pos).varint(1).f32(0.5).f32(1.0).f32(0.5)
         self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
         return self._sequence
+
+    def touch(self, pos: Position, face: int, x: float, y: float, z: float) -> None:
+        """Use the held item at a point of a block's side. The faces 2 to 5 are north, south, west and east."""
+        self._sequence += 1
+        body = Writer().varint(0).block_pos(pos).varint(face).f32(x).f32(y).f32(z)
+        self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
 
     def use(self, yaw: float, pitch: float) -> int:
         """Use the held item on whatever is in this direction."""
@@ -1132,6 +1188,16 @@ class Player:
         for line in lines:
             body.string(line)
         self.connection.send("sign_update", body.varint(front))
+
+    def write_book(self, slot: int, pages: list[str], title: str | None = None) -> None:
+        """Write into the book in a slot of the hotbar. With a title, sign it."""
+        body = Writer().varint(slot).varint(len(pages))
+        for page in pages:
+            body.string(page)
+        body.boolean(title is not None)
+        if title is not None:
+            body.string(title)
+        self.connection.send("edit_book", body)
 
     def pick(self, pos: Position, with_data: bool) -> None:
         """Press the pick block key, with or without the control key."""

@@ -11,16 +11,16 @@ A package may depend only on packages above it in this table.
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, blasts | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
-| `pkg/combat` | Health, hunger, damage, melee and status effects: what a blow, a fall or a potion does to a body | none | Add mobs and combat |
+| `pkg/combat` | Health, hunger, damage, melee, enchantments and status effects: what a blow, a fall or a potion does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/maps` | The maps that players draw: colors, markers, their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
-| `pkg/machines` | Furnaces and brewing stands: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
+| `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
-| `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
+| `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
@@ -159,8 +159,10 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
   two in `stronghold_rooms.blood` and `fortress_rooms.blood`. `temple.blood` places what is a single
   building: desert pyramids, jungle temples and swamp huts. `monument.blood` lays out the maze in an ocean
-  monument, and `monument_rooms.blood` has its parts. Those who live in structures and what is in the
-  chests are missing.
+  monument, and `monument_rooms.blood` has its parts. Those who live in structures are missing.
+- `generate` also answers what the chunk's chests, spawners, bee nests and the like hold, in the format of
+  saves, from `contents.blood`. The app takes it in like the block entities of a chunk that was saved. A
+  chest has the name of a loot table and vanilla's seed for it, so it gives the same items as there.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -270,6 +272,17 @@ ender chest shows `player.ender_chest`.
 - `container_saves.blood` takes `block_entities` out of a loaded chunk and gives them back when it is
   saved. Those that no system here knows, and unknown fields of the others, stay as they were.
 - A chest with a loot table fills up in `Game.unpack_loot`, when a player opens it or it breaks.
+
+## Blocks that show items
+
+Lecterns, jukeboxes, chiseled bookshelves, shelves, campfires and decorated pots are containers too, but
+players put single items in without a window. `displays.blood` has what a click on each does.
+
+- Other code changes their slots as it does those of a chest. `Game.settle_display`, which
+  `Game.slots_changed` calls, then brings the block state and the music in line.
+- A jukebox that plays is a redstone source, and so stops the hoppers beside it until the song ends.
+- Clients see the items on shelves and campfires through `Game.send_block_data`. What a pot holds stays secret.
+- `books.blood` takes what players write. Only the server signs a book, because the author must be true.
 
 ## Blocks with words and looks
 
@@ -441,13 +454,16 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
+| Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
+| Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
+| Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
@@ -456,7 +472,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Status effects, potions | `effects.blood`, `splashes.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
-| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
+| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in

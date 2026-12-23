@@ -64,15 +64,17 @@ ITEMS = (
     "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye "
     "dispenser dropper crafter barrel lava_bucket bundle composter pumpkin_pie bone_meal "
     "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion "
-    "oak_sign glow_ink_sac honeycomb"
+    "oak_sign glow_ink_sac honeycomb "
+    "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
     *("bundle_contents", "map_id", "map_post_processing", "potion_contents"),
+    *("writable_book_content", "written_book_content"),
 )
 MENUS = (
     *("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand", "enchantment", "anvil"),
-    *("grindstone", "smithing", "stonecutter", "loom", "generic_3x3", "crafter_3x3", "hopper", "cartography_table"),
+    *("grindstone", "smithing", "stonecutter", "loom", "generic_3x3", "crafter_3x3", "hopper", "cartography_table", "lectern"),
 )
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
