@@ -382,12 +382,19 @@ async def _clearing(player: Player, suits: Callable[[Position], bool] = lambda _
 def _open_side(player: Player, spot: Position, steps: int) -> tuple[int, int] | None:
     """A side of `spot` where cattle can walk so far, and a player can fly above them."""
     x, ground, z = spot
+
+    def top(x: int, z: int) -> int | None:
+        chunk = player.chunks.get((x >> 4, z >> 4))
+        y = chunk.top(x, z) if chunk else None
+        return y if y is not None and player.block((x, y, z)) in protocol.FIRM_STATES else None
+
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        strip = [
-            (x + dx * step + dz * wide, z + dz * step + dx * wide) for step in range(1, steps + 1) for wide in (-1, 0, 1)
-        ]
-        tops = [chunk.top(*at) if (chunk := player.chunks.get((at[0] >> 4, at[1] >> 4))) else None for at in strip]
-        if all(top is not None and abs(top - ground) <= 1 for top in tops):
+        for wide in (-1, 0, 1):
+            lane = [ground] + [top(x + dx * step + dz * wide, z + dz * step + dx * wide) for step in range(1, steps + 1)]
+            # One block at a time, and never far up or down.
+            if any(b is None or abs(b - ground) > 1 or a is None or abs(b - a) > 1 for a, b in zip(lane, lane[1:])):
+                break
+        else:
             return dx, dz
     return None
 
