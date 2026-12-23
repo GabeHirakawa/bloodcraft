@@ -15,6 +15,7 @@ pub struct Pet {
     /// Which of its kind's looks and voices it has: ids in the registries of its kind.
     pub variant: u16
     pub voice: u16
+    pub feline: Feline
     /// Tilts its head at a player with something tasty.
     pub begs: bool
     pub anger: Anger
@@ -30,7 +31,7 @@ pub struct Pet {
 
 /// The parts of a pet that clients see.
 @derive(Copy, Eq)
-priv struct PetSeen { owner: Option<std.Uuid>, sits: bool, collar: u8, variant: u16, voice: u16, begs: bool, angry_until: i64 }
+priv struct PetSeen { owner: Option<std.Uuid>, sits: bool, collar: u8, variant: u16, voice: u16, begs: bool, angry_until: i64, feline: FelineSeen }
 
 /// The collar of a newly tamed animal is red.
 priv const RED: u8 = 14
@@ -49,6 +50,7 @@ pub fn Pet.new() -> Pet {
         collar: RED
         variant: 0
         voice: 0
+        feline: Feline.new()
         begs: false
         anger: Anger.new()
         wet: false
@@ -60,20 +62,48 @@ pub fn Pet.new() -> Pet {
 }
 
 /// Whether players can tame animals of this kind.
-pub fn is_tamable(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.WOLF }
+pub fn is_tamable(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.WOLF || kind == gamedata.entity.CAT
+}
+
+/// The registries of the looks and voices of a kind that can be tamed.
+priv fn looks_of(kind: gamedata.EntityType) -> (gamedata.Registry, gamedata.Registry) {
+    if kind == gamedata.entity.CAT { return (gamedata.registry.CAT_VARIANT, gamedata.registry.CAT_SOUND_VARIANT) }
+    (gamedata.registry.WOLF_VARIANT, gamedata.registry.WOLF_SOUND_VARIANT)
+}
 
 pub fn Pet.seen(pet: Pet) -> PetSeen {
-    let Pet { owner, sits, collar, variant, voice, begs, anger, .. } = pet
-    PetSeen { owner, sits, collar, variant, voice, begs, angry_until: anger.until }
+    let Pet { owner, sits, collar, variant, voice, begs, anger, feline, .. } = pet
+    PetSeen { owner, sits, collar, variant, voice, begs, angry_until: anger.until, feline: feline.seen() }
 }
 
 /// What clients draw a pet from, besides what every animal has.
 pub fn Pet.data(pet: Pet, kind: gamedata.EntityType) -> Vec<protocol.EntityData> {
+    let pose = protocol.EntityData { index: protocol.POSE, value: .Creeps(pet.feline.gait is .Creeps) }
+    if kind == gamedata.entity.OCELOT { return [pose, protocol.EntityData { index: 18, value: .Bool(pet.feline.trusts) }] }
     if !is_tamable(kind) { return [] }
     let flags: u8 = (if pet.sits { 1 } else { 0 }) | (if pet.owner is .Some(_) { 4 } else { 0 })
-    [
+    let data = [
         protocol.EntityData { index: 18, value: .Byte(flags) },
         protocol.EntityData { index: 19, value: .Owner(pet.owner) },
+    ]
+    if kind == gamedata.entity.CAT { data.push(pose) }
+    for each in move if kind == gamedata.entity.CAT { pet.cat_data() } else { pet.wolf_data() } { data.push(each) }
+    data
+}
+
+priv fn Pet.cat_data(pet: Pet) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 20, value: .CatVariant(pet.variant) },
+        protocol.EntityData { index: 21, value: .Bool(pet.feline.lies) },
+        protocol.EntityData { index: 22, value: .Bool(pet.feline.relaxes) },
+        protocol.EntityData { index: 23, value: .Int(pet.collar.to_u32()) },
+        protocol.EntityData { index: 24, value: .CatVoice(pet.voice) },
+    ]
+}
+
+priv fn Pet.wolf_data(pet: Pet) -> Vec<protocol.EntityData> {
+    [
         protocol.EntityData { index: 20, value: .Bool(pet.begs) },
         protocol.EntityData { index: 21, value: .Int(pet.collar.to_u32()) },
         protocol.EntityData { index: 22, value: .Long(pet.anger.until) },
@@ -105,7 +135,7 @@ pub fn Game.owner_of(game: Game, me: Me) -> Option<u64> {
 }
 
 /// The same if they are in the animal's dimension.
-priv fn Game.owner_around(game: Game, me: Me) -> Option<u64> {
+pub fn Game.owner_around(game: Game, me: Me) -> Option<u64> {
     let .Some(who) = game.owner_of(me) else { return .None }
     if game.players[who].is_here { .Some(who) } else { .None }
 }
@@ -116,27 +146,37 @@ pub fn Game.belongs_to(game: Game, me: Me, who: u64) -> bool {
 
 /// A click on an animal that can be tamed. Answers whether it did something.
 pub fn Game.use_on_pet(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
-    if !is_tamable(game.entities.list[me.at].kind) { return false }
+    let kind = game.entities.list[me.at].kind
+    if !is_tamable(kind) { return false }
+    let is_cat = kind == gamedata.entity.CAT
     let item: gamedata.Item = match game.players[who].item_in(hand) {
         .Some(stack) => stack.item,
         .None => gamedata.item.AIR,
     }
+    let is_food = game.traits(me).food is .Some(food) && food.contains(item.id)
     if game.entities.mobs[me.slot].pet.owner is .None {
-        if item != gamedata.item.BONE || game.is_angry(me) { return false }
+        if if is_cat { !is_food } else { item != gamedata.item.BONE || game.is_angry(me) } { return false }
         game.take_held(who, hand)
         game.try_to_tame(who, me)
-        game.swing_hand(who, hand)
-        return true
-    }
-    let is_food = game.traits(me).food is .Some(food) && food.contains(item.id)
-    let life = game.entities.mobs[me.slot].life
-    if is_food && life.health < life.most_health {
-        let filling: f32 = if item.food() is .Some(meal) { meal.nutrition.to_f32() } else { 1.0 }
-        game.take_held(who, hand)
-        game.entities.mobs[me.slot].life.heal(2.0 * filling)
+        if is_cat {
+            // Those who were fed stay. Clients swing by themselves here.
+            game.entities.mobs[me.slot].persistent = true
+            game.cat_noise(me, "eat")
+        } else {
+            game.swing_hand(who, hand)
+        }
         return true
     }
     let is_mine = game.belongs_to(me, who)
+    let life = game.entities.mobs[me.slot].life
+    // Anyone may feed a hurt wolf, but cats only heal by their owner.
+    if is_food && life.health < life.most_health && (is_mine || !is_cat) {
+        let filling: f32 = if item.food() is .Some(meal) { meal.nutrition.to_f32() } else { 1.0 }
+        game.take_held(who, hand)
+        game.entities.mobs[me.slot].life.heal(if is_cat { filling } else { 2.0 * filling })
+        if is_cat { game.cat_noise(me, "eat") }
+        return true
+    }
     if is_mine && dye_in(item) is .Some(color) && color != game.entities.mobs[me.slot].pet.collar {
         game.sound_at(me, gamedata.sound.ITEM_DYE_USE, .Some(who))
         game.entities.mobs[me.slot].pet.collar = color
@@ -157,7 +197,9 @@ priv fn Game.try_to_tame(mut game: Game, who: u64, me: Me) {
     let packets = game.packets()
     if game.entities.random.below(3) == 0 {
         game.entities.mobs[me.slot].belong_to(game.entities.list[me.at].kind, .Some(game.players[who].profile.id))
-        game.entities.mobs[me.slot].life.health = game.entities.mobs[me.slot].life.most_health
+        if game.entities.list[me.at].kind == gamedata.entity.WOLF {
+            game.entities.mobs[me.slot].life.health = game.entities.mobs[me.slot].life.most_health
+        }
         game.entities.mobs[me.slot].pet.stays = true
         game.entities.mobs[me.slot].legs.rest()
         game.end_quarrel(me)
@@ -171,9 +213,11 @@ priv fn Game.try_to_tame(mut game: Game, who: u64, me: Me) {
 
 /// Whether two animals of a kind may have young. Those that can be tamed only do so once they are.
 pub fn Game.may_mate(game: Game, me: Me, partner: Me) -> bool {
-    if !is_tamable(game.entities.list[me.at].kind) { return true }
+    let kind = game.entities.list[me.at].kind
+    if !is_tamable(kind) { return true }
     let theirs = game.entities.mobs[partner.slot].pet
-    game.entities.mobs[me.slot].pet.owner is .Some(_) && theirs.owner is .Some(_) && !theirs.sits
+    game.entities.mobs[me.slot].pet.owner is .Some(_) && theirs.owner is .Some(_)
+        && !(theirs.sits && kind == gamedata.entity.WOLF)
 }
 
 /// What a young animal has from its parents: the looks of either, the owner of the one that had it, and
@@ -307,7 +351,16 @@ pub fn Game.mourn(mut game: Game, me: Me, damage: Damage) {
     game.players[who].out.message(message)
 }
 
+/// Settles how a mob of a kind with several voices sounds, which changes when it grows up.
+pub fn Mob.find_voice(mut mob: Mob, kind: gamedata.EntityType) {
+    if !is_tamable(kind) { return }
+    let voice = if kind == gamedata.entity.CAT { mob.cat_voice() } else { mob.wolf_voice() }
+    mob.traits.hurt_sound = sound_of(voice, "hurt")
+    mob.traits.death_sound = sound_of(voice, "death")
+}
+
 pub fn Mob.add_pet_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    if kind == gamedata.entity.OCELOT { out.insert("Trusting", nbt.Tag.from_bool(mob.pet.feline.trusts)) }
     if !is_tamable(kind) { return }
     let pet = mob.pet
     match pet.owner {
@@ -316,21 +369,24 @@ pub fn Mob.add_pet_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Comp
     }
     out.insert("Sitting", nbt.Tag.from_bool(pet.stays))
     out.insert("CollarColor", .Byte(pet.collar.to_i8()))
-    out.insert("variant", .String(gamedata.registry.WOLF_VARIANT.entry_name(pet.variant)))
-    out.insert("sound_variant", .String(gamedata.registry.WOLF_SOUND_VARIANT.entry_name(pet.voice)))
-    pet.anger.add_fields(mut out)
+    let (variants, voices) = looks_of(kind)
+    out.insert("variant", .String(variants.entry_name(pet.variant)))
+    out.insert("sound_variant", .String(voices.entry_name(pet.voice)))
+    if kind == gamedata.entity.WOLF { pet.anger.add_fields(mut out) }
 }
 
 /// Reads what `add_pet_fields` wrote. The health of a tame wolf comes with its attributes.
 pub fn Mob.restore_pet(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {
+    if kind == gamedata.entity.OCELOT { mob.pet.feline.trusts = saved.get_bool("Trusting") ?? false }
     if !is_tamable(kind) { return }
     mob.pet.owner = saved_uuid(saved, "Owner")
     mob.pet.stays = saved.get_bool("Sitting") ?? false
     mob.pet.sits = mob.pet.stays
     mob.pet.collar = (saved_number(saved, "CollarColor", 0.0, 15.0) ?? RED.to_f64()).to_u8()
-    let variant = gamedata.registry.WOLF_VARIANT.id_of(saved.get_str_view("variant") ?? "")
+    let (variants, voices) = looks_of(kind)
+    let variant = variants.id_of(saved.get_str_view("variant") ?? "")
     if variant is .Some(id) { mob.pet.variant = id }
-    let voice = gamedata.registry.WOLF_SOUND_VARIANT.id_of(saved.get_str_view("sound_variant") ?? "")
+    let voice = voices.id_of(saved.get_str_view("sound_variant") ?? "")
     if voice is .Some(id) { mob.pet.voice = id }
     mob.pet.anger = Anger.from_nbt(saved)
     mob.find_voice(kind)
