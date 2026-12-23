@@ -8,7 +8,16 @@ pub struct Atlas {
     pub count: u32
     /// Crafters that wait for the disk task to read a map in their cells.
     waiting: Vec<(world.Dimension, world.BlockPos)>
+    /// Maps in item frames whose turn it is to be shown.
+    hung: Vec<HungMap>
 }
+
+/// A map in an item frame.
+@derive(Copy)
+pub struct HungMap { pub map: u32, pub pos: world.BlockPos, pub turn: i32, pub entity: u32 }
+
+/// Ticks between two looks at who sees a map in a frame.
+pub const SHOW_MAP_EVERY: u32 = 10
 
 priv struct Sheet {
     /// `.None` until the disk task has read it, and for good if it cannot.
@@ -17,13 +26,16 @@ priv struct Sheet {
     unsaved: bool
     /// Whether the disk task still has to answer.
     asked: bool = false
+    /// The last tick for which frames that show it have spoken. Until then, those who look at one keep
+    /// what they know.
+    hangs_until: u64 = 0
 }
 
 /// A player with a map.
 @derive(Copy)
 priv struct Carrier { who: u64, map: u32, in_hand: bool }
 
-pub fn Atlas.new(count: u32) -> Atlas { Atlas { sheets: [], count, waiting: [] } }
+pub fn Atlas.new(count: u32) -> Atlas { Atlas { sheets: [], count, waiting: [], hung: [] } }
 
 /// Adds a map and answers its number.
 priv fn Atlas.add(mut atlas: Atlas, move chart: maps.Chart) -> u32 {
@@ -53,11 +65,28 @@ pub fn Game.install_map(mut game: Game, number: u32, saved: Option<nbt.Compound>
 }
 
 /// The number of the map that a stack shows.
-priv fn map_number(stack: items.ItemStack) -> Option<u32> {
+pub fn map_number(stack: items.ItemStack) -> Option<u32> {
     if stack.item != gamedata.item.FILLED_MAP { return .None }
     match stack.components.get_view(gamedata.component.MAP_ID) {
         .Some(.MapId(number)) => .Some(number),
         _ => .None,
+    }
+}
+
+/// Has the players who see a map in a frame hear of it.
+pub fn Atlas.show(mut atlas: Atlas, hung: HungMap) { atlas.hung.push(hung) }
+
+/// Whether the map has too many marks to go in a frame.
+pub fn Atlas.is_crowded(atlas: Atlas, number: u32) -> bool {
+    atlas.sheets.get_view(number) is .Some(sheet) && sheet.chart is .Some(chart) && chart.is_crowded()
+}
+
+/// Takes the mark of a frame off a map that is not in it any more.
+pub fn Atlas.forget_frame(mut atlas: Atlas, number: u32, pos: world.BlockPos) {
+    let _ = atlas.sheets.modify(number) { mut sheet =>
+        let .Some(chart) = sheet.chart.take() else { return }
+        if chart.forget_frame(pos) { sheet.unsaved = true }
+        sheet.chart = .Some(chart)
     }
 }
 
@@ -184,6 +213,12 @@ pub fn Game.tick_maps(mut game: Game) {
     }
     // Also those in windows, since a player can put one there before it is read.
     for number in game.maps_in_use().items() { game.need_map(number) }
+    let hung = std.mem.replace(mut game.atlas.hung, [])
+    let until = game.age + SHOW_MAP_EVERY.to_u64()
+    for each in hung {
+        game.need_map(each.map)
+        let _ = game.atlas.sheets.modify(each.map) { mut sheet => sheet.hangs_until = until }
+    }
     let back = game.here
     for (dimension, pos) in std.mem.replace(mut game.atlas.waiting, []) {
         game.enter(dimension)
@@ -194,7 +229,8 @@ pub fn Game.tick_maps(mut game: Game) {
         let .Some(sheet) = game.atlas.sheets.remove(number) else { continue }
         if sheet.chart.take() is .Some(chart) {
             let mine = [carrier for carrier in carriers if carrier.map == number]
-            game.update_sheet(mut sheet, mut chart, number, mine)
+            let frames = [each for each in hung if each.map == number]
+            game.update_sheet(mut sheet, mut chart, number, mine, frames)
             sheet.chart = .Some(chart)
         }
         game.atlas.sheets.insert(number, sheet)
@@ -242,9 +278,14 @@ priv fn Player.list_maps(player: Player, who: u64, mut out: Vec<Carrier>) {
 
 priv fn Game.update_sheet(
     mut game: Game, mut sheet: Sheet, mut chart: maps.Chart, number: u32, carriers: Vec<Carrier>,
+    frames: Vec<HungMap>,
 ) {
     let ids = [game.players[carrier.who].profile.id for carrier in carriers]
-    let gone = [id for id in sheet.readers.keys() if !ids.contains(id)]
+    let hangs = sheet.hangs_until >= game.age
+    let gone = [
+        id for id in sheet.readers.keys()
+        if !ids.contains(id) && !(hangs && game.players.any({ player => player.profile.id == id }))
+    ]
     for id in gone { let _ = sheet.readers.remove(id) }
     // Without a dimension that we know, nobody is on it.
     if world.Dimension.from_name(chart.dimension) is .Some(dimension) { game.enter(dimension) }
@@ -261,21 +302,34 @@ priv fn Game.update_sheet(
         if turn % BANNERS_EVERY == 0 && game.check_banners(mut chart) { sheet.unsaved = true }
         let .Some(area) = chart.draw(game.chunks, at.x, at.z, turn) else { continue }
         sheet.unsaved = true
-        for each in ids { let _ = sheet.readers.modify(each) { mut reader => reader.mark_stale(area) } }
+        for each in [id for id in sheet.readers.keys()] { let _ = sheet.readers.modify(each) { mut reader => reader.mark_stale(area) } }
     }
 
-    let banners = chart.banner_marks()
-    for i in 0..carriers.len() {
-        let marks = banners.clone()
+    for hung in frames {
+        let HungMap { pos, turn, entity, .. } = hung
+        if chart.note_frame(maps.Frame { pos, turn, entity }) { sheet.unsaved = true }
+    }
+    let readers = [carrier.who for carrier in carriers]
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if readers.contains(who) || !frames.any({ hung => player.sees.contains(hung.entity) }) { continue }
+        readers.push(who)
+        if !sheet.readers.contains(player.profile.id) { sheet.readers.insert(player.profile.id, maps.Reader {}) }
+    }
+
+    let still = chart.banner_marks()
+    for mark in move chart.frame_marks() { still.push(mark) }
+    for reader in readers {
+        let marks = still.clone()
         for other in carriers {
-            if !game.players[other.who].is_on(chart) || other.who != carriers[i].who && game.players[other.who].hides_from_maps() { continue }
+            if !game.players[other.who].is_on(chart) || other.who != reader && game.players[other.who].hides_from_maps() { continue }
             let at = game.players[other.who].position
             let mark = chart.player_mark(at.x, at.z, game.players[other.who].rotation.yaw)
             if mark is .Some(shown) { marks.push(shown.clone()) }
         }
         let news: Option<maps.News> = .None
-        let _ = sheet.readers.modify(ids[i]) { mut reader => news = reader.news(marks.clone()) }
-        if news is .Some(told) { game.players[carriers[i].who].out.map(number, chart, told) }
+        let _ = sheet.readers.modify(game.players[reader].profile.id) { mut each => news = each.news(marks.clone()) }
+        if news is .Some(told) { game.players[reader].out.map(number, chart, told) }
     }
 }
 
@@ -334,6 +388,6 @@ pub fn Game.save_maps(mut game: Game) {
             game.disk.push(.SaveMap { number, saved: chart.to_nbt() })
         }
         sheet.unsaved = false
-        if used.contains(number) { game.atlas.sheets.insert(number, sheet) }
+        if used.contains(number) || sheet.hangs_until >= game.age { game.atlas.sheets.insert(number, sheet) }
     }
 }

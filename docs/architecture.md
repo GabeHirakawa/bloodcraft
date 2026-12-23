@@ -241,6 +241,17 @@ carries it what is new.
   `Game.save_maps` hands it those that changed.
 - A window needs to know whether a map can be enlarged or locked, so `Game.show_maps` tells it before each
   click. The map that comes out has `Component.MapWork`, and `Game.finish_maps` makes the new one.
+- An item frame with a map calls `Atlas.show` every ten ticks. Those who see the frame then hear of the
+  map, and the map stays in memory.
+
+## Item frames and paintings
+
+`hanging.blood` has both, as `What.Hanging` in the entities: where they fit, what a click or a blow does to
+them, and when they fall.
+
+- Their place is the block that they hang in and the side that they look to. `Entities.straighten` works
+  out the rest. Use `Entity.bounds`, not `body.bounds()`, for the room that an entity of any kind takes up.
+- Comparators ask `Entities.frame_signal`. Whoever changes a frame has to call `Game.update_comparators`.
 
 ## Blocks with items
 
@@ -465,6 +476,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Item frames, paintings | `hanging.blood` | `What.Hanging` in the entities; `Game.hang_item` in `building.blood`, `Game.use_on_entity` and `Game.attack` for clicks |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Arrows, bows, thrown items | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
 | Status effects, potions | `effects.blood`, `splashes.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |

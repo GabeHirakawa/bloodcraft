@@ -190,8 +190,11 @@ class Entity:
     stack: tuple[int, int] | None = None
     #: How it moved when it appeared.
     velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    #: What the server says besides. For projectiles that is who shot them.
+    #: What the server says besides. For projectiles that is who shot them, and for frames and paintings
+    #: where they look, as the faces of `touch`.
     data: int = 0
+    #: How frames and paintings look, by the numbers of the fields.
+    looks: dict[int, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -647,6 +650,12 @@ class Player:
 
     def _play_set_entity_data(self, r: Reader) -> None:
         entity = self.entities.get(r.varint())
+        if entity is not None and entity.kind in (protocol.FRAME_ENTITY, protocol.PAINTING_ENTITY):
+            # A byte, a number, a flag, an item, a direction and a painting.
+            readers = {0: r.u8, 1: r.varint, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
+            while (index := r.u8()) != 0xFF:
+                entity.looks[index] = readers[r.varint()]()
+            return
         if entity is None or entity.kind != protocol.ITEM_ENTITY:
             r.raw(r.remaining)  # Some values have formats that no scenario needs.
             return
@@ -1169,6 +1178,10 @@ class Player:
     def pick(self, pos: Position, with_data: bool) -> None:
         """Press the pick block key, with or without the control key."""
         self.connection.send("pick_item_from_block", Writer().block_pos(pos).boolean(with_data))
+
+    def pick_entity(self, entity: int) -> None:
+        """Press the pick block key on an entity."""
+        self.connection.send("pick_item_from_entity", Writer().varint(entity).boolean(False))
 
     def data_of(self, pos: Position) -> dict[str, Any]:
         """What the server told about a block beyond its state, such as the words on a sign."""
