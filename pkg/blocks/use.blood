@@ -1,0 +1,740 @@
+/// What blocks do when a player uses them, by hand or with an item.
+namespace blocks
+
+/// Who uses a block, and with what.
+@derive(Copy)
+pub struct User {
+    /// What is in the hand.
+    pub item: Option<gamedata.Item> = .None
+    /// The item is a bottle of plain water, which its type alone does not tell.
+    pub has_water_bottle: bool = false
+    /// May change blocks, unlike in adventure mode.
+    pub may_build: bool = true
+    pub may_eat: bool = false
+    pub is_operator: bool = false
+}
+
+/// What became of a use.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// Nothing happened, so whatever comes next gets its turn.
+    Pass
+    /// Something happened, or the block keeps the item from being used on it.
+    Done
+    /// It took one of the item.
+    Spent
+    /// It wore the item down by one.
+    Worn
+    /// One of the item turned into another, such as a full bucket into an empty one.
+    Becomes { item: gamedata.Item }
+    /// An empty bottle was filled with water.
+    FillsBottle
+    /// The player gets an item back from the block.
+    Gives { item: gamedata.Item }
+    /// The player ate a slice of cake.
+    Eats
+    /// The player lies down in the bed whose head is here.
+    Sleeps { head: world.BlockPos }
+    /// The player will come back to life at this respawn anchor.
+    Anchors { pos: world.BlockPos }
+}
+
+priv const CAKE_SLICES: i32 = 6
+priv const FULL_CAULDRON: i32 = 3
+priv const FULL_COMPOSTER: i32 = 7
+priv const READY_COMPOSTER: i32 = 8
+priv const FULL_HIVE: i32 = 5
+
+/// Uses the block that was clicked. Skip this when the player sneaks with something in hand. What
+/// opens a screen or stores items is up to the caller, who looks at the block if this passes.
+pub fn Rules.use_block<L: Level>(
+    mut rules: Rules, mut level: L, click: Click, user: User,
+) -> Outcome {
+    let pos = click.pos
+    let state = level.get_block(pos)
+    let outcome = use_with_item(mut rules, mut level, click, state, user)
+    // An item that belongs on the block goes past what an empty hand would do.
+    let .None = outcome else { return outcome ?? .Pass }
+    use_by_hand(mut rules, mut level, click, state, user)
+}
+
+/// `.None` means that the block may still do what it does for an empty hand.
+priv fn use_with_item<L: Level>(
+    mut rules: Rules, mut level: L, click: Click, state: world.BlockState, user: User,
+) -> Option<Outcome> {
+    let pos = click.pos
+    if kind_of(state) is .Candle | .CandleCake && user.item is .None && is_on(state, .Lit) {
+        let on_candle = kind_of(state) is .Candle || click.cursor.y > 0.5
+        if !on_candle || !user.may_build { return .None }
+        put_out(mut rules, mut level, pos, state, gamedata.sound.BLOCK_CANDLE_EXTINGUISH)
+        return .Some(.Done)
+    }
+    if kind_of(state) is .RedStoneOre {
+        rules.light_ore(mut level, pos, state)
+        let fits = user.item is .Some(item) && item.block() is .Some(block) && find_spot(level, click, block) is .Some(_)
+        return .Some(if fits { .Pass } else { .Done })
+    }
+    let item = user.item ?? return .None
+    match kind_of(state) {
+        .Cake => {
+            let candle = item.block() ?? return .None
+            if !(kind_of(candle.default_state()) is .Candle) || number_of(state, .Bites) > 0 { return .None }
+            let cake = block_called("${short_name(candle)}_cake") ?? return .None
+            let _ = rules.set_block(mut level, pos, cake.default_state(), CHANGE)
+            rules.sound(pos, gamedata.sound.BLOCK_CAKE_ADD_CANDLE)
+            .Some(.Spent)
+        }
+        .CandleCake => if is_igniter(item) { .Some(.Pass) } else { .None },
+        .Campfire => {
+            if !has_item_tag(item, gamedata.item_tag.DOUSES_CAMPFIRES) || !is_on(state, .Lit) { return .None }
+            rules.effects.push(.Show { event: .Extinguish, pos, data: 0 })
+            let _ = rules.set_block(mut level, pos, with_on(state, .Lit, false), CHANGE)
+            .Some(.Worn)
+        }
+        .Tnt => {
+            if !is_igniter(item) { return .None }
+            if !rules.options.tnt_explodes { return .Some(.Pass) }
+            rules.effects.push(.Prime { pos })
+            let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+            .Some(if item == gamedata.item.FLINT_AND_STEEL { .Worn } else { .Spent })
+        }
+        .Pumpkin => {
+            if item != gamedata.item.SHEARS { return .None }
+            let facing = if click.face.is_horizontal() { click.face } else {
+                world.Face.from_yaw(click.rotation.yaw).opposite()
+            }
+            rules.effects.push(.Harvest { pos, state })
+            rules.sound(pos, gamedata.sound.BLOCK_PUMPKIN_CARVE)
+            let _ = rules.set_block(mut level, pos, with_facing(gamedata.state.CARVED_PUMPKIN, facing), CHANGE)
+            .Some(.Worn)
+        }
+        .Beehive => {
+            if number_of(state, .HoneyLevel) < FULL_HIVE { return .None }
+            let shears = item == gamedata.item.SHEARS
+            if !shears && item != gamedata.item.GLASS_BOTTLE { return .None }
+            if shears { rules.effects.push(.Harvest { pos, state }) }
+            rules.sound(pos, if shears { gamedata.sound.BLOCK_BEEHIVE_SHEAR } else { gamedata.sound.ITEM_BOTTLE_FILL })
+            let _ = rules.set_block(mut level, pos, with_number(state, .HoneyLevel, 0), CHANGE)
+            if !is_smoked(level, pos) { rules.effects.push(.Hatch { pos, state }) }
+            .Some(if shears { .Worn } else { .Becomes { item: gamedata.item.HONEY_BOTTLE } })
+        }
+        .Composter => {
+            let chance = item.compost_percent()
+            let level_now = number_of(state, .Level)
+            if chance == 0 || level_now >= READY_COMPOSTER { return .None }
+            if level_now == FULL_COMPOSTER { return .Some(.Done) }
+            rules.compost(mut level, pos, state, chance)
+            .Some(.Spent)
+        }
+        .FlowerPot => {
+            let plant = item.block() ?? return .None
+            let potted = potted_with(plant) ?? return .None
+            if !is_block(state, gamedata.block.FLOWER_POT) { return .Some(.Done) }
+            let _ = rules.set_block(mut level, pos, potted.default_state(), CHANGE)
+            .Some(.Spent)
+        }
+        .RespawnAnchor => {
+            let charges = number_of(state, .Charges)
+            if item != gamedata.item.GLOWSTONE || charges >= highest(state, .Charges) { return .None }
+            let _ = rules.set_block(mut level, pos, with_number(state, .Charges, charges + 1), CHANGE)
+            rules.sound(pos, gamedata.sound.BLOCK_RESPAWN_ANCHOR_CHARGE)
+            .Some(.Spent)
+        }
+        .Cauldron | .LavaCauldron | .LayeredCauldron => {
+            use_cauldron(mut rules, mut level, pos, state, item, user.has_water_bottle)
+        }
+        // These items work on the block, not the other way around.
+        .Note => {
+            let on_top = has_item_tag(item, gamedata.item_tag.NOTEBLOCK_TOP_INSTRUMENTS) && click.face is .Up
+            if on_top { .Some(.Pass) } else { .None }
+        }
+        .CopperGolemStatue => {
+            let works = has_item_tag(item, gamedata.item_tag.AXES)
+                || (item == gamedata.item.HONEYCOMB && rust_stage(state) is .Some(_))
+            if works { .Some(.Pass) } else { .None }
+        }
+        .SweetBerryBush => {
+            if item == gamedata.item.BONE_MEAL && number_of(state, .Age) < 3 { .Some(.Pass) } else { .None }
+        }
+        .CeilingHangingSign | .WallHangingSign => {
+            // Another sign goes below this one, or beside it.
+            let chains = has_item_tag(item, gamedata.item_tag.HANGING_SIGNS)
+                && (click.face is .Down || kind_of(state) is .WallHangingSign && click.face.axis() != facing_of(state).axis())
+            if chains { .Some(.Pass) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn use_by_hand<L: Level>(
+    mut rules: Rules, mut level: L, click: Click, state: world.BlockState, user: User,
+) -> Outcome {
+    let pos = click.pos
+    match kind_of(state) {
+        .Door | .CopperDoor => {
+            if !row_of(state).opens_by_hand { return .Pass }
+            toggle(mut rules, mut level, pos, state)
+            .Done
+        }
+        .TrapDoor | .CopperTrapDoor => {
+            if !row_of(state).opens_by_hand { return .Pass }
+            toggle(mut rules, mut level, pos, state)
+            if is_waterlogged(state) { rules.schedule_fluid(pos, state) }
+            .Done
+        }
+        .FenceGate => {
+            // It opens away from the player.
+            let ahead = world.Face.from_yaw(click.rotation.yaw)
+            let turns = !is_on(state, .Open) && facing_of(state) == ahead.opposite()
+            toggle(mut rules, mut level, pos, if turns { with_facing(state, ahead) } else { state })
+            .Done
+        }
+        .Button => {
+            if !is_on(state, .Powered) {
+                rules.press(mut level, pos, state)
+                rules.effects.push(.Click { pos, state, on: true })
+            }
+            .Done
+        }
+        .Lever => {
+            rules.pull_lever(mut level, pos, state)
+            rules.effects.push(.Click { pos, state, on: !is_on(state, .Powered) })
+            .Done
+        }
+        .Repeater => {
+            if !user.may_build { return .Pass }
+            let _ = rules.set_block(mut level, pos, next_value(state, .Delay), CHANGE)
+            .Done
+        }
+        .Comparator => {
+            if !user.may_build { return .Pass }
+            let next = next_value(state, .Mode)
+            let _ = rules.set_block(mut level, pos, next, QUIET)
+            rules.effects.push(.Click { pos, state, on: index_of(next, .Mode) == SUBTRACT })
+            if same_block(level.get_block(pos), state) { refresh_comparator(mut rules, mut level, pos, next) }
+            .Done
+        }
+        .DaylightDetector => {
+            if !user.may_build { return .Pass }
+            let next = with_on(state, .Inverted, !is_on(state, .Inverted))
+            let _ = rules.set_block(mut level, pos, next, QUIET)
+            read_daylight(mut rules, mut level, pos)
+            .Done
+        }
+        .RedstoneWire => {
+            if !user.may_build { return .Pass }
+            if switch_wire(mut rules, mut level, pos, state) { .Done } else { .Pass }
+        }
+        .Note => {
+            let next = next_value(state, .Note)
+            let _ = rules.set_block(mut level, pos, next, CHANGE)
+            rules.play_note(level, pos, next)
+            .Done
+        }
+        .Bell => {
+            if !is_bell_hit(state, click) { return .Pass }
+            rules.effects.push(.Ring { pos, face: click.face })
+            .Done
+        }
+        .Cake => {
+            if !user.may_eat { return .Pass }
+            let bites = number_of(state, .Bites)
+            let left = if bites < CAKE_SLICES { with_number(state, .Bites, bites + 1) } else { world.AIR }
+            let _ = rules.set_block(mut level, pos, left, CHANGE)
+            .Eats
+        }
+        .CandleCake => {
+            if !user.may_eat { return .Pass }
+            let _ = rules.set_block(mut level, pos, with_number(gamedata.state.CAKE, .Bites, 1), CHANGE)
+            rules.effects.push(.Drop { pos, state })
+            .Eats
+        }
+        .Composter => {
+            if number_of(state, .Level) != READY_COMPOSTER { return .Pass }
+            rules.effects.push(.Harvest { pos, state })
+            rules.sound(pos, gamedata.sound.BLOCK_COMPOSTER_EMPTY)
+            let _ = rules.set_block(mut level, pos, with_number(state, .Level, 0), CHANGE)
+            .Done
+        }
+        .FlowerPot => {
+            if is_block(state, gamedata.block.FLOWER_POT) { return .Done }
+            let plant = plant_in(gamedata.block_of(state)) ?? return .Done
+            let _ = rules.set_block(mut level, pos, gamedata.state.FLOWER_POT, CHANGE)
+            .Gives { item: plant.item() }
+        }
+        .SweetBerryBush => {
+            if number_of(state, .Age) < 2 { return .Pass }
+            rules.effects.push(.Harvest { pos, state })
+            rules.sound(pos, gamedata.sound.BLOCK_SWEET_BERRY_BUSH_PICK_BERRIES)
+            let _ = rules.set_block(mut level, pos, with_number(state, .Age, 1), QUIET)
+            .Done
+        }
+        .CaveVines | .CaveVinesPlant => {
+            if !is_on(state, .Berries) { return .Pass }
+            rules.effects.push(.Harvest { pos, state })
+            rules.sound(pos, gamedata.sound.BLOCK_CAVE_VINES_PICK_BERRIES)
+            let _ = rules.set_block(mut level, pos, with_on(state, .Berries, false), QUIET)
+            .Done
+        }
+        .CopperGolemStatue => {
+            let _ = rules.set_block(mut level, pos, next_value(state, .CopperGolemPose), CHANGE)
+            .Done
+        }
+        .DragonEgg => {
+            rules.teleport_egg(mut level, pos, state)
+            .Done
+        }
+        .Light => {
+            if !user.is_operator { return .Done }
+            let _ = rules.set_block(mut level, pos, next_value(state, .Level), QUIET)
+            .Done
+        }
+        .Bed | .StrawBed => use_bed(mut rules, mut level, pos, state),
+        .RespawnAnchor => {
+            if number_of(state, .Charges) == 0 { return .Pass }
+            if rules.options.dimension is .Nether { return .Anchors { pos } }
+            let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+            rules.effects.push(.Explode { pos, power: BED_BLAST })
+            .Done
+        }
+        _ => .Pass,
+    }
+}
+
+/// Uses an item on the block that was clicked. Placing the item's own block comes after this.
+pub fn Rules.use_item<L: Level>(
+    mut rules: Rules, mut level: L, click: Click, user: User,
+) -> Outcome {
+    let item = user.item ?? return .Pass
+    let pos = click.pos
+    let state = level.get_block(pos)
+    if is_igniter(item) {
+        let spent = if item == gamedata.item.FLINT_AND_STEEL { Outcome.Worn } else { Outcome.Spent }
+        return if rules.light(mut level, pos, click.face) { spent } else { .Pass }
+    }
+    if item == gamedata.item.BONE_MEAL {
+        return if rules.fertilize(mut level, pos, click.face) { .Spent } else { .Pass }
+    }
+    if user.has_water_bottle {
+        if click.face is .Down || !has_tag(state, gamedata.block_tag.CONVERTIBLE_TO_MUD) { return .Pass }
+        rules.sound(pos, gamedata.sound.ITEM_BOTTLE_EMPTY)
+        let _ = rules.set_block(mut level, pos, gamedata.state.MUD, CHANGE)
+        return .Becomes { item: gamedata.item.GLASS_BOTTLE }
+    }
+    if item == gamedata.item.SHEARS {
+        let is_tip = kind_of(state) is .Kelp | .CaveVines | .WeepingVines | .TwistingVines
+        if !is_tip || number_of(state, .Age) == MAX_VINE_AGE { return .Pass }
+        rules.sound(pos, gamedata.sound.BLOCK_GROWING_PLANT_CROP)
+        let _ = rules.set_block(mut level, pos, with_number(state, .Age, MAX_VINE_AGE), CHANGE)
+        return .Worn
+    }
+    if item == gamedata.item.ENDER_EYE {
+        if !(kind_of(state) is .EndPortalFrame) || is_on(state, .Eye) { return .Pass }
+        let _ = rules.set_block(mut level, pos, with_on(state, .Eye, true), QUIET)
+        rules.update_comparators(mut level, pos)
+        rules.effects.push(.Show { event: .EyePlaced, pos, data: 0 })
+        rules.open_end_portal(mut level, pos)
+        return .Spent
+    }
+    if item == gamedata.item.HONEYCOMB {
+        let waxed = block_called("waxed_${short_name(gamedata.block_of(state))}") ?? return .Pass
+        rules.transform(mut level, pos, state, as_block(state, waxed), .WaxOn)
+        return .Spent
+    }
+    if has_item_tag(item, gamedata.item_tag.AXES) {
+        if block_called("stripped_${short_name(gamedata.block_of(state))}") is .Some(stripped) {
+            rules.sound(pos, gamedata.sound.ITEM_AXE_STRIP)
+            let _ = rules.set_block(mut level, pos, as_block(state, stripped), CHANGE)
+            return .Worn
+        }
+        if younger(state) is .Some(younger) {
+            rules.transform(mut level, pos, state, as_block(state, younger), .Scrape)
+            return .Worn
+        }
+        let name = short_name(gamedata.block_of(state))
+        let bare = block_called(name.strip_prefix("waxed_") ?? return .Pass) ?? return .Pass
+        rules.transform(mut level, pos, state, as_block(state, bare), .WaxOff)
+        return .Worn
+    }
+    let is_free = !(click.face is .Down) && level.get_block(pos.neighbor(.Up)).is_air()
+    if has_item_tag(item, gamedata.item_tag.SHOVELS) {
+        if !is_free || !has_tag(state, gamedata.block_tag.TURNS_INTO_DIRT_PATH) { return .Pass }
+        rules.sound(pos, gamedata.sound.ITEM_SHOVEL_FLATTEN)
+        let _ = rules.set_block(mut level, pos, gamedata.state.DIRT_PATH, CHANGE)
+        return .Worn
+    }
+    if has_item_tag(item, gamedata.item_tag.HOES) {
+        let tilled = if is_block(state, gamedata.block.ROOTED_DIRT) {
+            rules.effects.push(.Harvest { pos: pos.neighbor(click.face), state })
+            gamedata.state.DIRT
+        } else if !is_free {
+            return .Pass
+        } else if has_tag(state, gamedata.block_tag.TURNS_INTO_FARMLAND) {
+            gamedata.state.FARMLAND
+        } else if is_block(state, gamedata.block.COARSE_DIRT) {
+            gamedata.state.DIRT
+        } else {
+            return .Pass
+        }
+        rules.sound(pos, gamedata.sound.ITEM_HOE_TILL)
+        let _ = rules.set_block(mut level, pos, tilled, CHANGE)
+        return .Worn
+    }
+    .Pass
+}
+
+/// Empties a bucket at the block that was clicked, or fills one from it.
+pub fn Rules.use_bucket<L: Level>(
+    mut rules: Rules, mut level: L, click: Click, item: gamedata.Item,
+) -> Outcome {
+    if item == gamedata.item.BUCKET { return rules.scoop(mut level, click.pos) }
+    let fluid = bucket_fluid(item) ?? return .Pass
+    let clicked = level.get_block(click.pos)
+    let inside = fluid is .Water && is_container(clicked)
+    let first = if inside { click.pos } else { click.pos.neighbor(click.face) }
+    let poured = !(click.sneaking && !level.get_block(first).is_air()) && rules.empty_bucket(mut level, first, fluid)
+    if !poured && !rules.empty_bucket(mut level, click.pos.neighbor(click.face), fluid) { return .Pass }
+    .Becomes { item: gamedata.item.BUCKET }
+}
+
+/// What a bucket pours, also one with a fish in it.
+pub fn bucket_fluid(item: gamedata.Item) -> Option<Fluid> {
+    if item == gamedata.item.LAVA_BUCKET { return .Some(.Lava) }
+    let holds_water = item == gamedata.item.WATER_BUCKET || item == gamedata.item.AXOLOTL_BUCKET
+        || item == gamedata.item.COD_BUCKET || item == gamedata.item.SALMON_BUCKET
+        || item == gamedata.item.PUFFERFISH_BUCKET || item == gamedata.item.TROPICAL_FISH_BUCKET
+        || item == gamedata.item.TADPOLE_BUCKET
+    if holds_water { .Some(.Water) } else { .None }
+}
+
+/// Pours a bucket out here. False if there is no room. As in the original, a fluid washes away all that
+/// is not solid, such as torches, and a bucket poured where there is a source already is lost.
+pub fn Rules.empty_bucket<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, fluid: Fluid,
+) -> bool {
+    if pos.y < rules.options.min_y || pos.y > rules.options.max_y { return false }
+    let state = level.get_block(pos)
+    let source = FluidState { fluid, amount: 8, source: true, falling: false }
+    let water_fits = fluid is .Water && is_container(state) && can_hold(state, .Some(source))
+    // Unlike solid blocks, a fluid also replaces the fluid of its own kind.
+    let gives_way = gamedata.facts(state).has(.Replaceable) || !gamedata.facts(state).has(.Solid)
+    if !state.is_air() && !gives_way && !water_fits { return false }
+    if fluid is .Water && rules.options.ultra_warm {
+        rules.sound(pos, gamedata.sound.BLOCK_FIRE_EXTINGUISH)
+        return true
+    }
+    let sound = if fluid is .Water { gamedata.sound.ITEM_BUCKET_EMPTY } else { gamedata.sound.ITEM_BUCKET_EMPTY_LAVA }
+    if fluid is .Water && is_container(state) {
+        let _ = rules.fill_with_water(mut level, pos, state, source)
+        rules.sound(pos, sound)
+        return true
+    }
+    if gives_way && !state.is_air() && !(kind_of(state) is .Liquid) {
+        let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH)
+    }
+    let filled = rules.set_block(mut level, pos, fluid_block(.Some(source)), CHANGE)
+    if !filled && !is_any_source(state) { return false }
+    rules.sound(pos, sound)
+    true
+}
+
+/// Fills an empty bucket with what is here.
+pub fn Rules.scoop<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) -> Outcome {
+    let state = level.get_block(pos)
+    if kind_of(state) is .PowderSnow {
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+        rules.effects.push(.BreakShown { pos, state })
+        rules.sound(pos, gamedata.sound.ITEM_BUCKET_FILL_POWDER_SNOW)
+        return .Becomes { item: gamedata.item.POWDER_SNOW_BUCKET }
+    }
+    if !is_any_source(state) { return .Pass }
+    let lava = is_source(state, .Lava)
+    if !(kind_of(state) is .Liquid | .BubbleColumn) {
+        if !has_prop(state, .Waterlogged) { return .Pass }
+        let dry = with_on(state, .Waterlogged, false)
+        let _ = rules.set_block(mut level, pos, dry, CHANGE)
+        // Without its water it may not hold.
+        if !survives(level, pos, dry) { let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH) }
+    } else {
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+    }
+    rules.sound(pos, if lava { gamedata.sound.ITEM_BUCKET_FILL_LAVA } else { gamedata.sound.ITEM_BUCKET_FILL })
+    .Becomes { item: if lava { gamedata.item.LAVA_BUCKET } else { gamedata.item.WATER_BUCKET } }
+}
+
+/// Lights the block, or a fire in front of it. False if neither burns.
+pub fn Rules.light<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, face: world.Face,
+) -> bool {
+    let state = level.get_block(pos)
+    let is_unlit = kind_of(state) is .Campfire | .Candle | .CandleCake && !is_on(state, .Lit) && !is_waterlogged(state)
+    if is_unlit {
+        rules.sound(pos, gamedata.sound.ITEM_FLINTANDSTEEL_USE)
+        return rules.set_block(mut level, pos, with_on(state, .Lit, true), CHANGE)
+    }
+    let before = pos.neighbor(face)
+    if !rules.can_light(level, before) { return false }
+    rules.sound(before, gamedata.sound.ITEM_FLINTANDSTEEL_USE)
+    rules.set_block(mut level, before, fire_at(level, before), CHANGE)
+}
+
+/// Adds to a composter. Pass the `compost_percent` of what goes in.
+pub fn Rules.compost<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, composter: world.BlockState, percent: u8,
+) {
+    let old = number_of(composter, .Level)
+    // The first layer always works.
+    let grows = old == 0 || rules.random.below(100) < percent.to_u64()
+    if grows {
+        let _ = rules.set_block(mut level, pos, with_number(composter, .Level, old + 1), CHANGE)
+    }
+    rules.effects.push(.Show { event: .ComposterFills, pos, data: if grows { 1 } else { 0 } })
+}
+
+priv fn Rules.sound(mut rules: Rules, pos: world.BlockPos, sound: u16) {
+    rules.effects.push(.Sound { pos, sound, volume: 1.0, pitch: 1.0 })
+}
+
+priv fn has_item_tag(item: gamedata.Item, tag: gamedata.Tag) -> bool { tag.contains(item.id) }
+
+priv fn is_igniter(item: gamedata.Item) -> bool {
+    item == gamedata.item.FLINT_AND_STEEL || item == gamedata.item.FIRE_CHARGE
+}
+
+/// The state with the next value of a property, and the first after the last.
+priv fn next_value(state: world.BlockState, prop: Prop) -> world.BlockState {
+    let slot = slot_of(state, prop) ?? return state
+    with_index(state, prop, (index_of(state, prop) + 1) % slot.property.value_count().to_u16())
+}
+
+/// Opens or closes a door, trapdoor or gate by hand.
+priv fn toggle<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState) {
+    let open = !is_on(state, .Open)
+    let _ = rules.set_block(mut level, pos, with_on(state, .Open, open), QUIET)
+    rules.effects.push(.Swing { pos, state, open })
+}
+
+priv fn put_out<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, sound: u16,
+) {
+    let _ = rules.set_block(mut level, pos, with_on(state, .Lit, false), CHANGE)
+    rules.sound(pos, sound)
+}
+
+/// Redstone ore glows when someone touches it.
+pub fn Rules.light_ore<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, ore: world.BlockState,
+) {
+    if !is_on(ore, .Lit) { let _ = rules.set_block(mut level, pos, with_on(ore, .Lit, true), CHANGE) }
+}
+
+/// Bells ring only when hit where they swing.
+priv fn is_bell_hit(bell: world.BlockState, click: Click) -> bool {
+    if !click.face.is_horizontal() || click.cursor.y > 0.8124 { return false }
+    let along = facing_of(bell).axis() == click.face.axis()
+    match index_of(bell, .Attachment) {
+        BELL_FLOOR => along,
+        BELL_CEILING => true,
+        _ => !along,
+    }
+}
+
+/// Related blocks have related names, so tools need no table of what becomes what.
+priv fn short_name(block: gamedata.Block) -> str {
+    block.name().strip_prefix("minecraft:") ?? block.name()
+}
+
+priv fn block_called(name: str) -> Option<gamedata.Block> { gamedata.Block.from_name("minecraft:${name}") }
+
+priv fn potted_with(plant: gamedata.Block) -> Option<gamedata.Block> {
+    if plant == gamedata.block.AZALEA { return .Some(gamedata.block.POTTED_AZALEA_BUSH) }
+    if plant == gamedata.block.FLOWERING_AZALEA { return .Some(gamedata.block.POTTED_FLOWERING_AZALEA_BUSH) }
+    block_called("potted_${short_name(plant)}")
+}
+
+priv fn plant_in(pot: gamedata.Block) -> Option<gamedata.Block> {
+    if pot == gamedata.block.POTTED_AZALEA_BUSH { return .Some(gamedata.block.AZALEA) }
+    if pot == gamedata.block.POTTED_FLOWERING_AZALEA_BUSH { return .Some(gamedata.block.FLOWERING_AZALEA) }
+    block_called(short_name(pot).strip_prefix("potted_") ?? return .None)
+}
+
+/// Whether a campfire below calms the bees.
+priv fn is_smoked<L: Level>(level: L, hive: world.BlockPos) -> bool {
+    for i in 1i32..=5 {
+        let state = level.get_block(along(hive, .Down, i))
+        if kind_of(state) is .Campfire { return is_on(state, .Lit) }
+        if !side_cover(gamedata.facts(state).collision, .Up).is_empty() { return false }
+    }
+    false
+}
+
+/// How hard beds and anchors explode where they do not work.
+priv const BED_BLAST: f64 = 5.0
+
+priv fn use_bed<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, bed: world.BlockState,
+) -> Outcome {
+    let is_head = index_of(bed, .Part) == BED_HEAD
+    let other = pos.neighbor(bed_other(bed))
+    let other_state = level.get_block(other)
+    if !same_block(other_state, bed) || index_of(other_state, .Part) == index_of(bed, .Part) { return .Done }
+    let head = if is_head { pos } else { other }
+    if rules.options.dimension is .Overworld { return .Sleeps { head } }
+    let foot = if is_head { other } else { pos }
+    let _ = rules.set_block(mut level, head, world.AIR, CHANGE)
+    if same_block(level.get_block(foot), bed) { let _ = rules.set_block(mut level, foot, world.AIR, CHANGE) }
+    rules.effects.push(.Explode { pos: head, power: BED_BLAST })
+    .Done
+}
+
+/// The egg jumps to a free place nearby.
+priv fn Rules.teleport_egg<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, egg: world.BlockState,
+) {
+    for _ in 0..1000 {
+        let there = world.BlockPos {
+            x: pos.x + rules.random.below(16).to_i32() - rules.random.below(16).to_i32()
+            y: pos.y + rules.random.below(8).to_i32() - rules.random.below(8).to_i32()
+            z: pos.z + rules.random.below(16).to_i32() - rules.random.below(16).to_i32()
+        }
+        let fits = there.y >= rules.options.min_y && there.y <= rules.options.max_y && level.is_loaded(there)
+        if fits && level.get_block(there).is_air() {
+            let _ = rules.set_block(mut level, there, egg, QUIET)
+            let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+            return
+        }
+    }
+}
+
+priv fn use_cauldron<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    item: gamedata.Item,
+    has_water_bottle: bool,
+) -> Option<Outcome> {
+    let is_water = is_block(state, gamedata.block.WATER_CAULDRON)
+    let is_full = !has_prop(state, .Level) || number_of(state, .Level) == FULL_CAULDRON
+    let filled: Option<(world.BlockState, u16)> = if item == gamedata.item.WATER_BUCKET {
+        .Some((gamedata.state.WATER_CAULDRON, gamedata.sound.ITEM_BUCKET_EMPTY))
+    } else if item == gamedata.item.LAVA_BUCKET {
+        .Some((gamedata.state.LAVA_CAULDRON, gamedata.sound.ITEM_BUCKET_EMPTY_LAVA))
+    } else if item == gamedata.item.POWDER_SNOW_BUCKET {
+        .Some((gamedata.state.POWDER_SNOW_CAULDRON, gamedata.sound.ITEM_BUCKET_EMPTY_POWDER_SNOW))
+    } else {
+        .None
+    }
+    if filled is .Some((new, sound)) {
+        // A full bucket replaces whatever the cauldron held, even the same.
+        if item != gamedata.item.WATER_BUCKET && holds_water(level.get_block(pos.neighbor(.Up))) { return .Some(.Done) }
+        let _ = rules.set_block(mut level, pos, with_number(new, .Level, FULL_CAULDRON), CHANGE)
+        rules.sound(pos, sound)
+        return .Some(.Becomes { item: gamedata.item.BUCKET })
+    }
+    if item == gamedata.item.BUCKET {
+        if kind_of(state) is .Cauldron || !is_full { return .None }
+        let (full, sound) = if is_water {
+            (gamedata.item.WATER_BUCKET, gamedata.sound.ITEM_BUCKET_FILL)
+        } else if kind_of(state) is .LavaCauldron {
+            (gamedata.item.LAVA_BUCKET, gamedata.sound.ITEM_BUCKET_FILL_LAVA)
+        } else {
+            (gamedata.item.POWDER_SNOW_BUCKET, gamedata.sound.ITEM_BUCKET_FILL_POWDER_SNOW)
+        }
+        let _ = rules.set_block(mut level, pos, gamedata.state.CAULDRON, CHANGE)
+        rules.sound(pos, sound)
+        return .Some(.Becomes { item: full })
+    }
+    if has_water_bottle {
+        let next = if kind_of(state) is .Cauldron {
+            with_number(gamedata.state.WATER_CAULDRON, .Level, 1)
+        } else if is_water && !is_full {
+            next_value(state, .Level)
+        } else {
+            return .None
+        }
+        let _ = rules.set_block(mut level, pos, next, CHANGE)
+        rules.sound(pos, gamedata.sound.ITEM_BOTTLE_EMPTY)
+        return .Some(.Becomes { item: gamedata.item.GLASS_BOTTLE })
+    }
+    if is_water && item == gamedata.item.GLASS_BOTTLE {
+        rules.lower_cauldron(mut level, pos, state)
+        rules.sound(pos, gamedata.sound.ITEM_BOTTLE_FILL)
+        return .Some(.FillsBottle)
+    }
+    .None
+}
+
+/// Takes one of the three layers out of a cauldron.
+pub fn Rules.lower_cauldron<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, cauldron: world.BlockState,
+) {
+    let left = number_of(cauldron, .Level) - 1
+    let next = if left == 0 { gamedata.state.CAULDRON } else { with_number(cauldron, .Level, left) }
+    let _ = rules.set_block(mut level, pos, next, CHANGE)
+}
+
+/// The stage of rust before this one.
+priv fn younger(state: world.BlockState) -> Option<gamedata.Block> {
+    if (rust_stage(state) ?? return .None) == 0 { return .None }
+    let id = gamedata.block_of(state).id
+    for i in 0..BEHAVIORS.len() {
+        let block = gamedata.Block { id: i.to_u16() }
+        if BEHAVIORS[i].turns_into == id && rust_stage(block.default_state()) is .Some(_) { return .Some(block) }
+    }
+    .None
+}
+
+/// Waxes or scrapes copper. Both halves of a door or a double chest change together.
+priv fn Rules.transform<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    old: world.BlockState,
+    new: world.BlockState,
+    event: LevelEvent,
+) {
+    let _ = rules.set_block(mut level, pos, new, if has_other_half(new) { QUIET } else { CHANGE })
+    rules.effects.push(.Show { event, pos, data: 0 })
+    if is_chest(new) && index_of(new, .Type) != CHEST_SINGLE {
+        let other = pos.neighbor(chest_partner(new))
+        let half = level.get_block(other)
+        if same_block(half, old) {
+            let _ = rules.set_block(mut level, other, as_block(half, gamedata.block_of(new)), QUIET)
+        }
+    }
+}
+
+priv fn has_other_half(state: world.BlockState) -> bool {
+    kind_of(state) is .Door | .CopperDoor | .Chest | .TrappedChest | .CopperChest
+}
+
+/// Fills the ring of frames with a portal once every frame has its eye and looks inwards.
+priv fn Rules.open_end_portal<L: Level>(mut rules: Rules, mut level: L, frame: world.BlockPos) {
+    // The frame may be any of the twelve, so every corner that a portal with it could have counts.
+    let inward = facing_of(level.get_block(frame))
+    let right = inward.clockwise()
+    for shift in NEAR {
+        let center = along(along(frame, inward, 2), right, shift)
+        if !is_portal_ring(level, center) { continue }
+        for dx in NEAR {
+            for dz in NEAR {
+                let there = world.BlockPos { x: center.x + dx, y: center.y, z: center.z + dz }
+                let _ = rules.set_block(mut level, there, gamedata.state.END_PORTAL, QUIET)
+            }
+        }
+        rules.effects.push(.Show { event: .EndPortalOpens, pos: center, data: 0 })
+        return
+    }
+}
+
+priv fn is_portal_ring<L: Level>(level: L, center: world.BlockPos) -> bool {
+    for side in world.HORIZONTAL_FACES {
+        for shift in NEAR {
+            let state = level.get_block(along(along(center, side, 2), side.clockwise(), shift))
+            let fits = kind_of(state) is .EndPortalFrame && is_on(state, .Eye) && facing_of(state) == side.opposite()
+            if !fits { return false }
+        }
+    }
+    true
+}

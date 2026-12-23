@@ -1,0 +1,242 @@
+/// Redstone wire: how it connects and how far power goes.
+namespace blocks
+
+priv const WIRE_UP: u16 = 0
+priv const WIRE_SIDE: u16 = 1
+priv const WIRE_NONE: u16 = 2
+
+priv fn wire_side(wire: world.BlockState, face: world.Face) -> u16 { index_of(wire, side_prop(face)) }
+
+/// Which way the wire connects on `face`, by what is there now.
+priv fn wire_reach<L: Level>(level: L, pos: world.BlockPos, face: world.Face) -> u16 {
+    let beside_pos = pos.neighbor(face)
+    let beside = level.get_block(beside_pos)
+    if !conducts(level.get_block(pos.neighbor(.Up))) {
+        let climbs = kind_of(beside) is .TrapDoor | .CopperTrapDoor || holds_wire(beside)
+        if climbs && kind_of(level.get_block(beside_pos.neighbor(.Up))) is .RedstoneWire {
+            return if is_sturdy(beside, face.opposite()) { WIRE_UP } else { WIRE_SIDE }
+        }
+    }
+    if wire_joins(beside, face) { return WIRE_SIDE }
+    if !conducts(beside) && kind_of(level.get_block(beside_pos.neighbor(.Down))) is .RedstoneWire {
+        return WIRE_SIDE
+    }
+    WIRE_NONE
+}
+
+/// Whether wire turns towards this block on its side `face`.
+priv fn wire_joins(other: world.BlockState, face: world.Face) -> bool {
+    match kind_of(other) {
+        .RedstoneWire => true,
+        .Repeater => facing_of(other).axis() == face.axis(),
+        .Observer => facing_of(other) == face,
+        _ => is_source_of_power(other),
+    }
+}
+
+priv fn is_dot(wire: world.BlockState) -> bool {
+    for face in world.HORIZONTAL_FACES {
+        if wire_side(wire, face) != WIRE_NONE { return false }
+    }
+    true
+}
+
+priv fn is_cross(wire: world.BlockState) -> bool {
+    for face in world.HORIZONTAL_FACES {
+        if wire_side(wire, face) == WIRE_NONE { return false }
+    }
+    true
+}
+
+/// All four sides connected, or none.
+priv fn plain_wire(power: i32, cross: bool) -> world.BlockState {
+    let wire = with_number(gamedata.state.REDSTONE_WIRE, .Power, power)
+    for face in world.HORIZONTAL_FACES {
+        wire = with_index(wire, side_prop(face), if cross { WIRE_SIDE } else { WIRE_NONE })
+    }
+    wire
+}
+
+/// The wire with every side as its surroundings ask. A dot stays a dot, and a wire with one end
+/// goes straight on.
+priv fn wire_shape<L: Level>(
+    level: L, pos: world.BlockPos, old: world.BlockState,
+) -> world.BlockState {
+    let was_dot = is_dot(old)
+    let wire = plain_wire(number_of(old, .Power), false)
+    for face in world.HORIZONTAL_FACES {
+        wire = with_index(wire, side_prop(face), wire_reach(level, pos, face))
+    }
+    if was_dot && is_dot(wire) { return wire }
+    let north = wire_side(wire, .North) != WIRE_NONE
+    let south = wire_side(wire, .South) != WIRE_NONE
+    let east = wire_side(wire, .East) != WIRE_NONE
+    let west = wire_side(wire, .West) != WIRE_NONE
+    if !north && !south {
+        if !west { wire = with_index(wire, .West, WIRE_SIDE) }
+        if !east { wire = with_index(wire, .East, WIRE_SIDE) }
+    }
+    if !east && !west {
+        if !north { wire = with_index(wire, .North, WIRE_SIDE) }
+        if !south { wire = with_index(wire, .South, WIRE_SIDE) }
+    }
+    wire
+}
+
+priv fn reshape_wire<L: Level>(
+    level: L, pos: world.BlockPos, wire: world.BlockState, face: world.Face, other: world.BlockState,
+) -> world.BlockState {
+    match face {
+        .Down => return if holds_wire(other) { wire } else { world.AIR },
+        .Up => return wire_shape(level, pos, wire),
+        _ => (),
+    }
+    let side = side_prop(face)
+    let reach = wire_reach(level, pos, face)
+    if (reach == WIRE_NONE) == (wire_side(wire, face) == WIRE_NONE) && !is_cross(wire) {
+        return with_index(wire, side, reach)
+    }
+    wire_shape(level, pos, with_index(plain_wire(number_of(wire, .Power), true), side, reach))
+}
+
+/// Has wires look again that connect to this one over an edge, up or down.
+priv fn update_diagonal_wires<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    wire: world.BlockState,
+    change: Change,
+    depth: u16,
+) {
+    if !(kind_of(wire) is .RedstoneWire) || change.has(SKIP_WIRES) { return }
+    for face in world.HORIZONTAL_FACES {
+        if wire_side(wire, face) == WIRE_NONE { continue }
+        let beside = pos.neighbor(face)
+        if kind_of(level.get_block(beside)) is .RedstoneWire { continue }
+        for step in [world.Face.Down, .Up] {
+            let there = beside.neighbor(step)
+            if !(kind_of(level.get_block(there)) is .RedstoneWire) { continue }
+            let back = there.neighbor(face.opposite())
+            let state = level.get_block(back)
+            rules.update_shape_at(mut level, there, face.opposite(), state, change, depth)
+        }
+    }
+}
+
+/// The power that wire here should have.
+priv fn Rules.wire_target<L: Level>(mut rules: Rules, level: L, pos: world.BlockPos) -> i32 {
+    // Wire counts by its own rule below, not as a source.
+    rules.wire_is_silent = true
+    let power = rules.power_at(level, pos)
+    rules.wire_is_silent = false
+    if power == FULL_POWER { return power }
+    let covered = conducts(level.get_block(pos.neighbor(.Up)))
+    let strongest: i32 = 0
+    for face in world.HORIZONTAL_FACES {
+        let beside_pos = pos.neighbor(face)
+        let beside = level.get_block(beside_pos)
+        strongest = std.num.max(strongest, wire_power(beside))
+        if conducts(beside) {
+            if !covered { strongest = std.num.max(strongest, wire_power(level.get_block(beside_pos.neighbor(.Up)))) }
+        } else {
+            strongest = std.num.max(strongest, wire_power(level.get_block(beside_pos.neighbor(.Down))))
+        }
+    }
+    std.num.max(power, strongest - 1)
+}
+
+priv fn wire_power(state: world.BlockState) -> i32 {
+    if kind_of(state) is .RedstoneWire { number_of(state, .Power) } else { 0 }
+}
+
+priv fn update_wire_power<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, wire: world.BlockState,
+) {
+    let target = rules.wire_target(level, pos)
+    if number_of(wire, .Power) == target { return }
+    if level.get_block(pos) == wire {
+        let _ = rules.set_block(mut level, pos, with_number(wire, .Power, target), QUIET)
+    }
+    let block = gamedata.block.REDSTONE_WIRE
+    for center in hashed_order([
+        pos, pos.neighbor(.Down), pos.neighbor(.Up), pos.neighbor(.North), pos.neighbor(.South),
+        pos.neighbor(.West), pos.neighbor(.East),
+    ]) {
+        rules.update_neighbors(mut level, center, block)
+    }
+}
+
+/// The original keeps some positions in a hash set and goes through them in the order of their
+/// hashes. Machines depend on that order, so this puts them in the same one.
+priv fn hashed_order(positions: [world.BlockPos]) -> Vec<world.BlockPos> {
+    let ordered: Vec<world.BlockPos> = []
+    for bucket in 0..16 {
+        for pos in positions {
+            if hash_bucket(pos) == bucket.to_u32() { ordered.push(pos) }
+        }
+    }
+    ordered
+}
+
+/// Where a Java hash table with 16 buckets puts a position.
+@overflow(wrap)
+priv fn hash_bucket(pos: world.BlockPos) -> u32 {
+    let hash = ((pos.y + pos.z * 31) * 31 + pos.x).cast_unsigned()
+    (hash ^ (hash >> 16)) & 15
+}
+
+priv fn wire_placed<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, wire: world.BlockState,
+) {
+    update_wire_power(mut rules, mut level, pos, wire)
+    for face in [world.Face.Up, .Down] {
+        rules.update_neighbors(mut level, pos.neighbor(face), gamedata.block.REDSTONE_WIRE)
+    }
+    rules.update_wires_beside(mut level, pos)
+}
+
+priv fn wire_removed<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, wire: world.BlockState,
+) {
+    for face in world.FACES {
+        rules.update_neighbors(mut level, pos.neighbor(face), gamedata.block.REDSTONE_WIRE)
+    }
+    update_wire_power(mut rules, mut level, pos, wire)
+    rules.update_wires_beside(mut level, pos)
+}
+
+/// Tells what is around the wires that this one connects to, also over an edge.
+priv fn Rules.update_wires_beside<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    for face in world.HORIZONTAL_FACES { rules.update_around_wire(mut level, pos.neighbor(face)) }
+    for face in world.HORIZONTAL_FACES {
+        let beside = pos.neighbor(face)
+        let step = if conducts(level.get_block(beside)) { world.Face.Up } else { world.Face.Down }
+        rules.update_around_wire(mut level, beside.neighbor(step))
+    }
+}
+
+priv fn Rules.update_around_wire<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    if !(kind_of(level.get_block(pos)) is .RedstoneWire) { return }
+    rules.update_neighbors(mut level, pos, gamedata.block.REDSTONE_WIRE)
+    for face in world.FACES {
+        rules.update_neighbors(mut level, pos.neighbor(face), gamedata.block.REDSTONE_WIRE)
+    }
+}
+
+/// A player turns a dot into a cross or back. False if the surroundings leave no choice.
+priv fn switch_wire<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, wire: world.BlockState,
+) -> bool {
+    if !is_cross(wire) && !is_dot(wire) { return false }
+    let new = wire_shape(level, pos, plain_wire(number_of(wire, .Power), !is_cross(wire)))
+    if new == wire { return false }
+    let _ = rules.set_block(mut level, pos, new, CHANGE)
+    for face in world.HORIZONTAL_FACES {
+        let beside = pos.neighbor(face)
+        let differs = (wire_side(wire, face) == WIRE_NONE) != (wire_side(new, face) == WIRE_NONE)
+        if differs && conducts(level.get_block(beside)) {
+            rules.update_neighbors_except(mut level, beside, gamedata.block.REDSTONE_WIRE, face.opposite())
+        }
+    }
+    true
+}

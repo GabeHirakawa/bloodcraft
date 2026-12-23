@@ -1,0 +1,298 @@
+/// Fire: where it burns, how it spreads, and the portals that it lights.
+namespace blocks
+
+/// Property values of the portal's `axis`.
+priv const PORTAL_AXIS_X: u16 = 0
+priv const PORTAL_AXIS_Z: u16 = 1
+
+/// The heights where fire lights others.
+priv const FIRE_CLIMBS: [i32; 6] = [-1, 0, 1, 2, 3, 4]
+
+/// Fire goes out at this age, and spreads less the older it is.
+priv const OLD_FIRE: i32 = 15
+
+priv fn ignite_odds(state: world.BlockState) -> u64 {
+    if is_waterlogged(state) { 0 } else { row_of(state).ignite_odds.to_u64() }
+}
+
+/// Whether something that burns touches the block at `pos`.
+priv fn is_beside_fuel<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    for face in world.FACES {
+        if ignite_odds(level.get_block(pos.neighbor(face))) > 0 { return true }
+    }
+    false
+}
+
+/// The fire that burns at `pos`: soul fire on soul sand, else one that climbs what burns beside it.
+pub fn fire_at<L: Level>(level: L, pos: world.BlockPos) -> world.BlockState {
+    let below = level.get_block(pos.neighbor(.Down))
+    if has_tag(below, gamedata.block_tag.SOUL_FIRE_BASE_BLOCKS) { return gamedata.state.SOUL_FIRE }
+    let fire = gamedata.state.FIRE
+    if ignite_odds(below) > 0 || is_sturdy(below, .Up) { return fire }
+    for face in world.FACES {
+        if face is .Down { continue }
+        fire = with_on(fire, side_prop(face), ignite_odds(level.get_block(pos.neighbor(face))) > 0)
+    }
+    fire
+}
+
+priv fn fire_aged<L: Level>(level: L, pos: world.BlockPos, age: i32) -> world.BlockState {
+    with_number(fire_at(level, pos), .Age, age)
+}
+
+priv fn reshape_fire<L: Level>(
+    level: L, pos: world.BlockPos, fire: world.BlockState,
+) -> world.BlockState {
+    if survives(level, pos, fire) { fire_aged(level, pos, number_of(fire, .Age)) } else { world.AIR }
+}
+
+/// Whether someone can light a fire at `pos`, towards which they look along `facing`.
+pub fn Rules.can_light<L: Level>(rules: Rules, level: L, pos: world.BlockPos) -> bool {
+    if !level.get_block(pos).is_air() || pos.y < rules.options.min_y || pos.y > rules.options.max_y { return false }
+    survives(level, pos, fire_at(level, pos)) || rules.find_portal(level, pos) is .Some(_)
+}
+
+priv fn is_near_rain<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    if level.rains_at(pos) { return true }
+    for face in world.HORIZONTAL_FACES {
+        if level.rains_at(pos.neighbor(face)) { return true }
+    }
+    false
+}
+
+priv fn tick_fire<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, old: world.BlockState,
+) {
+    let fire = old
+    rules.schedule(pos, fire, 30 + rules.random.below(10))
+    if !rules.options.fire_spreads { return }
+    if !survives(level, pos, fire) { let _ = rules.set_block(mut level, pos, world.AIR, CHANGE) }
+    let below = level.get_block(pos.neighbor(.Down))
+    let forever = rules.burns_forever(below)
+    let age = number_of(fire, .Age)
+    let rained_out = 0.2 + age.to_f64() * 0.03
+    if !forever && rules.options.raining && is_near_rain(level, pos) && rules.random.unit() < rained_out {
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+        return
+    }
+    let older = std.num.min(OLD_FIRE, age + rules.random.below(3).to_i32() / 2)
+    if older != age {
+        fire = with_number(fire, .Age, older)
+        let _ = rules.set_block(mut level, pos, fire, UNNOTICED)
+    }
+    if !forever {
+        if !is_beside_fuel(level, pos) {
+            if !is_sturdy(below, .Up) || age > 3 {
+                let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+            }
+            return
+        }
+        if age == OLD_FIRE && rules.random.below(4) == 0 && ignite_odds(below) == 0 {
+            let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+            return
+        }
+    }
+    for face in [world.Face.East, .West, .Down, .Up, .North, .South] {
+        let chance: u64 = if face.is_horizontal() { 300 } else { 250 }
+        rules.burn(mut level, pos.neighbor(face), chance, age)
+    }
+    for dx in NEAR {
+        for dz in NEAR {
+            for dy in FIRE_CLIMBS {
+                if dx == 0 && dy == 0 && dz == 0 { continue }
+                rules.spread_fire(
+                    mut level, world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }, dy, age
+                )
+            }
+        }
+    }
+}
+
+/// A change that blocks around notice only by their shape, if at all.
+priv const UNNOTICED: Change = Change { bits: 0 }
+
+priv fn Rules.burns_forever(rules: Rules, below: world.BlockState) -> bool {
+    has_tag(below, match rules.options.dimension {
+        .Overworld => gamedata.block_tag.INFINIBURN_OVERWORLD,
+        .Nether => gamedata.block_tag.INFINIBURN_NETHER,
+        .End => gamedata.block_tag.INFINIBURN_END,
+    })
+}
+
+/// Maybe burns the block down, and leaves fire or nothing.
+priv fn Rules.burn<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, chance: u64, age: i32,
+) {
+    let state = level.get_block(pos)
+    let odds = if is_waterlogged(state) { 0 } else { row_of(state).burn_odds.to_u64() }
+    if rules.random.below(chance) >= odds { return }
+    if rules.random.below(age.to_u64() + 10) < 5 && !level.rains_at(pos) {
+        let older = std.num.min(OLD_FIRE, age + rules.random.below(5).to_i32() / 4)
+        let _ = rules.set_block(mut level, pos, fire_aged(level, pos, older), CHANGE)
+    } else {
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+    }
+    if kind_of(state) is .Tnt && rules.options.tnt_explodes { rules.effects.push(.Prime { pos }) }
+}
+
+/// Maybe lights a fire in the air `dy` blocks above another.
+priv fn Rules.spread_fire<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, dy: i32, age: i32,
+) {
+    if !level.get_block(pos).is_air() { return }
+    let fuel: u64 = 0
+    for face in world.FACES { fuel = std.num.max(fuel, ignite_odds(level.get_block(pos.neighbor(face)))) }
+    if fuel == 0 { return }
+    let odds = (fuel + 40 + rules.options.difficulty.to_u64() * 7) / (age.to_u64() + 30)
+    // Higher up is less likely.
+    let rate: u64 = if dy > 1 { dy.to_u64() * 100 } else { 100 }
+    if odds == 0 || rules.random.below(rate) > odds { return }
+    if rules.options.raining && is_near_rain(level, pos) { return }
+    let older = std.num.min(OLD_FIRE, age + rules.random.below(5).to_i32() / 4)
+    let _ = rules.set_block(mut level, pos, fire_aged(level, pos, older), CHANGE)
+}
+
+/// Lava sets fire to what is near and burns.
+priv fn lava_fire<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    if !rules.options.fire_spreads { return }
+    let passes = rules.random.below(3)
+    if passes > 0 {
+        let there = pos
+        for _ in 0..passes {
+            there = step_aside(mut rules, there, 1)
+            if !level.is_loaded(there) { return }
+            let state = level.get_block(there)
+            if !state.is_air() {
+                if gamedata.facts(state).has(.MotionBlocking) { return }
+                continue
+            }
+            for face in world.FACES {
+                if gamedata.facts(level.get_block(there.neighbor(face))).has(.LavaIgnites) {
+                    let _ = rules.set_block(mut level, there, fire_at(level, there), CHANGE)
+                    return
+                }
+            }
+        }
+        return
+    }
+    for _ in 0..3 {
+        let there = step_aside(mut rules, pos, 0)
+        if !level.is_loaded(there) { return }
+        let above = there.neighbor(.Up)
+        if level.get_block(above).is_air() && gamedata.facts(level.get_block(there)).has(.LavaIgnites) {
+            let _ = rules.set_block(mut level, above, fire_at(level, above), CHANGE)
+        }
+    }
+}
+
+/// A random block in the 3x3 around the one `up` blocks above.
+priv fn step_aside(mut rules: Rules, pos: world.BlockPos, up: i32) -> world.BlockPos {
+    let dx = rules.random.below(3).to_i32() - 1
+    let dz = rules.random.below(3).to_i32() - 1
+    world.BlockPos { x: pos.x + dx, y: pos.y + up, z: pos.z + dz }
+}
+
+/// The inside of a frame of obsidian.
+@derive(Copy)
+priv struct PortalFrame {
+    corner: world.BlockPos
+    /// Along the ground, away from `corner`.
+    right: world.Face
+    width: i32
+    height: i32
+    /// Blocks of it that are portal already.
+    lit: i32
+}
+
+priv const MAX_PORTAL: i32 = 21
+
+priv fn is_portal(state: world.BlockState) -> bool { kind_of(state) is .NetherPortal }
+
+priv fn fits_portal(state: world.BlockState) -> bool {
+    state.is_air() || has_tag(state, gamedata.block_tag.FIRE) || is_portal(state)
+}
+
+priv fn is_frame(state: world.BlockState) -> bool { is_block(state, gamedata.block.OBSIDIAN) }
+
+/// How many blocks fit from `pos` along `way` before the frame, with frame below all of them.
+priv fn portal_room<L: Level>(level: L, pos: world.BlockPos, way: world.Face) -> i32 {
+    for i in 0..MAX_PORTAL + 1 {
+        let there = along(pos, way, i)
+        let state = level.get_block(there)
+        if !fits_portal(state) { return if is_frame(state) { i } else { 0 } }
+        if !is_frame(level.get_block(there.neighbor(.Down))) { return 0 }
+    }
+    0
+}
+
+/// How many of a row of blocks are portal, or `.None` if one is something else.
+priv fn portal_row<L: Level>(level: L, row: world.BlockPos, right: world.Face, width: i32) -> Option<i32> {
+    let lit: i32 = 0
+    for i in 0..width {
+        let state = level.get_block(along(row, right, i))
+        if !fits_portal(state) { return .None }
+        if is_portal(state) { lit += 1 }
+    }
+    .Some(lit)
+}
+
+/// Measures the frame around `pos` across one axis.
+priv fn portal_frame<L: Level>(
+    level: L, inside: world.BlockPos, right: world.Face, min_y: i32,
+) -> Option<PortalFrame> {
+    let pos = inside
+    let floor = std.num.max(min_y, pos.y - MAX_PORTAL)
+    while pos.y > floor && fits_portal(level.get_block(pos.neighbor(.Down))) { pos = pos.neighbor(.Down) }
+    let left = portal_room(level, pos, right.opposite()) - 1
+    if left < 0 { return .None }
+    let corner = along(pos, right.opposite(), left)
+    let width = portal_room(level, corner, right)
+    if width < 2 || width > MAX_PORTAL { return .None }
+    let height: i32 = 0
+    let lit: i32 = 0
+    while height < MAX_PORTAL {
+        let row = along(corner, .Up, height)
+        let closed = is_frame(level.get_block(along(row, right, -1))) && is_frame(level.get_block(along(row, right, width)))
+        if !closed { break }
+        let row_lit = portal_row(level, row, right, width) ?? break
+        lit += row_lit
+        height += 1
+    }
+    if height < 3 { return .None }
+    for i in 0..width {
+        if !is_frame(level.get_block(along(along(corner, .Up, height), right, i))) { return .None }
+    }
+    .Some(PortalFrame { corner, right, width, height, lit })
+}
+
+/// A frame around `pos` with no portal in it.
+priv fn Rules.find_portal<L: Level>(rules: Rules, level: L, pos: world.BlockPos) -> Option<PortalFrame> {
+    if rules.options.dimension is .End { return .None }
+    for right in [world.Face.West, .South] {
+        if portal_frame(level, pos, right, rules.options.min_y) is .Some(frame) && frame.lit == 0 {
+            return .Some(frame)
+        }
+    }
+    .None
+}
+
+/// Fills the frame around `pos`, if there is one.
+priv fn light_portal<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) -> bool {
+    let .Some(frame) = rules.find_portal(level, pos) else { return false }
+    let axis = if frame.right.axis() is .X { PORTAL_AXIS_X } else { PORTAL_AXIS_Z }
+    let portal = with_index(gamedata.state.NETHER_PORTAL, .Axis, axis)
+    for y in 0..frame.height {
+        for i in 0..frame.width {
+            let there = along(along(frame.corner, .Up, y), frame.right, i)
+            let _ = rules.set_block(mut level, there, portal, CALM)
+        }
+    }
+    true
+}
+
+/// Whether the portal block at `pos` still belongs to a frame filled with portal.
+priv fn is_whole_portal<L: Level>(level: L, pos: world.BlockPos, portal: world.BlockState) -> bool {
+    let right = if index_of(portal, .Axis) == PORTAL_AXIS_X { world.Face.West } else { world.Face.South }
+    let .Some(frame) = portal_frame(level, pos, right, -2048) else { return false }
+    frame.lit == frame.width * frame.height
+}

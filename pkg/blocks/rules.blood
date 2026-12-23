@@ -1,0 +1,238 @@
+/// The state of the rules between ticks, and the one way to change a block with all that follows.
+namespace blocks
+
+/// Everything that waits to happen in one dimension.
+pub struct Rules {
+    pub options: Options
+    /// What the caller has yet to carry out, in order.
+    pub effects: Vec<Effect>
+    /// Ticks since the level began.
+    pub time: u64
+    pub random: std.rand.Rng
+    priv block_ticks: TickQueue
+    priv fluid_ticks: TickQueue
+    priv updates: UpdateQueue
+    priv events: std.VecDeque<BlockEvent>
+    /// What `events` holds, because nothing waits there twice.
+    priv waiting_events: Set<BlockEvent>
+    /// Blocks on their way with a piston.
+    priv moving: Map<world.BlockPos, MovingBlock>
+    priv next_moving: u64
+    /// What each comparator puts out, unless it is 0.
+    priv comparators: Map<world.BlockPos, u8>
+    /// Set during `tick`, when pistons let go early of what still moves.
+    priv is_ticking: bool
+    /// Daylight detectors, which look at the sky every second.
+    priv detectors: Set<world.BlockPos>
+    /// Redstone torches that went out lately.
+    priv burnouts: Vec<Burnout>
+    /// Set while redstone wire measures the power around it, so that wire does not count itself.
+    priv wire_is_silent: bool
+}
+
+/// The game rules that matter to blocks, and what sets the dimension apart.
+@derive(Copy)
+pub struct Options {
+    pub random_tick_speed: u32 = 3
+    pub water_source_conversion: bool = true
+    pub lava_source_conversion: bool = false
+    pub fire_spreads: bool = true
+    pub vines_spread: bool = true
+    pub tnt_explodes: bool = true
+    /// From 0, peaceful, to 3, hard.
+    pub difficulty: u8 = 2
+    pub dimension: Dimension = .Overworld
+    /// The lowest and highest block of the dimension.
+    pub min_y: i32 = -64
+    pub max_y: i32 = 319
+    /// How likely turtle eggs crack on a random tick. It is higher towards the morning.
+    pub turtle_hatch_chance: f64 = 0.002
+    /// Lava flows as far as water, as in the Nether.
+    pub ultra_warm: bool = false
+    pub raining: bool = false
+    /// Where the sun stands, in radians: 0 at noon, then on towards sunset.
+    pub sun_angle: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dimension { Overworld, Nether, End }
+
+/// What `Rules.set_block` sets off. Like the flags in the original, which several of its rules pass
+/// on to what they cause.
+@derive(Copy, Eq, Show)
+pub struct Change { priv bits: u16 }
+
+pub const CHANGE: Change = Change { bits: 0b11 }
+/// The six blocks around learn of it only through their shape.
+pub const QUIET: Change = Change { bits: 0b10 }
+/// Nothing reacts, as if the block had always been there.
+pub const SILENT: Change = Change { bits: 0b10_0001_0010 }
+
+priv const NEIGHBORS: u16 = 1
+/// The caller sorts out the shapes itself.
+priv const SHAPES_KNOWN: u16 = 16
+priv const NO_DROPS: u16 = 32
+priv const BY_PISTON: u16 = 64
+priv const SKIP_WIRES: u16 = 128
+priv const SKIP_ON_PLACE: u16 = 512
+
+pub fn Change.has(change: Change, bit: u16) -> bool { change.bits & bit != 0 }
+pub fn Change.with(change: Change, bit: u16) -> Change { Change { bits: change.bits | bit } }
+pub fn Change.without(change: Change, bit: u16) -> Change {
+    Change { bits: change.bits & (0xFFFF ^ bit) }
+}
+
+/// How often shapes may follow from each other before the rest stays as it is.
+priv const MAX_SHAPE_DEPTH: u16 = 512
+
+pub fn Rules.new(options: Options, seed: u64) -> Rules {
+    Rules {
+        options
+        effects: []
+        time: 0
+        random: std.rand.seeded(seed)
+        block_ticks: TickQueue.new()
+        fluid_ticks: TickQueue.new()
+        updates: UpdateQueue.new()
+        events: std.VecDeque.new()
+        waiting_events: []
+        moving: []
+        next_moving: 0
+        comparators: []
+        is_ticking: false
+        detectors: []
+        burnouts: []
+        wire_is_silent: false
+    }
+}
+
+/// Puts a block in the level and lets everything around react. False if nothing changed.
+pub fn Rules.set_block<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, change: Change,
+) -> bool {
+    rules.set_block_within(mut level, pos, state, change, MAX_SHAPE_DEPTH)
+}
+
+/// Like `set_block`, as part of a chain of `depth` more shape changes at most.
+pub fn Rules.set_block_within<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    change: Change,
+    depth: u16,
+) -> bool {
+    let old = level.get_block(pos)
+    if !level.store(pos, state) { return false }
+    if kind_of(old) is .MovingPiston && !(kind_of(state) is .MovingPiston) { rules.moving.remove(pos) }
+    let is_new = !same_block(old, state)
+    let by_piston = change.has(BY_PISTON)
+    if (is_new || is_rail(state)) && (change.has(NEIGHBORS) || by_piston) {
+        after_removal(mut rules, mut level, pos, old, by_piston)
+    }
+    if !same_block(level.get_block(pos), state) { return false }
+    if !change.has(SKIP_ON_PLACE) { on_place(mut rules, mut level, pos, state, old, by_piston) }
+    // What it set off may have replaced it already.
+    if level.get_block(pos) != state { return true }
+    if change.has(NEIGHBORS) {
+        rules.update_neighbors(mut level, pos, gamedata.block_of(old))
+        if gamedata.facts(state).has(.AnalogOutput) { rules.update_comparators(mut level, pos) }
+    }
+    if !change.has(SHAPES_KNOWN) && depth > 0 {
+        let onward = change.without(NEIGHBORS | NO_DROPS)
+        update_diagonal_wires(mut rules, mut level, pos, old, onward, depth - 1)
+        rules.update_shapes_around(mut level, pos, state, onward, depth - 1)
+        update_diagonal_wires(mut rules, mut level, pos, state, onward, depth - 1)
+    }
+    true
+}
+
+/// Takes a block away as if it broke by itself. What was under water leaves the water.
+pub fn Rules.destroy<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, drops: bool, depth: u16,
+) -> bool {
+    let state = level.get_block(pos)
+    if state.is_air() { return false }
+    if !(kind_of(state) is .Fire | .SoulFire) { rules.effects.push(.BreakShown { pos, state }) }
+    if drops { rules.effects.push(.Drop { pos, state }) }
+    rules.set_block_within(mut level, pos, fluid_block(fluid_of(state)), CHANGE, depth)
+}
+
+/// Whether the change of a block at `pos` can matter to a comparator beside it or behind a solid
+/// block, and tells those that can.
+pub fn Rules.update_comparators<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let source = gamedata.block_of(level.get_block(pos))
+    for face in [world.Face.North, .East, .South, .West] {
+        let beside = pos.neighbor(face)
+        let state = level.get_block(beside)
+        if kind_of(state) is .Comparator {
+            rules.update_state(mut level, beside, state, source)
+        } else if conducts(state) {
+            let behind = beside.neighbor(face)
+            let far = level.get_block(behind)
+            if kind_of(far) is .Comparator { rules.update_state(mut level, behind, far, source) }
+        }
+    }
+}
+
+/// Runs one tick of the level's blocks, in the order of the original: what was scheduled, fluids,
+/// then random ticks in `ticking`, then animations of blocks.
+pub fn Rules.tick<L: Level>(mut rules: Rules, mut level: L, ticking: [RandomSection]) {
+    rules.time += 1
+    rules.is_ticking = true
+    rules.run_block_ticks(mut level)
+    rules.run_fluid_ticks(mut level)
+    run_random_ticks(mut rules, mut level, ticking)
+    run_block_events(mut rules, mut level)
+    if rules.time % 20 == 0 { read_all_daylight(mut rules, mut level) }
+    rules.is_ticking = false
+}
+
+/// Moves what pistons carry. The original does this after the entities have moved.
+pub fn Rules.tick_moving<L: Level>(mut rules: Rules, mut level: L) {
+    advance_moving(mut rules, mut level)
+}
+
+/// Asks a block of this kind at `pos` to do something soon.
+pub fn Rules.schedule(mut rules: Rules, pos: world.BlockPos, state: world.BlockState, delay: u64) {
+    rules.schedule_with(pos, state, delay, .Normal)
+}
+
+pub fn Rules.schedule_with(
+    mut rules: Rules, pos: world.BlockPos, state: world.BlockState, delay: u64, priority: Priority,
+) {
+    rules.block_ticks.add(pos, gamedata.block_of(state).id, rules.time + delay, priority)
+}
+
+/// Whether anything is still to come: a tick, an animation, a moving block.
+pub fn Rules.is_idle(rules: Rules) -> bool {
+    rules.block_ticks.is_empty() && rules.fluid_ticks.is_empty() && rules.events.is_empty()
+        && rules.moving.is_empty()
+}
+
+/// A player breaks a block. The caller drops what the block gives, which depends on the tool. Without
+/// `drops`, as in creative mode, the other half of a door or bed goes first, so that it drops nothing.
+pub fn Rules.dig<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, drops: bool) {
+    let state = level.get_block(pos)
+    if state.is_air() { return }
+    if !drops {
+        let first = match kind_of(state) {
+            .Bed | .StrawBed => if index_of(state, .Part) == BED_FOOT { bed_other(state) } else { world.Face.Down },
+            _ => world.Face.Down,
+        }
+        let goes_first = match kind_of(state) {
+            .Bed | .StrawBed => index_of(state, .Part) == BED_FOOT,
+            .Door | .CopperDoor | .DoublePlant | .TallFlower | .SmallDripleaf | .TallSeagrass | .PitcherCrop => {
+                is_upper(state)
+            }
+            _ => false,
+        }
+        let other = pos.neighbor(first)
+        let half = level.get_block(other)
+        if goes_first && same_block(half, state) {
+            let _ = rules.set_block(mut level, other, fluid_block(fluid_of(half)), CHANGE.with(NO_DROPS))
+            rules.effects.push(.BreakShown { pos: other, state: half })
+        }
+    }
+    let _ = rules.set_block(mut level, pos, fluid_block(fluid_of(state)), CHANGE)
+}

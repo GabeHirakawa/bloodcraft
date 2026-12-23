@@ -12,6 +12,7 @@ A package may depend only on packages above it in this table.
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
+| `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
@@ -22,7 +23,7 @@ A package may depend only on packages above it in this table.
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks` and `loot` from extracted JSON | files | Generate blocks, items and registries |
 | `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
@@ -71,6 +72,24 @@ do not allocate.
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
 and rerun it.
 
+## Blocks
+
+`pkg/blocks` decides what blocks do, in vanilla's order, against any `Level`. The app implements that
+trait over its chunks and keeps one `Rules` per dimension.
+
+- `Rules.set_block` is the one way to change a block with all that follows: neighbors, shapes,
+  comparators, ticks. `CHANGE` is what a player or `/setblock` does. `SILENT` sets nothing off.
+- A click goes to `use_block`, then to whatever opens a screen, then to `use_item`, then to `place`.
+- `Rules.tick` runs what is due and the random ticks. `tick_moving` moves what pistons carry, after
+  the entities.
+- What the rules want from the rest of the server waits in `rules.effects`, in order: items to drop,
+  sounds, falling blocks, trees. Carry them out after every call and empty the list.
+- `kind_of(state)` names the group of blocks that share rules, and `Prop` a property without
+  comparing strings.
+
+`traces_tests.blood` replays [recordings of the official server](../pkg/blocks/traces/README.md). To
+settle how vanilla behaves, add a scenario and run `tools/trace/run.sh`.
+
 ## Light
 
 `pkg/light` changes light through the `light.World` trait, which the game state implements over its
@@ -92,9 +111,10 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed.
-- Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
-  chunks and biomes nearby, so a worker is fastest on chunks next to each other. `generate_terrain`
-  leaves out what decorates the land, and needs no other chunks.
+- Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. All workers
+  on a dimension also share one pool from `new_chunk_pool`, which holds the unfinished chunks around
+  the ones being made. Making chunks next to each other is fastest. `generate_terrain` leaves out
+  what decorates the land, and needs neither the pool nor other chunks.
 - Decoration differs from vanilla in one way, on purpose. Vanilla lets each chunk decorate on top of
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
@@ -151,7 +171,15 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
 - To change what a player has, change `player.inventory`, or call `Game.give`, `Game.take_items` or
   `Game.take_held`. Nobody sends slot packets: `Game.send_slots` compares every slot with what the
   client knows at the end of the tick, and `Game.show_equipment` does the same for the others nearby.
+- `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
+
+## Mining
+
+`apps/bloodcraft/mining.blood` decides when a survival player has broken a block. The client only says
+when it began and when it thinks that it is done; the server counts ticks with the tool, enchantments,
+water and footing. `Game.wear_item` damages a tool or armor and shows it break. `finished` turns what a
+loot table gives into a stack.
 
 ## Loot
 
@@ -231,6 +259,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
+| Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
 | Mobs, items on the ground, combat | `entities.blood`, `dropped.blood`, `vitals.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |

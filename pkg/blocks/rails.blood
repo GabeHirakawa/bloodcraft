@@ -1,0 +1,291 @@
+/// Rails: how they bend towards each other, and powered rails.
+namespace blocks
+
+priv const NORTH_SOUTH: u16 = 0
+priv const EAST_WEST: u16 = 1
+priv const ASCENDING_EAST: u16 = 2
+priv const ASCENDING_WEST: u16 = 3
+priv const ASCENDING_NORTH: u16 = 4
+priv const ASCENDING_SOUTH: u16 = 5
+priv const SOUTH_EAST: u16 = 6
+priv const SOUTH_WEST: u16 = 7
+priv const NORTH_WEST: u16 = 8
+priv const NORTH_EAST: u16 = 9
+
+pub fn is_rail(state: world.BlockState) -> bool { kind_of(state) is .Rail | .PoweredRail | .DetectorRail }
+
+/// Every kind but the plain one, which alone can bend.
+priv fn is_straight_rail(rail: world.BlockState) -> bool { !(kind_of(rail) is .Rail) }
+
+priv fn is_slope(shape: u16) -> bool { shape >= ASCENDING_EAST && shape <= ASCENDING_SOUTH }
+
+/// The two sides that the rail leads to, in the order of the original. One may be a block higher.
+priv fn rail_ends(pos: world.BlockPos, shape: u16) -> [world.BlockPos; 2] {
+    let north = pos.neighbor(.North)
+    let south = pos.neighbor(.South)
+    let west = pos.neighbor(.West)
+    let east = pos.neighbor(.East)
+    match shape {
+        NORTH_SOUTH => [north, south],
+        EAST_WEST => [west, east],
+        ASCENDING_EAST => [west, east.neighbor(.Up)],
+        ASCENDING_WEST => [west.neighbor(.Up), east],
+        ASCENDING_NORTH => [north.neighbor(.Up), south],
+        ASCENDING_SOUTH => [north, south.neighbor(.Up)],
+        SOUTH_EAST => [east, south],
+        SOUTH_WEST => [west, south],
+        NORTH_WEST => [west, north],
+        _ => [east, north],
+    }
+}
+
+/// A rail and the rails that it leads to, while a new one finds its place among them.
+priv struct Track { pos: world.BlockPos, state: world.BlockState, ends: Vec<world.BlockPos> }
+
+priv fn Track.new(pos: world.BlockPos, state: world.BlockState) -> Track {
+    Track { pos, state, ends: rail_ends(pos, index_of(state, .Shape)).to_vec() }
+}
+
+/// The rail at `pos`, or right above or below.
+priv fn find_track<L: Level>(level: L, pos: world.BlockPos) -> Option<Track> {
+    for there in [pos, pos.neighbor(.Up), pos.neighbor(.Down)] {
+        let state = level.get_block(there)
+        if is_rail(state) { return .Some(Track.new(there, state)) }
+    }
+    .None
+}
+
+/// Whether the track leads to this column.
+priv fn Track.leads_to(track: Track, pos: world.BlockPos) -> bool {
+    track.ends.any({ end => end.x == pos.x && end.z == pos.z })
+}
+
+/// Forgets ends where no rail leads back.
+priv fn Track.drop_loose_ends<L: Level>(mut track: Track, level: L) {
+    let kept: Vec<world.BlockPos> = []
+    for end in track.ends {
+        if find_track(level, end) is .Some(other) && other.leads_to(track.pos) { kept.push(other.pos) }
+    }
+    track.ends = kept
+}
+
+priv fn Track.can_join(track: Track, pos: world.BlockPos) -> bool {
+    track.leads_to(pos) || track.ends.len() != 2
+}
+
+/// Whether a rail beside `pos` is free to lead here.
+priv fn has_free_track<L: Level>(level: L, pos: world.BlockPos, beside: world.BlockPos) -> bool {
+    let .Some(other) = find_track(level, beside) else { return false }
+    other.drop_loose_ends(level)
+    other.can_join(pos)
+}
+
+/// Slopes up where a rail lies above the next block.
+priv fn sloped<L: Level>(level: L, pos: world.BlockPos, flat: u16) -> u16 {
+    let shape = flat
+    if shape == NORTH_SOUTH {
+        if is_rail(level.get_block(pos.neighbor(.North).neighbor(.Up))) { shape = ASCENDING_NORTH }
+        if is_rail(level.get_block(pos.neighbor(.South).neighbor(.Up))) { shape = ASCENDING_SOUTH }
+    } else if shape == EAST_WEST {
+        if is_rail(level.get_block(pos.neighbor(.East).neighbor(.Up))) { shape = ASCENDING_EAST }
+        if is_rail(level.get_block(pos.neighbor(.West).neighbor(.Up))) { shape = ASCENDING_WEST }
+    }
+    shape
+}
+
+/// The curve between two sides, if exactly these two are taken.
+priv fn curve(north: bool, south: bool, west: bool, east: bool) -> Option<u16> {
+    if south && east && !north && !west { return .Some(SOUTH_EAST) }
+    if south && west && !north && !east { return .Some(SOUTH_WEST) }
+    if north && west && !south && !east { return .Some(NORTH_WEST) }
+    if north && east && !south && !west { return .Some(NORTH_EAST) }
+    .None
+}
+
+/// Bends an old rail towards the new one at `new`.
+priv fn Rules.join_track<L: Level>(
+    mut rules: Rules, mut level: L, mut track: Track, new: world.BlockPos,
+) {
+    track.ends.push(new)
+    let north = track.leads_to(track.pos.neighbor(.North))
+    let south = track.leads_to(track.pos.neighbor(.South))
+    let west = track.leads_to(track.pos.neighbor(.West))
+    let east = track.leads_to(track.pos.neighbor(.East))
+    let shape = if west || east { EAST_WEST } else { NORTH_SOUTH }
+    if !is_straight_rail(track.state) { shape = curve(north, south, west, east) ?? shape }
+    track.state = with_index(track.state, .Shape, sloped(level, track.pos, shape))
+    let _ = rules.set_block(mut level, track.pos, track.state, CHANGE)
+}
+
+/// Turns the rail towards those around it and them towards it. `is_new` for one just placed.
+priv fn lay_rail<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, rail: world.BlockState, is_new: bool,
+) -> world.BlockState {
+    let powered = rules.is_powered(level, pos)
+    let north = has_free_track(level, pos, pos.neighbor(.North))
+    let south = has_free_track(level, pos, pos.neighbor(.South))
+    let west = has_free_track(level, pos, pos.neighbor(.West))
+    let east = has_free_track(level, pos, pos.neighbor(.East))
+    let old = index_of(rail, .Shape)
+    let along_z = north || south
+    let along_x = west || east
+    let shape = if along_z && !along_x {
+        NORTH_SOUTH
+    } else if along_x && !along_z {
+        EAST_WEST
+    } else {
+        old
+    }
+    if !is_straight_rail(rail) && along_x && along_z {
+        // Power turns a crossing the other way.
+        let choices = if powered {
+            [(north && west, NORTH_WEST), (north && east, NORTH_EAST), (south && west, SOUTH_WEST),
+                (south && east, SOUTH_EAST)]
+        } else {
+            [(south && east, SOUTH_EAST), (south && west, SOUTH_WEST), (north && east, NORTH_EAST),
+                (north && west, NORTH_WEST)]
+        }
+        for choice in choices {
+            if choice.0 {
+                shape = choice.1
+                break
+            }
+        }
+    }
+    shape = sloped(level, pos, shape)
+    let new = with_index(rail, .Shape, shape)
+    if is_new || level.get_block(pos) != new {
+        let _ = rules.set_block(mut level, pos, new, CHANGE)
+        for end in rail_ends(pos, shape) {
+            let .Some(other) = find_track(level, end) else { continue }
+            other.drop_loose_ends(level)
+            if other.can_join(pos) { rules.join_track(mut level, mut other, pos) }
+        }
+    }
+    new
+}
+
+priv fn rail_changed<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, rail: world.BlockState, source: gamedata.Block,
+) {
+    if !same_block(level.get_block(pos), rail) { return }
+    let uphill: Option<world.Face> = match index_of(rail, .Shape) {
+        ASCENDING_EAST => .Some(.East),
+        ASCENDING_WEST => .Some(.West),
+        ASCENDING_NORTH => .Some(.North),
+        ASCENDING_SOUTH => .Some(.South),
+        _ => .None,
+    }
+    let held = holds_rim(level.get_block(pos.neighbor(.Down)), .Up)
+    if uphill is .Some(face) && !holds_rim(level.get_block(pos.neighbor(face)), .Up) { held = false }
+    if !held {
+        break_off(mut rules, mut level, pos, rail)
+        return
+    }
+    match kind_of(rail) {
+        .Rail => {
+            // Only something that gives power can switch a crossing.
+            if !is_source_of_power(source.default_state()) { return }
+            let ways: u32 = 0
+            for face in world.HORIZONTAL_FACES {
+                if find_track(level, pos.neighbor(face)) is .Some(_) { ways += 1 }
+            }
+            if ways == 3 { let _ = lay_rail(mut rules, mut level, pos, rail, false) }
+        }
+        .PoweredRail => rules.power_rail(mut level, pos, rail),
+        _ => (),
+    }
+}
+
+/// Powered rails pass power on to this many others.
+priv const RAIL_POWER_REACH: u32 = 8
+
+priv fn Rules.power_rail<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, rail: world.BlockState,
+) {
+    let powered = rules.is_powered(level, pos) || rules.is_rail_fed(level, pos, rail, true, 0)
+        || rules.is_rail_fed(level, pos, rail, false, 0)
+    if powered == is_on(rail, .Powered) { return }
+    let _ = rules.set_block(mut level, pos, with_on(rail, .Powered, powered), CHANGE)
+    rules.update_neighbors(mut level, pos.neighbor(.Down), gamedata.block_of(rail))
+    if is_slope(index_of(rail, .Shape)) {
+        rules.update_neighbors(mut level, pos.neighbor(.Up), gamedata.block_of(rail))
+    }
+}
+
+/// Whether power reaches the rail along the track. `forward` is towards south or west.
+priv fn Rules.is_rail_fed<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, rail: world.BlockState, forward: bool, steps: u32,
+) -> bool {
+    if steps >= RAIL_POWER_REACH { return false }
+    let shape = index_of(rail, .Shape)
+    let along_z = shape == NORTH_SOUTH || shape == ASCENDING_NORTH || shape == ASCENDING_SOUTH
+    let way = if along_z {
+        if forward { world.Face.South } else { world.Face.North }
+    } else if forward {
+        world.Face.West
+    } else {
+        world.Face.East
+    }
+    let next = pos.neighbor(way)
+    let climbs = match shape {
+        ASCENDING_EAST => way is .East,
+        ASCENDING_WEST => way is .West,
+        ASCENDING_NORTH => way is .North,
+        ASCENDING_SOUTH => way is .South,
+        _ => false,
+    }
+    if climbs { return rules.is_rail_live(level, next.neighbor(.Up), rail, forward, steps, along_z) }
+    rules.is_rail_live(level, next, rail, forward, steps, along_z)
+        || rules.is_rail_live(level, next.neighbor(.Down), rail, forward, steps, along_z)
+}
+
+priv fn Rules.is_rail_live<L: Level>(
+    rules: Rules,
+    level: L,
+    pos: world.BlockPos,
+    from_: world.BlockState,
+    forward: bool,
+    steps: u32,
+    along_z: bool,
+) -> bool {
+    let rail = level.get_block(pos)
+    if !same_block(rail, from_) || !is_on(rail, .Powered) { return false }
+    let shape = index_of(rail, .Shape)
+    if (shape == NORTH_SOUTH || shape == ASCENDING_NORTH || shape == ASCENDING_SOUTH) != along_z { return false }
+    rules.is_powered(level, pos) || rules.is_rail_fed(level, pos, rail, forward, steps + 1)
+}
+
+/// Looks for minecarts on a detector rail.
+priv fn check_detector<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, rail: world.BlockState,
+) {
+    let area = gamedata.Box {
+        min: world.Vec3 { x: 0.2, y: 0.0, z: 0.2 }
+        max: world.Vec3 { x: 0.8, y: 0.8, z: 0.8 }
+    }
+    let pressed = level.entities_in(moved(area, pos), .Minecarts) > 0
+    if pressed != is_on(rail, .Powered) {
+        let new = with_on(rail, .Powered, pressed)
+        let _ = rules.set_block(mut level, pos, new, CHANGE)
+        for end in rail_ends(pos, index_of(new, .Shape)) {
+            let state = level.get_block(end)
+            rules.update_state(mut level, end, state, gamedata.block_of(state))
+        }
+        rules.update_neighbors(mut level, pos, gamedata.block_of(rail))
+        rules.update_neighbors(mut level, pos.neighbor(.Down), gamedata.block_of(rail))
+    }
+    if pressed { rules.schedule(pos, rail, 20) }
+    rules.update_comparators(mut level, pos)
+}
+
+/// A box relative to a block, in world coordinates.
+priv fn moved(box: gamedata.Box, pos: world.BlockPos) -> gamedata.Box {
+    let x = pos.x.to_f64()
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64()
+    gamedata.Box {
+        min: world.Vec3 { x: box.min.x + x, y: box.min.y + y, z: box.min.z + z }
+        max: world.Vec3 { x: box.max.x + x, y: box.max.y + y, z: box.max.z + z }
+    }
+}

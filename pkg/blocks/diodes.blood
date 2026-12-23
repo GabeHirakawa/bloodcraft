@@ -1,0 +1,207 @@
+/// Repeaters, comparators, redstone torches and observers.
+namespace blocks
+
+/// Counts how often each torch went out, because one that flickers burns out.
+@derive(Copy)
+priv struct Burnout { pos: world.BlockPos, time: u64 }
+
+priv const TORCH_MEMORY: u64 = 60
+priv const TORCH_MAX_TOGGLES: u64 = 8
+
+priv fn is_torch_forced_off<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, torch: world.BlockState,
+) -> bool {
+    let holder = if kind_of(torch) is .RedstoneWallTorch { facing_of(torch).opposite() } else { world.Face.Down }
+    power_from(rules, level, pos.neighbor(holder), holder) > 0
+}
+
+priv fn tick_torch<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, torch: world.BlockState,
+) {
+    let off = is_torch_forced_off(rules, level, pos, torch)
+    let now = rules.time
+    rules.burnouts.retain({ toggle => now - toggle.time <= TORCH_MEMORY })
+    if is_on(torch, .Lit) {
+        if !off { return }
+        let _ = rules.set_block(mut level, pos, with_on(torch, .Lit, false), CHANGE)
+        rules.burnouts.push(Burnout { pos, time: now })
+        if rules.is_burnt_out(pos) {
+            rules.effects.push(.Show { event: .TorchBurnsOut, pos, data: 0 })
+            rules.schedule(pos, level.get_block(pos), 160)
+        }
+    } else if !off && !rules.is_burnt_out(pos) {
+        let _ = rules.set_block(mut level, pos, with_on(torch, .Lit, true), CHANGE)
+    }
+}
+
+priv fn Rules.is_burnt_out(rules: Rules, pos: world.BlockPos) -> bool {
+    rules.burnouts.count({ toggle => toggle.pos == pos }) >= TORCH_MAX_TOGGLES
+}
+
+/// Tells the blocks around all of the six neighbors.
+priv fn update_two_around<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, source: gamedata.Block,
+) {
+    for face in world.FACES { rules.update_neighbors(mut level, pos.neighbor(face), source) }
+}
+
+priv fn is_diode(state: world.BlockState) -> bool { kind_of(state) is .Repeater | .Comparator }
+
+/// The power at the back of a repeater or comparator.
+priv fn Rules.back_power<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, diode: world.BlockState,
+) -> i32 {
+    let facing = facing_of(diode)
+    let behind_pos = pos.neighbor(facing)
+    let power = power_from(rules, level, behind_pos, facing)
+    let behind = level.get_block(behind_pos)
+    if power < FULL_POWER { power = std.num.max(power, wire_power(behind)) }
+    if kind_of(diode) is .Repeater { return power }
+    if measure(level, behind_pos, behind) is .Some(measured) { return measured }
+    if power < FULL_POWER && conducts(behind) {
+        // It also reads what is behind a solid block: a container or an item frame.
+        let far_pos = behind_pos.neighbor(facing)
+        let framed = level.item_frame_signal(far_pos, facing)
+        let measured = measure(level, far_pos, level.get_block(far_pos))
+        if framed is .Some(turns) { return std.num.max(turns.to_i32(), measured ?? 0) }
+        return measured ?? power
+    }
+    power
+}
+
+/// The stronger of the powers at the two sides. Only other diodes lock a repeater.
+priv fn Rules.side_power<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, diode: world.BlockState,
+) -> i32 {
+    let right = facing_of(diode).clockwise()
+    let most: i32 = 0
+    for face in [right, right.opposite()] {
+        let beside_pos = pos.neighbor(face)
+        let beside = level.get_block(beside_pos)
+        let power = if kind_of(diode) is .Repeater {
+            if is_diode(beside) { strong_power(rules, level, beside_pos, beside, face) } else { 0 }
+        } else {
+            match kind_of(beside) {
+                .Powered => FULL_POWER,
+                .RedstoneWire => number_of(beside, .Power),
+                _ => strong_power(rules, level, beside_pos, beside, face),
+            }
+        }
+        most = std.num.max(most, power)
+    }
+    most
+}
+
+pub fn Rules.is_locked<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, diode: world.BlockState,
+) -> bool {
+    kind_of(diode) is .Repeater && rules.side_power(level, pos, diode) > 0
+}
+
+priv const SUBTRACT: u16 = 1
+
+pub fn Rules.should_turn_on<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, diode: world.BlockState,
+) -> bool {
+    let back = rules.back_power(level, pos, diode)
+    if back == 0 || kind_of(diode) is .Repeater { return back > 0 }
+    let side = rules.side_power(level, pos, diode)
+    back > side || (back == side && index_of(diode, .Mode) != SUBTRACT)
+}
+
+priv fn Rules.comparator_target<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, comparator: world.BlockState,
+) -> i32 {
+    let back = rules.back_power(level, pos, comparator)
+    if back == 0 { return 0 }
+    let side = rules.side_power(level, pos, comparator)
+    if side > back { 0 } else if index_of(comparator, .Mode) == SUBTRACT { back - side } else { back }
+}
+
+priv fn diode_delay(diode: world.BlockState) -> u64 {
+    if kind_of(diode) is .Repeater { number_of(diode, .Delay).to_u64() * 2 } else { 2 }
+}
+
+/// Whether the diode feeds the back or side of another, which must then see it change first.
+priv fn feeds_diode<L: Level>(level: L, pos: world.BlockPos, diode: world.BlockState) -> bool {
+    let out = facing_of(diode).opposite()
+    let next = level.get_block(pos.neighbor(out))
+    is_diode(next) && facing_of(next) != out
+}
+
+priv fn check_diode<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, diode: world.BlockState,
+) {
+    let on = is_on(diode, .Powered)
+    if kind_of(diode) is .Comparator {
+        if runs_now(rules, pos, diode) { return }
+        let differs = rules.comparator_target(level, pos, diode) != rules.comparator_output(pos)
+        if differs || on != rules.should_turn_on(level, pos, diode) {
+            let priority = if feeds_diode(level, pos, diode) { Priority.High } else { Priority.Normal }
+            rules.schedule_with(pos, diode, 2, priority)
+        }
+        return
+    }
+    if rules.is_locked(level, pos, diode) { return }
+    if on == rules.should_turn_on(level, pos, diode) || runs_now(rules, pos, diode) { return }
+    let priority = if feeds_diode(level, pos, diode) {
+        Priority.ExtremelyHigh
+    } else if on {
+        Priority.VeryHigh
+    } else {
+        Priority.High
+    }
+    rules.schedule_with(pos, diode, diode_delay(diode), priority)
+}
+
+priv fn tick_repeater<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, repeater: world.BlockState,
+) {
+    if rules.is_locked(level, pos, repeater) { return }
+    let on = is_on(repeater, .Powered)
+    let wanted = rules.should_turn_on(level, pos, repeater)
+    if on && !wanted {
+        let _ = rules.set_block(mut level, pos, with_on(repeater, .Powered, false), QUIET)
+    } else if !on {
+        // A pulse that is over already still comes through, as long as the delay.
+        let _ = rules.set_block(mut level, pos, with_on(repeater, .Powered, true), QUIET)
+        if !wanted { rules.schedule_with(pos, repeater, diode_delay(repeater), .VeryHigh) }
+    }
+}
+
+priv fn refresh_comparator<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, comparator: world.BlockState,
+) {
+    let target = rules.comparator_target(level, pos, comparator)
+    let old = rules.comparator_output(pos)
+    rules.set_comparator_output(pos, target)
+    if old == target && index_of(comparator, .Mode) == SUBTRACT { return }
+    let wanted = rules.should_turn_on(level, pos, comparator)
+    if wanted != is_on(comparator, .Powered) {
+        let _ = rules.set_block(mut level, pos, with_on(comparator, .Powered, wanted), QUIET)
+    }
+    update_in_front(mut rules, mut level, pos, comparator)
+}
+
+/// Tells the block that a diode or observer points to, and those around it.
+priv fn update_in_front<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    let facing = facing_of(state)
+    let front = pos.neighbor(facing.opposite())
+    let block = gamedata.block_of(state)
+    rules.update_one(mut level, front, block)
+    rules.update_neighbors_except(mut level, front, block, facing)
+}
+
+priv fn tick_observer<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, observer: world.BlockState,
+) {
+    if is_on(observer, .Powered) {
+        let _ = rules.set_block(mut level, pos, with_on(observer, .Powered, false), QUIET)
+    } else {
+        let _ = rules.set_block(mut level, pos, with_on(observer, .Powered, true), QUIET)
+        rules.schedule(pos, observer, 2)
+    }
+    update_in_front(mut rules, mut level, pos, observer)
+}
