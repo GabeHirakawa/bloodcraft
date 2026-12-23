@@ -1,0 +1,195 @@
+/// Checked against what Mojang's server 26.4.1 sends, saves and shows.
+namespace advancements
+
+/// Only the parts of an advancement that trees and progress look at.
+priv fn plain(name: str, parent: str, criteria: u32 = 1) -> Advancement {
+    let one = Advancement { name: name.clone(), display: .Some(look()) }
+    if parent != "" { one.parent = .Some(parent.clone()) }
+    for i in 0..criteria {
+        one.criteria.push(Criterion { name: "c$i", kind: .Impossible, checks: [], player: Option.None })
+        one.requirements.push([i])
+    }
+    one
+}
+
+priv fn look() -> Display {
+    Display {
+        title: translated("title"), description: translated("description")
+        icon: items.ItemStack.new(gamedata.item.STICK), frame: .Task, background: Option.None
+        toast: true, announced: true, hidden: false
+    }
+}
+
+priv fn catalog_of(all: Vec<Advancement>) -> Catalog {
+    let (catalog, lost) = Catalog.new(all)
+    assert lost.is_empty()
+    catalog
+}
+
+priv fn id_of(catalog: Catalog, name: str) -> u32 { catalog.find(name) ?? 0xFFFF_FFFF }
+
+priv fn first_of(catalog: Catalog, name: str) -> Listener { Listener { advancement: id_of(catalog, name), criterion: 0 } }
+
+priv fn row_of(catalog: Catalog, name: str) -> f32 { catalog.node_view(id_of(catalog, name)).y }
+
+test "all built-in advancements can be read" {
+    let catalog = Catalog.vanilla()
+    assert catalog.len() == 128 + 1791
+    let shown: u64 = 0
+    for id in 0..catalog.len() { if catalog.node_view(id).advancement.display is .Some(_) { shown += 1 } }
+    assert shown == 127
+    let mine = id_of(catalog, "minecraft:story/mine_stone")
+    assert catalog.node_view(catalog.root_of(mine)).advancement.name == "minecraft:story/root"
+    assert catalog.node_view(mine).x == 1.0
+}
+
+test "items lead to all that waits for them" {
+    let catalog = Catalog.vanilla()
+    let names: Vec<str> = []
+    for listener in catalog.awaiting_item(gamedata.item.CRAFTING_TABLE) {
+        names.push(catalog.node_view(listener.advancement).advancement.name.clone())
+    }
+    assert names.contains("minecraft:story/root")
+    assert catalog.awaiting(.Location).len > 60
+}
+
+test "an advancement without its parent stays out" {
+    let (catalog, lost) = Catalog.new([plain("b", "a"), plain("d", "c"), plain("a", "")])
+    assert lost == ["d"]
+    assert catalog.len() == 2
+    assert catalog.node_view(id_of(catalog, "b")).parent == .Some(id_of(catalog, "a"))
+}
+
+test "siblings stand a row apart with their parent in the middle" {
+    let catalog = catalog_of([plain("r", ""), plain("a", "r"), plain("b", "r"), plain("c", "r"), plain("bb", "b")])
+    assert row_of(catalog, "a") == 0.0
+    assert row_of(catalog, "b") == 1.0
+    assert row_of(catalog, "c") == 2.0
+    assert row_of(catalog, "r") == 1.0
+    assert catalog.node_view(id_of(catalog, "bb")).x == 2.0
+}
+
+test "subtrees make room for each other" {
+    // `a` has three children and `b` has two, all in one column.
+    let catalog = catalog_of([
+        plain("r", ""), plain("a", "r"), plain("b", "r"), plain("a1", "a"), plain("a2", "a"), plain("a3", "a")
+        plain("b1", "b"), plain("b2", "b")
+    ])
+    let rows = [row_of(catalog, name) for name in ["a1", "a2", "a3", "b1", "b2"]]
+    for i in 1..rows.len() { assert rows[i] - rows[i - 1] == 1.0 }
+    assert rows[0] == 0.0
+    assert row_of(catalog, "a") == 1.0
+    assert row_of(catalog, "b") == 3.5
+    assert row_of(catalog, "r") == 2.25
+}
+
+test "no two built-in advancements of a tab stand in the same place" {
+    let catalog = Catalog.vanilla()
+    let taken: Set<str> = []
+    for id in 0..catalog.len() {
+        let node: view Node = catalog.node_view(id)
+        if node.advancement.display is .None { continue }
+        assert node.y >= 0.0
+        assert taken.insert("${catalog.root_of(id)} ${node.x} ${node.y}")
+    }
+}
+
+test "an advancement is done with one criterion of each group" {
+    let one = plain("a", "", 3)
+    one.requirements = [[0, 1], [2]]
+    let catalog = catalog_of([one])
+    let progress = Progress.new()
+    assert progress.grant(catalog, Listener { advancement: 0, criterion: 1 }, 5) is .Further
+    assert progress.awaits(catalog, Listener { advancement: 0, criterion: 0 })
+    assert progress.grant(catalog, Listener { advancement: 0, criterion: 1 }, 6) is .Nothing
+    assert progress.grant(catalog, Listener { advancement: 0, criterion: 2 }, 7) is .Done
+    assert !progress.awaits(catalog, Listener { advancement: 0, criterion: 0 })
+    assert progress.time_of(Listener { advancement: 0, criterion: 1 }) == .Some(5)
+    assert progress.revoke(catalog, Listener { advancement: 0, criterion: 2 })
+    assert !progress.revoke(catalog, Listener { advancement: 0, criterion: 2 })
+    assert !progress.is_done(catalog, 0)
+}
+
+test "players see what is done and two steps beyond" {
+    let secret = plain("secret", "b")
+    let hidden = look()
+    hidden.hidden = true
+    secret.display = .Some(hidden)
+    let catalog = catalog_of([plain("a", ""), plain("b", "a"), plain("c", "b"), plain("d", "c"), secret])
+    let progress = Progress.new()
+    assert progress.take_news(catalog) is .None
+    let _ = progress.grant(catalog, first_of(catalog, "a"), 1)
+    let .Some(news) = progress.take_news(catalog) else {
+        assert false
+        return
+    }
+    // The first packet of a session was due before, and had nothing in it.
+    assert !news.is_all
+    assert news.added.len() == 3
+    assert !news.added.contains(id_of(catalog, "d")) && !news.added.contains(id_of(catalog, "secret"))
+    assert news.changed.len() == 3
+    assert progress.take_news(catalog) is .None
+    let _ = progress.revoke(catalog, first_of(catalog, "a"))
+    let .Some(after) = progress.take_news(catalog) else {
+        assert false
+        return
+    }
+    assert after.removed.len() == 3 && after.added.is_empty() && after.changed.is_empty()
+}
+
+test "what leads to a finished advancement shows as well" {
+    let catalog = catalog_of([plain("a", ""), plain("b", "a"), plain("c", "b")])
+    let progress = Progress.new()
+    let _ = progress.grant(catalog, first_of(catalog, "c"), 1)
+    let .Some(news) = progress.take_news(catalog) else {
+        assert false
+        return
+    }
+    assert news.is_all && news.added.len() == 3
+}
+
+test "only roots that show can be the selected tab" {
+    let catalog = Catalog.vanilla()
+    let progress = Progress.new()
+    let story = catalog.find("minecraft:story/root")
+    assert progress.select_tab(catalog, story)
+    assert !progress.select_tab(catalog, story)
+    assert progress.select_tab(catalog, catalog.find("minecraft:story/mine_stone"))
+    assert progress.tab() is .None
+    assert !progress.select_tab(catalog, catalog.find("minecraft:recipes/root"))
+}
+
+test "a file from Minecraft reads, and keeps what is unknown" {
+    let catalog = Catalog.vanilla()
+    // As Mojang's server saved it, with an advancement of a pack added.
+    let text = "{\n  \"minecraft:story/root\": {\n    \"criteria\": {\n      \"crafting_table\": \"2026-12-23 20:33:55 +0200\"\n    },\n    \"done\": true\n  },\n  \"pack:own\": {\"criteria\":{\"x\":\"2026-12-23 18:33:55 +0000\"},\"done\":true},\n  \"DataVersion\": 5141\n}"
+    let progress = Progress.load(catalog, std.json.Value.parse(text)?)
+    let id = id_of(catalog, "minecraft:story/root")
+    assert progress.is_done(catalog, id)
+    assert progress.time_of(Listener { advancement: id, criterion: 0 }) == .Some(1798050835000)
+    assert progress.save(catalog, 5141) is .None
+    let _ = progress.grant(catalog, Listener { advancement: id, criterion: 0 }, 0)
+    assert progress.save(catalog, 5141) is .None
+    let next = first_of(catalog, "minecraft:story/mine_stone")
+    let _ = progress.grant(catalog, next, 0)
+    let _ = progress.revoke(catalog, next)
+    assert progress.save(catalog, 5141) == .Some(text.replace("20:33:55 +0200", "18:33:55 +0000"))
+    assert progress.save(catalog, 5141) is .None
+}
+
+test "a file with nonsense in it loses only that" {
+    let catalog = catalog_of([plain("a", "")])
+    assert !Progress.load(catalog, std.json.Value.parse("[3]")?).has_begun(0)
+    let odd = Progress.load(catalog, std.json.Value.parse("{\"a\": 3, \"DataVersion\": \"x\"}")?)
+    assert !odd.has_begun(0)
+    let undated = Progress.load(catalog, std.json.Value.parse("{\"a\": {\"criteria\": {\"c0\": \"yesterday\"}}}")?)
+    assert undated.is_done(catalog, 0)
+}
+
+test "learning a recipe leads to what waits for it" {
+    let catalog = Catalog.vanilla()
+    let found = catalog.awaiting_recipe("minecraft:stick")
+    assert found.len() == 1
+    assert catalog.node_view(found[0].advancement).advancement.name == "minecraft:recipes/misc/stick"
+    assert catalog.awaiting(.RecipeUnlocked).is_empty() && catalog.awaiting_recipe("minecraft:none").is_empty()
+}

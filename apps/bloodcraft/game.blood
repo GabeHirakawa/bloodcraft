@@ -79,7 +79,7 @@ pub struct Game {
     /// Players whose saves the disk task is reading, or who wait for a place to start.
     arriving: Vec<NewPlayer>
     /// The searches for those who have no save.
-    starts: Map<ConnectionId, StartSearch>
+    starts: Map<ConnectionId, Newcomer>
     /// Ends the server after this tick, as `/stop` does.
     pub stopping: bool
     /// Whether changes go to the disk without anyone asking. `/save-off` turns that off for backups.
@@ -106,7 +106,7 @@ pub struct Game {
     next_entity: u32
     /// The packet about recipes, the same for everyone.
     recipes: protocol.Packets
-    pub unlocks: Unlocks
+    pub catalog: advancements.Catalog
     pub atlas: Atlas
 }
 
@@ -125,6 +125,7 @@ pub fn Game.new(
         level.difficulty = config.difficulty
         level.spawn = anvil.Spawn { pos: config.spawn.block(), ..level.spawn }
     }
+    let catalog = advancements.Catalog.vanilla()
     let at = level.spawn.pos
     let age = std.num.max(level.game_time, 0).to_u64()
     let parked: Vec<Realm> = []
@@ -167,7 +168,7 @@ pub fn Game.new(
         boss_bars
         sequences
         schedule
-        commands: Commands.new()
+        commands: Commands.new(catalog)
         random: std.rand.seeded(config.seed)
         disk: []
         work: []
@@ -190,7 +191,7 @@ pub fn Game.new(
         sprouting
         next_entity: 1
         recipes
-        unlocks: Unlocks.new()
+        catalog
         atlas: Atlas.new(maps)
     }
     for dimension in world.DIMENSIONS {
@@ -201,6 +202,9 @@ pub fn Game.new(
     game.load_packs()
     game
 }
+
+/// The number of the tick before this one.
+pub fn Game.last_tick(game: Game) -> u64 { if game.age == 0 { 0 } else { game.age - 1 } }
 
 /// Advances the world by a twentieth of a second. `now_ms` is any clock that only goes forward.
 pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
@@ -247,7 +251,7 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     game.tick_starts()
     game.enter(.Overworld)
     game.settle_guesses()
-    game.unlock_recipes()
+    game.tick_advancements()
     game.check_pings(now_ms)
     game.dismiss_idle(now_ms)
     if has_chores && game.chores % TICKS_PER_SECOND == 0 { game.send_time() }
@@ -361,6 +365,9 @@ priv fn Game.save_player(mut game: Game, who: u64) {
     // Saved when they were told to leave. The same player may be back since, with a newer save.
     if game.players[who].leaving { return }
     game.disk.push(.SavePlayer { id: game.players[who].profile.id, player: game.players[who].to_saved() })
+    if game.players[who].progress.save(game.catalog, anvil.DATA_VERSION) is .Some(json) {
+        game.disk.push(.SaveAdvancements { id: game.players[who].profile.id, json })
+    }
 }
 
 priv fn Game.save_level(mut game: Game) {
@@ -404,13 +411,13 @@ pub fn Game.install(mut game: Game, move result: DiskResult) {
             if game.chunks.save_failed(chunk) && entities is .Some(list) { game.entities.keep_refused(pos, list) }
             game.enter(.Overworld)
         }
-        .PlayerLoaded { who, player } => {
+        .PlayerLoaded { who, player, advancements: progress } => {
             if player is .None && game.arriving.any({ other => other.connection == who }) {
                 let search = game.search_start()
-                game.starts.insert(who, search)
+                game.starts.insert(who, Newcomer { search, progress })
                 game.seek_start(who)
             } else {
-                game.admit(who, player, game.spawn)
+                game.admit(who, player, progress, game.spawn)
             }
         }
         .MapLoaded { number, saved } => game.install_map(number, saved),
@@ -524,49 +531,63 @@ pub fn Game.tick_starts(mut game: Game) {
     for who in waiting { game.seek_start(who) }
 }
 
+/// A new player for whom the server looks for a place to start.
+priv struct Newcomer {
+    search: StartSearch
+    /// Their advancements, if there is a file of them all the same.
+    progress: Option<std.json.Value>
+}
+
 priv fn Game.seek_start(mut game: Game, who: ConnectionId) {
-    let .Some(search) = game.starts.remove(who) else { return }
-    let place = game.find_start(mut search)
+    let .Some(newcomer) = game.starts.remove(who) else { return }
+    let place = game.find_start(mut newcomer.search)
     if place is .Some(at) {
-        game.admit(who, .None, at)
+        game.admit(who, .None, newcomer.progress.take(), at)
         // After they joined, so that the chunks stay loaded in between.
-        game.end_search(search)
+        game.end_search(newcomer.search)
     } else {
-        game.starts.insert(who, search)
+        game.starts.insert(who, newcomer)
     }
 }
 
 /// Lets an arriving player join. Those without a save start at `place`.
-priv fn Game.admit(mut game: Game, who: ConnectionId, move saved: Option<anvil.SavedPlayer>, place: world.Vec3) {
+priv fn Game.admit(
+    mut game: Game, who: ConnectionId, move saved: Option<anvil.SavedPlayer>, progress: Option<std.json.Value>, place: world.Vec3,
+) {
     let .Some(arrived) = game.take_arriving(who) else { return }
     // Someone may have banned them since.
     if game.access.refusal(arrived.profile.id, arrived.address, false, game.now) is .Some(reason) {
         game.turn_away(who, refusal_text(reason))
         return
     }
-    game.join(arrived, saved, place)
+    game.join(arrived, saved, progress, place)
 }
 
 /// Someone who asked to join, unless they are gone again. If a search for their place runs, it ends.
 priv fn Game.take_arriving(mut game: Game, who: ConnectionId) -> Option<NewPlayer> {
-    if game.starts.remove(who) is .Some(search) { game.end_search(search) }
+    if game.starts.remove(who) is .Some(newcomer) { game.end_search(newcomer.search) }
     let .Some(at) = game.arriving.find_index({ player => player.connection == who }) else { return .None }
     game.arriving.try_remove(at)
 }
 
-priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.SavedPlayer>, place: world.Vec3) {
+priv fn Game.join(
+    mut game: Game, move who: NewPlayer, move saved: Option<anvil.SavedPlayer>, progress: Option<std.json.Value>, place: world.Vec3,
+) {
     let config = game.config.clone()
     let entity = game.next_entity
     game.next_entity += 1
     let player = Player.new(
         move who, entity, game.level.game_mode, place, config.view_distance, config.compression_threshold, game.clock_ms,
     )
+    // Saves come in between two ticks.
+    player.born = game.age
     player.rotation = game.spawn_turn
     player.dimension = game.spawn_dimension
     if saved.take() is .Some(returning) {
         player.restore(returning)
         if player.enchanting_seed == 0 { player.enchanting_seed = enchanting_seed(mut game.entities.random) }
     }
+    if progress is .Some(tree) { player.progress = advancements.Progress.load(game.catalog, tree) }
     game.enter(player.dimension)
     player.is_here = true
     player.out.join(protocol.Join {
