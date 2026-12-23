@@ -54,6 +54,7 @@ BLOCKS = (
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
+    "beef cow_spawn_egg diamond_sword "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle"
 ).split()
@@ -142,7 +143,7 @@ def extract(directory: Path) -> None:
         "components": {"damage": registry("data_component_type", "damage")},
         "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand")},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow")},
         **{
             field: {
                 name.removeprefix("minecraft:"): entry["protocol_id"]
