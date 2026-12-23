@@ -2,7 +2,7 @@
 namespace bloodcraft
 
 /// How much farther than their reach players may walk away before a window closes, as in vanilla.
-priv const WINDOW_LEEWAY: f64 = 4.0
+pub const WINDOW_LEEWAY: f64 = 4.0
 /// The slots of one chest, and of a player's ender chest.
 pub const CHEST_SLOTS: u64 = 27
 
@@ -70,6 +70,8 @@ pub enum WindowSource {
     DoubleChest { right: world.BlockPos, left: world.BlockPos }
     /// With the player, whichever ender chest they open.
     EnderChest { pos: world.BlockPos }
+    /// In a boat or a minecart, by its entity id.
+    Vehicle { id: u32 }
 }
 
 /// What a block that holds items is like. The rest is the same for all.
@@ -159,7 +161,7 @@ pub fn Storage.new(kind: StorageKind) -> Storage {
 
 pub fn Storage.is_empty(storage: Storage) -> bool { storage.slots.all({ slot => slot is .None }) }
 
-priv fn storage_kind(block: gamedata.Block) -> Option<StorageKind> {
+pub fn storage_kind(block: gamedata.Block) -> Option<StorageKind> {
     let kind = block.block_entity()?
     if kind == gamedata.block_entity.CHEST || kind == gamedata.block_entity.TRAPPED_CHEST {
         let (opens, closes) = chest_sounds(block)
@@ -388,7 +390,7 @@ priv fn Game.has_room_for_lid(game: Game, pos: world.BlockPos, state: world.Bloc
 
 priv fn WindowSource.shows(source: WindowSource, pos: world.BlockPos) -> bool {
     match source {
-        .Player => false,
+        .Player | .Vehicle(_) => false,
         .Station(at) | .Block(at) | .EnderChest(at) => at == pos,
         .DoubleChest { right, left } => right == pos || left == pos,
     }
@@ -411,6 +413,7 @@ pub fn Game.window_stands(game: Game, who: u64) -> bool {
                 && game.storage_at(right) is .Some(_) && game.storage_at(left) is .Some(_)
         }
         .EnderChest(pos) => game.is_near(who, pos) && game.block_at(pos) == .Some(gamedata.block.ENDER_CHEST),
+        .Vehicle(id) => game.is_cargo_near(who, id),
     }
 }
 
@@ -438,7 +441,7 @@ pub fn Game.check_windows(mut game: Game) {
         // Nobody notices a spectator.
         if game.players[i].leaving || game.players[i].mode is .Spectator { continue }
         match game.players[i].window.source {
-            .Player | .Station(_) => (),
+            .Player | .Station(_) | .Vehicle(_) => (),
             .Block(pos) | .EnderChest(pos) => viewed.push(pos),
             .DoubleChest { right, left } => {
                 viewed.push(right)
@@ -484,6 +487,9 @@ pub fn Game.check_windows(mut game: Game) {
 /// it cannot hold items. Loot that nobody has seen yet does not count.
 pub fn Game.fullness(game: Game, pos: world.BlockPos) -> Option<u8> {
     let state = game.chunks.block(pos)?
+    if gamedata.block_of(state) == gamedata.block.DETECTOR_RAIL {
+        return if gamedata.property(state, "powered") == .Some("true") { game.signal_on_rail(pos) } else { .None }
+    }
     let kind = storage_kind(gamedata.block_of(state))?
     let parts: Vec<world.BlockPos> = [pos]
     if game.other_half(pos, state) is .Some(other) { parts.push(other) }
@@ -507,13 +513,23 @@ pub fn Game.fullness(game: Game, pos: world.BlockPos) -> Option<u8> {
     }
     let filled: f32 = 0.0
     for part in parts {
-        let .Some(storage) = game.chunks.systems.containers.blocks.get_view(part) else { continue }
-        for slot in storage.slots {
-            if slot is .Some(stack) { filled += stack.count.to_f32() / stack.max_stack().to_f32() }
-        }
+        if game.chunks.systems.containers.blocks.get_view(part) is .Some(storage) { filled += stacks_in(storage.slots) }
     }
-    if filled == 0.0 { return .Some(0) }
-    .Some((filled / (kind.size * parts.len()).to_f32() * 14.0).floor().to_u8() + 1)
+    .Some(signal_of(filled, kind.size * parts.len()))
+}
+
+/// How many full stacks the items would make.
+pub fn stacks_in(slots: Vec<Option<items.ItemStack>>) -> f32 {
+    let filled: f32 = 0.0
+    for slot in slots {
+        if slot is .Some(stack) { filled += stack.count.to_f32() / stack.max_stack().to_f32() }
+    }
+    filled
+}
+
+/// What comparators make of so many full stacks in so many slots.
+pub fn signal_of(filled: f32, slots: u64) -> u8 {
+    if filled == 0.0 { 0 } else { (filled / slots.to_f32() * 14.0).floor().to_u8() + 1 }
 }
 
 /// One bit for each place that is taken, the lowest for the left.
@@ -579,6 +595,7 @@ pub fn Game.borrow_slots(mut game: Game, who: u64) {
             game.swap_slots(who, CHEST_SLOTS, left)
         }
         .EnderChest(_) => game.players[who].swap_ender_chest(),
+        .Vehicle(id) => game.swap_cargo(who, id),
     }
 }
 
@@ -646,9 +663,13 @@ pub fn Game.block_removed(mut game: Game, pos: world.BlockPos, old: world.BlockS
 
 /// Scatters a stack around a block in smaller ones, as a broken chest does.
 pub fn Game.spill(mut game: Game, pos: world.BlockPos, move stack: items.ItemStack) {
+    game.spill_over(physics.corner(pos), stack)
+}
+
+/// The same for the block whose lowest corner is `corner`, which may lie between blocks.
+pub fn Game.spill_over(mut game: Game, corner: world.Vec3, move stack: items.ItemStack) {
     let left: Option<items.ItemStack> = .Some(stack)
-    let middle = physics.corner(pos)
-    let at = physics.add(middle, world.Vec3 {
+    let at = physics.add(corner, world.Vec3 {
         x: game.entities.random.range_f64(0.125, 0.875)
         y: game.entities.random.range_f64(0.0, 0.75)
         z: game.entities.random.range_f64(0.125, 0.875)

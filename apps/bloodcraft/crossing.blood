@@ -56,8 +56,8 @@ pub fn Game.send_through(mut game: Game, at: u64) -> bool {
     // Nearly always.
     if passage.cooldown == 0 && passage.entry is .None { return false }
     let entry = game.entities.list[at].passage.tick(0) ?? return false
-    game.entities.list[at].passage.cooldown = game.entities.list[at].what.portal_cooldown()
-    if !game.may_leave(at, entry) { return false }
+    game.entities.list[at].passage.cooldown = game.portal_cooldown(at)
+    if game.entities.list[at].vehicle is .Some(_) || !game.may_leave(at, entry) { return false }
     let Entity { id, body, what, .. } = game.entities.list[at]
     let traveler = Traveler {
         who: id
@@ -72,21 +72,27 @@ pub fn Game.send_through(mut game: Game, at: u64) -> bool {
     leaves
 }
 
-priv fn What.portal_cooldown(what: What) -> u32 {
-    if what is .Arrow(_) | .Thrown(_) { PROJECTILE_COOLDOWN } else { THING_COOLDOWN }
+priv fn Game.portal_cooldown(game: Game, at: u64) -> u32 {
+    if game.entities.list[at].what is .Arrow(_) | .Thrown(_) { return PROJECTILE_COOLDOWN }
+    // Who sits in front decides.
+    let is_driven = !game.entities.list[at].riders.is_empty() && game.find_player(game.entities.list[at].riders[0]) is .Some(_)
+    if is_driven { PLAYER_COOLDOWN } else { THING_COOLDOWN }
 }
 
-/// The pearls of those who have not seen the credits stay in the End, or they would miss them.
-priv fn Game.may_leave(game: Game, at: u64, entry: world.BlockPos) -> bool {
-    if !(game.here is .End) || game.entities.list[at].kind != gamedata.entity.ENDER_PEARL { return true }
-    if game.chunks.block(entry) != .Some(gamedata.state.END_PORTAL) { return true }
+/// Whoever has not seen the credits cannot leave the End in a vehicle or with a pearl, or they would miss them.
+pub fn Game.may_leave(game: Game, at: u64, entry: world.BlockPos) -> bool {
+    if !(game.here is .End) || game.chunks.block(entry) != .Some(gamedata.state.END_PORTAL) { return true }
+    for rider in game.entities.list[at].riders {
+        if game.find_player(rider) is .Some(who) && !game.players[who].passage.seen_credits { return false }
+    }
+    if game.entities.list[at].kind != gamedata.entity.ENDER_PEARL { return true }
     let owner = game.shooter_of(at) ?? return true
     let id = owner.id ?? return true
     let who = game.find_player(id) ?? return true
     game.players[who].passage.seen_credits
 }
 
-priv fn Game.shooter_of(game: Game, at: u64) -> Option<Shooter> {
+pub fn Game.shooter_of(game: Game, at: u64) -> Option<Shooter> {
     match game.entities.list[at].what {
         .Arrow(arrow) => .Some(arrow.shooter),
         .Thrown(thrown) => .Some(thrown.shooter),
@@ -105,7 +111,7 @@ pub fn Game.find_portal(mut game: Game, at: u64, before: world.Vec3) {
         let place = physics.add(before, physics.scale(way, i.to_f64() / strides))
         let pos = game.portal_around(physics.box_at(place, body.width, body.height)) ?? continue
         if game.chunks.block(pos) == .Some(gamedata.state.END_GATEWAY) && !game.use_gateway(pos) { continue }
-        let cooldown = game.entities.list[at].what.portal_cooldown()
+        let cooldown = game.portal_cooldown(at)
         game.entities.list[at].passage.touch(pos, cooldown)
         return
     }
@@ -127,7 +133,7 @@ pub fn Game.stop_waiting(mut game: Game, id: u32) {
     if game.entities.find(id) is .Some(at) { game.entities.list[at].passage.is_leaving = false }
 }
 
-/// Puts an entity where its journey ends.
+/// Puts an entity where its journey ends, with those who ride it.
 pub fn Game.deliver_entity(mut game: Game, journey: Journey, to: world.Vec3, turn: world.Rotation) {
     game.enter(journey.from_)
     let at = game.entities.find(journey.traveler.who) ?? return
@@ -144,37 +150,64 @@ pub fn Game.deliver_entity(mut game: Game, journey: Journey, to: world.Vec3, tur
     if journey.to == journey.from_ {
         if game.mob_at(at) is .Some(me) { game.entities.mobs[me.slot].legs.path = .None }
         game.entities.move_index(at)
+        game.seat_riders(at)
         return
     }
     let _ = game.carry(journey.traveler.who, journey.to)
 }
 
 /// Takes an entity into another dimension, at the coordinates that it has now, and the game too. Answers
-/// its new id.
+/// its new id. Those who ride it come along.
 pub fn Game.carry(mut game: Game, id: u32, to: world.Dimension) -> Option<u32> {
     let at = game.entities.find(id)?
     let saved = game.entities.saved(at)
+    let players = game.unload_players(at)
     let position = game.entities.list[at].body.position
     // Saves do not name the player who shot it.
     let shooter = game.shooter_of(at)
     game.entities.list[at].gone = true
+    // The save has them, too.
+    for rider in game.entities.list[at].riders.clone() {
+        if game.entities.find(rider) is .Some(mob) { game.entities.list[mob].gone = true }
+    }
+    for who in players {
+        let look = game.players[who].rotation
+        game.travel(who, to, position, look, true)
+    }
     game.enter(to)
-    let new = game.wake(saved)?
+    let new = game.wake_entity(saved)?
+    for who in players { game.mount(game.players[who].entity, new) }
     game.keep_loaded(position.block().chunk())
     let there = game.entities.find(new)?
     let known = shooter ?? return .Some(new)
-    match std.mem.replace(mut game.entities.list[there].what, placeholder()) {
+    game.entities.list[there].remember(known)
+    .Some(new)
+}
+
+/// Says who shot an arrow, or threw something.
+pub fn Entity.remember(mut entity: Entity, shooter: Shooter) {
+    match std.mem.replace(mut entity.what, placeholder()) {
         .Arrow(arrow) => {
-            arrow.shooter = known
-            game.entities.list[there].what = .Arrow(arrow)
+            arrow.shooter = shooter
+            entity.what = .Arrow(arrow)
         }
         .Thrown(thrown) => {
-            thrown.shooter = known
-            game.entities.list[there].what = .Thrown(thrown)
+            thrown.shooter = shooter
+            entity.what = .Thrown(thrown)
         }
-        other => game.entities.list[there].what = other,
+        other => entity.what = other,
     }
-    .Some(new)
+}
+
+/// Has the players get off an entity that vanishes, and answers who they are.
+priv fn Game.unload_players(mut game: Game, at: u64) -> Vec<u64> {
+    let players: Vec<u64> = []
+    for rider in game.entities.list[at].riders.clone() {
+        let who = game.find_player(rider) ?? continue
+        let _ = game.leave_seat(rider)
+        players.push(who)
+    }
+    players
 }
 
 /// What flies out of a portal turns with the portal.
