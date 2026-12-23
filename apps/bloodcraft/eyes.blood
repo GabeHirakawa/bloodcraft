@@ -1,0 +1,108 @@
+/// Eyes of ender, which fly towards the nearest stronghold.
+namespace bloodcraft
+
+pub struct Eye {
+    /// Where it flies. `.None` after it was saved, and then it only goes on as it did.
+    target: Option<world.Vec3> = .None
+    life: u32 = 0
+    /// Whether it can be picked up again at the end.
+    survives: bool = false
+    pub stack: items.ItemStack
+}
+
+/// Farther than this, a stronghold only gives the direction.
+priv const EYE_REACH: f64 = 12.0
+priv const EYE_RISE: f64 = 8.0
+priv const EYE_LASTS: u32 = 80
+priv const EYE_BREAKS: i32 = 2003
+
+/// Asks a worker for the nearest stronghold, since the search takes a while. The eye flies once the answer is
+/// here. False if this is no eye of ender.
+pub fn Game.use_eye(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(stack) = game.players[who].item_in(hand) else { return false }
+    if stack.item != gamedata.item.ENDER_EYE { return false }
+    let player = game.players[who]
+    // One search at a time, however fast someone clicks.
+    if player.seeks || !(game.here is .Overworld) { return true }
+    let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+    let reach = if player.mode is .Creative { 5.0 } else { 4.5 }
+    let end = physics.add(eyes, physics.scale(look_along(player.rotation, 0.0), reach))
+    if physics.cast(game.chunks, eyes, end) is .Some(hit) && game.chunks.block(hit.pos) is .Some(state) {
+        // That was a click on a frame which has its eye already.
+        if gamedata.block_of(state) == gamedata.block.END_PORTAL_FRAME { return true }
+    }
+    game.chunks.jobs.push(.FindStronghold { seeker: player.entity, hand, from_: player.position.block() })
+    game.players[who].seeks = true
+    true
+}
+
+/// Lets the eye go, if the player still has it and is still here.
+pub fn Game.release_eye(mut game: Game, seeker: u32, hand: protocol.Hand, found: Option<world.ChunkPos>) {
+    let .Some(who) = game.find_player(seeker) else { return }
+    game.players[who].seeks = false
+    let .Some(chunk) = found else { return }
+    if !game.players[who].is_active() { return }
+    let .Some(held) = game.players[who].item_in(hand) else { return }
+    if held.item != gamedata.item.ENDER_EYE { return }
+    let stack = held.clone()
+    stack.count = 1
+    let at = game.players[who].position
+    let bounds = game.players[who].bounds()
+    let from_ = world.Vec3 { y: (bounds.min.y + bounds.max.y) / 2.0, ..at }
+    let goal = physics.corner(world.BlockPos { x: chunk.x * 16, y: 0, z: chunk.z * 16 })
+    let eye = Eye { target: .Some(eye_target(from_, goal)), survives: game.entities.random.below(5) > 0, stack }
+    let _ = game.add_entity(gamedata.entity.EYE_OF_ENDER, from_, physics.ZERO, .Eye(eye))
+    let pitch = 0.33 + game.entities.random.unit_f32() * 0.17
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_ENDER_EYE_LAUNCH, source: .Neutral, at, pitch })
+    game.take_held(who, hand)
+}
+
+pub fn eye_target(from_: world.Vec3, goal: world.Vec3) -> world.Vec3 {
+    let (x, z) = (goal.x - from_.x, goal.z - from_.z)
+    let far = (x * x + z * z).sqrt()
+    if far <= EYE_REACH { return goal }
+    physics.add(from_, world.Vec3 { x: x / far * EYE_REACH, y: EYE_RISE, z: z / far * EYE_REACH })
+}
+
+pub fn Game.tick_eye(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    let .Eye(eye) = move what else { return }
+    let body = game.entities.list[at].body
+    let place = physics.add(body.position, body.velocity)
+    if eye.target is .Some(target) { game.entities.list[at].body.velocity = eye_speed(body.velocity, place, target) }
+    game.entities.list[at].body.position = place
+    eye.life += 1
+    let (is_over, survives, stack) = (eye.life > EYE_LASTS, eye.survives, eye.stack.clone())
+    game.entities.list[at].what = .Eye(eye)
+    if !is_over { return }
+    game.entities.list[at].gone = true
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_ENDER_EYE_DEATH, source: .Neutral, at: place })
+    if survives {
+        let _ = game.drop_item(place, game.scatter(), stack, 0)
+    } else {
+        game.show_level_event(EYE_BREAKS, place.block(), 0)
+    }
+}
+
+/// Faster the farther it has to go, and slower once it is above its target.
+priv fn eye_speed(velocity: world.Vec3, place: world.Vec3, target: world.Vec3) -> world.Vec3 {
+    let (x, z) = (target.x - place.x, target.z - place.z)
+    let far = (x * x + z * z).sqrt()
+    let speed = (velocity.x * velocity.x + velocity.z * velocity.z).sqrt()
+    speed += (far - speed) * 0.0025
+    let rise = velocity.y
+    if far < 1.0 {
+        speed *= 0.8
+        rise *= 0.8
+    }
+    let wanted = if place.y - velocity.y < target.y { 1.0 } else { -1.0 }
+    rise += (wanted - rise) * 0.015
+    // Exactly there, no direction is left.
+    if far == 0.0 { return world.Vec3 { x: 0.0, y: rise, z: 0.0 } }
+    world.Vec3 { x: x * speed / far, y: rise, z: z * speed / far }
+}
+
+pub fn Eye.from_nbt(saved: nbt.Compound) -> Eye {
+    let known = items.ItemStack.from_nbt(saved.get_compound_view("Item") ?? nbt.Compound.new())
+    Eye { stack: known ?? items.ItemStack.new(gamedata.item.ENDER_EYE) }
+}
