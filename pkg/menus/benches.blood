@@ -1,0 +1,273 @@
+/// What grindstones, smithing tables, stonecutters, looms and cartography tables make.
+namespace menus
+
+/// A banner with this many layers takes no more.
+priv const MOST_LAYERS: u64 = 6
+priv const LOOM_DYE: u64 = 1
+priv const LOOM_PATTERN: u64 = 2
+
+/// The items that color armor trims, and the trim materials that they are.
+priv const TRIM_MATERIALS: [(gamedata.Item, str); 11] = [
+    (gamedata.item.QUARTZ, "minecraft:quartz"),
+    (gamedata.item.IRON_INGOT, "minecraft:iron"),
+    (gamedata.item.NETHERITE_INGOT, "minecraft:netherite"),
+    (gamedata.item.REDSTONE, "minecraft:redstone"),
+    (gamedata.item.COPPER_INGOT, "minecraft:copper"),
+    (gamedata.item.GOLD_INGOT, "minecraft:gold"),
+    (gamedata.item.EMERALD, "minecraft:emerald"),
+    (gamedata.item.DIAMOND, "minecraft:diamond"),
+    (gamedata.item.LAPIS_LAZULI, "minecraft:lapis"),
+    (gamedata.item.AMETHYST_SHARD, "minecraft:amethyst"),
+    (gamedata.item.RESIN_BRICK, "minecraft:resin"),
+]
+
+/// What a player picked from the list of a stonecutter or a loom.
+priv struct Choice {
+    /// Its place in the list, as clients count. Before anything is put in, it is 0 as in vanilla.
+    index: Option<u16> = .Some(0)
+    /// What a stonecutter cuts. Another item has another list.
+    input: Option<gamedata.Item> = .None
+    /// The id in `minecraft:banner_pattern`. It stays picked while the list has it.
+    pattern: Option<u16> = .None
+}
+
+/// Picks something from the list of a stonecutter or a loom.
+pub fn Menu.pick(mut menu: Menu, index: u32) {
+    match menu.kind {
+        .Stonecutter => {
+            let .Some(input) = menu.slots[0] else { return }
+            let cuts = cuts_of(input.item)
+            if index >= cuts.len().to_u32() { return }
+            menu.work.choice.index = .Some(index.to_u16())
+            menu.slots[1] = cut(cuts[index.to_u64()])
+        }
+        .Loom => {
+            if menu.slots[0] is .None || menu.slots[LOOM_DYE] is .None { return }
+            let patterns = patterns_of(menu.slots[LOOM_PATTERN])
+            if index >= patterns.len().to_u32() { return }
+            menu.work.choice.pattern = .Some(patterns[index.to_u64()])
+            menu.slots[3] = weave(menu.slots.view_of()[0..3], mut menu.work.choice)
+        }
+        _ => (),
+    }
+}
+
+/// The number that a stonecutter's or loom's window shows: the place of what is picked, or -1.
+pub fn Menu.picked(menu: Menu) -> u16 { menu.work.choice.index ?? 0xFFFF }
+
+/// Whether a smithing table holds three things that do not go together.
+pub fn Menu.is_mismatched(menu: Menu) -> bool {
+    menu.kind is .Smithing && menu.slots[3] is .None && !menu.slots.view_of()[0..3].any({ slot => slot is .None })
+}
+
+/// The recipes for an item in a stonecutter, in the order in which clients list them.
+priv fn cuts_of(item: gamedata.Item) -> Vec<gamedata.Recipe> {
+    let found: Vec<gamedata.Recipe> = []
+    for index in 0..gamedata.recipe_count() {
+        let recipe = gamedata.Recipe { index }
+        if recipe.kind() is .Stonecutting && recipe.ingredient_at(0).matches(item.id) { found.push(recipe) }
+    }
+    found
+}
+
+priv fn cut(recipe: gamedata.Recipe) -> Option<items.ItemStack> {
+    match recipe.result() {
+        .Some(item) => .Some(items.ItemStack.new(item, recipe.result_count())),
+        .None => .None,
+    }
+}
+
+priv fn stonecut(input: Option<items.ItemStack>, mut choice: Choice) -> Option<items.ItemStack> {
+    let item: Option<gamedata.Item> = if input is .Some(stack) { .Some(stack.item) } else { .None }
+    if choice.input != item {
+        choice.input = item
+        choice.index = .None
+        return .None
+    }
+    let index = choice.index?.to_u64()
+    let cuts = cuts_of(item?)
+    if index < cuts.len() { cut(cuts[index]) } else { .None }
+}
+
+/// The patterns that a loom lists with this in its pattern slot.
+priv fn patterns_of(pattern: Option<items.ItemStack>) -> Vec<u16> {
+    let name = "minecraft:no_item_required"
+    if pattern is .Some(stack) {
+        let whole = stack.item.name()
+        let plain = whole.strip_prefix("minecraft:") catch { std.NotFound { .. } => return [] }
+        let short = plain.strip_suffix("_banner_pattern") catch { std.NotFound { .. } => return [] }
+        name = "minecraft:pattern_item/$short"
+    }
+    let .Some(tag) = gamedata.registry.BANNER_PATTERN.tag(name) else { return [] }
+    [tag.at(i) for i in 0..tag.len()]
+}
+
+/// What a loom makes of a banner, a dye and perhaps a pattern.
+priv fn weave(slots: [Option<items.ItemStack>], mut choice: Choice) -> Option<items.ItemStack> {
+    let picked = choice.pattern
+    choice.pattern = .None
+    choice.index = .None
+    let banner = slots[0]?
+    let dye = dye_of(slots[LOOM_DYE]?.item)?
+    let patterns = patterns_of(slots[LOOM_PATTERN])
+    let index = if patterns.len() == 1 { 0u64 } else { patterns.index_of(picked?) catch { std.NotFound { .. } => return .None } }
+    let layers: Vec<items.BannerLayer> = []
+    if banner.components.get_view(gamedata.component.BANNER_PATTERNS) is .Some(found) && found is .BannerLayers(there) {
+        layers = there.clone()
+    }
+    if layers.len() >= MOST_LAYERS { return .None }
+    choice.pattern = .Some(patterns[index])
+    choice.index = .Some(index.to_u16())
+    layers.push(items.BannerLayer { pattern: patterns[index], dye })
+    let made = items.ItemStack { count: 1, ..banner.clone() }
+    made.components.set(.BannerLayers(layers))
+    .Some(made)
+}
+
+/// Whether some smithing recipe has the item at this place: template, base or addition.
+priv fn fits_smithing(place: u8, item: gamedata.Item) -> bool {
+    for index in 0..gamedata.recipe_count() {
+        let recipe = gamedata.Recipe { index }
+        if recipe.kind() is .SmithingTransform | .SmithingTrim && recipe.ingredient_at(place).matches(item.id) {
+            return true
+        }
+    }
+    false
+}
+
+/// What a smithing table makes of a template, a base and an addition.
+priv fn smith(slots: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let template = slots[0]?.item.id
+    let base = slots[1]?
+    let addition = slots[2]?.item
+    for index in 0..gamedata.recipe_count() {
+        let recipe = gamedata.Recipe { index }
+        if !(recipe.kind() is .SmithingTransform | .SmithingTrim) { continue }
+        if !recipe.ingredient_at(0).matches(template) || !recipe.ingredient_at(1).matches(base.item.id)
+            || !recipe.ingredient_at(2).matches(addition.id)
+        {
+            continue
+        }
+        if recipe.kind() is .SmithingTransform { return .Some(result_from(recipe, base, recipe.result_count())) }
+        let trim = items.Trim { material: trim_material(addition)?, pattern: recipe.trim_pattern()? }
+        let made = items.ItemStack { count: 1, ..base.clone() }
+        made.components.set(.Trim(trim))
+        // It has this trim already.
+        if items.can_stack(made, base) { return .None }
+        return .Some(made)
+    }
+    .None
+}
+
+/// The id in `minecraft:trim_material`.
+priv fn trim_material(item: gamedata.Item) -> Option<u16> {
+    for (each, name) in TRIM_MATERIALS {
+        if each == item { return gamedata.registry.TRIM_MATERIAL.id_of(name) }
+    }
+    .None
+}
+
+/// Whether a grindstone takes the item.
+priv fn can_grind(stack: items.ItemStack) -> bool {
+    stack.max_damage() is .Some(_) || !stack.enchantments().is_empty() || !stack.stored_enchantments().is_empty()
+}
+
+priv fn is_curse(enchantment: items.Enchantment) -> bool {
+    gamedata.enchantment_tag.CURSE.contains(enchantment.id)
+}
+
+/// What a grindstone makes of one item or two of the same kind.
+priv fn grind(first: Option<items.ItemStack>, second: Option<items.ItemStack>) -> Option<items.ItemStack> {
+    let .Some(a) = first else { return if second is .Some(only) { polish(only) } else { .None } }
+    let .Some(b) = second else { return polish(a) }
+    if a.count > 1 || b.count > 1 || a.item != b.item { return .None }
+    let made = a.clone()
+    if a.max_damage() is .Some(limit_a) {
+        let limit_b = b.max_damage() ?? 0
+        let most = std.num.max(limit_a, limit_b)
+        // The two together, and 5% on top.
+        let left = limit_a - a.damage() + (limit_b - b.damage()) + most * 5 / 100
+        if most != limit_a { made.components.set(.MaxDamage(most)) }
+        made.set_damage(if left >= most { 0 } else { most - left })
+    } else {
+        if a.max_stack() < 2 || a != b { return .None }
+        made.count = 2
+    }
+    let all = enchantments_of(a)
+    for each in enchantments_of(b) { all.push(each) }
+    made.set_enchantments([each for each in all if is_curse(each)])
+    .Some(cleaned(move made))
+}
+
+priv fn polish(only: items.ItemStack) -> Option<items.ItemStack> {
+    let there = enchantments_of(only)
+    if only.count > 1 || there.is_empty() { return .None }
+    let made = only.clone()
+    made.set_enchantments([each for each in there if is_curse(each)])
+    .Some(cleaned(move made))
+}
+
+/// An item of which only curses are left costs an anvil as much as they do.
+priv fn cleaned(move stack: items.ItemStack) -> items.ItemStack {
+    let curses = enchantments_of(stack).len()
+    if stack.item == gamedata.item.ENCHANTED_BOOK && curses == 0 { stack.item = gamedata.item.BOOK }
+    stack.set_repair_cost((1u32 << std.num.min(curses, 31).to_u32()) - 1)
+    stack
+}
+
+/// What the enchantments that a grindstone takes off an item are worth. Players get at least half of
+/// it as experience.
+priv fn ground_value(slot: Option<items.ItemStack>) -> u32 {
+    let .Some(stack) = slot else { return 0 }
+    let value: u32 = 0
+    for each in enchantments_of(stack) {
+        if !is_curse(each) { value += gamedata.Enchantment { id: each.id }.min_power(each.level) }
+    }
+    value
+}
+
+/// Whether the stack shows a map that exists.
+priv fn is_drawn_map(stack: items.ItemStack) -> bool {
+    stack.components.get_view(gamedata.component.MAP_ID) is .Some(_)
+}
+
+/// Whether a cartography table takes the item in its second slot.
+priv fn changes_maps(item: gamedata.Item) -> bool {
+    item == gamedata.item.PAPER || item == gamedata.item.MAP || item == gamedata.item.GLASS_PANE
+}
+
+/// A cartography table copies maps. Larger and locked maps need the map's own data, which the server
+/// does not have yet.
+priv fn copy_map(map: Option<items.ItemStack>, other: Option<items.ItemStack>) -> Option<items.ItemStack> {
+    if other?.item != gamedata.item.MAP { return .None }
+    .Some(items.ItemStack { count: 2, ..map?.clone() })
+}
+
+/// Works out what a station other than a crafting table or an anvil makes now.
+priv fn update_bench(mut table: Table) {
+    match table.kind {
+        .Grindstone => { table.all[2] = grind(table.all[0], table.all[1]) }
+        .Smithing => { table.all[3] = smith(table.all.view_of()[0..3]) }
+        .Stonecutter => { table.all[1] = stonecut(table.all[0], mut table.work.choice) }
+        .Loom => { table.all[3] = weave(table.all.view_of()[0..3], mut table.work.choice) }
+        .Cartography => { table.all[2] = copy_map(table.all[0], table.all[1]) }
+        _ => (),
+    }
+}
+
+/// Uses up what a player just took the result of.
+priv fn use_bench(mut table: Table) {
+    table.work.deeds.made += 1
+    let used: u64 = match table.kind {
+        .Grindstone => {
+            table.work.deeds.experience += ground_value(table.all[0]) + ground_value(table.all[1])
+            2
+        }
+        .Smithing => 3,
+        .Stonecutter => 1,
+        // A pattern is not used up.
+        .Loom | .Cartography => 2,
+        _ => 0,
+    }
+    for i in 0..used { let _ = items.take_from(mut table.all[i], 1) }
+}

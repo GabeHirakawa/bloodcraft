@@ -204,6 +204,16 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
 - `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
 
+Crafting tables, enchanting tables, anvils, grindstones, smithing tables, stonecutters, looms and
+cartography tables keep their items in the window, which gives them back when it closes.
+
+- What a station makes is in `anvil.blood`, `benches.blood` and `enchanting.blood` of `pkg/menus`.
+  `Menu.rename` and `Menu.pick` are the inputs that are not clicks.
+- What using one does outside the window, such as sounds, levels, experience and cracks in an anvil, is
+  in `apps/bloodcraft/stations.blood`. It asks `Menu.take_deeds` after each click.
+- `Packets.recipes` tells joining clients what fits these windows. Without it, a client refuses to put
+  items in a furnace or smithing table by shift and click, and shows no choices in a stonecutter.
+
 ## Blocks with items
 
 `apps/bloodcraft/containers.blood` keeps what is in chests, barrels, shulker boxes, hoppers, dispensers,
@@ -361,7 +371,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
