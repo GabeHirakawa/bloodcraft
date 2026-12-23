@@ -244,6 +244,31 @@ async def operator_players(target: Target) -> None:
 
 
 @scenario
+async def locator_bar(target: Target) -> None:
+    """The locator bar shows where another player is, the less exactly the farther away, unless they sneak."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        chief.command("gamemode creative")
+        chief.command(f"tp @s {bob.name}")
+
+        def mark() -> tuple[int, ...] | float | None:
+            return bob.waypoints.get(chief.uuid)
+
+        await bob.wait_for(lambda: isinstance(mark(), tuple) and len(mark()) == 3, "the block where the operator is")
+        chief.command("waypoint modify @s color hex 12AB34")
+        await bob.wait_for(lambda: bob.waypoint_colors[chief.uuid] == (0x12, 0xAB, 0x34), "another color")
+        chief.command("waypoint modify @s color reset")
+        await bob.wait_for(lambda: bob.waypoint_colors[chief.uuid] is None, "the usual color")
+        chief.command("tp @s ~1000 200 ~")
+        await bob.wait_for(lambda: isinstance(mark(), float), "only the direction")
+        chief.sneak(True)
+        await bob.wait_for(lambda: mark() is None, "a sneaking operator to be hidden")
+        chief.sneak(False)
+        await bob.wait_for(lambda: isinstance(mark(), float), "the operator to show again")
+        chief.command(f"tp @s {bob.name}")
+        await bob.wait_for(lambda: isinstance(mark(), tuple), "the operator to come back")
+
+
+@scenario
 async def operator_blocks(target: Target) -> None:
     """An operator places and copies blocks, which everyone sees."""
     async with target.operator() as chief, target.player("bob") as bob:
