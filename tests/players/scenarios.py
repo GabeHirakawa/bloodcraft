@@ -870,8 +870,15 @@ async def trident_storm(target: Target) -> None:
         x, ground, z = await _workshop(fisher)
         known = set(fisher.entities)
         new = lambda kind: next((e for e in fisher.entities.values() if e.kind == kind and e.id not in known), None)
+        # Before digging, since a trident left in hand breaks no blocks in creative mode.
         fisher.hold(protocol.ITEMS["pig_spawn_egg"])
-        fisher.place_on((x, ground, z))
+        # In a pit, for a pig that wanders off may hide behind a hill.
+        await fisher.walk_to(x + 0.5, ground + 2, z + 0.5)
+        for depth in range(2):
+            pit = (x, ground - depth, z)
+            fisher.dig(pit)
+            await fisher.wait_for(lambda: fisher.block(pit) in protocol.AIR_STATES, "the pit")
+        fisher.place_on((x, ground - 2, z))
         pig = await fisher.wait_for(lambda: new(protocol.PIG_ENTITY), "the pig")
         fisher.hold_enchanted(protocol.ITEMS["trident"], loyalty=3, channeling=1)
         # It takes five seconds for the thunder to come up.
@@ -881,7 +888,6 @@ async def trident_storm(target: Target) -> None:
         for _ in range(8):
             if is_hit():
                 break
-            await fisher.walk_to(pig.position[0], pig.position[1] + 5, pig.position[2])
             await _shoot(fisher, *_aim(fisher, (pig.position[0], pig.position[1] + 0.5, pig.position[2])))
             # The bolt stays for a few ticks only.
             for _ in range(20):
