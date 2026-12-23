@@ -37,9 +37,9 @@ export const comparisons = [
 	{ same: 7, of: 8, what: 'Nether portal exits' }
 ];
 
-export const scenarios = '72';
-export const tests = '1,213';
-export const lines = '127,385';
+export const scenarios = '78';
+export const tests = '1,217';
+export const lines = '127,891';
 
 export const results = [
 	['crowd of 100, cpu cores', '0.060', '0.623', '0.671'],
