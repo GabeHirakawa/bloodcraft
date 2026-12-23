@@ -1,0 +1,259 @@
+/// Ruined portals: a broken frame of obsidian on ground that the Nether has spread to.
+namespace terrain
+
+priv struct PortalPlan { setups: Vec<PortalSetup>, portals: Vec<u32>, giants: Vec<u32> }
+
+/// One of the ways in which the portals of a biome come to stand.
+@derive(Copy)
+priv struct PortalSetup { weight: f32, pocket_chance: f32, can_be_cold: bool, look: PortalLook }
+
+@derive(Copy)
+pub struct PortalLook {
+    stands: PortalPlace
+    /// Whether the air of the building goes into the land too, which makes a hollow in the rock.
+    has_pocket: bool
+    /// Where it is too cold for lava and magma.
+    is_cold: bool
+    mossiness: f32
+    is_overgrown: bool
+    has_vines: bool
+    is_blackstone: bool
+}
+
+@derive(Copy, Eq)
+pub enum PortalPlace { OnLand, PartlyBuried, OnOceanFloor, InMountain, Underground, InNether }
+
+priv fn load_portal(mut l: StructureLoader, data: WorldgenData, json: std.json.Cursor) -> Plan fails { std.json.Bad, DataError } {
+    let plan = PortalPlan { setups: [], portals: [], giants: [] }
+    let items = json.field("setups")?
+    while items.next_elem()? is .Some(item) {
+        let stands: PortalPlace = match item.field("placement")?.as_str()? {
+            "on_land_surface" => .OnLand
+            "partly_buried" => .PartlyBuried
+            "on_ocean_floor" => .OnOceanFloor
+            "in_mountain" => .InMountain
+            "underground" => .Underground
+            "in_nether" => .InNether
+            _ => fail unsupported("unknown placement")
+        }
+        let weight = json_f32(item.field("weight")?)?
+        if !(weight > 0.0) { fail unsupported("weight has to be more than 0") }
+        let look = PortalLook {
+            stands, has_pocket: false, is_cold: false, mossiness: json_f32(item.field("mossiness")?)?
+            is_overgrown: item.field("overgrown")?.as_bool()?, has_vines: item.field("vines")?.as_bool()?
+            is_blackstone: item.field("replace_with_blackstone")?.as_bool()?
+        }
+        plan.setups.push(PortalSetup {
+            weight, pocket_chance: json_f32(item.field("air_pocket_probability")?)?, can_be_cold: item.field("can_be_cold")?.as_bool()?, look
+        })
+    }
+    if plan.setups.is_empty() { fail unsupported("setups is empty") }
+    for i in 1..11 { plan.portals.push(load_building(mut l, data, "ruined_portal/portal_$i", [], false)?) }
+    for i in 1..4 { plan.giants.push(load_building(mut l, data, "ruined_portal/giant_portal_$i", [], false)?) }
+    .RuinedPortal { portals: plan }
+}
+
+/// Adds a portal for the chunk at `corner`. Answers false if the biome does not have any.
+priv fn plan_portal(
+    t: WorldGenerator, mut s: Scratch, plan: PortalPlan, biomes: Vec<bool>, corner: world.BlockPos, mut r: Random, mut pieces: Vec<StructurePiece>,
+) -> bool {
+    let setup = draw_setup(plan.setups, mut r)
+    let look = setup.look
+    look.has_pocket = setup.pocket_chance == 1.0 || setup.pocket_chance != 0.0 && r.next_f32() < setup.pocket_chance
+    let element = draw_one(if r.next_f32() < 0.05 { plan.giants } else { plan.portals }, mut r)
+    let all = t.structures
+    let origin = world.BlockPos { x: 0, y: 0, z: 0 }
+    let size = element_bounds(all, element, Stance {}) ?? Bounds { min: origin, max: origin }
+    let turn = TURNS[r.next_below(4).to_u64()]
+    let mirror: Mirror = if r.next_f32() < 0.5 { .None } else { .FrontBack }
+    let stance = Stance { turn, mirror, pivot: world.BlockPos { x: (size.max.x + 1) / 2, y: 0, z: (size.max.z + 1) / 2 } }
+    let bounds = (element_bounds(all, element, stance) ?? size).shifted(corner.x, 0, corner.z)
+    let y = portal_height(t, mut s, look, bounds, mut r)
+    let biome = biome_at(t, mut s, corner.x, y, corner.z).id.to_u64()
+    if !biomes[biome] { return false }
+    if setup.can_be_cold {
+        look.is_cold = is_freezing(temperature_at(t.temperature_noise, t.temperatures[biome], corner.x, y, corner.z, t.seas.sea_level))
+    }
+    pieces.push(StructurePiece {
+        element, at: world.BlockPos { y, ..corner }, turn, mirror, pivot: stance.pivot, bounds: bounds.shifted(0, y, 0)
+        how: .RuinedPortal { look }, ground: 0
+    })
+    true
+}
+
+priv fn draw_setup(setups: Vec<PortalSetup>, mut r: Random) -> PortalSetup {
+    if setups.len() == 1 { return setups[0] }
+    let total: f32 = 0.0
+    for setup in setups { total += setup.weight }
+    let left = r.next_f32()
+    for setup in setups {
+        left -= setup.weight / total
+        if left < 0.0 { return setup }
+    }
+    // Vanilla gives up on the whole chunk where rounding leaves a little.
+    setups[setups.len() - 1]
+}
+
+/// Draws a height that suits the kind of place, and goes down from there until three of the four
+/// corners stand on something.
+priv fn portal_height(t: WorldGenerator, mut s: Scratch, look: PortalLook, bounds: Bounds, mut r: Random) -> i32 {
+    let is_sea = look.stands == .OnOceanFloor
+    let tall = bounds.max.y - bounds.min.y + 1
+    let lowest = t.height.min_y() + 15
+    let ground = if look.stands == .InNether { 0 } else {
+        let (x, z) = (bounds.min.x + (bounds.max.x - bounds.min.x + 1) / 2, bounds.min.z + (bounds.max.z - bounds.min.z + 1) / 2)
+        first_free_height(t, mut s, x, z, !is_sea) - 1
+    }
+    let y = match look.stands {
+        .InNether => if look.has_pocket { r.next_between(32, 100) } else if r.next_f32() < 0.5 { r.next_between(27, 29) } else { r.next_between(29, 100) }
+        .InMountain => between_or_highest(70, ground - tall, mut r)
+        .Underground => between_or_highest(lowest, ground - tall, mut r)
+        .PartlyBuried => ground - tall + r.next_between(2, 8)
+        .OnLand | .OnOceanFloor => ground
+    }
+    let columns: Vec<BaseColumn> = []
+    for (x, z) in [(bounds.min.x, bounds.min.z), (bounds.max.x, bounds.min.z), (bounds.min.x, bounds.max.z), (bounds.max.x, bounds.max.z)] {
+        columns.push(open_column(t, mut s, x, z))
+    }
+    while y > lowest {
+        let standing: i32 = 0
+        for i in 0..columns.len() {
+            let block = column_block(mut columns[i], t, mut s, y)
+            if block == ROCK || !is_sea && block != AIR { standing += 1 }
+        }
+        if standing >= 3 { break }
+        y -= 1
+    }
+    while columns.try_pop() is .Some(column) { close_column(mut s, move column) }
+    y
+}
+
+priv fn between_or_highest(low: i32, high: i32, mut r: Random) -> i32 { if low < high { r.next_between(low, high) } else { high } }
+
+/// Places all of a portal if its middle is in the chunk. What it does to the ground around it would be
+/// different for each chunk otherwise.
+priv fn place_portal(all: Structures, part: StructurePart, piece: StructurePiece, look: PortalLook, chunk: Bounds, mut land: Region, mut r: Random) {
+    let bounds = piece.bounds
+    let middle = moved(
+        bounds.min, (bounds.max.x - bounds.min.x + 1) / 2, (bounds.max.y - bounds.min.y + 1) / 2, (bounds.max.z - bounds.min.z + 1) / 2,
+    )
+    if !chunk.contains(middle) { return }
+    let within = chunk.joined(bounds)
+    let .Building { template, .. } = all.elements[piece.element.to_u64()].kind else { return }
+    let building = all.templates[template.to_u64()]
+    let rules = PiecePlacing { middle: part.middle, follows_ground: false, skips_air: false, takes_water: true, keeps_shape: false }
+    let stance = Stance { turn: piece.turn, mirror: piece.mirror, pivot: piece.pivot }
+    let how = Placing { stance, min: within.min, max: within.max, piece: .Some(rules) }
+    if place_template(building, how, portal_processors(look), mut land, mut r, piece.at) { place_finals(building, how, mut land, piece.at) }
+    spread_netherrack(look, bounds, middle, mut land, mut r)
+    for x in bounds.min.x + 1..bounds.max.x {
+        for z in bounds.min.z + 1..bounds.max.z {
+            let at = world.BlockPos { x, y: bounds.min.y, z }
+            if land.has_block(at, gamedata.block.NETHERRACK) { drip_netherrack(look, at.neighbor(.Down), mut land, mut r) }
+        }
+    }
+    if !look.has_vines && !look.is_overgrown { return }
+    for z in bounds.min.z..bounds.max.z + 1 {
+        for y in bounds.min.y..bounds.max.y + 1 {
+            for x in bounds.min.x..bounds.max.x + 1 {
+                let at = world.BlockPos { x, y, z }
+                if look.has_vines { hang_portal_vine(at, mut land, mut r) }
+                if look.is_overgrown { grow_leaves(at, mut land, mut r) }
+            }
+        }
+    }
+}
+
+priv fn portal_processors(look: PortalLook) -> Vec<Processor> {
+    let all: Vec<Processor> = if look.has_pocket { [] } else { [.SkipAir] }
+    let magma = gamedata.state.MAGMA_BLOCK.id
+    let rules: Vec<ProcessorRule> = [swap_some(gamedata.block.GOLD_BLOCK, 0.3, AIR)]
+    rules.push(if look.stands == .OnOceanFloor { swap(gamedata.block.LAVA, magma) } else if look.is_cold {
+        swap(gamedata.block.LAVA, gamedata.state.NETHERRACK.id)
+    } else { swap_some(gamedata.block.LAVA, 0.2, magma) })
+    if !look.is_cold { rules.push(swap_some(gamedata.block.NETHERRACK, 0.07, magma)) }
+    let protected = StateSet {}
+    protected.add_tag(gamedata.block_tag.FEATURES_CANNOT_REPLACE)
+    all.push(.Rules { rules })
+    all.push(.Age { mossiness: look.mossiness })
+    all.push(.Protect { blocks: protected })
+    all.push(.KeepLava)
+    if look.is_blackstone { all.push(.Blackstone) }
+    all
+}
+
+priv fn swap(block: gamedata.Block, output: u16) -> ProcessorRule {
+    ProcessorRule { input: .States { set: states_of(block) }, location: .Always, distance: .None, output, adds_loot: false }
+}
+
+priv fn swap_some(block: gamedata.Block, chance: f32, output: u16) -> ProcessorRule {
+    ProcessorRule { input: .Sometimes { set: states_of(block), chance }, location: .Always, distance: .None, output, adds_loot: false }
+}
+
+priv fn states_of(block: gamedata.Block) -> StateSet {
+    let set = StateSet {}
+    set.add_block(block)
+    set
+}
+
+/// How likely netherrack is, by the distance from the middle.
+const NETHERRACK_SHARES: [f32; 14] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.9, 0.8, 0.7, 0.6, 0.4, 0.2]
+
+priv fn spread_netherrack(look: PortalLook, bounds: Bounds, middle: world.BlockPos, mut land: Region, mut r: Random) {
+    let reach = NETHERRACK_SHARES.len.to_i32()
+    let width = (bounds.max.x - bounds.min.x + 1 + bounds.max.z - bounds.min.z + 1) / 2
+    let farther = r.next_below(std.num.max(1, 8 - width / 2))
+    let kind: HeightKind = .Before { map: if look.stands == .OnOceanFloor { .OceanFloor } else { .WorldSurface } }
+    let follows_ground = look.stands == .OnLand || look.stands == .OnOceanFloor
+    for x in middle.x - reach..middle.x + reach + 1 {
+        for z in middle.z - reach..middle.z + reach + 1 {
+            let distance = distance_1d(x, middle.x) + distance_1d(z, middle.z) + farther
+            if distance >= reach || r.next_f64() >= NETHERRACK_SHARES[distance.to_u64()].to_f64() { continue }
+            let ground = land.height_of(kind, x, z) - 1
+            let at = world.BlockPos { x, y: if follows_ground { ground } else { std.num.min(bounds.min.y, ground) }, z }
+            if distance_1d(at.y, bounds.min.y) > 3 || !can_turn(look, land, at) { continue }
+            turn_to_netherrack(look, at, mut land, mut r)
+            if look.is_overgrown { grow_leaves(at, mut land, mut r) }
+            drip_netherrack(look, at.neighbor(.Down), mut land, mut r)
+        }
+    }
+}
+
+priv fn distance_1d(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+/// Netherrack also goes a little way down.
+priv fn drip_netherrack(look: PortalLook, top: world.BlockPos, mut land: Region, mut r: Random) {
+    let at = top
+    turn_to_netherrack(look, at, mut land, mut r)
+    let left: i32 = 8
+    while left > 0 && r.next_f32() < 0.5 {
+        at = at.neighbor(.Down)
+        left -= 1
+        turn_to_netherrack(look, at, mut land, mut r)
+    }
+}
+
+priv fn can_turn(look: PortalLook, land: Region, at: world.BlockPos) -> bool {
+    let block = gamedata.block_of(world.BlockState { id: land.block(at) })
+    block != gamedata.block.AIR && block != gamedata.block.OBSIDIAN && !gamedata.block_tag.FEATURES_CANNOT_REPLACE.contains(block.id)
+        && (look.stands == .InNether || block != gamedata.block.LAVA)
+}
+
+priv fn turn_to_netherrack(look: PortalLook, at: world.BlockPos, mut land: Region, mut r: Random) {
+    if !can_turn(look, land, at) { return }
+    let is_magma = !look.is_cold && r.next_f32() < 0.07
+    land.set(at, if is_magma { gamedata.state.MAGMA_BLOCK.id } else { gamedata.state.NETHERRACK.id })
+}
+
+/// Hangs a vine on one side of a block, drawn at random, if there is room.
+priv fn hang_portal_vine(at: world.BlockPos, mut land: Region, mut r: Random) {
+    if land.is_air(at) || land.has_block(at, gamedata.block.VINE) { return }
+    let side = world.HORIZONTAL_FACES[r.next_below(4).to_u64()]
+    if !land.is_air(at.neighbor(side)) || !land.covers(at, side) { return }
+    land.set(at.neighbor(side), blocks.with_on(gamedata.state.VINE, blocks.side_prop(side.opposite()), true).id)
+}
+
+priv fn grow_leaves(at: world.BlockPos, mut land: Region, mut r: Random) {
+    if r.next_f32() >= 0.5 || !land.has_block(at, gamedata.block.NETHERRACK) || !land.is_air(at.neighbor(.Up)) { return }
+    land.set(at.neighbor(.Up), blocks.with_on(gamedata.state.JUNGLE_LEAVES, .Persistent, true).id)
+}
