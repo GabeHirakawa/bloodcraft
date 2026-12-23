@@ -1615,7 +1615,7 @@ async def signs(target: Target) -> None:
     async with target.player("writer") as writer:
         await _clear(writer)
         x, ground, z = await _clearing(writer)
-        await _fly_to(writer, x + 0.5, ground + 2, z - 1.5)
+        await _fly_to(writer, x + 0.5, ground + 2, z - 0.5)
         writer.look(0, 0)  # South, so that the sign faces the player.
         await writer.settle(0.1)
         sign = await _put(writer, "oak_sign", (x, ground, z))
@@ -1632,7 +1632,7 @@ async def signs(target: Target) -> None:
             writer.place_on(sign)
             text = {**text, "front_text": {**text["front_text"], **change}}
             await writer.wait_for(lambda: shows(writer, text), f"the sign after the {item}, not {writer.data_of(sign)}")
-        await _fly_to(writer, x + 0.5, ground + 2, z + 2.5)
+        await _fly_to(writer, x + 0.5, ground + 2, z + 1.5)
         writer.set_creative(36, 0, 0)
         writer.place_on(sign)
         await writer.wait_for(lambda: writer.editor == (sign, False), "the back to open")
