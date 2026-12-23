@@ -208,15 +208,15 @@ async def operator_items(target: Target) -> None:
     async with target.operator() as chief, target.player("bob") as bob:
         chief.command("clear")
         chief.command(f"give {bob.name} stone 70")
-        await _expect_slots(bob, {36: stack("stone", 64), 37: stack("stone", 6)})
+        await _wait_for_slots(bob, {36: stack("stone", 64), 37: stack("stone", 6)})
         chief.command(f"clear {bob.name} stone 10")
-        await _expect_slots(bob, {36: stack("stone", 54), 37: stack("stone", 6)})
+        await _wait_for_slots(bob, {36: stack("stone", 54), 37: stack("stone", 6)})
         chief.command("give @s dirt")
-        await _expect_slots(chief, {36: stack("dirt")})
+        await _wait_for_slots(chief, {36: stack("dirt")})
         chief.command(f"experience set {bob.name} 7 levels")
         await bob.wait_for(lambda: bob.levels == 7, "seven levels")
         chief.command(f"clear {bob.name}")
-        await _expect_slots(bob, {})
+        await _wait_for_slots(bob, {})
 
 
 @scenario
@@ -613,6 +613,19 @@ async def _expect_slots(player: Player, wanted: dict[int, Stack], carried: Stack
     found = {slot: item for slot, item in enumerate(slots) if item is not None}
     expect(found == wanted, f"slots are {found}, not {wanted}")
     expect(player.carried == carried, f"the cursor holds {player.carried}, not {carried}")
+
+
+async def _wait_for_slots(player: Player, wanted: dict[int, Stack], timeout: float = 10) -> None:
+    """Like `_expect_slots`, for what someone else's command does: it can take longer than the answer
+    to this player's own request, because the server reads each connection by itself."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        try:
+            return await _expect_slots(player, wanted)
+        except AssertionError:
+            if asyncio.get_running_loop().time() > deadline:
+                raise
+        await player.settle(0.1)
 
 
 async def _clear(player: Player) -> None:
