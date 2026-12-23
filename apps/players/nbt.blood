@@ -1,0 +1,146 @@
+namespace players
+
+/// A value of NBT, Minecraft's own format for trees of data.
+@derive(Eq)
+pub enum Nbt {
+    Whole { value: i64 }
+    Real { value: f64 }
+    Text { value: str }
+    Many { values: Vec<Nbt> }
+    Tree { entries: Vec<Named> }
+}
+
+@derive(Eq)
+pub struct Named { pub name: str, pub value: Nbt }
+
+/// NBT as it goes over the network: the kind of a value and the value, without a name for the whole.
+/// `.None` if the server sent nothing.
+pub fn Reader.nbt(mut r: Reader) -> Option<Nbt> fails { Trouble } {
+    let kind = r.u8()?
+    if kind == 0 { return .None }
+    .Some(r.nbt_value(kind, 0)?)
+}
+
+priv fn Reader.nbt_length(mut r: Reader) -> u64 fails { Trouble } {
+    let length = r.i32()?
+    // No value takes less than a byte, except for the empty ones that lists do not hold.
+    if length < 0 || length.to_u64() > r.remaining() { fail broken("NBT of the length $length") }
+    length.to_u64()
+}
+
+/// Java writes characters past U+FFFF as two halves of three bytes each, and 0 as two bytes.
+priv fn Reader.nbt_text(mut r: Reader) -> str fails { Trouble } {
+    let bytes = r.raw(r.u16()?.to_u64())?
+    let text = std.bytes.Bytes.with_capacity(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let first = bytes[at].to_u32()
+        let size: u64 = if first < 0x80 { 1 } else if first < 0xE0 { 2 } else { 3 }
+        if first == 0 || first >= 0xF0 || (first & 0xC0) == 0x80 || at + size > bytes.len() {
+            fail broken("NBT text that Java could not have written")
+        }
+        let scalar = match size {
+            1 => first,
+            2 => (first & 0x1F) << 6 | bytes[at + 1].to_u32() & 0x3F,
+            _ => three_bytes(bytes, at),
+        }
+        at += size
+        if scalar >= 0xD800 && scalar < 0xDC00 && at + 3 <= bytes.len() {
+            let low = three_bytes(bytes, at)
+            if low >= 0xDC00 && low < 0xE000 {
+                scalar = 0x1_0000 + ((scalar - 0xD800) << 10) + (low - 0xDC00)
+                at += 3
+            }
+        }
+        let _ = text.push_scalar(scalar)
+    }
+    std.bytes.Bytes.into_str_lossy(move text)
+}
+
+priv fn three_bytes(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() & 0xF) << 12 | (bytes[at + 1].to_u32() & 0x3F) << 6 | bytes[at + 2].to_u32() & 0x3F
+}
+
+priv fn Reader.nbt_value(mut r: Reader, kind: u8, depth: u32) -> Nbt fails { Trouble } {
+    if depth > MOST_DEPTH { fail broken("NBT nested deeper than $MOST_DEPTH") }
+    match kind {
+        1 => .Whole { value: r.i8()?.to_i64() },
+        2 => .Whole { value: r.i16()?.to_i64() },
+        3 => .Whole { value: r.i32()?.to_i64() },
+        4 => .Whole { value: r.i64()? },
+        5 => .Real { value: r.f32()?.to_f64() },
+        6 => .Real { value: r.f64()? },
+        8 => .Text { value: r.nbt_text()? },
+        10 => {
+            let entries: Vec<Named> = []
+            loop {
+                let inner = r.u8()?
+                if inner == 0 { break }
+                let name = r.nbt_text()?
+                entries.push(Named { name, value: r.nbt_value(inner, depth + 1)? })
+            }
+            .Tree { entries }
+        }
+        7 | 9 | 11 | 12 => {
+            let inner = match kind {
+                7 => 1u8,
+                9 => r.u8()?,
+                11 => 3,
+                _ => 4,
+            }
+            let length = r.nbt_length()?
+            if inner == 0 && length > 0 { fail broken("an NBT list of nothing") }
+            let values: Vec<Nbt> = []
+            for _ in 0..length { values.push(r.nbt_value(inner, depth + 1)?) }
+            .Many { values }
+        }
+        _ => fail broken("NBT of the unknown kind $kind"),
+    }
+}
+
+/// The entry of a tree with this name.
+pub fn Nbt.get(tag: Nbt, name: str) -> Option<view Nbt> {
+    let .Tree { entries } = tag else { return .None }
+    let .Some(at) = entries.find_index { entry => entry.name == name } else { return .None }
+    .Some(entries[at].value)
+}
+
+/// The visible text of a chat component. Translations stay as their keys, followed by what goes into them.
+pub fn plain_text(component: Nbt) -> str {
+    let out = ""
+    push_plain_text(component, mut out)
+    out
+}
+
+priv fn push_plain_text(component: Nbt, mut out: str) {
+    match component {
+        .Text { value } => out.push(value),
+        .Whole { value } => out.push("$value"),
+        .Real { value } => out.push("$value"),
+        .Many { values } => for value in values { push_plain_text(value, mut out) },
+        .Tree { .. } => {
+            // How lists wrap entries when these differ in kind.
+            if component.get("") is .Some(wrapped) {
+                push_plain_text(wrapped, mut out)
+                return
+            }
+            if component.get("text") is .Some(text) { push_plain_text(text, mut out) }
+            if component.get("translate") is .Some(key) {
+                push_plain_text(key, mut out)
+                if component.get("with") is .Some(.Many { values }) {
+                    for value in values {
+                        out.push(" ")
+                        push_plain_text(value, mut out)
+                    }
+                }
+            }
+            if component.get("extra") is .Some(more) { push_plain_text(more, mut out) }
+        }
+    }
+}
+
+/// Text that has to be there.
+pub fn Reader.component(mut r: Reader) -> str fails { Trouble } {
+    let .Some(component) = r.nbt()? else { return "" }
+    plain_text(component)
+}

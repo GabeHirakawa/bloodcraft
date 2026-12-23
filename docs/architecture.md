@@ -32,7 +32,8 @@ A package may depend only on packages above it in this table.
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
-| `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
+| `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
+| `tests/players` | The older form of `apps/players` in Python, which is moving there | sockets | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
@@ -499,7 +500,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
-| Travel: Nether and End portals, gateways | `travel.blood`, `portals.blood`, `end_portals.blood`, `gateways.blood`, `pkg/blocks/portals.blood` | `Player.passage`; `Game.use_portals` for each player in step 2, and `Game.tick_journeys` after the dimensions |
+| Travel: Nether and End portals, gateways | `travel.blood`, `portals.blood`, `end_portals.blood`, `gateways.blood`, `crossing.blood`, `pkg/blocks/portals.blood` | `Player.passage` and `Entity.passage`; `Game.use_portals` for each player and `Game.tick_entities` for the rest in step 2, and `Game.tick_journeys` after the dimensions |
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
@@ -568,6 +569,10 @@ Each system has a file of its own and touches the shared ones with a line or two
   end loaded over the next ticks, and then finds or builds the exit.
 - `game.chunks.portals` knows the blocks of Nether portals in every chunk that was loaded or searched. A
   worker searches saved chunks for them; nobody loads 289 chunks to find a portal.
+- An entity that crosses is saved and woken again on the other side, with a new id and the same UUID. What
+  its save leaves out is lost on the way, except who shot it. Until the other end is ready it waits in its
+  portal, where nothing else happens to it (`passage.is_leaving`).
+- `Game.keep_loaded` keeps the land around an exit loaded for 15 seconds after an arrival, as vanilla does.
 - An End gateway is a journey within the End. Its exit is searched for once and saved in its block entity.
 - `player.in_credits` means that they watch the end of the game: they are in no dimension until their
   client asks to come back, and `is_here` is false.
