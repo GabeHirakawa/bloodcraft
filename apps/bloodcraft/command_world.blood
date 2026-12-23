@@ -142,7 +142,7 @@ pub fn Game.command_fill(mut game: Game, source: Source, stage: command.Stage) f
     game.report(source, protocol.Text.translated("commands.fill.success", [protocol.Text.literal("$filled")]))
 }
 
-/// Copies the blocks between two corners. What they hold stays behind.
+/// Copies the blocks between two corners, with what they hold.
 pub fn Game.command_clone(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
     for name in ["sourceDimension", "targetDimension"] {
         if stage.has(name) && typed_text(stage, name) != OVERWORLD {
@@ -165,6 +165,7 @@ pub fn Game.command_clone(mut game: Game, source: Source, stage: command.Stage) 
     if !game.is_loaded(low, high) || !game.is_loaded(to, end) { fail Refusal.new("argument.pos.unloaded") }
     // All of it is read before any of it changes, since the copy may lie across the original.
     let copied: Vec<(world.BlockPos, world.BlockState)> = []
+    let contents: Vec<(world.BlockPos, nbt.Compound)> = []
     for y in low.y..high.y + 1 {
         for z in low.z..high.z + 1 {
             for x in low.x..high.x + 1 {
@@ -173,11 +174,13 @@ pub fn Game.command_clone(mut game: Game, source: Source, stage: command.Stage) 
                 if stage.said("masked") && state.is_air() { continue }
                 if stage.find("filter") is .Some(wanted) && wanted is .Block(filter) && !filter.matches(state) { continue }
                 copied.push((pos, state))
+                if gamedata.block_of(state).block_entity() is .None { continue }
+                if game.chunks.systems.containers.saved_at(pos) is .Some(saved) { contents.push((pos, saved)) }
             }
         }
     }
-    let done = game.lay_copy(copied, stage.said("move"), world.BlockPos { x: to.x - low.x, y: to.y - low.y, z: to.z - low.z },
-        !stage.said("strict"))
+    let offset = world.BlockPos { x: to.x - low.x, y: to.y - low.y, z: to.z - low.z }
+    let done = game.lay_copy(copied, contents, stage.said("move"), offset, !stage.said("strict"))
     if done == 0 { fail Refusal.new("commands.clone.failed") }
     game.report(source, protocol.Text.translated("commands.clone.success", [protocol.Text.literal("$done")]))
 }
@@ -185,13 +188,22 @@ pub fn Game.command_clone(mut game: Game, source: Source, stage: command.Stage) 
 /// Puts down blocks that `/clone` read, moved by `offset`, and takes the originals away with `is_move`.
 /// Answers how many it put down.
 priv fn Game.lay_copy(
-    mut game: Game, copied: [(world.BlockPos, world.BlockState)], is_move: bool, offset: world.BlockPos, updates: bool,
+    mut game: Game,
+    copied: [(world.BlockPos, world.BlockState)],
+    contents: [(world.BlockPos, nbt.Compound)],
+    is_move: bool,
+    offset: world.BlockPos,
+    updates: bool,
 ) -> u64 {
     // Barriers stand in for what is about to change, so that nothing beside it falls off meanwhile.
     let barrier = gamedata.block.BARRIER.default_state()
     let rules = game.chunks.lend_rules()
     if is_move {
-        for (pos, _) in copied { let _ = rules.set_block(mut game, pos, barrier, blocks.SILENT) }
+        for (pos, _) in copied {
+            // Taken out first, or it would fall on the ground.
+            let _ = game.chunks.systems.containers.take(pos)
+            let _ = rules.set_block(mut game, pos, barrier, blocks.SILENT)
+        }
         let change = if updates { blocks.CHANGE } else { blocks.SILENT }
         for (pos, _) in copied { let _ = rules.set_block(mut game, pos, world.AIR, change) }
     }
@@ -199,6 +211,7 @@ priv fn Game.lay_copy(
     for (pos, _) in copied {
         let place = moved_by(pos, offset)
         replaced.push(gamedata.block_of(game.chunks.block(place) ?? world.AIR))
+        let _ = game.chunks.systems.containers.take(place)
         let _ = rules.set_block(mut game, place, barrier, blocks.SILENT)
     }
     let done: u64 = 0
@@ -209,6 +222,12 @@ priv fn Game.lay_copy(
             if gamedata.facts(state).has(.FullCube) != is_whole { continue }
             if rules.set_block(mut game, moved_by(pos, offset), state, change) { done += 1 }
         }
+    }
+    for (pos, saved) in contents {
+        let place = moved_by(pos, offset)
+        let block = gamedata.block_of(game.chunks.block(place) ?? continue)
+        game.chunks.systems.containers.put_saved(place, block, saved.clone())
+        game.slots_changed(place)
     }
     if updates {
         for i in 0..copied.len() {
