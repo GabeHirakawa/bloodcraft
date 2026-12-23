@@ -454,6 +454,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
 | Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
+| Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
 | Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
 | Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
