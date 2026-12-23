@@ -663,8 +663,14 @@ async def farm_animals(target: Target) -> None:
         farmer.place_on((x, ground, z))
         sheep = (await farmer.wait_for(lambda: born(protocol.SHEEP_ENTITY), "the sheep"))[0]
         farmer.hold(protocol.ITEMS["shears"])
-        farmer.use_on_entity(sheep.id)
-        await farmer.wait_for(wool, "the wool")
+        for _ in range(10):
+            # Downhill it may walk out of reach.
+            await farmer.walk_to(sheep.position[0], sheep.position[1] + 3, sheep.position[2])
+            farmer.use_on_entity(sheep.id)
+            await farmer.settle(0.5)
+            if wool():
+                break
+        expect(wool() > 0, "the sheep kept its wool")
         await farmer.settle(0.3)
         shorn = wool()
         expect(1 <= shorn <= 3, f"the sheep gave {shorn} wool")
@@ -880,7 +886,9 @@ async def operator_shield(target: Target) -> None:
         await guard.settle(0.5)
         fighter.attack(guard.entity_id)
         await guard.settle(0.7)
-        expect(not guard.hits, f"the shield let {guard.hits} through")
+        # Something else may be drowning in a pond nearby.
+        hits = [hit for hit in guard.hits if hit[0] == guard.entity_id]
+        expect(not hits, f"the shield let {hits} through")
         guard.look(0, 0)
         await guard.settle(0.2)
         fighter.attack(guard.entity_id)
