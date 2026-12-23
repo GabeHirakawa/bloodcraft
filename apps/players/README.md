@@ -6,9 +6,6 @@ share no networking code with the server, on purpose: a misreading of the protoc
 cannot hide here. Only the names and numbers of blocks, items and entities come from `pkg/gamedata`,
 and a wrong one fails on Mojang's server.
 
-[`tests/players`](../../tests/players/README.md) is the older form in Python. It goes away once the last
-changes that still add scenarios there are merged.
-
 ## Run them
 
 ```sh
@@ -23,8 +20,9 @@ bloodcraft 127.0.0.1:25565 --offline --world /tmp/world
 ```
 
 [`run.sh`](run.sh) does all of it: it starts a server for each part and one for survival mode, plays
-every scenario at once, and leaves the logs in the directory that you name. CI runs it on every pull
-request.
+every scenario at once, and leaves the logs in the directory that you name. CI runs all of it on `main`
+after each merge, and with `--short` on pull requests, where it plays a few basic ones and restarts the
+server in between.
 
 ```sh
 apps/players/run.sh /tmp/players bloodcraft /tmp/play
@@ -41,6 +39,8 @@ goes to the players:
 ```sh
 apps/players/official.sh --accept-eula /tmp/players /tmp/official normal 25570 --only join
 ```
+
+CI does this when the players change, and once a day.
 
 **A new or changed scenario must pass on Mojang's server before it may fail Bloodcraft.** Try both `flat`
 and `normal`, and `flat` with `--survival` if it needs survival mode.

@@ -5,8 +5,8 @@ import unittest
 import zlib
 
 from tests.bench.bot import Bot
-from tests.players import protocol
-from tests.players.wire import Writer
+from tests.bench import protocol
+from tests.bench.protocol import Writer
 
 
 class FakeTransport:
@@ -21,7 +21,7 @@ class FakeTransport:
 
 
 def packet(name: str, body: bytes) -> bytes:
-    return Writer().varint(protocol.DATA["packets"]["play"]["clientbound"][name]).bytes() + body
+    return Writer().varint(protocol.PACKETS["play"]["clientbound"][name]).bytes() + body
 
 
 def framed(data: bytes) -> bytes:
