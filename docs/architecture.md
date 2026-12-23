@@ -438,6 +438,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
+| Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
 | Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
