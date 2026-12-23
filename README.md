@@ -18,8 +18,19 @@ blood build bloodcraft.main -o bloodcraft
 ./bloodcraft 0.0.0.0:25565
 ```
 
-The address is optional. Players can join, move, chat, and break and place blocks in creative mode on
-a flat world. Nothing is saved.
+The address is optional. Players can join, move, chat, and break and place blocks in creative mode.
+Nothing is saved.
+
+The world is flat unless you give the server what it needs to make vanilla's terrain: the
+`server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
+is only read, never run. The same seed gives the same land and caves as in vanilla; ores, plants and
+structures are still to come.
+
+```sh
+./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026
+```
+
+Without `--seed`, the server picks one and prints it.
 
 Mojang's session server confirms every player's account, and connections are encrypted. `--offline`
 turns both off and lets anyone join under any name, so use it only for tests and trusted networks.
