@@ -1,0 +1,215 @@
+/// One client's way from the first byte to the game. Takes and gives bytes, so it needs no socket.
+namespace bloodcraft
+
+/// The most bytes a packet may have before the player is in the game.
+priv const MAX_LOBBY_FRAME: u64 = 0x1_0000
+
+/// What every session needs to know about the server.
+pub struct Lobby {
+    pub config: Config
+    pub online: u32
+    /// Registries and tags for clients that have this version's data, and for those that do not.
+    priv known_data: protocol.Packets
+    priv full_data: protocol.Packets
+}
+
+priv enum Phase {
+    Handshake
+    Status
+    Login
+    /// The client may enter and has yet to acknowledge that.
+    Admitted
+    Configuration
+    /// The client has everything it needs and has yet to say so.
+    Configured
+    Play
+    Closed
+}
+
+pub struct Session {
+    priv frames: protocol.FrameDecoder
+    /// Packets for the client. The network task takes them after every call.
+    pub out: protocol.Packets
+    priv packet: Vec<u8>
+    priv phase: Phase
+    priv profile: Option<protocol.Profile>
+    priv settings: Option<protocol.ClientSettings>
+    priv joined: bool
+}
+
+pub enum SessionEvent {
+    Joined { profile: protocol.Profile, settings: protocol.ClientSettings }
+    Packet { packet: protocol.PlayPacket }
+}
+
+pub fn Lobby.new(config: Config) -> Lobby {
+    let known_data = protocol.Packets.new(.Some(config.compression_threshold))
+    known_data.registries(true)
+    known_data.tags()
+    let full_data = protocol.Packets.new(.Some(config.compression_threshold))
+    full_data.registries(false)
+    full_data.tags()
+    Lobby { config: config.clone(), online: 0, known_data, full_data }
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        frames: protocol.FrameDecoder.new(MAX_LOBBY_FRAME)
+        out: protocol.Packets.new()
+        packet: []
+        phase: .Handshake
+        profile: .None
+        settings: .None
+        joined: false
+    }
+}
+
+/// Whether the connection should close once the client has what is in `out`.
+pub fn Session.is_closed(session: Session) -> bool { session.phase is .Closed }
+
+pub fn Session.is_playing(session: Session) -> bool { session.phase is .Play }
+
+/// Whether the game knows of this player, even if the session has closed since.
+pub fn Session.has_joined(session: Session) -> bool { session.joined }
+
+/// Handles bytes from the client. A client that breaks the protocol is told so and closed.
+pub fn Session.receive(
+    mut session: Session,
+    bytes: [u8],
+    lobby: Lobby,
+    session_id: std.Uuid,
+    mut events: Vec<SessionEvent>,
+) {
+    session.frames.feed(bytes)
+    session.read_packets(lobby, session_id, mut events) catch {
+        // Which rule it broke matters only to someone debugging a client.
+        _error => session.refuse(protocol.Text.translated("disconnect.packetError"))
+    }
+}
+
+/// Tells the client why it cannot stay and closes the session.
+pub fn Session.refuse(mut session: Session, reason: protocol.Text) {
+    match session.phase {
+        .Login | .Admitted => session.out.login_disconnect(reason),
+        .Configuration | .Configured => session.out.configuration_disconnect(reason),
+        .Play => session.out.disconnect(reason),
+        .Handshake | .Status | .Closed => (),
+    }
+    session.phase = .Closed
+}
+
+priv fn Session.read_packets(
+    mut session: Session,
+    lobby: Lobby,
+    session_id: std.Uuid,
+    mut events: Vec<SessionEvent>,
+) fails { protocol.Error } {
+    while !session.is_closed() && session.frames.next(mut session.packet)? {
+        match session.phase {
+            .Handshake => session.on_handshake(protocol.decode_handshake(session.packet)?),
+            .Status => session.on_status(protocol.decode_status(session.packet)?, lobby),
+            .Login | .Admitted => {
+                session.on_login(protocol.decode_login(session.packet)?, lobby, session_id)?
+            }
+            .Configuration | .Configured => {
+                session.on_configuration(protocol.decode_configuration(session.packet)?, lobby, mut events)?
+            }
+            .Play => events.push(.Packet(protocol.decode_play(session.packet)?)),
+            .Closed => (),
+        }
+    }
+}
+
+priv fn Session.on_handshake(mut session: Session, intention: protocol.Intention) {
+    if intention.next is .Status {
+        session.phase = .Status
+        return
+    }
+    session.phase = .Login
+    if intention.protocol != protocol.VERSION {
+        session.refuse(protocol.Text.translated(
+            "multiplayer.disconnect.incompatible",
+            [protocol.Text.literal(protocol.MINECRAFT_VERSION)],
+        ))
+    }
+}
+
+priv fn Session.on_status(mut session: Session, packet: protocol.StatusPacket, lobby: Lobby) {
+    match packet {
+        .Request => session.out.status_response(protocol.ServerStatus {
+            description: protocol.Text.literal(lobby.config.description)
+            online: lobby.online
+            max_players: lobby.config.max_players
+        }),
+        .Ping(token) => {
+            session.out.status_pong(token)
+            session.phase = .Closed
+        }
+    }
+}
+
+priv fn Session.on_login(
+    mut session: Session,
+    move packet: protocol.LoginPacket,
+    lobby: Lobby,
+    session_id: std.Uuid,
+) fails { protocol.Error } {
+    let threshold = lobby.config.compression_threshold
+    match move packet {
+        .Hello { name, .. } => {
+            if !(session.phase is .Login) { fail .BadValue }
+            if lobby.online >= lobby.config.max_players {
+                session.refuse(protocol.Text.translated("multiplayer.disconnect.server_full"))
+                return
+            }
+            let profile = protocol.Profile { id: protocol.offline_id(name), name, properties: [] }
+            session.out.setup_compression(threshold)
+            session.out.login_finished(profile, session_id, encrypted: false, compressed: true)
+            session.profile = .Some(profile)
+            session.phase = .Admitted
+        }
+        .Acknowledged => {
+            if !(session.phase is .Admitted) { fail .BadValue }
+            session.frames.enable_compression()
+            session.out.enable_compression(threshold)
+            session.phase = .Configuration
+            session.out.brand("bloodcraft")
+            session.out.enable_vanilla_features()
+            session.out.offer_core_pack()
+        }
+        .Ignored => (),
+        // Nothing asked for these: they belong to online mode.
+        .Key { .. } | .OptionsApplied => fail .BadValue,
+    }
+}
+
+priv fn Session.on_configuration(
+    mut session: Session,
+    move packet: protocol.ConfigurationPacket,
+    lobby: Lobby,
+    mut events: Vec<SessionEvent>,
+) fails { protocol.Error } {
+    match move packet {
+        .Settings(settings) => { session.settings = .Some(settings) }
+        .KnownPacks(packs) => {
+            if !(session.phase is .Configuration) { fail .BadValue }
+            if protocol.has_core_pack(packs) {
+                session.out.append(lobby.known_data)
+            } else {
+                session.out.append(lobby.full_data)
+            }
+            session.out.finish_configuration()
+            session.phase = .Configured
+        }
+        .Finished => {
+            if !(session.phase is .Configured) { fail .BadValue }
+            let .Some(profile) = session.profile.take() else { fail .BadValue }
+            let .Some(settings) = session.settings.take() else { fail .BadValue }
+            session.phase = .Play
+            session.joined = true
+            session.frames.set_max_frame(protocol.MAX_FRAME)
+            events.push(.Joined { profile, settings })
+        }
+        .KeepAlive(_) | .Ignored(_) => (),
+    }
+}

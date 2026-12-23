@@ -1,0 +1,127 @@
+/// The loaded part of the world.
+namespace bloodcraft
+
+/// Chunks that are loaded, and the traffic with the workers who load and encode them.
+pub struct ChunkStore {
+    priv loaded: Map<world.ChunkPos, LoadedChunk>
+    /// Asked for and not here yet.
+    priv requested: Set<world.ChunkPos>
+    /// Blocks that changed since the last `take_changes`.
+    priv changes: Vec<world.BlockPos>
+    /// Jobs for the workers. The game loop sends them on.
+    pub jobs: Vec<ChunkJob>
+    priv threshold: u32
+}
+
+priv struct LoadedChunk {
+    chunk: world.Chunk
+    /// The chunk's packet, unless a block changed since.
+    packet: Option<Vec<u8>>
+    /// Counts block changes, to tell whether a finished packet is still true.
+    version: u64
+    /// A worker is building the packet.
+    encoding: bool
+    /// Differs from what loading it again would give.
+    edited: bool
+}
+
+pub fn ChunkStore.new(threshold: u32) -> ChunkStore {
+    ChunkStore { loaded: [], requested: [], changes: [], jobs: [], threshold }
+}
+
+/// The block at `pos`, or `.None` while its chunk is not loaded.
+pub fn ChunkStore.block(store: ChunkStore, pos: world.BlockPos) -> Option<world.BlockState> {
+    match store.loaded.get_view(pos.chunk()) {
+        .Some(entry) => .Some(entry.chunk.block(pos.x, pos.y, pos.z)),
+        .None => .None,
+    }
+}
+
+/// Stores a block and remembers to tell the players. Answers the block it replaced, or `.None` if
+/// nothing could change: the place is outside the world or its chunk is not loaded.
+pub fn ChunkStore.set_block(
+    mut store: ChunkStore,
+    pos: world.BlockPos,
+    state: world.BlockState,
+) -> Option<world.BlockState> {
+    if !world.OVERWORLD_HEIGHT.contains(pos.y) { return .None }
+    let replaced: Option<world.BlockState> = .None
+    let _ = store.loaded.modify(pos.chunk()) { mut entry =>
+        let old = entry.chunk.set_block(pos.x, pos.y, pos.z, state)
+        if old != state {
+            entry.packet = .None
+            entry.version += 1
+            entry.edited = true
+        }
+        replaced = .Some(old)
+    }
+    if replaced is .Some(old) && old != state { store.changes.push(pos) }
+    replaced
+}
+
+/// Every place where a block changed since the last call, each once.
+pub fn ChunkStore.take_changes(mut store: ChunkStore) -> Vec<world.BlockPos> {
+    let changes: Vec<world.BlockPos> = []
+    std.mem.swap(mut changes, mut store.changes)
+    changes.sort()
+    changes.dedup()
+    changes
+}
+
+/// The packet of a chunk if it is ready. If not, gets a worker to make it so.
+pub fn ChunkStore.packet(mut store: ChunkStore, pos: world.ChunkPos) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    let job: Option<ChunkJob> = .None
+    let is_loaded = store.loaded.contains(pos)
+    if is_loaded {
+        let _ = store.loaded.modify(pos) { mut entry =>
+            if entry.packet is .Some(packet) {
+                found = .Some(packet.clone())
+            } else if !entry.encoding {
+                entry.encoding = true
+                job = .Some(.Encode { chunk: entry.chunk.clone(), version: entry.version })
+            }
+        }
+    } else if !store.requested.contains(pos) {
+        store.requested.insert(pos)
+        job = .Some(.Load(pos))
+    }
+    if job.take() is .Some(work) { store.jobs.push(work) }
+    found
+}
+
+/// Takes in what a worker finished.
+pub fn ChunkStore.install(mut store: ChunkStore, move result: ChunkResult) {
+    match move result {
+        .Loaded { chunk, packet } => {
+            let pos = chunk.pos
+            store.requested.remove(pos)
+            store.loaded.insert(pos, LoadedChunk {
+                chunk
+                packet: .Some(packet)
+                version: 0
+                encoding: false
+                edited: false
+            })
+        }
+        .Encoded { pos, version, packet } => {
+            let threshold = store.threshold
+            let _ = store.loaded.modify(pos) { mut entry =>
+                entry.encoding = false
+                // In a chunk that never rests, every packet would come back too late. Building one
+                // here costs the game loop some milliseconds, but players do get the chunk.
+                entry.packet = .Some(
+                    if entry.version == version { packet } else { encode_chunk(entry.chunk, threshold) }
+                )
+            }
+        }
+    }
+}
+
+/// Drops chunks that `keep` does not want. Edited ones stay, because nothing saves them yet.
+pub fn ChunkStore.unload(mut store: ChunkStore, keep: world.ChunkPos -> bool) {
+    store.loaded.retain { pos, entry => entry.edited || entry.encoding || keep(pos) }
+}
+
+/// How many chunks are loaded.
+pub fn ChunkStore.len(store: ChunkStore) -> u64 { store.loaded.len() }

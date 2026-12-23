@@ -1,6 +1,119 @@
 namespace bloodcraft
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloodcraft: nothing to serve yet")
-    0
+priv const TICK_NS: u64 = 1_000_000_000 / TICKS_PER_SECOND
+/// A server that falls further behind than this skips the time instead of racing to catch up.
+priv const MAX_BEHIND_NS: u64 = 2_000_000_000
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+{
+    let address = std.sys.Env.arg(0) ?? "0.0.0.0:25565"
+    let bind_to = std.sys.SocketAddr.parse(address) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloodcraft: $address is not an address like 0.0.0.0:25565")
+            return 2
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        let outcome = try run_server(bind_to, Config {})
+        match outcome {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodcraft: cannot serve on $address: $e")
+                1
+            }
+        }
+    }
+}
+
+/// Starts the tasks and runs the game loop until the network task fails.
+priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(bind_to, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let to_game: std.sync.Channel<ToGame> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move to_game)
+    let to_network: std.sync.Channel<ToNetwork> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move to_network)
+    let jobs: std.sync.Channel<ChunkJob> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let results: std.sync.Channel<ChunkResult> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move results)
+
+    // Holds the network task's waker once that task is ready.
+    let ready: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move ready) { move waker => std.sys.Waker.release(move waker) }
+
+    let threshold = config.compression_threshold
+    let workers = config.workers
+    let game = Game.new(config)
+    std.sys.Stdio.eprintln("bloodcraft: Minecraft ${protocol.MINECRAFT_VERSION} server on ${bind_to.text()}")
+    scope {
+        let network = fork {
+            run_network(listener, config, to_network, to_game.sink(), ready.sink())?
+        }
+        let pool: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            pool.push_linear(fork { run_worker(jobs, results.sink(), threshold) })
+        }
+        match (try ready.recv()) {
+            .Ok(waker) => {
+                run_game(mut game, to_game, to_network, waker, jobs, results)
+                to_network.close()
+                waker.wake()
+                std.sys.Waker.release(move waker)
+            }
+            // The network task could not start; joining it says why.
+            .Err(_) => (),
+        }
+        jobs.close()
+        pool.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+        match std.tasks.Task.join(move network) {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Ticks 20 times a second until the network task is gone.
+priv fn run_game(
+    mut game: Game,
+    to_game: std.sync.Channel<ToGame>,
+    to_network: std.sync.Channel<ToNetwork>,
+    waker: std.sys.Waker,
+    jobs: std.sync.Channel<ChunkJob>,
+    results: std.sync.Channel<ChunkResult>,
+) needs { std.sys.Clock } {
+    let next = std.sys.Clock.now() + TICK_NS
+    while !to_game.is_closed() {
+        let now = std.sys.Clock.now()
+        if now < next {
+            std.sys.Clock.sleep(std.time.Duration { ns: (next - now).to_i64() })
+        } else if now - next > MAX_BEHIND_NS {
+            next = now
+        }
+        next += TICK_NS
+
+        let finished: Vec<ChunkResult> = []
+        let _ = results.drain(mut finished)
+        for result in move finished { game.chunks.install(move result) }
+        let messages: Vec<ToGame> = []
+        let _ = to_game.drain(mut messages)
+        game.tick(move messages, std.sys.Clock.now() / 1_000_000)
+
+        let work: Vec<ChunkJob> = []
+        std.mem.swap(mut work, mut game.chunks.jobs)
+        for job in move work { let _ = jobs.try_send(move job) }
+        let orders: Vec<ToNetwork> = []
+        std.mem.swap(mut orders, mut game.outbox)
+        if orders.is_empty() { continue }
+        for order in move orders { let _ = to_network.try_send(move order) }
+        waker.wake()
+    }
 }

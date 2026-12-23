@@ -1,0 +1,200 @@
+/// Plays the game with messages alone: no sockets, threads or clock.
+namespace bloodcraft
+
+priv const THRESHOLD: u32 = 256
+
+priv fn settings() -> protocol.ClientSettings {
+    protocol.ClientSettings {
+        language: "en_us"
+        view_distance: 3
+        chat: .Full
+        chat_colors: true
+        skin_parts: 0x7F
+        left_handed: false
+        listed: true
+    }
+}
+
+priv fn joining(id: u64, name: str) -> ToGame {
+    let profile = protocol.Profile { id: protocol.offline_id(name), name: name.clone(), properties: [] }
+    .Joined(NewPlayer { connection: ConnectionId { raw: id }, profile, settings: settings() })
+}
+
+priv fn says(id: u64, move packet: protocol.PlayPacket) -> ToGame {
+    .Packet { from_: ConnectionId { raw: id }, packet }
+}
+
+/// Runs a tick and then does the workers' jobs, which arrive before the next one.
+priv fn step(mut game: Game, move messages: Vec<ToGame>) {
+    game.tick(move messages, game.age * 50)
+    let jobs: Vec<ChunkJob> = []
+    std.mem.swap(mut jobs, mut game.chunks.jobs)
+    for job in move jobs { game.chunks.install(do_job(move job, THRESHOLD)) }
+}
+
+/// The ids of all packets for one player since the last call, which empties the outbox.
+priv fn sent_to(mut game: Game, id: u64) -> Vec<u32> {
+    let frames = protocol.FrameDecoder.new(protocol.MAX_FRAME)
+    frames.enable_compression()
+    for order in game.outbox {
+        if order is .Send { to, wire } && to.raw == id { frames.feed(wire) }
+    }
+    game.outbox.clear()
+    let packet: Vec<u8> = []
+    let ids: Vec<u32> = []
+    loop {
+        let more = frames.next(mut packet) catch { _ => assert false }
+        if !more { break }
+        // Ids of 128 and up take a second byte.
+        ids.push(packet[0].to_u32() & 0x7F | (if packet[0] >= 0x80 { packet[1].to_u32() << 7 } else { 0 }))
+    }
+    ids
+}
+
+priv fn number(kind: protocol.id.PlayClientbound) -> u32 { kind.index().to_u32() }
+
+/// A game with Alice (2) and Bob (3), both settled in.
+priv fn two_players() -> Game {
+    let game = Game.new(Config { compression_threshold: THRESHOLD })
+    step(mut game, [joining(2, "Alice"), joining(3, "Bob")])
+    step(mut game, [says(2, .TeleportAccepted(1)), says(3, .TeleportAccepted(1))])
+    for _ in 0..20 {
+        step(mut game, [says(2, .ChunkBatchReceived(64.0)), says(3, .ChunkBatchReceived(64.0))])
+    }
+    game.outbox.clear()
+    game
+}
+
+test "a player who joins gets the world around them" {
+    let game = Game.new(Config { compression_threshold: THRESHOLD })
+    step(mut game, [joining(2, "Alice")])
+    let first = sent_to(mut game, 2)
+    assert first[0] == number(.Login)
+    assert first.contains(number(.PlayerPosition))
+    step(mut game, [])
+    let chunks = sent_to(mut game, 2)
+    assert chunks.contains(number(.LevelChunkWithLight))
+    // Unanswered batches hold up the rest.
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.LevelChunkWithLight))
+}
+
+test "players appear to each other, move and leave" {
+    let game = two_players()
+    assert game.players[0].sees.contains(game.players[1].entity)
+    let to = world.Vec3 { x: 2.5, y: -60.0, z: 0.5 }
+    let move_ = protocol.Movement { position: .Some(to), rotation: .None, on_ground: true }
+    step(mut game, [says(3, .Move(move_))])
+    step(mut game, [])
+    assert game.players[1].position == to
+    let seen = sent_to(mut game, 2)
+    assert seen.contains(number(.MoveEntityPos))
+    step(mut game, [.Left(ConnectionId { raw: 3 })])
+    let gone = sent_to(mut game, 2)
+    assert gone.contains(number(.RemoveEntities))
+    assert gone.contains(number(.PlayerInfoRemove))
+    assert game.players.len() == 1
+}
+
+test "impossible moves put the player back" {
+    let game = two_players()
+    let before = game.players[0].position
+    let far = world.Vec3 { x: 500.0, y: -60.0, z: 0.5 }
+    let move_ = protocol.Movement { position: .Some(far), rotation: .None, on_ground: true }
+    step(mut game, [says(2, .Move(move_))])
+    assert game.players[0].position == before
+    assert sent_to(mut game, 2).contains(number(.PlayerPosition))
+    // Until the client confirms, its moves are about a place where it is not.
+    let near = world.Vec3 { x: 1.5, y: -60.0, z: 0.5 }
+    let next = protocol.Movement { position: .Some(near), rotation: .None, on_ground: true }
+    step(mut game, [says(2, .Move(next))])
+    assert game.players[0].position == before
+    step(mut game, [says(2, .TeleportAccepted(2)), says(2, .Move(next))])
+    assert game.players[0].position == near
+}
+
+test "blocks break and go up for everyone" {
+    let game = two_players()
+    let ground = world.BlockPos { x: 2, y: -61, z: 2 }
+    step(mut game, [says(2, .BlockAction { action: .StartBreaking, pos: ground, face: .Up, sequence: 7 })])
+    assert game.chunks.block(ground) == .Some(world.AIR)
+    assert sent_to(mut game, 3).contains(number(.BlockUpdate))
+
+    let log = protocol.ItemStack { item: gamedata.item.OAK_LOG.id, count: 1 }
+    let use_ = protocol.BlockUse {
+        hand: .Main
+        pos: world.BlockPos { x: 3, y: -61, z: 2 }
+        face: .West
+        cursor: world.Vec3 { x: 0.0, y: 0.5, z: 0.5 }
+        inside: false
+        sequence: 8
+    }
+    step(mut game, [says(2, .SetCreativeSlot { slot: 36, item: .Some(log) }), says(2, .UseItemOn(use_))])
+    let sideways = gamedata.with_property(gamedata.state.OAK_LOG, "axis", "x")
+    assert game.chunks.block(ground) == sideways
+    let seen = sent_to(mut game, 2)
+    assert seen.contains(number(.BlockUpdate))
+    assert seen.contains(number(.BlockChangedAck))
+}
+
+test "blocks out of reach and inside players stay as they are" {
+    let game = two_players()
+    let far = world.BlockPos { x: 12, y: -61, z: 0 }
+    step(mut game, [says(2, .BlockAction { action: .StartBreaking, pos: far, face: .Up, sequence: 1 })])
+    assert game.chunks.block(far) == .Some(gamedata.state.GRASS_BLOCK)
+
+    let stone = protocol.ItemStack { item: gamedata.item.STONE.id, count: 1 }
+    let feet = protocol.BlockUse {
+        hand: .Main
+        pos: world.BlockPos { x: 0, y: -61, z: 0 }
+        face: .Up
+        cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }
+        inside: false
+        sequence: 2
+    }
+    step(mut game, [says(2, .SetCreativeSlot { slot: 36, item: .Some(stone) }), says(2, .UseItemOn(feet))])
+    assert game.chunks.block(world.BlockPos { x: 0, y: -60, z: 0 }) == .Some(world.AIR)
+}
+
+test "chat reaches everyone and bad characters end the connection" {
+    let game = two_players()
+    step(mut game, [says(2, .Chat("hello"))])
+    assert sent_to(mut game, 3).contains(number(.SystemChat))
+    step(mut game, [says(2, .Chat("a\nb"))])
+    assert game.players[0].leaving
+    assert sent_to(mut game, 2).contains(number(.Disconnect))
+}
+
+test "a second login of the same player ends the first" {
+    let game = two_players()
+    step(mut game, [joining(4, "Alice")])
+    assert game.players[0].leaving
+    assert !game.players[2].leaving
+    step(mut game, [.Left(ConnectionId { raw: 2 })])
+    assert !sent_to(mut game, 3).contains(number(.PlayerInfoRemove))
+}
+
+test "clients that stop answering are dropped" {
+    let game = two_players()
+    for _ in 0u64..2 * PING_EVERY { step(mut game, []) }
+    assert game.players[0].leaving
+}
+
+test "a view moves with its player" {
+    let view = View.new(world.ChunkPos { x: 0, z: 0 }, 2)
+    let store = ChunkStore.new(THRESHOLD)
+    let out = protocol.Packets.new(.Some(THRESHOLD))
+    for _ in 0..40 {
+        view.send_chunks(mut store, mut out)
+        view.answered(64.0)
+        let jobs: Vec<ChunkJob> = []
+        std.mem.swap(mut jobs, mut store.jobs)
+        for job in move jobs { store.install(do_job(move job, THRESHOLD)) }
+    }
+    assert view.has(world.ChunkPos { x: 3, z: 0 })
+    assert view.has(world.ChunkPos { x: 3, z: 3 })
+    assert !view.has(world.ChunkPos { x: 4, z: 0 })
+    view.change(world.ChunkPos { x: 10, z: 0 }, 2, mut out)
+    assert !view.has(world.ChunkPos { x: 3, z: 0 })
+    assert view.contains(world.ChunkPos { x: 13, z: 0 })
+}

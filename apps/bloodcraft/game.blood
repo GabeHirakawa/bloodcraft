@@ -1,0 +1,218 @@
+/// The game: every piece of changing state, advanced one tick at a time. Takes and gives messages,
+/// so tests can play without sockets, threads or a clock.
+namespace bloodcraft
+
+pub const TICKS_PER_SECOND: u64 = 20
+
+priv const OVERWORLD: str = "minecraft:overworld"
+
+/// Ticks between questions whether a client still answers.
+priv const PING_EVERY: u64 = 15 * TICKS_PER_SECOND
+/// Ticks between looks for chunks that nobody sees.
+priv const UNLOAD_EVERY: u64 = 10 * TICKS_PER_SECOND
+
+pub struct Game {
+    config: Config
+    pub chunks: ChunkStore
+    pub players: Vec<Player>
+    /// For the network task, in order.
+    pub outbox: Vec<ToNetwork>
+    /// Ticks since the world began.
+    age: u64
+    day_time: u64
+    next_entity: u32
+}
+
+pub fn Game.new(config: Config) -> Game {
+    Game {
+        config: config.clone()
+        chunks: ChunkStore.new(config.compression_threshold)
+        players: []
+        outbox: []
+        age: 0
+        day_time: 1000
+        next_entity: 1
+    }
+}
+
+/// Advances the world by a twentieth of a second. `now_ms` is any clock that only goes forward.
+pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
+    game.age += 1
+    game.day_time += 1
+    for message in move messages {
+        match move message {
+            .Joined(player) => game.join(move player),
+            .Packet { from_, packet } => {
+                if game.find(from_) is .Some(who) && !game.players[who].leaving {
+                    game.handle(who, move packet, now_ms)
+                }
+            }
+            .Left(who) => game.leave(who),
+        }
+    }
+    if game.age % TICKS_PER_SECOND == 0 {
+        for player in mut game.players { player.out.time(game.age, game.day_time) }
+    }
+    game.send_block_changes()
+    game.track_players()
+    for player in mut game.players {
+        player.view.send_chunks(mut game.chunks, mut player.out)
+    }
+    game.check_pings(now_ms)
+    if game.age % UNLOAD_EVERY == 0 { game.unload_chunks() }
+    game.flush()
+}
+
+/// Sends every player away. Call `tick` no more after this.
+pub fn Game.stop(mut game: Game) {
+    for i in 0..game.players.len() {
+        game.kick(i, protocol.Text.translated("multiplayer.disconnect.server_shutdown"))
+    }
+    game.flush()
+}
+
+pub fn Game.find(game: Game, who: ConnectionId) -> Option<u64> {
+    game.players.find_index { player => player.connection == who }
+}
+
+/// Tells a player why they must go. The game forgets them when the network task reports `Left`.
+pub fn Game.kick(mut game: Game, who: u64, reason: protocol.Text) {
+    if game.players[who].leaving { return }
+    game.players[who].out.disconnect(reason)
+    game.players[who].leaving = true
+}
+
+/// Shows a line in everybody's chat.
+pub fn Game.announce(mut game: Game, text: protocol.Text) {
+    let packets = game.packets()
+    packets.message(text)
+    for player in mut game.players { player.out.append(packets) }
+}
+
+/// An empty buffer whose packets can go to any player.
+pub fn Game.packets(game: Game) -> protocol.Packets {
+    protocol.Packets.new(.Some(game.config.compression_threshold))
+}
+
+/// Appends packets to every player who sees the entity. That never includes the entity itself.
+pub fn Game.send_to_watchers(mut game: Game, entity: u32, packets: protocol.Packets) {
+    if packets.is_empty() { return }
+    for player in mut game.players {
+        if player.sees.contains(entity) { player.out.append(packets) }
+    }
+}
+
+priv fn Game.join(mut game: Game, move who: NewPlayer) {
+    // The same player again, perhaps from another computer: the newer connection wins.
+    for i in 0..game.players.len() {
+        if game.players[i].profile.id == who.profile.id {
+            game.kick(i, protocol.Text.translated("multiplayer.disconnect.duplicate_login"))
+        }
+    }
+    let config = game.config.clone()
+    let entity = game.next_entity
+    game.next_entity += 1
+    let player = Player.new(
+        move who, entity, config.mode, FLAT_SPAWN, config.view_distance, config.compression_threshold, game.age,
+    )
+    player.out.join(protocol.Join {
+        entity
+        mode: player.mode
+        dimensions: [OVERWORLD]
+        dimension: OVERWORLD
+        dimension_type: gamedata.registry.DIMENSION_TYPE.id_of(OVERWORLD) ?? 0
+        max_players: config.max_players
+        view_distance: player.view.radius
+        simulation_distance: player.view.radius
+        flat: true
+        sea_level: -63
+        online_mode: false
+    })
+    player.out.abilities(player.mode, false)
+    player.out.select_slot(player.slot)
+    player.teleport_to(FLAT_SPAWN)
+    player.out.default_spawn(OVERWORLD, FLAT_SPAWN.block())
+    player.out.time(game.age, game.day_time)
+    player.out.health(20.0, 20, 5.0)
+    player.out.wait_for_chunks()
+    player.out.view_center(player.view.center)
+
+    let arrival = game.packets()
+    arrival.list_player(player.profile, player.mode, 0)
+    for other in mut game.players {
+        if other.leaving { continue }
+        player.out.list_player(other.profile, other.mode, other.ping.latency_ms)
+        other.out.append(arrival)
+    }
+    player.out.append(arrival)
+    let name = player.profile.name.clone()
+    game.players.push(move player)
+    game.announce(protocol.Text.translated("multiplayer.player.joined", [protocol.Text.literal(name)])
+        .with_color(.Yellow))
+    game.outbox.push(.Online(game.players.len().to_u32()))
+}
+
+priv fn Game.leave(mut game: Game, connection: ConnectionId) {
+    let .Some(at) = game.find(connection) else { return }
+    let .Some(gone) = game.players.try_remove(at) else { return }
+    let departure = game.packets()
+    departure.remove_entities([gone.entity])
+    game.send_to_watchers(gone.entity, departure)
+    for player in mut game.players { let _ = player.sees.remove(gone.entity) }
+    // A newer connection of the same player keeps the place in the list.
+    if !game.players.any({ player => player.profile.id == gone.profile.id }) {
+        let farewell = game.packets()
+        farewell.unlist_player(gone.profile.id)
+        for player in mut game.players { player.out.append(farewell) }
+    }
+    game.announce(protocol.Text.translated("multiplayer.player.left", [protocol.Text.literal(gone.profile.name)])
+        .with_color(.Yellow))
+    game.outbox.push(.Online(game.players.len().to_u32()))
+}
+
+/// Tells players about changed blocks in the chunks that they have, then settles their clients'
+/// guesses.
+priv fn Game.send_block_changes(mut game: Game) {
+    for pos in game.chunks.take_changes() {
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        let packets = game.packets()
+        packets.block_update(pos, state)
+        let chunk = pos.chunk()
+        for player in mut game.players {
+            if player.view.has(chunk) { player.out.append(packets) }
+        }
+    }
+    for player in mut game.players {
+        if player.block_sequence.take() is .Some(sequence) { player.out.block_changed_ack(sequence) }
+    }
+}
+
+priv fn Game.check_pings(mut game: Game, now_ms: u64) {
+    for i in 0..game.players.len() {
+        let ping = game.players[i].ping
+        if game.players[i].leaving || game.age - ping.sent_tick < PING_EVERY { continue }
+        if ping.waiting {
+            game.kick(i, protocol.Text.translated("disconnect.timeout"))
+            continue
+        }
+        game.players[i].ping = Ping { sent_tick: game.age, sent_ms: now_ms, waiting: true, ..ping }
+        game.players[i].out.keep_alive(now_ms)
+    }
+}
+
+priv fn Game.unload_chunks(mut game: Game) {
+    let players = game.players.view_of()
+    game.chunks.unload { pos => players.any({ player => player.view.contains(pos) }) }
+}
+
+/// Hands this tick's packets to the network task.
+priv fn Game.flush(mut game: Game) {
+    for player in mut game.players {
+        if !player.out.is_empty() {
+            game.outbox.push(.Send { to: player.connection, wire: player.out.take_wire() })
+            if player.leaving { game.outbox.push(.Close(player.connection)) }
+        }
+    }
+}
+
+pub fn Game.view_distance(game: Game) -> u32 { game.config.view_distance }
