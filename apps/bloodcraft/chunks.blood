@@ -28,6 +28,7 @@ pub struct ChunkStore {
     priv arrived: u64
     priv pace: u64
     pub systems: ChunkSystems
+    pub portals: PortalIndex
     /// Jobs for the workers. The game loop sends them on.
     pub jobs: Vec<ChunkJob>
     priv threshold: u32
@@ -46,9 +47,9 @@ priv struct ChunkPacket {
 pub struct ChunkSystems {
     /// Lent out while the rules change blocks, because they reach the chunks through the game.
     pub rules: Option<blocks.Rules>
-    /// For each chunk that is ready, a bit for every section, the lowest first, where some block
-    /// may want random ticks.
-    pub growing: Map<world.ChunkPos, u64>
+    /// For each chunk that is ready, and for every section, the lowest first, the layers where some
+    /// block may want random ticks; see `blocks.RandomSection`.
+    pub growing: Map<world.ChunkPos, Vec<u16>>
     pub containers: Containers
 }
 
@@ -88,6 +89,7 @@ pub fn ChunkStore.new(
         arrived: 0
         pace: 0
         systems: ChunkSystems { rules: .Some(rules), growing: [], containers: Containers.new() }
+        portals: PortalIndex.new()
         jobs: []
         threshold
         light_changes: []
@@ -133,17 +135,14 @@ pub fn ChunkStore.set_block(
     state: world.BlockState,
 ) -> Option<world.BlockState> {
     let old = store.map.set_block(pos, state)
+    if old is .Some(before) { store.portals.follow(pos, before, state) }
     if old is .Some(_) && gamedata.facts(state).has(.RandomTicks) {
-        let chunk = pos.chunk()
-        if store.systems.growing.get_cloned(chunk) is .Some(sections) {
-            store.systems.growing.insert(chunk, sections | store.section_bit(pos.y))
+        let section = ((pos.y >> 4) - store.map.height().min_section).to_u64()
+        let _ = store.systems.growing.modify(pos.chunk()) { mut sections =>
+            sections[section] = sections[section] | 1u16 << (pos.y & 15).to_u16()
         }
     }
     old
-}
-
-priv fn ChunkStore.section_bit(store: ChunkStore, y: i32) -> u64 {
-    1u64 << ((y >> 4) - store.map.height().min_section).to_u64()
 }
 
 /// Whether blocks in the chunk of `pos` can change, which takes its neighbors too.
@@ -201,9 +200,9 @@ pub fn ChunkStore.start_blocks(mut store: ChunkStore) {
             rules.wake_chunk(pos)
             store.systems.rules = .Some(rules)
         }
-        let sections: u64 = 0
-        if store.map.get_view(pos) is .Some(chunk) { sections = growing_sections(chunk.chunk) }
-        store.systems.growing.insert(pos, sections)
+        if store.map.get_view(pos) is .Some(chunk) {
+            store.systems.growing.insert(pos, [growing_layers(section.blocks()) for section in chunk.chunk.sections()])
+        }
     }
 }
 
@@ -215,40 +214,36 @@ pub fn ChunkStore.growing_sections(store: ChunkStore) -> Vec<blocks.RandomSectio
     for at in 0..growing.len() {
         let pos = growing.keys_view()[at]
         let sections = growing.values_view()[at]
-        if sections == 0 || !store.map.is_ready(pos) { continue }
-        for i in 0u64..64 {
-            if sections >> i == 0 { break }
-            if sections >> i & 1 == 0 { continue }
+        if !store.map.is_ready(pos) { continue }
+        for i in 0..sections.len() {
+            if sections[i] == 0 { continue }
             found.push(blocks.RandomSection {
                 corner: world.BlockPos { x: pos.x * 16, y: bottom + i.to_i32() * 16, z: pos.z * 16 }
+                layers: sections[i]
             })
         }
     }
     found
 }
 
-priv fn growing_sections(chunk: world.Chunk) -> u64 {
-    let found: u64 = 0
-    let sections = chunk.sections()
-    for i in 0..sections.len() {
-        if has_growing(sections[i].blocks()) { found = found | 1u64 << i }
-    }
-    found
-}
-
-priv fn has_growing(cells: world.Cells) -> bool {
+/// The layers of a section with a block that wants random ticks.
+priv fn growing_layers(cells: world.Cells) -> u16 {
     if cells.uniform_id() is .Some(id) {
-        return gamedata.facts(world.BlockState { id }).has(.RandomTicks)
+        return if gamedata.facts(world.BlockState { id }).has(.RandomTicks) { 0xFFFF } else { 0 }
     }
+    let layers: u16 = 0
     // Most blocks are the same as the one before.
     let last: u16 = 0
+    let grows = gamedata.facts(world.BlockState { id: last }).has(.RandomTicks)
     for i in 0..cells.len() {
         let id = cells.at(i)
-        if id == last { continue }
-        last = id
-        if gamedata.facts(world.BlockState { id }).has(.RandomTicks) { return true }
+        if id != last {
+            last = id
+            grows = gamedata.facts(world.BlockState { id }).has(.RandomTicks)
+        }
+        if grows { layers = layers | 1u16 << (i >> 8).to_u16() }
     }
-    false
+    layers
 }
 
 /// Call this after a change to what `systems` keeps about a chunk, so that it is saved.
@@ -325,7 +320,8 @@ pub fn ChunkStore.packet(mut store: ChunkStore, pos: world.ChunkPos) -> Option<V
 /// Takes in what a worker finished.
 pub fn ChunkStore.install(mut store: ChunkStore, move result: ChunkResult) {
     match move result {
-        .Loaded { prepared, entities } => {
+        .Loaded { prepared, entities, portals } => {
+            store.portals.learn(prepared.chunk.pos, portals)
             if !entities.is_empty() { store.arrivals.push((prepared.chunk.pos, entities)) }
             if prepared.is_new { store.new_land.push(prepared.chunk.pos) }
             store.arrived += 1
@@ -338,6 +334,7 @@ pub fn ChunkStore.install(mut store: ChunkStore, move result: ChunkResult) {
             store.map.load_failed(pos)
         }
         .Grown(grown) => store.grown.push(grown),
+        .PortalsFound(found) => { for (pos, portals) in found { store.portals.finish_search(pos, portals) } }
         .Encoded { pos, version, wire } => {
             store.encoding.remove(pos)
             let .Some(entry) = store.map.get_view(pos) else { return }

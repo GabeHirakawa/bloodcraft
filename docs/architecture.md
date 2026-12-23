@@ -17,7 +17,7 @@ A package may depend only on packages above it in this table.
 | `pkg/maps` | The maps that players draw: colors, markers, their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
-| `pkg/machines` | Furnaces and brewing stands: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
+| `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
@@ -273,6 +273,17 @@ ender chest shows `player.ender_chest`.
   saved. Those that no system here knows, and unknown fields of the others, stay as they were.
 - A chest with a loot table fills up in `Game.unpack_loot`, when a player opens it or it breaks.
 
+## Blocks that show items
+
+Lecterns, jukeboxes, chiseled bookshelves, shelves, campfires and decorated pots are containers too, but
+players put single items in without a window. `displays.blood` has what a click on each does.
+
+- Other code changes their slots as it does those of a chest. `Game.settle_display`, which
+  `Game.slots_changed` calls, then brings the block state and the music in line.
+- A jukebox that plays is a redstone source, and so stops the hoppers beside it until the song ends.
+- Clients see the items on shelves and campfires through `Game.send_block_data`. What a pot holds stays secret.
+- `books.blood` takes what players write. Only the server signs a book, because the author must be true.
+
 ## Blocks with words and looks
 
 Signs, banners, heads and decorated pots have no slots, but they keep components of the item that they
@@ -348,6 +359,8 @@ are. `Me` holds both places for the length of a tick.
   in vanilla, and most goals think every other tick.
 - `walking.blood` moves the body along a path from `pathing`, with vanilla's acceleration and turns.
 - `mobs.blood` is the rest of a tick: what hurts a mob, its death and loot, and when it vanishes.
+- `husbandry.blood` is what players do with animals by hand: feeding, breeding, shearing, dyeing, milking.
+  `Game.use_on_entity` starts it. Sheep that graze and hens that lay are there too.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -435,18 +448,22 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
+| Travel, Nether portals | `travel.blood`, `portals.blood`, `pkg/blocks/portals.blood` | `Player.passage`; `Game.use_portals` for each player in step 2, and `Game.tick_journeys` after the dimensions |
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
+| Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
+| Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
+| Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
@@ -454,7 +471,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Arrows, bows, thrown items | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
 | Status effects, potions | `effects.blood`, `splashes.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
@@ -487,3 +504,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 - Jobs and results of the workers and the disk name their dimension, and `Vec`s with something for each
   dimension go by `Dimension.index`.
 - Ask `game.here.height()` for the lowest and highest blocks, and `game.is_raining()` for the weather.
+- `Game.travel` takes a living player to a place in another dimension, packets and all. The place must be
+  loaded, so whoever sends them starts a `Journey` with `Game.set_out`: it keeps the chunks at the other
+  end loaded over the next ticks, and then finds or builds the exit.
+- `game.chunks.portals` knows the blocks of Nether portals in every chunk that was loaded or searched. A
+  worker searches saved chunks for them; nobody loads 289 chunks to find a portal.

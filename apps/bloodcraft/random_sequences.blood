@@ -1,0 +1,115 @@
+/// `/random`, and the named sequences of random numbers that a world keeps.
+namespace bloodcraft
+
+/// Every sequence draws the same numbers as in vanilla, for the same world and name.
+pub struct RandomSequences {
+    /// What new sequences start from.
+    pub start: SequenceStart = SequenceStart {}
+    pub running: std.BTreeMap<str, terrain.Random>
+}
+
+@derive(Copy)
+pub struct SequenceStart {
+    pub salt: i32 = 0
+    pub uses_world_seed: bool = true
+    pub uses_name: bool = true
+}
+
+pub fn RandomSequences.new() -> RandomSequences { RandomSequences { running: std.BTreeMap.new() } }
+
+priv fn SequenceStart.open(start: SequenceStart, name: str, world_seed: i64) -> terrain.Random {
+    let seed = (if start.uses_world_seed { world_seed } else { 0 }) ^ start.salt.to_i64()
+    terrain.Random.sequence(seed, if start.uses_name { .Some(name.clone()) } else { .None })
+}
+
+pub fn RandomSequences.load(saved: nbt.Compound) -> RandomSequences {
+    let sequences = RandomSequences.new()
+    sequences.start = SequenceStart {
+        salt: (saved.get_i64("salt") ?? 0).to_i32()
+        uses_world_seed: saved.get_bool("include_world_seed") ?? true
+        uses_name: saved.get_bool("include_sequence_id") ?? true
+    }
+    let .Some(running) = saved.get_compound_view("sequences") else { return sequences }
+    for entry in running.entries_view() {
+        let .Some(fields) = entry.tag.as_compound_view() else { continue }
+        let .Some(state) = fields.get_longs_view("source") else { continue }
+        if state.len != 2 { continue }
+        sequences.running.insert(entry.name.clone(), terrain.Random.from_state(state[0].to_u64(), state[1].to_u64()))
+    }
+    sequences
+}
+
+pub fn RandomSequences.save(sequences: RandomSequences) -> nbt.Compound {
+    let running = nbt.Compound.new()
+    sequences.running.for_each({ name, random =>
+        let (lo, hi) = random.state()
+        let fields = nbt.Compound.new()
+        fields.push("source", .LongArray([lo.to_i64(), hi.to_i64()]))
+        running.push(name.clone(), .Compound(fields))
+    })
+    let saved = nbt.Compound.new()
+    saved.push("salt", .Int(sequences.start.salt))
+    saved.push("include_world_seed", .Byte(if sequences.start.uses_world_seed { 1 } else { 0 }))
+    saved.push("include_sequence_id", .Byte(if sequences.start.uses_name { 1 } else { 0 }))
+    saved.push("sequences", .Compound(running))
+    saved
+}
+
+pub fn Game.command_random(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let .Some(value) = stage.find("range") else { return }
+    let .Range(range) = value else { return }
+    let low = (range.low ?? std.i32.MIN.to_f64()).to_i64()
+    let high = (range.high ?? std.i32.MAX.to_f64()).to_i64()
+    if high - low < 1 { fail Refusal.new("commands.random.error.range_too_small") }
+    if high - low >= std.i32.MAX.to_i64() { fail Refusal.new("commands.random.error.range_too_large") }
+    let count = high - low + 1
+    let above = if stage.has("sequence") {
+        game.draw_from(typed_text(stage, "sequence"), count.to_i32()).to_i64()
+    } else {
+        game.random.below(count.to_u64()).to_i64()
+    }
+    game.result = (low + above).to_i32()
+    let drawn = protocol.Text.literal("${low + above}")
+    if stage.said("roll") {
+        game.announce(protocol.Text.translated("commands.random.roll", [
+            game.speaker(source), drawn, protocol.Text.literal("$low"), protocol.Text.literal("$high"),
+        ]))
+    } else {
+        game.answer(source, protocol.Text.translated("commands.random.sample.success", [drawn]))
+    }
+}
+
+/// The next number of a sequence, from 0 and below `bound`. Starts the sequence if it is new.
+pub fn Game.draw_from(mut game: Game, name: str, bound: i32) -> i32 requires bound > 0 {
+    let random = match game.sequences.running.remove(name) {
+        .Some(running) => running,
+        .None => game.sequences.start.open(name, game.config.world_seed),
+    }
+    let drawn = random.next_below(bound)
+    game.sequences.running.insert(name.clone(), random)
+    drawn
+}
+
+pub fn Game.command_random_reset(mut game: Game, source: Source, stage: command.Stage) {
+    let asked: Option<SequenceStart> = if stage.has("seed") {
+        .Some(SequenceStart {
+            salt: stage.whole("seed") ?? 0
+            uses_world_seed: stage.flag("includeWorldSeed") ?? true
+            uses_name: stage.flag("includeSequenceId") ?? true
+        })
+    } else {
+        .None
+    }
+    if stage.has("sequence") {
+        let name = typed_text(stage, "sequence")
+        let start = asked ?? game.sequences.start
+        game.sequences.running.insert(name.clone(), start.open(name, game.config.world_seed))
+        game.answer(source, protocol.Text.translated("commands.random.reset.success", [protocol.Text.literal(name)]))
+        return
+    }
+    game.sequences.start = asked ?? game.sequences.start
+    let count = game.sequences.running.len()
+    game.counted(count)
+    game.sequences.running = std.BTreeMap.new()
+    game.answer(source, protocol.Text.translated("commands.random.reset.all.success", [protocol.Text.literal("$count")]))
+}
