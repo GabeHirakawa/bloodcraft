@@ -7,6 +7,7 @@ instead of guessing at syntax or `std` names.
 ## Workflow
 
 ```sh
+blood pkg fetch                                 # once, and after package.lock changes
 blood test                                      # inner loop; -k NAME or a path narrows it
 blood check && blood lint                       # before you push
 blood build bloodcraft.main -o /tmp/bloodcraft  # what CI builds

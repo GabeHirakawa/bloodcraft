@@ -1,0 +1,186 @@
+/// Decoding.
+namespace nbt
+
+/// Bounds on what decoding may use. The defaults suit files the server wrote itself; pass
+/// `Limits.network()` for anything a client sent.
+@derive(Copy)
+pub struct Limits {
+    pub max_memory: u64 = 0x4000_0000
+}
+
+/// Minecraft's own allowance for NBT from a client.
+pub fn Limits.network() -> Limits { Limits { max_memory: 0x20_0000 } }
+
+/// What a decoded value costs beyond its payload, so that a small input cannot claim much memory.
+priv const TAG_COST: u64 = 48
+
+/// A compound and how many input bytes it took.
+pub struct Decoded {
+    pub value: Compound
+    pub consumed: u64
+}
+
+/// Reads a file's root: a compound with a name, which Minecraft leaves empty and ignores.
+pub fn decode_named(bytes: [u8], limits: Limits = Limits {}) -> Decoded fails { Error } {
+    let r = Decoder.new(bytes, limits)
+    let id = r.byte()?
+    if id != ID_COMPOUND { fail .NotCompound { id } }
+    let _ = r.text()?
+    let value = r.compound(1)?
+    Decoded { value: move value, consumed: r.at }
+}
+
+/// Reads a packet's root, which is a compound without a name.
+pub fn decode_network(bytes: [u8], limits: Limits = Limits.network()) -> Decoded fails { Error } {
+    let r = Decoder.new(bytes, limits)
+    let id = r.byte()?
+    if id != ID_COMPOUND { fail .NotCompound { id } }
+    let value = r.compound(1)?
+    Decoded { value: move value, consumed: r.at }
+}
+
+/// Reads a packet value of any type. A lone end tag, which stands for "nothing", is `.None`.
+/// The second item is how many bytes it took.
+pub fn decode_network_tag(bytes: [u8], limits: Limits = Limits.network()) -> (Option<Tag>, u64) fails { Error } {
+    let r = Decoder.new(bytes, limits)
+    let id = r.byte()?
+    if id == ID_END { return (.None, r.at) }
+    let tag = r.payload(id, 0)?
+    (.Some(move tag), r.at)
+}
+
+@derive(Copy)
+priv struct Decoder {
+    bytes: [u8]
+    at: u64
+    memory_left: u64
+}
+
+priv fn Decoder.new(bytes: [u8], limits: Limits) -> Decoder {
+    Decoder { bytes, at: 0, memory_left: limits.max_memory }
+}
+
+/// The next `n` bytes, which stay in the input.
+priv fn Decoder.take(mut r: Decoder, n: u64) -> [u8] fails { Error } {
+    if n > r.bytes.len - r.at { fail .UnexpectedEnd { at: r.at } }
+    let start = r.at
+    r.at += n
+    r.bytes[start..start + n]
+}
+
+priv fn Decoder.byte(mut r: Decoder) -> u8 fails { Error } { r.take(1)?[0] }
+
+priv fn Decoder.u16(mut r: Decoder) -> u16 fails { Error } {
+    std.bytes.load_u16_be(r.take(2)?, 0)
+}
+
+priv fn Decoder.i32(mut r: Decoder) -> i32 fails { Error } {
+    std.bytes.load_i32_be(r.take(4)?, 0)
+}
+
+priv fn Decoder.i64(mut r: Decoder) -> i64 fails { Error } {
+    std.bytes.load_i64_be(r.take(8)?, 0)
+}
+
+priv fn Decoder.text(mut r: Decoder) -> str fails { Error } {
+    let len = r.u16()?.to_u64()
+    r.charge(len)?
+    decode_mutf8(r.take(len)?)
+}
+
+/// A length field, refused if it is negative.
+priv fn Decoder.length(mut r: Decoder) -> u64 fails { Error } {
+    let at = r.at
+    let n = r.i32()?
+    if n < 0 { fail .BadLength { at } }
+    n.to_u64()
+}
+
+priv fn Decoder.charge(mut r: Decoder, cost: u64) fails { Error } {
+    if cost > r.memory_left { fail .TooLarge }
+    r.memory_left -= cost
+}
+
+/// Reads the body of a value whose type byte is `id`, inside `depth` containers.
+priv fn Decoder.payload(mut r: Decoder, id: u8, depth: u64) -> Tag fails { Error } {
+    r.charge(TAG_COST)?
+    match id {
+        1 => .Byte(r.byte()?.to_i8())
+        2 => .Short(std.bytes.load_i16_be(r.take(2)?, 0))
+        3 => .Int(r.i32()?)
+        4 => .Long(r.i64()?)
+        5 => .Float(std.f32.from_bits(std.bytes.load_u32_be(r.take(4)?, 0)))
+        6 => .Double(std.f64.from_bits(std.bytes.load_u64_be(r.take(8)?, 0)))
+        7 => {
+            let n = r.length()?
+            r.charge(n)?
+            .ByteArray(r.take(n)?.to_vec())
+        }
+        8 => .String(r.text()?)
+        9 => .List(r.list(depth + 1)?)
+        10 => .Compound(r.compound(depth + 1)?)
+        11 => .IntArray(r.ints()?)
+        12 => .LongArray(r.longs()?)
+        _ => fail .UnknownType { id, at: r.at - 1 }
+    }
+}
+
+priv fn Decoder.compound(mut r: Decoder, depth: u64) -> Compound fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    let out = Compound.new()
+    loop {
+        let id = r.byte()?
+        if id == ID_END { break out }
+        let name = r.text()?
+        out.push(move name, r.payload(id, depth)?)
+    }
+}
+
+priv fn Decoder.list(mut r: Decoder, depth: u64) -> Vec<Tag> fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    let id = r.byte()?
+    let at = r.at
+    let n = r.length()?
+    if n == 0 { return [] }
+    if id == ID_END { fail .BadLength { at } }
+    // Every element takes at least a byte of input, so this cannot reserve more than was sent.
+    if n > r.bytes.len - r.at { fail .UnexpectedEnd { at: r.at } }
+    let out: Vec<Tag> = []
+    for _ in 0..n { out.push(unwrap_element(r.payload(id, depth)?)) }
+    out
+}
+
+/// A list of mixed types is stored as compounds, with each other value under an empty name.
+priv fn unwrap_element(move tag: Tag) -> Tag {
+    let wrapped = if tag is .Compound(c) { is_wrapper(c) } else { false }
+    if !wrapped { return tag }
+    match move tag {
+        .Compound(c) => {
+            let inner = c.remove("") ?? .Byte(0)
+            inner
+        }
+        other => other
+    }
+}
+
+priv fn is_wrapper(compound: Compound) -> bool {
+    compound.len() == 1 && compound.contains("")
+}
+
+priv fn Decoder.ints(mut r: Decoder) -> Vec<i32> fails { Error } {
+    let n = r.length()?
+    r.charge(n * 4)?
+    let raw = r.take(n * 4)?
+    let out = Vec.with_capacity<i32>(n)
+    for i in 0..n { out.push(std.bytes.load_i32_be(raw, i * 4)) }
+    out
+}
+
+priv fn Decoder.longs(mut r: Decoder) -> Vec<i64> fails { Error } {
+    let n = r.length()?
+    r.charge(n * 8)?
+    let raw = r.take(n * 8)?
+    let out = Vec.with_capacity<i64>(n)
+    for i in 0..n { out.push(std.bytes.load_i64_be(raw, i * 8)) }
+    out
+}
