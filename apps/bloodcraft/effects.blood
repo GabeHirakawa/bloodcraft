@@ -15,7 +15,7 @@ pub struct Dosage {
     pub direct: Option<u32> = .None
 }
 
-priv fn Game.kind_of_patient(game: Game, body: Patient) -> gamedata.EntityType {
+pub fn Game.kind_of_patient(game: Game, body: Patient) -> gamedata.EntityType {
     match body {
         .Player(_) => gamedata.entity.PLAYER,
         .Mob(me) => game.entities.list[me.at].kind,
@@ -171,7 +171,7 @@ priv fn Game.harm_patient(mut game: Game, body: Patient, damage: Damage) {
 }
 
 /// Fits the health to an effect that began or ended.
-priv fn Game.refresh_body(mut game: Game, body: Patient) {
+pub fn Game.refresh_body(mut game: Game, body: Patient) {
     let base = match body {
         .Player(_) => 20.0,
         .Mob(me) => game.traits(me).most_health,
@@ -185,15 +185,28 @@ priv fn Game.refresh_body(mut game: Game, body: Patient) {
         .Mob(me) => game.mob_attribute(me, gamedata.attribute.MAX_ABSORPTION, 0.0),
     }
     let life = game.life_of(body)
-    life.most_health = std.f64.clamp(most_health, 1.0, 1024.0).to_f32()
+    life.most_health = most_health.to_f32()
     life.health = std.f32.min(life.health, life.most_health)
     life.absorption = std.f32.min(life.absorption, most_absorption.to_f32())
     game.set_life(body, life)
 }
 
-/// One of a mob's attributes with what its effects do. `base` is what it has without them.
+/// One of a mob's attributes with what its effects and commands do. `base` is what it has without them.
 pub fn Game.mob_attribute(game: Game, me: Me, attribute: u16, base: f64) -> f64 {
-    game.entities.mobs[me.slot].effects.attribute(attribute, base)
+    game.entities.mobs[me.slot].attribute(game.entities.list[me.at].kind, attribute, base)
+}
+
+pub fn Mob.attribute(mob: Mob, kind: gamedata.EntityType, attribute: u16, base: f64) -> f64 {
+    if mob.effects.active.is_empty() && mob.attributes.is_empty() { return base }
+    let start = base
+    if mob.attributes.base(attribute) is .Some(changed) {
+        // `base` has the weapon in it already.
+        start += changed - (kind.attribute(attribute) ?? base)
+    }
+    let value = combat.Attribute.of(start)
+    mob.attributes.modify(attribute, mut value)
+    mob.effects.modify(attribute, mut value)
+    gamedata.fit_attribute(attribute, value.total())
 }
 
 /// Players hear of their own effects. Others only see the bubbles.
@@ -266,32 +279,6 @@ pub struct ToldTraits {
 
 pub fn ToldTraits.new() -> ToldTraits { ToldTraits { outdated: true, changed: [] } }
 
-/// What every player starts with. Clients know these too, so only changes are sent. Vanilla keeps the
-/// attack damage and a few others to itself.
-priv const BASES: [(u16, f64); 21] = [
-    (gamedata.attribute.ARMOR, 0.0),
-    (gamedata.attribute.ARMOR_TOUGHNESS, 0.0),
-    (gamedata.attribute.ATTACK_SPEED, 4.0),
-    (gamedata.attribute.BLOCK_INTERACTION_RANGE, 4.5),
-    (gamedata.attribute.ENTITY_INTERACTION_RANGE, 3.0),
-    (gamedata.attribute.LUCK, 0.0),
-    (gamedata.attribute.MAX_ABSORPTION, 0.0),
-    (gamedata.attribute.MAX_HEALTH, 20.0),
-    (gamedata.attribute.MOVEMENT_SPEED, 0.10000000149011612),
-    (gamedata.attribute.SAFE_FALL_DISTANCE, 3.0),
-    (gamedata.attribute.EXPLOSION_KNOCKBACK_RESISTANCE, 0.0),
-    (gamedata.attribute.JUMP_STRENGTH, 0.41999998688697815),
-    (gamedata.attribute.STEP_HEIGHT, 0.6),
-    (gamedata.attribute.GRAVITY, 0.08),
-    (gamedata.attribute.BURNING_TIME, 1.0),
-    (gamedata.attribute.OXYGEN_BONUS, 0.0),
-    (gamedata.attribute.SUBMERGED_MINING_SPEED, 0.2),
-    (gamedata.attribute.MINING_EFFICIENCY, 0.0),
-    (gamedata.attribute.SNEAKING_SPEED, 0.3),
-    (gamedata.attribute.SWEEPING_DAMAGE_RATIO, 0.0),
-    (gamedata.attribute.WATER_MOVEMENT_EFFICIENCY, 0.0),
-]
-
 /// Tells every player what their items, effects and game mode do to their attributes. Clients need it
 /// for the armor bar, their speed and how soon a weapon is ready.
 pub fn Game.show_attributes(mut game: Game) {
@@ -307,9 +294,13 @@ pub fn Player.news_of_attributes(mut player: Player) -> Vec<protocol.AttributeSt
     player.vitals.traits.outdated = false
     let states: Vec<protocol.AttributeState> = []
     let changed: Vec<u16> = []
-    for (attribute, base) in BASES {
+    for attribute in 0..gamedata.registry.ATTRIBUTE.len() {
+        // Clients know what players start with, so only changes are sent.
+        let usual = gamedata.entity.PLAYER.attribute(attribute) ?? continue
+        if !gamedata.is_told_attribute(attribute) { continue }
         let modifiers = player.modifiers_of(attribute)
-        if !modifiers.is_empty() {
+        let base = player.vitals.attributes.base(attribute) ?? usual
+        if !modifiers.is_empty() || base != usual {
             changed.push(attribute)
         } else if !player.vitals.traits.changed.contains(attribute) {
             continue
@@ -326,7 +317,8 @@ pub fn Player.news_of_attributes(mut player: Player) -> Vec<protocol.AttributeSt
     states
 }
 
-priv fn Player.modifiers_of(player: Player, attribute: u16) -> Vec<protocol.AttributeModifier> {
+/// All that changes one of a player's attributes, besides its base value.
+pub fn Player.modifiers_of(player: Player, attribute: u16) -> Vec<protocol.AttributeModifier> {
     let found: Vec<protocol.AttributeModifier> = []
     for place in WORN {
         let .Some(stack) = player.worn(place) else { continue }
@@ -343,23 +335,8 @@ priv fn Player.modifiers_of(player: Player, attribute: u16) -> Vec<protocol.Attr
             found.push(protocol.AttributeModifier { id, amount, operation })
         }
     }
-    for active in player.vitals.effects.active {
-        for change in gamedata.effect_modifiers(active.now.id) {
-            if change.attribute != attribute { continue }
-            let amount = change.amount * (active.now.amplifier.to_f64() + 1.0)
-            found.push(protocol.AttributeModifier { id: change.id.clone(), amount, operation: change.operation })
-        }
-    }
-    if player.mode is .Creative && attribute == gamedata.attribute.BLOCK_INTERACTION_RANGE {
-        found.push(protocol.AttributeModifier {
-            id: "minecraft:creative_mode_block_range", amount: 0.5, operation: .AddValue
-        })
-    }
-    if player.mode is .Creative && attribute == gamedata.attribute.ENTITY_INTERACTION_RANGE {
-        found.push(protocol.AttributeModifier {
-            id: "minecraft:creative_mode_entity_range", amount: 2.0, operation: .AddValue
-        })
-    }
+    push_modifiers(player.vitals.effects, player.vitals.attributes, attribute, mut found)
+    if player.mode_modifier(attribute) is .Some(modifier) { found.push(modifier) }
     found
 }
 
