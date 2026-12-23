@@ -9,11 +9,12 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
+| `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
-| `apps/datagen` | Developer tool that writes `gamedata`'s tables from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
 | `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
@@ -60,6 +61,16 @@ do not allocate.
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
 and rerun it.
+
+## Loot
+
+`loot.Table.roll(event, random)` says what drops. The caller describes what happened in an
+`Event`: the block as it was, the tool, the entity that died, who killed it, and so on. Conditions on
+parts that are missing do not hold, so fill in all that the event has.
+
+Each `Drop` is a stack that fits a slot, with `finishes` for the caller to apply in order. Those need
+more than the tables know: choosing enchantments that suit an item, finding a structure for a map, or
+copying components from a block entity.
 
 ## How the server runs
 

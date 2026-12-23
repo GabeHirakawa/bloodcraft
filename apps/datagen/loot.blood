@@ -1,0 +1,306 @@
+/// Turns the data pack's loot tables into the rows of pkg/loot/tables.blood. Every reader here
+/// fails on keys and values it does not know, so that a new Minecraft version cannot quietly
+/// change what drops.
+namespace datagen
+
+/// A JSON file from the data pack, by its name there such as `minecraft:blocks/stone`.
+pub struct NamedJson { pub name: str, pub json: std.json.Value }
+
+/// The loot tables, and the conditions that they refer to by name.
+pub struct LootData { pub tables: Vec<NamedJson>, pub predicates: Vec<NamedJson> }
+
+pub fn load_loot(work: str) -> LootData needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let data = LootData { tables: [], predicates: [] }
+    load_folder(work, "generated/data/minecraft/loot_table", "", mut data.tables)?
+    load_folder(work, "generated/data/minecraft/predicate", "", mut data.predicates)?
+    data.tables.sort_by { a, b => a.name.cmp(b.name) }
+    data
+}
+
+priv fn load_folder(work: str, root: str, inner: str, mut out: Vec<NamedJson>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad }
+{
+    for entry in std.sys.Fs.list(std.path.join(work, "$root/$inner"))? {
+        let path = "$inner${entry.name}"
+        if path.ends_with(".json") {
+            let json = load<std.json.Value>(work, "$root/$path")?
+            out.push(NamedJson { name: "minecraft:${path[..path.len() - 5]}", json: move json })
+        } else {
+            load_folder(work, root, "$path/", mut out)?
+        }
+    }
+}
+
+/// An array being filled with runs of rows. Equal runs share their place.
+pub struct Rows { rows: Vec<str>, seen: Map<str, u64> }
+
+pub fn Rows.new() -> Rows { Rows { rows: [], seen: Map.new() } }
+
+/// The index of the first of `run`'s rows.
+pub fn Rows.place(mut rows: Rows, run: Vec<str>) -> u64 {
+    if run.is_empty() { return 0 }
+    let key = std.text.join(run, "\n")
+    if rows.seen.lookup(key) is .Some(first) { return first }
+    let first = rows.rows.len()
+    for row in run { rows.rows.push(row.clone()) }
+    rows.seen.insert(move key, first)
+    first
+}
+
+/// The `Span` of `run`.
+pub fn Rows.span(mut rows: Rows, run: Vec<str>) -> str {
+    let first = rows.place(run)
+    "Span { first: $first, count: ${run.len()} }"
+}
+
+pub struct LootWriter {
+    registries: Registries
+    sets: Vec<RegistryTags>
+    blocks: Vec<Block>
+    data: LootData
+    table_ids: Map<str, u64>
+    /// For messages.
+    current: str
+    /// Tables written inside another one. They follow the named ones.
+    inline: Vec<str>
+    named: u64
+    pools: Rows
+    entries: Rows
+    conditions: Rows
+    modifiers: Rows
+    state_values: Rows
+    chances: Rows
+    enchantments: Rows
+    stews: Rows
+    maps: Rows
+    strings: Rows
+}
+
+/// The tables, and constants for those that no block or entity names.
+pub fn loot_files(
+    move registries: Registries, sets: Vec<RegistryTags>, blocks: Vec<Block>, move data: LootData,
+) -> Vec<Output> fails { Unexpected }
+{
+    let table_ids: Map<str, u64> = Map.new()
+    for i in 0..data.tables.len() { table_ids.insert(data.tables[i].name.clone(), i) }
+    let named = data.tables.len()
+    let w = LootWriter {
+        registries: move registries, sets: sets.clone(), blocks: blocks.clone(), data: move data, table_ids: move table_ids
+        current: "", inline: [], named
+        pools: Rows.new(), entries: Rows.new(), conditions: Rows.new(), modifiers: Rows.new()
+        state_values: Rows.new(), chances: Rows.new(), enchantments: Rows.new()
+        stews: Rows.new(), maps: Rows.new(), strings: Rows.new()
+    }
+    let rows: Vec<str> = []
+    let constant_entries: Vec<str> = []
+    let constant_values: Vec<str> = []
+    for i in 0..named {
+        let name = w.data.tables[i].name.clone()
+        let json = w.data.tables[i].json.clone()
+        w.current = name.clone()
+        rows.push(w.table_row(name, json)?)
+        if !name.starts_with("minecraft:blocks/") && !name.starts_with("minecraft:entities/") {
+            constant_entries.push(name)
+            constant_values.push("loot.Table { index: $i }")
+        }
+    }
+    for row in w.inline { rows.push(row.clone()) }
+
+    let source = Source.new("loot")
+    source.blank_line()
+    source.constant("TABLE_COUNT", "u16", "$named")
+    source.rows("TABLES", "TableRow", rows)
+    source.rows("POOLS", "PoolRow", w.pools.rows)
+    source.rows("ENTRIES", "EntryRow", w.entries.rows)
+    source.rows("CONDITIONS", "Condition", w.conditions.rows)
+    source.rows("MODIFIERS", "ModifierRow", w.modifiers.rows)
+    source.rows("STATE_VALUES", "StateValue", w.state_values.rows)
+    source.rows("CHANCES", "f32", w.chances.rows)
+    source.rows("ENCHANTMENTS", "u16", w.enchantments.rows)
+    source.rows("STEWS", "StewRow", w.stews.rows)
+    source.rows("MAPS", "MapTarget", w.maps.rows)
+    source.rows("STRINGS", "str", w.strings.rows)
+    for count in [rows.len(), w.pools.rows.len(), w.entries.rows.len(), w.conditions.rows.len(), w.modifiers.rows.len()] {
+        expect_u16(count, "loot rows")?
+    }
+    [
+        Output { name: "tables.blood", bytes: Source.finish(move source) },
+        constants("loot", "table", "loot.Table", constant_entries, constant_values)?,
+    ]
+}
+
+pub fn LootWriter.unexpected(w: LootWriter, what: str) -> Unexpected {
+    Unexpected { message: "loot table ${w.current}: $what" }
+}
+
+/// Fails unless each key of `json` is one of `known`.
+pub fn LootWriter.expect_keys(w: LootWriter, json: std.json.Value, known: Vec<str>)
+    fails { Unexpected }
+{
+    let present: u64 = 0
+    for key in known { if json.get_view(key) is .Some(_) { present += 1 } }
+    if !json.is_object() || present != json.len() { fail w.unexpected("new keys in ${json.encode()}") }
+}
+
+/// The value of `key`, which has to be there.
+pub fn LootWriter.child(w: LootWriter, json: std.json.Value, key: str) -> std.json.Value
+    fails { Unexpected }
+{
+    match json.get_view(key) {
+        .Some(value) => value.to_owned(),
+        .None => fail w.unexpected("no $key in ${json.encode()}"),
+    }
+}
+
+pub fn LootWriter.text_of(w: LootWriter, json: std.json.Value, key: str) -> str fails { Unexpected } {
+    match w.child(json, key)?.as_str() {
+        .Some(value) => value,
+        .None => fail w.unexpected("$key is not text in ${json.encode()}"),
+    }
+}
+
+pub fn LootWriter.integer(w: LootWriter, json: std.json.Value, key: str, otherwise: i64) -> i64
+    fails { Unexpected }
+{
+    match json.get_view(key) {
+        .Some(value) => match value.as_i64() {
+            .Some(number) => number,
+            .None => fail w.unexpected("$key is not a whole number in ${json.encode()}"),
+        },
+        .None => otherwise,
+    }
+}
+
+pub fn LootWriter.decimal(w: LootWriter, json: std.json.Value, key: str) -> str fails { Unexpected } {
+    match w.child(json, key)?.as_f64() {
+        .Some(number) => float(number),
+        .None => fail w.unexpected("$key is not a number in ${json.encode()}"),
+    }
+}
+
+/// Fails unless `json` has `value` under `key`.
+pub fn LootWriter.expect_text(w: LootWriter, json: std.json.Value, key: str, value: str)
+    fails { Unexpected }
+{
+    if w.text_of(json, key)? != value { fail w.unexpected("unknown $key in ${json.encode()}") }
+}
+
+/// `value` itself, or its elements if it is a list.
+priv fn elements(value: std.json.Value) -> Vec<std.json.Value> {
+    if !value.is_array() { return [value.clone()] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(one) { out.push(one.to_owned()) }
+    }
+    out
+}
+
+/// The elements of the list or single value under `key`; none if it is missing.
+priv fn list_at(json: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match json.get_view(key) { .Some(value) => elements(value), .None => [] }
+}
+
+/// `minecraft:set_count` is `set_count`.
+pub fn LootWriter.kind_of(w: LootWriter, json: std.json.Value) -> str fails { Unexpected } {
+    w.text_of(json, "type")?.replace("minecraft:", "")
+}
+
+/// A `gamedata.Matcher` for one name, or a tag after `#`.
+pub fn LootWriter.matcher(w: LootWriter, registry: str, spec: str) -> str fails { Unexpected } {
+    if spec.starts_with("#") { return "gamedata.Matcher.Tagged(${w.tag(registry, spec)?})" }
+    "gamedata.Matcher.One(${w.registries.id(registry, spec)?})"
+}
+
+/// A `gamedata.Tag` from its name after `#`.
+pub fn LootWriter.tag(w: LootWriter, registry: str, spec: str) -> str fails { Unexpected } {
+    if !spec.starts_with("#") { fail w.unexpected("$spec is not a tag") }
+    "gamedata.Tag { index: ${tag_index(w.sets, registry, spec[1..])?} }"
+}
+
+pub fn LootWriter.table_row(mut w: LootWriter, name: str, json: std.json.Value) -> str
+    fails { Unexpected }
+{
+    w.expect_keys(json, ["type", "pools", "modifier", "random_sequence"])?
+    let pools: Vec<str> = []
+    for pool in list_at(json, "pools") { pools.push(w.pool_row(pool)?) }
+    let modifiers = w.modifier_span(json)?
+    "TableRow { name: \"$name\", pools: ${w.pools.span(pools)}, modifiers: $modifiers }"
+}
+
+pub fn LootWriter.pool_row(mut w: LootWriter, json: std.json.Value) -> str fails { Unexpected } {
+    w.expect_keys(json, ["rolls", "entries", "condition", "modifier"])?
+    let rolls = w.number(w.child(json, "rolls")?)?
+    let condition = w.condition_index(json)?
+    let entries: Vec<str> = []
+    for entry in list_at(json, "entries") { entries.push(w.entry_row(entry)?) }
+    let modifiers = w.modifier_span(json)?
+    "PoolRow { condition: $condition, rolls: $rolls, entries: ${w.entries.span(entries)}, modifiers: $modifiers }"
+}
+
+pub fn LootWriter.entry_row(mut w: LootWriter, json: std.json.Value) -> str fails { Unexpected } {
+    let common: Vec<str> = ["type", "condition", "modifier", "weight", "quality"]
+    let entry = match w.kind_of(json)? {
+        "empty" => "Empty",
+        "item" => {
+            common.push("name")
+            let id = w.registries.id("minecraft:item", w.text_of(json, "name")?)?
+            "Item(gamedata.Item { id: $id })"
+        },
+        "loot_table" => {
+            common.push("value")
+            "Table(${w.table_index(w.child(json, "value")?)?})"
+        },
+        "tag" => {
+            common.push("items")
+            common.push("expand")
+            let expand = w.child(json, "expand")?.as_bool() ?? false
+            if !expand { fail w.unexpected("a tag that drops as a whole") }
+            "EachOf(${w.tag("minecraft:item", w.text_of(json, "items")?)?})"
+        },
+        "dynamic" => {
+            common.push("name")
+            w.expect_text(json, "name", "minecraft:sherds")?
+            "Sherds"
+        },
+        "alternatives" => {
+            common.push("children")
+            if json.get_view("modifier") is .Some(_) { fail w.unexpected("alternatives with a modifier") }
+            let children: Vec<str> = []
+            for child in list_at(json, "children") { children.push(w.entry_row(child)?) }
+            "Alternatives(${w.entries.span(children)})"
+        },
+        _ => fail w.unexpected("unknown entry ${json.encode()}"),
+    }
+    w.expect_keys(json, common)?
+    let condition = w.condition_index(json)?
+    let modifiers = w.modifier_span(json)?
+    let weight = w.integer(json, "weight", 1)?
+    let quality = w.integer(json, "quality", 0)?
+    "EntryRow { condition: $condition, weight: $weight, quality: $quality, modifiers: $modifiers, entry: Entry.$entry }"
+}
+
+/// The row of a table given by name or written in place.
+pub fn LootWriter.table_index(mut w: LootWriter, value: std.json.Value) -> u64 fails { Unexpected } {
+    if value.as_str() is .Some(name) {
+        let .Some(index) = w.table_ids.lookup(name) else { fail w.unexpected("no table $name") }
+        return index
+    }
+    let row = w.table_row("", value)?
+    w.inline.push(move row)
+    w.named + w.inline.len() - 1
+}
+
+pub fn LootWriter.number(w: LootWriter, json: std.json.Value) -> str fails { Unexpected } {
+    if json.as_f64() is .Some(value) { return "Number.Constant(${float(value)})" }
+    match w.kind_of(json)? {
+        "uniform" => {
+            w.expect_keys(json, ["type", "min", "max"])?
+            "Number.Uniform(${w.decimal(json, "min")?}, ${w.decimal(json, "max")?})"
+        },
+        "binomial" => {
+            w.expect_keys(json, ["type", "n", "p"])?
+            "Number.Binomial(${w.integer(json, "n", 0)?}, ${w.decimal(json, "p")?})"
+        },
+        _ => fail w.unexpected("unknown number ${json.encode()}"),
+    }
+}

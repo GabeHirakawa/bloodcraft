@@ -1,5 +1,6 @@
 #!/bin/sh
-# Extracts Minecraft's game data with the official server and regenerates pkg/gamedata.
+# Extracts Minecraft's game data with the official server and regenerates the tables of
+# pkg/gamedata and pkg/loot.
 # Needs: a Java 25 JDK ($JAVA_HOME or `java` on PATH), blood, curl, python3, sha1sum.
 # Usage: tools/extract/run.sh [WORK_DIR]
 # The work directory keeps Mojang's jar and the extracted JSON between runs. Never commit it.
@@ -51,4 +52,4 @@ classpath=$(find "$PWD/versions/$version" "$PWD/libraries" -name '*.jar' | tr '\
     >"$work/extract.log" 2>&1 || { tail -20 "$work/extract.log" >&2; exit 1; }
 
 cd "$root"
-exec blood run datagen.main -- "$work" pkg/gamedata/generated
+exec blood run datagen.main -- "$work" pkg
