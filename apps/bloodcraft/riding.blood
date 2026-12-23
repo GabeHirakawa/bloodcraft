@@ -5,6 +5,8 @@ namespace bloodcraft
 priv const BOARDING_PAUSE: u32 = 60
 /// How high players are who crouch.
 priv const CROUCHED: f64 = 1.5
+/// How far a mob in a boat can turn its head from its body, in degrees.
+priv const HEAD_TURN: f32 = 75.0
 
 /// What a player or an entity rides.
 pub fn Game.vehicle_of(game: Game, rider: u32) -> Option<u32> {
@@ -161,15 +163,42 @@ pub fn Game.seat_riders(mut game: Game, at: u64) {
         } else if game.entities.find(riders[nth]) is .Some(mob) {
             game.entities.list[mob].body.position = place
             game.entities.list[mob].body.velocity = physics.ZERO
+            game.turn_in_boat(at, mob)
             game.entities.move_index(mob)
             game.seat_riders(mob)
         }
     }
 }
 
+/// Turns a mob with the boat that it sits in. Two animals sit across it, each to its own side.
+priv fn Game.turn_in_boat(mut game: Game, boat: u64, mob: u64) {
+    let Entity { kind, rotation, riders, .. } = game.entities.list[boat]
+    if !is_boat(kind) { return }
+    let is_across = game.entities.list[mob].kind.category() is .Creature && riders.len() == boat_room(kind)
+    let across: f32 = if !is_across { 0.0 } else if game.entities.list[mob].id % 2 == 0 { 90.0 } else { 270.0 }
+    game.entities.list[mob].face(rotation.yaw + across)
+}
+
+/// Turns the body, and the head as far as it must follow.
+priv fn Entity.face(mut entity: Entity, yaw: f32) {
+    entity.rotation.yaw = yaw
+    let aside = std.f32.clamp(wrapped(entity.head_yaw - yaw), -HEAD_TURN, HEAD_TURN)
+    entity.head_yaw = yaw + aside
+}
+
 /// Where the feet of the rider with this number are.
 priv fn Game.seat_of(game: Game, at: u64, nth: u64, rider: u32) -> world.Vec3 {
-    let Entity { kind, body, rotation, .. } = game.entities.list[at]
+    let Entity { kind, body, rotation, riders, .. } = game.entities.list[at]
+    if is_boat(kind) {
+        let is_animal = game.kind_of(rider) is .Some(sitter) && sitter.category() is .Creature
+        let seat = boat_seat(kind, nth, riders.len(), is_animal)
+        let turn = radians(rotation.yaw)
+        return world.Vec3 {
+            x: body.position.x - turn.sin() * seat.ahead
+            y: body.position.y + seat.height - game.sunk_in_seat(rider, body.width)
+            z: body.position.z + turn.cos() * seat.ahead
+        }
+    }
     let seat = kind.seat(nth)
     // The young are smaller, and so are their seats.
     let size = body.height / kind.height().to_f64()
@@ -254,10 +283,13 @@ priv fn Game.place_to_stand(game: Game, rider: u32, vehicle: u32) -> world.Vec3 
     let kind = gamedata.entity.PLAYER
     let body = physics.Body.at(physics.ZERO, kind.width().to_f64(), kind.height().to_f64())
     let is_alive = true
+    let looks: f32 = 0.0
     if game.find_player(rider) is .Some(who) {
         body.position = game.players[who].position
+        looks = game.players[who].rotation.yaw
     } else if game.entities.place_of(rider) is .Some(at) {
         body = game.entities.list[at].body
+        looks = game.entities.list[at].rotation.yaw
         is_alive = game.entities.list[at].what is .Mob(_) | .Stand(_)
     }
     // What does not live stays in the air where it was.
@@ -265,6 +297,10 @@ priv fn Game.place_to_stand(game: Game, rider: u32, vehicle: u32) -> world.Vec3 
     let .Some(from_) = game.entities.place_of(vehicle) else { return body.position }
     let Entity { kind: ridden_kind, body: ridden, rotation, gone, .. } = game.entities.list[from_]
     if gone { return world.Vec3 { y: std.f64.max(body.position.y, ridden.position.y), ..body.position } }
+    if game.entities.list[from_].what is .Cart(cart) {
+        if game.beside_cart(ridden.position.block(), body, cart.heading(rotation.yaw)) is .Some(place) { return place }
+    }
+    if is_boat(ridden_kind) && game.beside(ridden, body, looks) is .Some(place) { return place }
     if ridden_kind.category() is .Creature {
         let heights: Vec<f64> = [body.height]
         if game.find_player(rider) is .Some(_) { heights.push(CROUCHED) }
@@ -291,6 +327,53 @@ priv fn Game.place_around(
             let .Some(floor) = game.floor_in(pos) else { continue }
             let place = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: floor, z: 0.5 })
             if physics.is_free(game.chunks, physics.box_at(place, width, height)) && game.border.holds(pos) { return .Some(place) }
+        }
+    }
+    .None
+}
+
+/// The free ground next to `ridden` on the side where the rider looks, unless that is water.
+priv fn Game.beside(game: Game, ridden: physics.Body, rider: physics.Body, yaw: f32) -> Option<world.Vec3> {
+    let turn = radians(yaw)
+    let x = -turn.sin()
+    let z = turn.cos()
+    let diagonal = (2.0 * ridden.width * ridden.width).sqrt()
+    let far = (diagonal + rider.width + 0.00001) / 2.0 / std.f64.max(x.abs(), z.abs())
+    let target = physics.add(ridden.position, world.Vec3 { x: x * far, y: ridden.height, z: z * far })
+    let level = target.block()
+    let under = level.neighbor(.Down)
+    if physics.fluid_at(game.chunks, under) is .Some(fluid) && !fluid.is_lava { return .None }
+    for height in [rider.height, std.f64.min(rider.height, CROUCHED)] {
+        for pos in [level, under] {
+            let .Some(floor) = game.floor_in(pos) else { continue }
+            let place = world.Vec3 { y: pos.y.to_f64() + floor, ..target }
+            if physics.is_free(game.chunks, physics.box_at(place, rider.width, height)) { return .Some(place) }
+        }
+    }
+    .None
+}
+
+/// The free ground around a cart that goes `ahead`: first to its sides, then behind it.
+priv fn Game.beside_cart(
+    game: Game, cart: world.BlockPos, rider: physics.Body, ahead: world.Face,
+) -> Option<world.Vec3> {
+    let right = ahead.clockwise()
+    let back = ahead.opposite()
+    let left = right.opposite()
+    let around = [
+        cart.neighbor(right), cart.neighbor(left),
+        cart.neighbor(back).neighbor(right), cart.neighbor(back).neighbor(left),
+        cart.neighbor(ahead).neighbor(right), cart.neighbor(ahead).neighbor(left),
+        cart.neighbor(back), cart.neighbor(ahead),
+    ]
+    for height in [rider.height, std.f64.min(rider.height, CROUCHED)] {
+        for up in [0i32, 1, -1] {
+            for beside in around {
+                let pos = world.BlockPos { y: beside.y + up, ..beside }
+                let .Some(floor) = game.floor_in(pos) else { continue }
+                let place = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: floor, z: 0.5 })
+                if physics.is_free(game.chunks, physics.box_at(place, rider.width, height)) { return .Some(place) }
+            }
         }
     }
     .None

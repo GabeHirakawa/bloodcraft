@@ -307,6 +307,8 @@ class Player:
         self.hits: list[tuple[int, str, int | None]] = []
         #: Each swing, critical hit and the like: whose, and what.
         self.gestures: list[tuple[int, int]] = []
+        #: Who rides each entity, the one who steers first.
+        self.riders: dict[int, list[int]] = {}
         #: What changes the player's own attributes now, by the name of the change.
         self.modifiers: dict[str, float] = {}
         #: Each push of the player's own body.
@@ -745,6 +747,10 @@ class Player:
         name, _ = self.registries["minecraft:damage_type"][kind]
         self.hits.append((victim, name.removeprefix("minecraft:"), None if cause < 0 else cause))
 
+    def _play_set_passengers(self, r: Reader) -> None:
+        vehicle = r.varint()
+        self.riders[vehicle] = [r.varint() for _ in range(r.varint())]
+
     def _play_animate(self, r: Reader) -> None:
         self.gestures.append((r.varint(), r.u8()))
 
@@ -951,6 +957,9 @@ class Player:
                 stack = replace(stack, damage=r.varint())
             elif component == known["custom_name"]:
                 stack = replace(stack, name=r.nbt())
+            elif component == known["entity_data"]:
+                r.varint()
+                r.nbt()
             elif component == known["repair_cost"]:
                 stack = replace(stack, repair_cost=r.varint())
             elif component in (known["enchantments"], known["stored_enchantments"]):
@@ -1216,6 +1225,10 @@ class Player:
 
     def sneak(self, on: bool) -> None:
         self.connection.send("player_input", Writer().u8(0x20 if on else 0))
+
+    def steer(self, x: float, y: float, z: float, yaw: float) -> None:
+        """Says where the boat is now that the player steers."""
+        self.connection.send("move_vehicle", Writer().f64(x).f64(y).f64(z).f32(yaw).f32(0).boolean(True))
 
     def place_on(self, pos: Position) -> int:
         """Use the held item on the top face of a block."""

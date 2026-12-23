@@ -56,7 +56,7 @@ BLOCKS = (
 ITEMS = (
     "stone dirt armor_stand name_tag ender_pearl oak_log oak_planks stick torch crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
-    "beef cow_spawn_egg sheep_spawn_egg shears wind_charge trident pig_spawn_egg diamond_sword sand tnt flint_and_steel bow arrow "
+    "oak_boat minecart chest_minecart rail powered_rail redstone_block beef cow_spawn_egg sheep_spawn_egg shears wind_charge trident pig_spawn_egg diamond_sword sand tnt flint_and_steel bow arrow "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
     "comparator red_bed enchanting_table lapis_lazuli iron_sword anvil "
@@ -71,11 +71,11 @@ ITEMS = (
 ).split()
 ENTITIES = (
     "player item cow sheep pig lightning_bolt tnt falling_block arrow ender_pearl area_effect_cloud trident "
-    "item_frame painting armor_stand wolf cat"
+    "item_frame painting armor_stand wolf cat oak_boat minecart chest_minecart"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
-    *("bundle_contents", "map_id", "map_post_processing", "potion_contents"),
+    *("entity_data", "bundle_contents", "map_id", "map_post_processing", "potion_contents"),
     *("writable_book_content", "written_book_content"),
 )
 MENUS = (
