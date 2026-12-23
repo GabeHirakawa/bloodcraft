@@ -1,0 +1,192 @@
+/// The game as `pkg/predicates` asks about it.
+namespace bloodcraft
+
+/// How far a player's gaze goes.
+priv const GAZE: f64 = 100.0
+/// The middle of a block that smoke needs, between these.
+priv const SMOKE_LOW: f64 = 0.375
+priv const SMOKE_HIGH: f64 = 0.625
+
+impl predicates.Scene for Game {
+    fn dimension_shown(scene: Game) -> world.Dimension { scene.here }
+
+    fn subject(scene: Game, id: u32) -> Option<predicates.Subject> {
+        if scene.find_player(id) is .Some(who) { return .Some(scene.player_subject(who)) }
+        match scene.entities.place_of(id) { .Some(at) => .Some(scene.entity_subject(at)), .None => .None }
+    }
+
+    fn watched_by(scene: Game, player: u32) -> Option<predicates.Subject> {
+        let who = scene.find_player(player)?
+        let watcher = scene.players[who]
+        let eyes = world.Vec3 { y: watcher.position.y + watcher.eye_height(), ..watcher.position }
+        let way = physics.scale(look_along(watcher.rotation), GAZE)
+        let nearest = 1.0
+        let found: Option<u32> = .None
+        for i in 0..scene.players.len() {
+            if i == who || !scene.players[i].is_here || scene.players[i].mode is .Spectator { continue }
+            let .Some(part) = physics.way_to_box(scene.players[i].bounds(), eyes, way) else { continue }
+            if part < nearest {
+                nearest = part
+                found = .Some(scene.players[i].entity)
+            }
+        }
+        for entity in scene.entities.list {
+            if entity.gone { continue }
+            let .Some(part) = physics.way_to_box(entity.bounds(), eyes, way) else { continue }
+            if part < nearest {
+                nearest = part
+                found = .Some(entity.id)
+            }
+        }
+        let seen = scene.subject(found?)?
+        let their_eyes = match scene.being(found?) { .Some(being) => being.eyes, .None => seen.position }
+        if physics.is_clear(scene.chunks, eyes, their_eyes) { .Some(seen) } else { .None }
+    }
+
+    fn saved_entity(scene: Game, id: u32) -> Option<nbt.Compound> {
+        if scene.find_player(id) is .Some(who) { return .Some(scene.players[who].to_saved().rest) }
+        match scene.entities.place_of(id) { .Some(at) => .Some(scene.entities.saved(at)), .None => .None }
+    }
+
+    fn state_shown(scene: Game, pos: world.BlockPos) -> Option<world.BlockState> { scene.chunks.block(pos) }
+
+    fn block_data_shown(scene: Game, pos: world.BlockPos) -> Option<nbt.Compound> {
+        scene.chunks.systems.containers.saved_at(pos)
+    }
+
+    fn biome_shown(scene: Game, pos: world.BlockPos) -> Option<world.Biome> {
+        if scene.chunks.block(pos) is .None { return .None }
+        .Some(world.Biome { id: scene.chunks.biome(pos) })
+    }
+
+    // Chunks do not say yet which structures they belong to.
+    fn is_in_structure(_: Game, _: world.BlockPos, _: [str]) -> bool { false }
+
+    fn is_smoky(scene: Game, pos: world.BlockPos) -> bool {
+        for depth in 1..6i32 {
+            let below = world.BlockPos { y: pos.y - depth, ..pos }
+            let .Some(state) = scene.chunks.block(below) else { return false }
+            if is_smoking(state) { return true }
+            if !stops_smoke(state) { continue }
+            let .Some(under) = scene.chunks.block(world.BlockPos { y: below.y - 1, ..below }) else { return false }
+            return is_smoking(under)
+        }
+        false
+    }
+
+    fn light_shown(scene: Game, pos: world.BlockPos) -> Option<u8> {
+        if scene.chunks.block(pos) is .None { return .None }
+        .Some(blocks.Level.light(scene, pos, .Now))
+    }
+
+    fn sees_sky(scene: Game, pos: world.BlockPos) -> bool { scene.chunks.light(.Sky, pos) == 15 }
+    fn is_wet(scene: Game) -> bool { scene.is_raining() }
+    fn is_stormy(scene: Game) -> bool { scene.here is .Overworld && scene.weather.is_thundering() }
+
+    fn has_recipe(scene: Game, player: u32, recipe: str) -> bool {
+        scene.find_player(player) is .Some(who) && gamedata.Recipe.from_name(recipe) is .Some(known)
+            && scene.players[who].book.knows(known)
+    }
+
+    fn has_reached(scene: Game, player: u32, advancement: str, criterion: Option<str>) -> Option<bool> {
+        let who = scene.find_player(player)?
+        let id = scene.catalog.find(advancement)?
+        let .Some(name) = criterion else { return .Some(scene.players[who].progress.is_done(scene.catalog, id)) }
+        let known: view Vec<advancements.Criterion> = scene.catalog.node_view(id).advancement.criteria
+        let at = known.find_index({ one => one.name == name })?
+        let listener = advancements.Listener { advancement: id, criterion: at.to_u32() }
+        .Some(scene.players[who].progress.time_of(listener) is .Some(_))
+    }
+}
+
+priv fn is_smoking(state: world.BlockState) -> bool {
+    let block = gamedata.block_of(state)
+    (block == gamedata.block.CAMPFIRE || block == gamedata.block.SOUL_CAMPFIRE) && has_flag(state, "lit")
+}
+
+/// Whether a block is in the way of a narrow column of smoke.
+priv fn stops_smoke(state: world.BlockState) -> bool {
+    let shape = gamedata.facts(state).collision
+    for i in 0..shape.len() {
+        let box = shape.box_at(i)
+        if box.min.x < SMOKE_HIGH && box.max.x > SMOKE_LOW && box.min.z < SMOKE_HIGH && box.max.z > SMOKE_LOW
+            && box.min.y < 1.0 && box.max.y > 0.0 { return true }
+    }
+    false
+}
+
+/// A player as conditions see them.
+pub fn Game.player_subject(game: Game, who: u64) -> predicates.Subject {
+    let player = game.players[who]
+    let is_crouching = player.is_crouching()
+    predicates.Subject {
+        id: .Some(player.entity)
+        kind: gamedata.entity.PLAYER
+        position: player.position
+        velocity: game.speed_of(who)
+        fallen: player.vitals.life.fallen
+        age: game.age
+        traits: predicates.Traits {
+            on_ground: player.on_ground
+            on_fire: player.vitals.life.burning > 0
+            sneaking: is_crouching
+            sprinting: player.posture.sprinting
+            flying: player.flying
+            in_water: game.is_in_water(player.position, player.bounds())
+        }
+        equipment: [
+            player.worn(.Mainhand).to_owned(), player.worn(.Offhand).to_owned(), player.worn(.Feet).to_owned(),
+            player.worn(.Legs).to_owned(), player.worn(.Chest).to_owned(), player.worn(.Head).to_owned(),
+            Option.None, Option.None,
+        ]
+        effects: [one.now for one in player.vitals.effects.active]
+        tags: player.tags.items()
+        team: game.team_name(player.profile.name)
+        player: .Some(predicates.PlayerFacts {
+            id: player.entity
+            level: player.vitals.level
+            food: player.vitals.hunger.food
+            saturation: player.vitals.hunger.saturation
+            mode: player.mode
+        })
+    }
+}
+
+/// An entity as conditions see it, by its place in `Entities.list`.
+pub fn Game.entity_subject(game: Game, at: u64) -> predicates.Subject {
+    let entity = game.entities.list[at]
+    let subject = predicates.Subject {
+        id: .Some(entity.id)
+        kind: entity.kind
+        position: entity.body.position
+        velocity: entity.body.velocity
+        age: entity.ticks.to_u64()
+        tags: entity.tags.items()
+        team: game.team_name("${entity.uuid}")
+    }
+    subject.traits.on_ground = entity.body.on_ground
+    subject.traits.in_water = game.is_in_water(entity.body.position, entity.bounds())
+    if entity.what is .Mob { slot } {
+        let mob: view Mob = game.entities.mobs[slot]
+        subject.fallen = mob.life.fallen
+        subject.traits.on_fire = mob.life.burning > 0
+        subject.traits.baby = mob.youth > 0
+        subject.effects = [one.now for one in mob.effects.active]
+        subject.target = mob.target
+        subject.equipment = Vec.filled(predicates.PLACES, .None)
+        if game.traits(Me { at, slot }).weapon is .Some(weapon) {
+            subject.equipment[std.arena.Ordinal.index(predicates.Place.MainHand)] = .Some(items.ItemStack.new(weapon))
+        }
+        if entity.kind == gamedata.entity.SHEEP { subject.shorn = .Some(mob.shorn) }
+    }
+    subject
+}
+
+priv fn Game.team_name(game: Game, member: str) -> Option<str> {
+    match game.teams.team_of(member) { .Some(at) => .Some(game.teams.list[at].name.clone()), .None => .None }
+}
+
+priv fn Game.is_in_water(game: Game, feet: world.Vec3, box: gamedata.Box) -> bool {
+    let body = physics.Body.at(feet, box.max.x - box.min.x, box.max.y - box.min.y)
+    body.depth(game.chunks, 0.0).water > 0.0
+}
