@@ -1,0 +1,135 @@
+/// Boats, which swim on water and slide over ice.
+namespace physics
+
+/// What carries a boat.
+@derive(Copy, Eq, Show)
+pub enum Footing {
+    /// The highest surface around it, as a height in the world.
+    Water { level: f64 }
+    /// Water covers it, so it sinks, though much slower where that flows.
+    Sunk { flows: bool }
+    /// How much of its speed the ground leaves it.
+    Land { friction: f64 }
+    Air
+}
+
+/// The pull on a boat in every tick.
+priv const BOAT_GRAVITY: f64 = 0.04
+/// Vanilla looks this far below the hull for ground, and above it for water.
+priv const HULL_GAP: f64 = 0.001
+
+pub fn Body.footing<B: Blocks>(body: Body, blocks: B) -> Footing {
+    let box = body.bounds()
+    let deck = box.max.y + HULL_GAP
+    let sunk: Option<Footing> = .None
+    let level = -std.f64.MAX
+    for (pos, top, flows) in waters(blocks, box, body.position.y, deck) {
+        if pos.y == box.max.y.floor().to_i32() && deck < top {
+            if flows { return .Sunk { flows } }
+            sunk = .Some(.Sunk { flows })
+        }
+        // Only the layer that the hull stands in counts as what it swims on.
+        if pos.y == box.min.y.floor().to_i32() { level = std.f64.max(level, top) }
+    }
+    if sunk is .Some(footing) { return footing }
+    if box.min.y < level { return .Water(level) }
+    match ground_friction(blocks, box) {
+        .Some(friction) => .Land(friction),
+        .None => .Air,
+    }
+}
+
+/// The blocks with water between two heights under and in a box: where, how high up it reaches in the
+/// world, and whether it flows.
+priv fn waters<B: Blocks>(blocks: B, box: gamedata.Box, low: f64, high: f64) -> Vec<(world.BlockPos, f64, bool)> {
+    let found: Vec<(world.BlockPos, f64, bool)> = []
+    for y in low.floor().to_i32()..high.ceil().to_i32() {
+        for x in box.min.x.floor().to_i32()..box.max.x.ceil().to_i32() {
+            for z in box.min.z.floor().to_i32()..box.max.z.ceil().to_i32() {
+                let pos = world.BlockPos { x, y, z }
+                let .Some(fluid) = fluid_at(blocks, pos) else { continue }
+                if fluid.is_lava { continue }
+                let state = blocks.state_at(pos) ?? world.AIR
+                let facts = gamedata.facts(state)
+                // Water that falls fills its block too, but is no source.
+                let is_source = facts.fluid_level == 8 && (gamedata.property(state, "level") ?? "0") == "0"
+                found.push((pos, y.to_f64() + fluid.height, !is_source))
+            }
+        }
+    }
+    found
+}
+
+/// The mean friction of all blocks that touch the box from below.
+priv fn ground_friction<B: Blocks>(blocks: B, box: gamedata.Box) -> Option<f64> {
+    let under = gamedata.Box {
+        min: world.Vec3 { y: box.min.y - HULL_GAP, ..box.min }
+        max: world.Vec3 { y: box.min.y, ..box.max }
+    }
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    // Fences and walls stand half a block higher than their own block.
+    for y in under.min.y.floor().to_i32() - 1..under.max.y.ceil().to_i32() + 1 {
+        for x in under.min.x.floor().to_i32()..under.max.x.ceil().to_i32() {
+            for z in under.min.z.floor().to_i32()..under.max.z.ceil().to_i32() {
+                let pos = world.BlockPos { x, y, z }
+                let .Some(state) = blocks.state_at(pos) else { continue }
+                let block = gamedata.block_of(state)
+                if state.is_air() || block == gamedata.block.LILY_PAD { continue }
+                let shape = gamedata.facts(state).collision
+                let touches = false
+                for i in 0..shape.len() {
+                    if overlaps(shifted(shape.box_at(i), corner(pos)), under) { touches = true }
+                }
+                if !touches { continue }
+                sum += block.friction().to_f64()
+                count += 1.0
+            }
+        }
+    }
+    if count == 0.0 { .None } else { .Some(sum / count) }
+}
+
+/// Gives a boat that nobody steers the speed of its next move. `fell` says that it was in the air a
+/// tick ago, and so lands on water at once instead of diving.
+pub fn Body.float<B: Blocks>(mut body: Body, blocks: B, footing: Footing, fell: bool) {
+    if fell && footing is .Water(_) | .Sunk(_) {
+        let up = surface_above(blocks, body) - body.height + 0.101 - body.position.y
+        if is_free(blocks, shifted(body.bounds(), world.Vec3 { x: 0.0, y: up, z: 0.0 })) {
+            body.position.y += up
+            body.velocity.y = 0.0
+        }
+        return
+    }
+    let pull = -BOAT_GRAVITY
+    let lift = 0.0
+    let keeps: f64 = 0.9
+    match footing {
+        .Water(level) => { lift = (level - body.position.y) / body.height }
+        .Sunk { flows } => if flows {
+            pull = -0.0007
+        } else {
+            lift = 0.01
+            keeps = 0.45
+        }
+        .Land(friction) => { keeps = friction }
+        .Air => (),
+    }
+    body.velocity = world.Vec3 { x: body.velocity.x * keeps, y: body.velocity.y + pull, z: body.velocity.z * keeps }
+    if lift > 0.0 { body.velocity.y = (body.velocity.y + lift * (BOAT_GRAVITY / 0.65)) * 0.75 }
+}
+
+/// The height of the first layer at the top of the box that water does not fill, with what it has of
+/// it. Looks as far up as the body fell in the last tick.
+priv fn surface_above<B: Blocks>(blocks: B, body: Body) -> f64 {
+    let box = body.bounds()
+    let high = (box.max.y - body.velocity.y).ceil().to_i32()
+    for y in box.max.y.floor().to_i32()..high {
+        let filled = 0.0
+        for (_, top, _) in waters(blocks, box, y.to_f64(), y.to_f64() + 1.0) {
+            filled = std.f64.max(filled, top - y.to_f64())
+        }
+        if filled < 1.0 { return y.to_f64() + filled }
+    }
+    high.to_f64() + 1.0
+}

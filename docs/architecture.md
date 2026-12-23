@@ -9,7 +9,7 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses, and the text form that commands take | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
-| `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, blasts | none | Add mobs and combat |
+| `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, boats that float, minecarts on rails, blasts | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
 | `pkg/combat` | Health, hunger, damage, melee, enchantments and status effects: what a blow, a fall or a potion does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
@@ -440,6 +440,21 @@ are. `Me` holds both places for the length of a tick.
 - What a hit does to a block is up to `Rules.take_shot` in `pkg/blocks`.
 - A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
   someone and may come back.
+
+## Boats, minecarts and riding
+
+- `riding.blood` knows who sits on what. `Game.mount` and `Game.dismount` are the way on and off;
+  `Game.leave_seat` is for whoever goes somewhere else at once, such as by a teleport. What moves an entity
+  calls `Game.seat_riders`, which takes its riders along. Clients hear only who rides what, and put the riders
+  in their seats themselves.
+- `boats.blood` moves boats. When a player sits in front, their client does (`Game.steer_vehicle`) and the
+  server only checks. `pkg/physics` has how boats float (`Body.footing` and `Body.float`).
+- `carts.blood` moves minecarts. `pkg/physics` has how they follow rails (`Body.roll` and `Body.settle`);
+  between the two, `Cart.slowed` takes from their speed what the kind of cart loses.
+- `vehicles.blood` has what boats and minecarts have in common: they shake when hit, and break.
+- `cargo.blood` has those that carry items in `Entity.cargo`. A window shows them as
+  `WindowSource.Vehicle`, and hoppers use them like a chest in the same place.
+- Riders are saved inside what they ride, and not with their own chunk.
 
 ## Lightning
 
