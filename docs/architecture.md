@@ -9,6 +9,7 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
+| `pkg/light` | Sky and block light of a chunk | none | Let players join the server |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
