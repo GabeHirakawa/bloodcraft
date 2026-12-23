@@ -1,0 +1,307 @@
+/// What players do that advancements wait for. The systems where it happens call these; `advancements.blood`
+/// decides what comes of it.
+namespace bloodcraft
+
+/// How far a player's middle is from that of a honey block, at least, when they slide down its side.
+priv const HONEY_SIDE: f64 = 0.4375
+/// The top of a honey block, on which nobody slides.
+priv const HONEY_TOP: f64 = 0.9375
+/// How near to a crafter players get credit for what it makes, along each axis.
+priv const CRAFTER_CROWD: f64 = 8.5
+
+/// Where things began that count by how far they go.
+pub struct Feats {
+    /// Where the player began to float, and in which tick.
+    floating: Option<(world.Vec3, u64)> = .None
+    /// Where the fall that is going on began.
+    falling: Option<world.Vec3> = .None
+    /// Where in the overworld the player went into the Nether.
+    entered_nether: Option<world.Vec3> = .None
+}
+
+/// Vanilla keeps only the way into the Nether.
+pub fn Feats.load(saved: nbt.Compound) -> Feats {
+    let feats = Feats {}
+    let numbers: Vec<f64> = []
+    for tag in saved.get_list_view("entered_nether_pos") ?? [] { if tag.as_f64() is .Some(number) { numbers.push(number) } }
+    if numbers.len() == 3 { feats.entered_nether = .Some(world.Vec3 { x: numbers[0], y: numbers[1], z: numbers[2] }) }
+    feats
+}
+
+pub fn Feats.save(feats: Feats, mut out: nbt.Compound) {
+    match feats.entered_nether {
+        .Some(at) => out.insert("entered_nether_pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)])),
+        .None => {
+            let _ = out.remove("entered_nether_pos")
+        }
+    }
+}
+
+/// An entity or a player as a fact about what the player `who` did.
+priv fn Game.about(game: Game, who: u64, field: advancements.Field, entity: u32) -> Option<advancements.Fact> {
+    let subject = predicates.Scene.subject(game, entity)?
+    .Some(.Entity(field, predicates.Occasion {
+        origin: .Some(game.players[who].position)
+        cast: [(predicates.Party.This, subject)]
+    }))
+}
+
+priv fn Game.damage_facts(game: Game, damage: Damage) -> predicates.DamageFacts {
+    let touching = if damage.direct is .Some(_) { damage.direct } else { damage.cause }
+    predicates.DamageFacts {
+        kind: damage.kind
+        direct: match touching { .Some(id) => predicates.Scene.subject(game, id), .None => .None }
+        source: match damage.cause { .Some(id) => predicates.Scene.subject(game, id), .None => .None }
+        is_direct: touching == damage.cause
+    }
+}
+
+priv fn Game.player_in(game: Game, entity: Option<u32>) -> Option<u64> { game.find_player(entity?) }
+
+/// Someone took a blow. `hurt` is before armor and enchantments.
+pub fn Game.note_blow(mut game: Game, victim: u32, damage: Damage, hurt: predicates.Hurt) {
+    if game.find_player(victim) is .Some(who) && game.awaits(who, .EntityHurtPlayer) {
+        game.trigger(who, .EntityHurtPlayer, [.Hurt { damage: game.damage_facts(damage), hurt }])
+    }
+    let .Some(who) = game.player_in(damage.cause) else { return }
+    if !game.awaits(who, .PlayerHurtEntity) { return }
+    let facts: Vec<advancements.Fact> = [.Hurt { damage: game.damage_facts(damage), hurt }]
+    if game.about(who, .Entity, victim) is .Some(fact) { facts.push(fact) }
+    game.trigger(who, .PlayerHurtEntity, facts)
+}
+
+/// Someone died, and `killer` gets the blame.
+pub fn Game.note_kill(mut game: Game, killer: Option<u32>, victim: u32, damage: Damage) {
+    let .Some(by) = killer else { return }
+    if by == victim { return }
+    if game.find_player(victim) is .Some(who) { game.note_death_blow(who, .EntityKilledPlayer, by, damage) }
+    if game.find_player(by) is .Some(who) { game.note_death_blow(who, .PlayerKilledEntity, victim, damage) }
+}
+
+priv fn Game.note_death_blow(
+    mut game: Game, who: u64, kind: advancements.TriggerKind, other: u32, damage: Damage,
+) {
+    if !game.awaits(who, kind) { return }
+    let facts: Vec<advancements.Fact> = [.Damage(game.damage_facts(damage))]
+    if game.about(who, .Entity, other) is .Some(fact) { facts.push(fact) }
+    game.trigger(who, kind, facts)
+}
+
+/// An arrow of a player hit someone. `killed` are those that it killed on its way so far.
+pub fn Game.note_arrow_kills(mut game: Game, shooter: Option<u32>, killed: [u32], weapon: Option<items.ItemStack>) {
+    let .Some(who) = game.player_in(shooter) else { return }
+    if !game.awaits(who, .KilledByArrow) { return }
+    let facts: Vec<advancements.Fact> = []
+    let kinds: Vec<gamedata.EntityType> = []
+    for id in killed {
+        if game.about(who, .Victim, id) is .Some(fact) { facts.push(fact) }
+        if game.kind_of(id) is .Some(kind) && !kinds.contains(kind) { kinds.push(kind) }
+    }
+    facts.push(.Number(.Kinds, kinds.len().to_f64()))
+    if weapon is .Some(stack) { facts.push(.Item(.Weapon, stack.clone())) }
+    game.trigger(who, .KilledByArrow, facts)
+}
+
+/// A player's projectile hit a target block, which gives a signal of this `power`.
+pub fn Game.note_target(mut game: Game, who: u64, projectile: u32, power: i32) {
+    if !game.awaits(who, .TargetHit) { return }
+    let facts: Vec<advancements.Fact> = [.Number(.Signal, power.to_f64())]
+    if game.about(who, .Projectile, projectile) is .Some(fact) { facts.push(fact) }
+    game.trigger(who, .TargetHit, facts)
+}
+
+/// A player did something to the block at `pos` with `tool`.
+pub fn Game.note_block(
+    mut game: Game, who: u64, kind: advancements.TriggerKind, pos: world.BlockPos, tool: Option<items.ItemStack>,
+) {
+    if !game.awaits(who, kind) { return }
+    let .Some(state) = game.chunks.block(pos) else { return }
+    game.trigger(who, kind, [.Site(predicates.Occasion {
+        origin: .Some(middle(pos))
+        cast: [(predicates.Party.This, game.player_subject(who))]
+        block: .Some(predicates.BlockAt { pos, state })
+        tool: tool.clone()
+    })])
+}
+
+/// A click on a block did something, with the help of the item in hand or without.
+pub fn Game.note_block_use(
+    mut game: Game, who: u64, pos: world.BlockPos, tool: Option<items.ItemStack>, by_item: bool,
+) {
+    game.note_block(who, if by_item { .ItemUsedOnBlock } else { .DefaultBlockUse }, pos, tool)
+    game.note_block(who, .AnyBlockUse, pos, tool)
+}
+
+/// An item turned a block into another. Vanilla asks about this both before and after the change, so
+/// that waxing counts for the block without wax. `old` is what stood there.
+pub fn Game.note_makeover(
+    mut game: Game, who: u64, pos: world.BlockPos, old: world.BlockState, tool: Option<items.ItemStack>,
+) {
+    if !game.awaits(who, .ItemUsedOnBlock) { return }
+    game.recalled = .Some((pos, old))
+    game.note_block(who, .ItemUsedOnBlock, pos, tool)
+    game.recalled = .None
+}
+
+/// Whether the item changes the block that it is used on, rather than placing something.
+pub fn makes_over(item: gamedata.Item) -> bool {
+    if item == gamedata.item.HONEYCOMB || item == gamedata.item.SHEARS { return true }
+    gamedata.item_tag.AXES.contains(item.id) || gamedata.item_tag.SHOVELS.contains(item.id)
+        || gamedata.item_tag.HOES.contains(item.id)
+}
+
+/// Something about a single item happened to a player.
+pub fn Game.note_item(mut game: Game, who: u64, kind: advancements.TriggerKind, stack: items.ItemStack) {
+    if game.awaits(who, kind) { game.trigger(who, kind, [.Item(.Item, stack.clone())]) }
+}
+
+pub fn Game.note_enchanting(mut game: Game, who: u64, stack: items.ItemStack, levels: u32) {
+    if !game.awaits(who, .EnchantedItem) { return }
+    game.trigger(who, .EnchantedItem, [.Item(.Item, stack.clone()), .Number(.Levels, levels.to_f64())])
+}
+
+/// A tool or armor lost some of its durability. `stack` is how it was before.
+pub fn Game.note_wear(mut game: Game, who: u64, stack: items.ItemStack, damage: u32) {
+    if !game.awaits(who, .ItemDurabilityChanged) { return }
+    let most = (stack.max_damage() ?? 0).to_f64()
+    game.trigger(who, .ItemDurabilityChanged, [
+        .Item(.Item, stack.clone())
+        .Number(.Durability, most - damage.to_f64())
+        .Number(.Delta, stack.damage().to_f64() - damage.to_f64())
+    ])
+}
+
+/// Someone took a bottle out of a brewing stand.
+pub fn Game.note_brewing(mut game: Game, who: u64, stack: items.ItemStack) {
+    let .Some(.Potion(contents)) = stack.components.get_view(gamedata.component.POTION_CONTENTS) else { return }
+    if contents.potion is .Some(_) { game.trigger(who, .BrewedPotion, [.Potion(contents.clone())]) }
+}
+
+pub fn Game.note_loot(mut game: Game, who: u64, table: str) {
+    if !game.awaits(who, .PlayerGeneratesContainerLoot) { return }
+    game.trigger(who, .PlayerGeneratesContainerLoot, [.Table(predicates.full_name(table))])
+}
+
+/// A crafter made something. Everyone near it had a part in that.
+pub fn Game.note_crafter(mut game: Game, pos: world.BlockPos, recipe: gamedata.Recipe, cells: [Option<items.ItemStack>]) {
+    let reach = world.Vec3 { x: CRAFTER_CROWD, y: CRAFTER_CROWD, z: CRAFTER_CROWD }
+    let space = physics.inflated(gamedata.Box { min: middle(pos), max: middle(pos) }, reach)
+    for who in 0..game.players.len() {
+        if !game.players[who].is_here || !physics.overlaps(game.players[who].bounds(), space) { continue }
+        if !game.awaits(who, .CrafterRecipeCrafted) { continue }
+        let facts: Vec<advancements.Fact> = [.Recipe(recipe.name())]
+        for cell in cells { if cell is .Some(stack) { facts.push(.Item(.Ingredient, stack.clone())) } }
+        game.trigger(who, .CrafterRecipeCrafted, facts)
+    }
+}
+
+/// The player followed a recipe in a window.
+pub fn Game.note_recipe_use(mut game: Game, who: u64, made: menus.Made) {
+    if !game.awaits(who, .RecipeCrafted) { return }
+    let facts: Vec<advancements.Fact> = [.Recipe(made.recipe.name())]
+    for stack in made.from_ { facts.push(.Item(.Ingredient, stack.clone())) }
+    game.trigger(who, .RecipeCrafted, facts)
+}
+
+/// The player's click on an entity did something, with what they `held` before.
+pub fn Game.note_interaction(mut game: Game, who: u64, target: u32, held: Option<items.ItemStack>) {
+    if !game.awaits(who, .PlayerInteractedWithEntity) { return }
+    let facts: Vec<advancements.Fact> = []
+    if held is .Some(stack) { facts.push(.Item(.Item, stack.clone())) }
+    if game.about(who, .Entity, target) is .Some(fact) { facts.push(fact) }
+    game.trigger(who, .PlayerInteractedWithEntity, facts)
+}
+
+pub fn Game.note_taming(mut game: Game, who: u64, animal: u32) {
+    if !game.awaits(who, .TameAnimal) { return }
+    if game.about(who, .Entity, animal) is .Some(fact) { game.trigger(who, .TameAnimal, [fact]) }
+}
+
+/// The id of the player or entity with a UUID, if it is around.
+priv fn Game.id_of(game: Game, uuid: std.Uuid) -> Option<u32> {
+    if (game.players.find_index { player => player.profile.id == uuid && !player.leaving }) is .Some(who) {
+        return .Some(game.players[who].entity)
+    }
+    let at = game.entities.list.find_index { entity => entity.uuid == uuid }?
+    .Some(game.entities.list[at].id)
+}
+
+/// The player picked up what someone threw, the item in place `at`.
+pub fn Game.note_pickup(mut game: Game, who: u64, thrower: std.Uuid, at: u64) {
+    if !game.awaits(who, .ThrownItemPickedUpByPlayer) { return }
+    let .Item(item) = game.entities.list[at].what else { return }
+    let stack = item.stack.clone()
+    let .Some(id) = game.id_of(thrower) else { return }
+    if game.about(who, .Entity, id) is .Some(fact) { game.trigger(who, .ThrownItemPickedUpByPlayer, [.Item(.Item, stack), fact]) }
+}
+
+/// Two animals have young, or none if they lay eggs. `who` fed them.
+pub fn Game.note_breeding(mut game: Game, who: u64, parent: u32, partner: u32, child: Option<u32>) {
+    if !game.awaits(who, .BredAnimals) { return }
+    let facts: Vec<advancements.Fact> = []
+    let family: Vec<(advancements.Field, u32)> = [(.Parent, parent), (.Partner, partner)]
+    if child is .Some(id) { family.push((.Child, id)) }
+    for (field, id) in family { if game.about(who, field, id) is .Some(fact) { facts.push(fact) } }
+    game.trigger(who, .BredAnimals, facts)
+}
+
+/// The effects on a player are others than before.
+pub fn Game.note_effects(mut game: Game, who: u64) {
+    if !game.awaits(who, .EffectsChanged) { return }
+    game.trigger(who, .EffectsChanged, [.Effects([one.now for one in game.players[who].vitals.effects.active])])
+}
+
+pub fn Player.start_floating(mut player: Player, now: u64) { player.feats.floating = .Some((player.position, now)) }
+pub fn Player.stop_floating(mut player: Player) { player.feats.floating = .None }
+
+/// The player, who was at `left`, is in another dimension now.
+pub fn Game.note_travel(mut game: Game, who: u64, from_: world.Dimension, left: world.Vec3) {
+    let to = game.players[who].dimension
+    // Whoever falls into a portal does not fall out of the other end.
+    game.players[who].feats.falling = .None
+    if from_ == to { return }
+    if from_ is .Overworld && to is .Nether { game.players[who].feats.entered_nether = .Some(left) }
+    game.trigger(who, .ChangedDimension, [.From(from_), .To(to)])
+    if from_ is .Nether && to is .Overworld && game.players[who].feats.entered_nether is .Some(start) {
+        game.trigger(who, .NetherTravel, [.Start(start)])
+    }
+    if !(to is .Nether) { game.players[who].feats.entered_nether = .None }
+}
+
+/// Follows what goes on for longer than a tick.
+pub fn Game.tick_feats(mut game: Game, who: u64) {
+    if game.players[who].feats.floating is .Some((start, since)) && game.awaits(who, .Levitation) {
+        game.trigger(who, .Levitation, [.Start(start), .Number(.Duration, (game.age - since).to_f64())])
+    }
+    if game.players[who].vitals.life.is_dead() {
+        game.players[who].feats.falling = .None
+    } else if game.players[who].vitals.life.fallen > 0.0 {
+        if game.players[who].feats.falling is .None { game.players[who].feats.falling = .Some(game.players[who].position) }
+    } else if game.players[who].feats.falling.take() is .Some(start) {
+        game.trigger(who, .FallFromHeight, [.Start(start)])
+    }
+    if game.age % LOOK_AROUND_EVERY == 0 && game.awaits(who, .SlideDownBlock) && game.honey_beside(who) is .Some(state) {
+        game.trigger(who, .SlideDownBlock, [.Block(state)])
+    }
+}
+
+/// The honey that a player slides down. Their client works out how fast, so only the direction counts.
+priv fn Game.honey_beside(game: Game, who: u64) -> Option<world.BlockState> {
+    let player = game.players[who]
+    if player.on_ground || player.moved.y >= 0.0 || player.moved_at + 1 < game.age { return .None }
+    let at = player.position
+    let gap = HONEY_SIDE + gamedata.entity.PLAYER.width().to_f64() / 2.0
+    let reach = physics.inflated(player.bounds(), world.Vec3 { x: 0.0625, y: 0.0, z: 0.0625 })
+    let (low, high) = (reach.min.block(), reach.max.block())
+    for x in low.x..high.x + 1 {
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                let state = game.chunks.block(world.BlockPos { x, y, z }) ?? world.AIR
+                if gamedata.block_of(state) != gamedata.block.HONEY_BLOCK || at.y > y.to_f64() + HONEY_TOP { continue }
+                let aside = std.f64.max((x.to_f64() + 0.5 - at.x).abs(), (z.to_f64() + 0.5 - at.z).abs())
+                if aside + 0.000_01 > gap { return .Some(state) }
+            }
+        }
+    }
+    .None
+}
