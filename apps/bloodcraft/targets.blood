@@ -1,0 +1,153 @@
+/// Finding who a command is about, and naming them.
+namespace bloodcraft
+
+/// Half a player's width.
+priv const HALF_WIDTH: f64 = 0.3
+priv const PLAYER_HEIGHT: f64 = 1.8
+
+/// A player's name in the answer to a command: pointing at it shows who it is, and a click starts a
+/// message to them.
+pub fn Player.name_text(player: Player) -> protocol.Text {
+    let name = protocol.Text.literal(player.profile.name)
+    protocol.Text.literal(player.profile.name)
+        .with_click(.SuggestCommand("/tell ${player.profile.name} "))
+        .with_hover(.ShowEntity { kind: gamedata.entity.PLAYER, id: player.profile.id, name: Box.new(name) })
+        .with_insertion(player.profile.name)
+}
+
+/// The names of several players, with commas.
+pub fn Game.names(game: Game, who: [u64]) -> protocol.Text {
+    let names = [game.players[i].name_text() for i in who]
+    with_commas(names)
+}
+
+/// A list as vanilla writes it.
+pub fn with_commas(texts: [protocol.Text]) -> protocol.Text {
+    if texts.len == 1 { return texts[0].clone() }
+    let all = protocol.Text.literal("")
+    for i in 0..texts.len {
+        if i > 0 { all = all.then(protocol.Text.literal(", ").with_color(.Gray)) }
+        all = all.then(texts[i].clone())
+    }
+    all
+}
+
+/// The name of the only one, or how many there are. For answers with a `.single` and a `.multiple`
+/// form.
+pub fn Game.name_or_count(game: Game, who: [u64]) -> protocol.Text {
+    if who.len == 1 { game.players[who[0]].name_text() } else { protocol.Text.literal("${who.len}") }
+}
+
+pub fn single_or_multiple(key: str, count: u64) -> str {
+    if count == 1 { "$key.single" } else { "$key.multiple" }
+}
+
+/// Whom an argument means, or `fallback` if the command ended before it. Fails if there is nobody.
+pub fn Game.targets(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+    name: str,
+    fallback: Option<u64> = .None,
+) -> Vec<u64> fails { Refusal } {
+    let .Some(value) = stage.find(name) else {
+        if fallback is .Some(who) { return [who] }
+        return []
+    }
+    let .Targets(selector) = value else { return [] }
+    let found = game.select(source, selector)?
+    if found.is_empty() {
+        fail Refusal.new(if selector.wants_players {
+            "argument.entity.notfound.player"
+        } else {
+            "argument.entity.notfound.entity"
+        })
+    }
+    found
+}
+
+/// Whoever a selector finds, perhaps nobody.
+pub fn Game.select(mut game: Game, source: Source, selector: command.Selector) -> Vec<u64> fails { Refusal } {
+    if selector.is_pattern() && source.level < OPERATOR { fail Refusal.new("argument.entity.selector.not_allowed") }
+    let from_ = world.Vec3 {
+        x: selector.x ?? source.position.x
+        y: selector.y ?? source.position.y
+        z: selector.z ?? source.position.z
+    }
+    let found: Vec<u64> = []
+    for i in 0..game.players.len() {
+        let player = game.players[i]
+        if player.leaving { continue }
+        let wanted = match selector.who {
+            .Named(name) => {
+                std.text.ascii_lower_str(name) == std.text.ascii_lower_str(player.profile.name)
+            }
+            .Exactly(id) => player.profile.id == id,
+            .Self_ => i == source.who,
+            .Players | .Entities => true,
+        }
+        if wanted && player.passes(selector, from_) { found.push(i) }
+    }
+    match selector.sort {
+        .Arbitrary => (),
+        .Random => game.random.shuffle(mut found),
+        .Nearest => found.sort_by_key { i => game.players[i].distance_order(from_) },
+        .Furthest => {
+            found.sort_by_key { i => game.players[i].distance_order(from_) }
+            found.reverse()
+        }
+    }
+    if selector.limit is .Some(limit) { found.truncate(limit.to_u64()) }
+    found
+}
+
+/// Whether a player meets everything in a selector's brackets.
+priv fn Player.passes(player: Player, selector: command.Selector, from_: world.Vec3) -> bool {
+    let at = player.position
+    if selector.distance is .Some(range) && !range.contains(distance_squared(at, from_).sqrt()) { return false }
+    if selector.dx is .Some(_) || selector.dy is .Some(_) || selector.dz is .Some(_) {
+        let inside = overlaps(from_.x, selector.dx, at.x - HALF_WIDTH, at.x + HALF_WIDTH)
+            && overlaps(from_.y, selector.dy, at.y, at.y + PLAYER_HEIGHT)
+            && overlaps(from_.z, selector.dz, at.z - HALF_WIDTH, at.z + HALF_WIDTH)
+        if !inside { return false }
+    }
+    if selector.pitch is .Some(range) && !range.contains(wrap_degrees(player.rotation.pitch.to_f64())) { return false }
+    if selector.yaw is .Some(range) && !range.contains(wrap_degrees(player.rotation.yaw.to_f64())) { return false }
+    // Players have no experience yet.
+    if selector.level is .Some(range) && !range.contains(0.0) { return false }
+    selector.names.all({ wanted => (player.profile.name == wanted.value) != wanted.not })
+        && selector.modes.all({ wanted => (player.mode == wanted.value) != wanted.not })
+        && selector.tags.all({ wanted =>
+            // An empty name asks for players without any tag.
+            let has = if wanted.value.is_empty() { player.tags.is_empty() } else { player.tags.contains(wanted.value) }
+            has != wanted.not
+        })
+        && selector.kinds.all({ wanted =>
+            let is_kind = match wanted.value {
+                .One(kind) => kind == gamedata.entity.PLAYER,
+                .Tagged(tag) => tag.contains(gamedata.entity.PLAYER.id),
+            }
+            is_kind != wanted.not
+        })
+}
+
+/// Whether low..high touches the blocks from `start` through `start + size`.
+priv fn overlaps(start: f64, size: Option<f64>, low: f64, high: f64) -> bool {
+    let length = size ?? 0.0
+    high > start + std.f64.min(length, 0.0) && low < start + std.f64.max(length, 0.0) + 1.0
+}
+
+/// Sorts by distance: numbers without fractions have a total order.
+priv fn Player.distance_order(player: Player, from_: world.Vec3) -> u64 {
+    std.f64.to_bits(distance_squared(player.position, from_))
+}
+
+pub fn distance_squared(a: world.Vec3, b: world.Vec3) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    let z = a.z - b.z
+    x * x + y * y + z * z
+}
+
+/// The same angle from -180 to 180.
+pub fn wrap_degrees(angle: f64) -> f64 { std.f64.rem_euclid(angle + 180.0, 360.0) - 180.0 }
