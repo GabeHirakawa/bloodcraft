@@ -92,7 +92,12 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed.
 - Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
-  biomes of nearby chunks, so a worker is fastest on chunks next to each other.
+  chunks and biomes nearby, so a worker is fastest on chunks next to each other. `generate_terrain`
+  leaves out what decorates the land, and needs no other chunks.
+- Decoration differs from vanilla in one way, on purpose. Vanilla lets each chunk decorate on top of
+  what its neighbors left, so the world depends on where players went first. Here every chunk
+  decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
+  seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 

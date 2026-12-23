@@ -1,0 +1,147 @@
+/// Veins and blobs of blocks inside rock.
+namespace terrain
+
+priv struct Ore {
+    /// What to replace with what. The first test that a block passes decides.
+    targets: Vec<(BlockTest, u16)>
+    size: i32
+    /// How likely a block next to air is left as it was.
+    air_discard: f32
+}
+
+const MOST_ORE_SIZE: i32 = 64
+/// How far scattered ore gets from its origin.
+const SCATTER_REACH: i32 = 7
+
+/// Fills balls along a short line.
+priv fn place_ore(ore: Ore, mut land: Region, mut r: Random, at: world.BlockPos) {
+    let size = ore.size
+    let angle = (r.next_f32() * PI).to_f64()
+    let spread = size.to_f32() / 8.0
+    let reach = std.f32.ceil(spread).to_i32() + std.f32.ceil((size.to_f32() / 16.0 * 2.0 + 1.0) / 2.0).to_i32()
+    let (dx, dz) = (std.f64.sin(angle) * spread.to_f64(), std.f64.cos(angle) * spread.to_f64())
+    let from = world.Vec3 { x: at.x.to_f64() + dx, y: (at.y + r.next_below(3) - 2).to_f64(), z: at.z.to_f64() + dz }
+    let to = world.Vec3 { x: at.x.to_f64() - dx, y: (at.y + r.next_below(3) - 2).to_f64(), z: at.z.to_f64() - dz }
+    let (min_x, min_z) = (at.x - reach, at.z - reach)
+    let lowest = at.y - 2 - (reach - std.f32.ceil(spread).to_i32())
+    if !land.floor_reaches(lowest, min_x, min_z, reach * 2) { return }
+    let columns = OreColumns { min_x, min_z, width: reach * 2, spans: Vec.filled((reach * 2 * reach * 2).to_u64(), NO_SPAN) }
+    for ball in ore_balls(size, from, to, mut r) { if ball.radius >= 0.0 { columns.add_ball(ball, land.height) } }
+    for x in 0..columns.width {
+        for z in 0..columns.width {
+            let (low, high) = columns.spans[(x * columns.width + z).to_u64()]
+            for y in low..high + 1 { replace_with_ore(ore, mut land, mut r, world.BlockPos { x: min_x + x, y, z: min_z + z }) }
+        }
+    }
+}
+
+/// Tries single blocks near a place.
+priv fn scatter_ore(ore: Ore, mut land: Region, mut r: Random, at: world.BlockPos) {
+    for i in 0..r.next_below(ore.size + 1) {
+        let reach = std.num.min(i, SCATTER_REACH)
+        let x = at.x + scatter(mut r, reach)
+        let y = at.y + scatter(mut r, reach)
+        let z = at.z + scatter(mut r, reach)
+        replace_with_ore(ore, mut land, mut r, world.BlockPos { x, y, z })
+    }
+}
+
+priv fn scatter(mut r: Random, reach: i32) -> i32 {
+    let first = r.next_f32()
+    std.f32.floor((first - r.next_f32()) * reach.to_f32() + 0.5).to_i32()
+}
+
+priv fn replace_with_ore(ore: Ore, mut land: Region, mut r: Random, at: world.BlockPos) {
+    let old = land.block(at)
+    for (target, state) in ore.targets {
+        if !target.passes(old, at.y, mut r) { continue }
+        if ore.air_discard <= 0.0 || (ore.air_discard < 1.0 && r.next_f32() >= ore.air_discard) || !land.touches_air(at) {
+            land.set(at, state)
+        }
+        return
+    }
+}
+
+@derive(Copy)
+priv struct OreBall { center: world.Vec3, radius: f64 }
+
+/// The balls of a vein. Those inside another one get a radius below zero.
+priv fn ore_balls(size: i32, from: world.Vec3, to: world.Vec3, mut r: Random) -> Vec<OreBall> {
+    let balls: Vec<OreBall> = Vec.with_capacity(size.to_u64())
+    let largest: f64 = 0.0
+    for i in 0..size {
+        let along = i.to_f32() / size.to_f32()
+        let t = along.to_f64()
+        let swell = r.next_f64() * size.to_f64() / 16.0
+        let radius = ((table_sin((PI * along).to_f64()) + 1.0).to_f64() * swell + 1.0) / 2.0
+        largest = std.num.max(largest, radius)
+        balls.push(OreBall {
+            center: world.Vec3 { x: from.x + t * (to.x - from.x), y: from.y + t * (to.y - from.y), z: from.z + t * (to.z - from.z) }
+            radius
+        })
+    }
+    let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z)
+    let apart = std.f64.sqrt(dx * dx + dy * dy + dz * dz) / size.to_f64()
+    for i in 0..balls.len() {
+        let radius = balls[i].radius
+        if radius <= 0.0 { continue }
+        for j in i + 1..balls.len() {
+            if balls[j].radius <= 0.0 { continue }
+            let distance = (j - i).to_f64() * apart
+            let larger = radius - balls[j].radius
+            if larger * larger > distance * distance {
+                if larger <= 0.0 {
+                    balls[i].radius = -1.0
+                    break
+                }
+                balls[j].radius = -1.0
+            }
+            if distance > largest { break }
+        }
+    }
+    balls
+}
+
+/// The lowest and highest block of a vein in each column of a square. What lies between belongs to it too.
+priv struct OreColumns {
+    min_x: i32
+    min_z: i32
+    width: i32
+    /// By x, then z.
+    spans: Vec<(i32, i32)>
+}
+
+const NO_SPAN: (i32, i32) = (2147483646, -2147483647)
+
+priv fn OreColumns.add_ball(mut c: OreColumns, ball: OreBall, height: world.Height) {
+    let (at, r) = (ball.center, ball.radius)
+    let first_x = std.num.max(floor_i32(at.x - r), c.min_x)
+    let first_z = std.num.max(floor_i32(at.z - r), c.min_z)
+    let last_x = clamp_i32(floor_i32(at.x + r), first_x, c.min_x + c.width - 1)
+    let last_z = clamp_i32(floor_i32(at.z + r), first_z, c.min_z + c.width - 1)
+    for x in first_x..last_x + 1 {
+        let dx = x.to_f64() + 0.5 - at.x
+        let row = r * r - dx * dx
+        if row <= 0.0 { continue }
+        for z in first_z..last_z + 1 {
+            let dz = z.to_f64() + 0.5 - at.z
+            let left = row - dz * dz
+            if left <= 0.0 { continue }
+            let half = std.f64.sqrt(left)
+            let low = std.num.max(floor_i32(at.y - 0.5 - half) + 1, height.min_y())
+            let high = std.num.min(std.f64.ceil(at.y - 0.5 + half).to_i32() - 1, height.end_y() - 1)
+            if low > high { continue }
+            let i = ((x - c.min_x) * c.width + z - c.min_z).to_u64()
+            c.spans[i] = (std.num.min(c.spans[i].0, low), std.num.max(c.spans[i].1, high))
+        }
+    }
+}
+
+priv fn read_ore(json: std.json.Cursor) -> Ore fails { std.json.Bad, DataError } {
+    let size = small_i32(json.field("size")?)?
+    if size < 0 || size > MOST_ORE_SIZE { fail unsupported("an ore's size is out of range") }
+    let targets: Vec<(BlockTest, u16)> = []
+    let items = json.field("targets")?
+    while items.next_elem()? is .Some(item) { targets.push((read_block_test(item.field("target")?)?, read_state(item.field("state")?)?)) }
+    Ore { targets, size, air_discard: json_f32(json.field("discard_chance_on_air_exposure")?)? }
+}
