@@ -1,0 +1,186 @@
+/// Questions about the blocks around a place, which decide what grows there.
+namespace terrain
+
+pub enum BlockPredicate {
+    Always
+    /// The block at an offset is one of these.
+    IsOneOf { dx: i32, dy: i32, dz: i32, set: StateSet }
+    Survives { dx: i32, dy: i32, dz: i32, state: world.BlockState }
+    Below { map: HeightKind }
+    Heights { low: i32, high: i32 }
+    InDimension { dy: i32 }
+    InBiome { set: Vec<bool> }
+    /// Holds everywhere in a box. `check` has one element.
+    Throughout { low: (i32, i32, i32), high: (i32, i32, i32), check: Vec<BlockPredicate> }
+    All { tests: Vec<BlockPredicate> }
+    Any { tests: Vec<BlockPredicate> }
+    /// `check` has one element.
+    Not { check: Vec<BlockPredicate> }
+}
+
+pub fn BlockPredicate.holds(p: BlockPredicate, land: Region, at: world.BlockPos) -> bool {
+    match p {
+        .Always => true
+        .IsOneOf { dx, dy, dz, set } => set.contains(land.block(moved(at, dx, dy, dz)))
+        .Survives { dx, dy, dz, state } => blocks.survives(land, moved(at, dx, dy, dz), state)
+        .Below { map } => at.y < land.height_of(map, at.x, at.z)
+        .Heights { low, high } => at.y >= low && at.y <= high
+        .InDimension { dy } => land.height.contains(at.y + dy)
+        .InBiome { set } => if land.biome(at) is .Some(biome) { set[biome.to_u64()] } else { false }
+        .Throughout { low, high, check } => {
+            for x in low.0..high.0 + 1 {
+                for z in low.2..high.2 + 1 {
+                    for y in low.1..high.1 + 1 { if !check[0].holds(land, moved(at, x, y, z)) { return false } }
+                }
+            }
+            true
+        }
+        .All { tests } => {
+            for t in tests { if !t.holds(land, at) { return false } }
+            true
+        }
+        .Any { tests } => {
+            for t in tests { if t.holds(land, at) { return true } }
+            false
+        }
+        .Not { check } => !check[0].holds(land, at)
+    }
+}
+
+priv fn moved(at: world.BlockPos, dx: i32, dy: i32, dz: i32) -> world.BlockPos {
+    world.BlockPos { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+}
+
+/// How deep features and predicates in a data pack can hold others.
+const MOST_NESTING: u32 = 32
+
+priv fn read_predicate(json: std.json.Cursor, heights: HeightRange, depth: u32 = 0) -> BlockPredicate fails { std.json.Bad, DataError } {
+    if depth > MOST_NESTING { fail unsupported("block predicates are nested too deeply") }
+    let kind = local_name(json.field("type")?.as_str()?)
+    let (dx, dy, dz) = if json.opt_field("offset")? is .Some(offset) { read_offset(offset)? } else { (0i32, 0i32, 0i32) }
+    match kind {
+        // Nothing else is there while a chunk is made.
+        "true" | "unobstructed" => .Always
+        "matching_block_tag" => .IsOneOf { dx, dy, dz, set: tagged_states(json.field("tag")?.as_str()?)? }
+        "matching_blocks" => .IsOneOf { dx, dy, dz, set: read_block_set(json.field("blocks")?)? }
+        "matching_fluids" => .IsOneOf { dx, dy, dz, set: read_fluid_set(json)? }
+        "solid" => .IsOneOf { dx, dy, dz, set: states_with(.Solid) }
+        "replaceable" => .IsOneOf { dx, dy, dz, set: states_with(.Replaceable) }
+        "has_sturdy_face" => .IsOneOf { dx, dy, dz, set: states_with(sturdy_flag(read_face(json.field("direction")?)?)) }
+        "would_survive" => .Survives { dx, dy, dz, state: world.BlockState { id: read_state(json.field("state")?)? } }
+        "below_heightmap" => .Below { map: read_height_kind(json.field("heightmap")?)? }
+        "height_range" => .Heights { low: heights.resolve(json.field("min_inclusive")?)?, high: heights.resolve(json.field("max_inclusive")?)? }
+        "inside_world_bounds" => .InDimension { dy }
+        "matching_biomes" => .InBiome { set: read_biome_set(json.field("biomes")?)? }
+        "volume_match" => .Throughout {
+            low: read_offset(json.field("min")?)?
+            high: read_offset(json.field("max")?)?
+            check: [read_predicate(json.field("match")?, heights, depth + 1)?]
+        }
+        "all_of" => .All { tests: read_predicates(json, heights, depth + 1)? }
+        "any_of" => .Any { tests: read_predicates(json, heights, depth + 1)? }
+        "not" => .Not { check: [read_predicate(json.field("predicate")?, heights, depth + 1)?] }
+        _ => fail unsupported("unknown block predicate $kind")
+    }
+}
+
+priv fn read_predicates(json: std.json.Cursor, heights: HeightRange, depth: u32) -> Vec<BlockPredicate> fails { std.json.Bad, DataError } {
+    let list: Vec<BlockPredicate> = []
+    let items = json.field("predicates")?
+    while items.next_elem()? is .Some(item) { list.push(read_predicate(item, heights, depth)?) }
+    list
+}
+
+/// Reads `[x, y, z]`, each at most 16.
+priv fn read_offset(json: std.json.Cursor) -> (i32, i32, i32) fails { std.json.Bad, DataError } {
+    let values: Vec<i32> = []
+    let items = json
+    while items.next_elem()? is .Some(item) {
+        let value = small_i32(item)?
+        if value < -16 || value > 16 { fail unsupported("an offset out of range") }
+        values.push(value)
+    }
+    if values.len() != 3 { fail unsupported("an offset without three numbers") }
+    (values[0], values[1], values[2])
+}
+
+priv fn read_face(json: std.json.Cursor) -> world.Face fails { std.json.Bad, DataError } {
+    match json.as_str()? {
+        "down" => .Down
+        "up" => .Up
+        "north" => .North
+        "south" => .South
+        "west" => .West
+        "east" => .East
+        _ => fail unsupported("unknown direction")
+    }
+}
+
+priv fn sturdy_flag(face: world.Face) -> gamedata.StateFlag {
+    match face {
+        .Down => .SturdyDown
+        .Up => .SturdyUp
+        .North => .SturdyNorth
+        .South => .SturdySouth
+        .West => .SturdyWest
+        .East => .SturdyEast
+    }
+}
+
+priv fn states_with(flag: gamedata.StateFlag) -> StateSet { states_where({ facts => facts.has(flag) }) }
+
+priv fn states_where(wanted: |gamedata.StateFacts| -> bool) -> StateSet {
+    let set = StateSet {}
+    let state: u16 = 0
+    while gamedata.is_state(world.BlockState { id: state }) {
+        if wanted(gamedata.facts(world.BlockState { id: state })) { set.add(state) }
+        state += 1
+    }
+    set
+}
+
+/// Reads one block, a list of them or a tag.
+priv fn read_block_set(json: std.json.Cursor) -> StateSet fails { std.json.Bad, DataError } {
+    if json.kind()? == .Str {
+        let name = json.as_str()?
+        if name.starts_with("#") { return tagged_states(name.replace("#", ""))? }
+    }
+    let set = StateSet {}
+    for name in read_name_list(json, "blocks")? { set.add_block(block_named(name)?) }
+    set
+}
+
+/// Reads which fluids match, and whether only their sources do.
+priv fn read_fluid_set(json: std.json.Cursor) -> StateSet fails { std.json.Bad, DataError } {
+    let fluids: Vec<u8> = []
+    for name in read_name_list(json.field("fluids")?, "fluids")? {
+        let .Some(id) = gamedata.registry.FLUID.id_of("minecraft:$name") else { fail unsupported("unknown fluid $name") }
+        fluids.push(id.to_u8())
+    }
+    let source = if json.opt_field("state")? is .Some(state) {
+        if state.field("source")?.as_str()? != "true" { fail unsupported("only sources of fluids can be told apart") }
+        true
+    } else { false }
+    states_where({ facts => fluids.contains(facts.fluid) && (!source || facts.fluid_level == 8) })
+}
+
+/// Which heights to go by.
+@derive(Copy)
+pub enum HeightKind {
+    /// As decoration goes on.
+    Now { map: world.HeightmapKind }
+    /// Before any decoration.
+    Before { map: world.HeightmapKind }
+}
+
+priv fn read_height_kind(json: std.json.Cursor) -> HeightKind fails { std.json.Bad, DataError } {
+    match json.as_str()? {
+        "WORLD_SURFACE" => .Now { map: .WorldSurface }
+        "OCEAN_FLOOR" => .Now { map: .OceanFloor }
+        "MOTION_BLOCKING" => .Now { map: .MotionBlocking }
+        "MOTION_BLOCKING_NO_LEAVES" => .Now { map: .MotionBlockingNoLeaves }
+        "WORLD_SURFACE_WG" => .Before { map: .WorldSurface }
+        "OCEAN_FLOOR_WG" => .Before { map: .OceanFloor }
+        _ => fail unsupported("unknown heightmap")
+    }
+}

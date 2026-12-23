@@ -12,28 +12,64 @@ priv struct Decorations { features: Vec<PlacedFeature> = [] }
 
 priv struct PlacedFeature {
     turn: FeatureTurn
-    feature: Feature
-    placement: Vec<Modifier>
+    planting: Planting
     /// By biome id, whether it starts where that biome is near.
     starts_in: Vec<bool>
     /// By biome id, whether that biome has it in any step.
     grows_in: Vec<bool>
 }
 
-priv enum Feature {
+/// A feature and where to put it.
+pub struct Planting {
+    priv feature: Feature
+    priv placement: Vec<Modifier>
+}
+
+pub enum Feature {
     Ore { ore: Ore }
     ScatteredOre { ore: Ore }
+    /// One block, such as a flower.
+    Block { choice: StateChoice }
+    Column { column: Column }
+    Pillar { pillar: Pillar }
+    /// The first one that its chance picks, or else the last.
+    FirstPicked { options: Vec<(f32, Planting)>, other: Vec<Planting> }
+    Weighted { total: i32, options: Vec<(i32, Planting)> }
+    AnyOf { options: Vec<Planting> }
+    /// The first or the second, evenly.
+    Either { options: Vec<Planting> }
+    /// One after another, until one finds no place.
+    Sequence { parts: Vec<Planting> }
+    Together { parts: Vec<Planting> }
+    Nothing
 }
 
 /// Turns one place into the places to go on with.
-priv enum Modifier {
+pub enum Modifier {
     Count { count: IntProvider }
+    /// As many as there are blocks with room above them, each time in all layers of caves below.
+    EveryLayer { count: IntProvider }
+    /// More where the noise is high.
+    NoiseCount { ratio: i32, scale: f64, offset: f64 }
+    /// One of two counts, by the noise.
+    NoiseSteps { level: f64, below: i32, above: i32 }
     /// A random column of the chunk.
     InSquare
     Height { height: HeightProvider }
+    OnGround { map: HeightKind }
+    Offset { x: IntProvider, y: IntProvider, z: IntProvider }
+    /// The first place on the way up or down where `target` holds, as long as `allowed` does.
+    Scan { way: world.Face, target: BlockPredicate, allowed: BlockPredicate, steps: i32 }
+    Fixed { places: Vec<world.BlockPos> }
+    /// One of these, evenly.
+    OneOf { modifiers: Vec<Modifier> }
     /// Only where the biome has the feature.
     InBiome
+    Where { check: BlockPredicate }
     Chance { chance: f32 }
+    WaterDepth { most: i32 }
+    /// How far from the ground it may be.
+    NearGround { map: HeightKind, low: i32, high: i32 }
 }
 
 /// What the chunk at `pos` adds to itself and its neighbors.
@@ -54,7 +90,7 @@ priv fn decorate(d: Decorations, seed: i64, mut land: Region) -> Decoration {
     for placed in d.features {
         if !starts_near(placed, near) { continue }
         random.set_feature_seed(decoration_seed, placed.turn.index.to_i32(), placed.turn.step.to_i32())
-        place(placed, mut land, mut random, origin)
+        let _ = place_planting(placed.planting, placed.grows_in, mut land, mut random, origin)
     }
     Decoration { pos, changes: land.take_changes() }
 }
@@ -64,38 +100,171 @@ priv fn starts_near(placed: PlacedFeature, near: [bool]) -> bool {
     false
 }
 
-/// Places a feature wherever its placement says. Each place goes through all modifiers before the next
-/// one starts, because they share the random numbers.
-priv fn place(placed: PlacedFeature, mut land: Region, mut r: Random, origin: world.BlockPos) {
+/// Places a feature wherever its placement says, and answers whether any came of it. Each place goes
+/// through all modifiers before the next one starts, because they share the random numbers.
+/// `biomes` says, by id, where the feature may grow.
+priv fn place_planting(p: Planting, biomes: [bool], mut land: Region, mut r: Random, origin: world.BlockPos) -> bool {
     let waiting: Vec<(world.BlockPos, u64)> = [(origin, 0)]
     let next: Vec<world.BlockPos> = []
+    let any = false
     while waiting.try_pop() is .Some((at, done)) {
-        if done == placed.placement.len() {
-            place_feature(placed.feature, mut land, mut r, at)
+        if done == p.placement.len() {
+            if place_feature(p.feature, mut land, mut r, at) { any = true }
             continue
         }
         next.clear()
-        modify(placed.placement[done], placed, land, mut r, at, mut next)
+        modify(p.placement[done], biomes, land, mut r, at, mut next)
         while next.try_pop() is .Some(to) { waiting.push((to, done + 1)) }
     }
+    any
 }
 
-priv fn modify(m: Modifier, placed: PlacedFeature, land: Region, mut r: Random, at: world.BlockPos, mut out: Vec<world.BlockPos>) {
+priv fn modify(m: Modifier, biomes: [bool], land: Region, mut r: Random, at: world.BlockPos, mut out: Vec<world.BlockPos>) {
     match m {
         .Count { count } => for _ in 0..draw_int(count, mut r) { out.push(at) }
+        .EveryLayer { count } => every_layer(count, land, mut r, at, mut out)
+        .NoiseCount { ratio, scale, offset } => {
+            let noise = land.patches.detail.sample_2d(at.x.to_f64() / scale, at.z.to_f64() / scale)
+            for _ in 0..clamp_i32(std.f64.ceil((noise.to_f64() + offset) * ratio.to_f64()).to_i32(), 0, MOST_NOISE_PLACES) { out.push(at) }
+        }
+        .NoiseSteps { level, below, above } => {
+            let noise = land.patches.detail.sample_2d(at.x.to_f64() / 200.0, at.z.to_f64() / 200.0)
+            for _ in 0..(if noise.to_f64() < level { below } else { above }) { out.push(at) }
+        }
         .InSquare => {
             let x = at.x + r.next_below(16)
             out.push(world.BlockPos { x, y: at.y, z: at.z + r.next_below(16) })
         }
         .Height { height } => out.push(world.BlockPos { y: draw_height(height, mut r), ..at })
-        .InBiome => if land.biome(at) is .Some(biome) { if placed.grows_in[biome.to_u64()] { out.push(at) } }
+        .OnGround { map } => {
+            let y = land.height_of(map, at.x, at.z)
+            if y > land.height.min_y() { out.push(world.BlockPos { y, ..at }) }
+        }
+        .Offset { x, y, z } => {
+            let (dx, dy) = (draw_int(x, mut r), draw_int(y, mut r))
+            out.push(moved(at, dx, dy, draw_int(z, mut r)))
+        }
+        .Scan { way, target, allowed, steps } => if scan(way, target, allowed, steps, land, at) is .Some(found) { out.push(found) }
+        .Fixed { places } => for place in places { if place.chunk() == at.chunk() { out.push(place) } }
+        .OneOf { modifiers } => {
+            let pick = r.next_below(modifiers.len().to_i32()).to_u64()
+            modify(modifiers[pick], biomes, land, mut r, at, mut out)
+        }
+        .InBiome => if land.biome(at) is .Some(biome) { if biome.to_u64() < biomes.len && biomes[biome.to_u64()] { out.push(at) } }
+        .Where { check } => if check.holds(land, at) { out.push(at) }
         .Chance { chance } => if r.next_f32() < chance { out.push(at) }
+        .WaterDepth { most } => {
+            let floor = land.height_of(.Now { map: .OceanFloor }, at.x, at.z)
+            if land.height_of(.Now { map: .WorldSurface }, at.x, at.z) - floor <= most { out.push(at) }
+        }
+        .NearGround { map, low, high } => {
+            let above = at.y - land.height_of(map, at.x, at.z)
+            if above >= low && above <= high { out.push(at) }
+        }
     }
 }
 
-priv fn place_feature(f: Feature, mut land: Region, mut r: Random, at: world.BlockPos) {
+/// The largest count that noise can give, which only a broken data pack reaches.
+const MOST_NOISE_PLACES: i32 = 4096
+
+priv fn scan(
+    way: world.Face, target: BlockPredicate, allowed: BlockPredicate, steps: i32, land: Region, from: world.BlockPos,
+) -> Option<world.BlockPos> {
+    if !allowed.holds(land, from) { return .None }
+    let at = from
+    for _ in 0..steps {
+        if target.holds(land, at) { return .Some(at) }
+        at = at.neighbor(way)
+        if !land.height.contains(at.y) { return .None }
+        if !allowed.holds(land, at) { break }
+    }
+    if target.holds(land, at) { .Some(at) } else { .None }
+}
+
+/// Goes down layer by layer until one has no ground at any of the places tried.
+priv fn every_layer(count: IntProvider, land: Region, mut r: Random, at: world.BlockPos, mut out: Vec<world.BlockPos>) {
+    let layer: i32 = 0
+    loop {
+        let any = false
+        let i: i32 = 0
+        // Vanilla draws the count again before each place.
+        while i < draw_int(count, mut r) {
+            let x = at.x + r.next_below(16)
+            let z = at.z + r.next_below(16)
+            if ground_below(land, x, z, layer) is .Some(y) {
+                out.push(world.BlockPos { x, y, z })
+                any = true
+            }
+            i += 1
+        }
+        if !any { return }
+        layer += 1
+    }
+}
+
+/// The height of the ground with room above it, after passing `skip` others from the top.
+priv fn ground_below(land: Region, x: i32, z: i32, skip: i32) -> Option<i32> {
+    let left = skip
+    let y = land.height_of(.Now { map: .MotionBlocking }, x, z)
+    let is_free = is_open(land.block(world.BlockPos { x, y, z }))
+    while y > land.height.min_y() {
+        let below = land.block(world.BlockPos { x, y: y - 1, z })
+        let below_free = is_open(below)
+        if is_free && !below_free && below != gamedata.state.BEDROCK.id {
+            if left == 0 { return .Some(y) }
+            left -= 1
+        }
+        is_free = below_free
+        y -= 1
+    }
+    .None
+}
+
+/// Air, water or lava.
+priv fn is_open(state: u16) -> bool {
+    let block = gamedata.block_of(world.BlockState { id: state })
+    block == gamedata.block.WATER || block == gamedata.block.LAVA || gamedata.facts(world.BlockState { id: state }).has(.Air)
+}
+
+/// Places a feature at one place. Answers whether vanilla would say that it worked, which sequences go by.
+priv fn place_feature(f: Feature, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
     match f {
         .Ore { ore } => place_ore(ore, mut land, mut r, at)
         .ScatteredOre { ore } => scatter_ore(ore, mut land, mut r, at)
+        .Block { choice } => place_block(choice, mut land, mut r, at)
+        .Column { column } => place_column(column, mut land, mut r, at)
+        .Pillar { pillar } => place_pillar(pillar, mut land, mut r, at)
+        .FirstPicked { options, other } => {
+            for (chance, planting) in options {
+                if r.next_f32() < chance { return place_planting(planting, [], mut land, mut r, at) }
+            }
+            place_planting(other[0], [], mut land, mut r, at)
+        }
+        .Weighted { total, options } => {
+            let left = below(mut r, total)
+            for (weight, planting) in options {
+                left -= weight
+                if left < 0 { return place_planting(planting, [], mut land, mut r, at) }
+            }
+            false
+        }
+        .AnyOf { options } => {
+            let pick = r.next_below(options.len().to_i32()).to_u64()
+            place_planting(options[pick], [], mut land, mut r, at)
+        }
+        .Either { options } => {
+            let pick: u64 = if r.next_bool() { 0 } else { 1 }
+            place_planting(options[pick], [], mut land, mut r, at)
+        }
+        .Sequence { parts } => {
+            for part in parts { if !place_planting(part, [], mut land, mut r, at) { return false } }
+            true
+        }
+        .Together { parts } => {
+            let any = false
+            for part in parts { if place_planting(part, [], mut land, mut r, at) { any = true } }
+            any
+        }
+        .Nothing => true
     }
 }
