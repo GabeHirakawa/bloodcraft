@@ -211,6 +211,10 @@ class Stack:
     map: int | None = None
     #: What a cartography table is about to do to a map: 0 locks it and 1 enlarges it.
     map_work: int | None = None
+    #: What is written in a book, by pages.
+    pages: tuple[str, ...] = ()
+    #: The title and the author of a signed book.
+    signed: tuple[str, str] | None = None
 
 
 @dataclass
@@ -281,6 +285,8 @@ class Player:
         self.maps: dict[int, Map] = {}
         #: The last sign that the server opened for writing, and whether that was its front.
         self.editor: tuple[Position, bool] | None = None
+        #: How often the server had this player open the book in their hand.
+        self.books_opened = 0
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
         self._sequence = 0
@@ -592,6 +598,10 @@ class Player:
     def _play_open_sign_editor(self, r: Reader) -> None:
         self.editor = (r.block_pos(), r.boolean())
 
+    def _play_open_book(self, r: Reader) -> None:
+        r.varint()
+        self.books_opened += 1
+
     def _play_section_blocks_update(self, r: Reader) -> None:
         x, y, z = r.section_pos()
         for _ in range(r.count(4096)):
@@ -888,11 +898,25 @@ class Player:
                 stack = replace(stack, map=r.varint())
             elif component == known["map_post_processing"]:
                 stack = replace(stack, map_work=r.varint())
+            elif component == known["writable_book_content"]:
+                stack = replace(stack, pages=tuple(r.many(lambda: self._filtered(r, r.string))))
+            elif component == known["written_book_content"]:
+                signed = self._filtered(r, r.string), r.string()
+                r.varint()  # How often it was copied.
+                stack = replace(stack, signed=signed, pages=tuple(r.many(lambda: self._filtered(r, r.nbt))))
+                r.boolean()
             else:
                 raise WireError(f"test players cannot read component {component}")
         for _ in range(removed):
             r.varint()
         return stack
+
+    def _filtered(self, r: Reader, read: Callable[[], Any]) -> Any:
+        """Text that may come once more, without bad words."""
+        value = read()
+        if r.boolean():
+            read()
+        return value
 
     def _play_container_set_content(self, r: Reader) -> None:
         window = r.varint()
@@ -1103,6 +1127,12 @@ class Player:
         self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
         return self._sequence
 
+    def touch(self, pos: Position, face: int, x: float, y: float, z: float) -> None:
+        """Use the held item at a point of a block's side. The faces 2 to 5 are north, south, west and east."""
+        self._sequence += 1
+        body = Writer().varint(0).block_pos(pos).varint(face).f32(x).f32(y).f32(z)
+        self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
+
     def use(self, yaw: float, pitch: float) -> int:
         """Use the held item on whatever is in this direction."""
         self._sequence += 1
@@ -1125,6 +1155,16 @@ class Player:
         for line in lines:
             body.string(line)
         self.connection.send("sign_update", body.varint(front))
+
+    def write_book(self, slot: int, pages: list[str], title: str | None = None) -> None:
+        """Write into the book in a slot of the hotbar. With a title, sign it."""
+        body = Writer().varint(slot).varint(len(pages))
+        for page in pages:
+            body.string(page)
+        body.boolean(title is not None)
+        if title is not None:
+            body.string(title)
+        self.connection.send("edit_book", body)
 
     def pick(self, pos: Position, with_data: bool) -> None:
         """Press the pick block key, with or without the control key."""

@@ -1,0 +1,473 @@
+/// Blocks that players put single items into without a window: lecterns, jukeboxes, bookshelves, shelves,
+/// campfires and decorated pots.
+namespace bloodcraft
+
+/// Sounds that clients know by number.
+priv const SONG_STARTS: i32 = 1010
+priv const SONG_STOPS: i32 = 1011
+priv const PAGE_TURNS: i32 = 1043
+/// The buttons of a lectern's window. Those from `FIRST_PAGE` on open a page.
+priv const PAGE_BACK: u32 = 1
+priv const PAGE_ON: u32 = 2
+priv const TAKE_BOOK: u32 = 3
+priv const FIRST_PAGE: u32 = 100
+/// How clients shake a pot.
+priv const POT_TAKES: u8 = 0
+priv const POT_REFUSES: u8 = 1
+
+/// A right click on one of these blocks. False if it does nothing, so that the item gets its turn.
+pub fn Game.use_display(mut game: Game, who: u64, use_: protocol.BlockUse) -> bool {
+    let pos = use_.pos
+    let .Some(kind) = game.storage_at(pos) else { return false }
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    let by_main = use_.hand is .Main
+    if game.players[who].mode is .Spectator {
+        return kind.works_as is .Lectern && has_flag(state, "has_book") && game.open_lectern(who, pos)
+    }
+    match kind.works_as {
+        .Lectern => game.use_lectern(who, use_.hand, pos, state)
+        .Jukebox => game.use_jukebox(who, use_.hand, pos, state)
+        .Bookshelf => {
+            let part = machines.clicked_part(blocks.facing_of(state), use_.face, use_.cursor, 2, 3)
+            game.use_bookshelf(who, use_.hand, pos, part)
+        }
+        .Shelf => {
+            let part = machines.clicked_part(blocks.facing_of(state), use_.face, use_.cursor, 1, 3)
+            if !by_main { return false }
+            let .Some(slot) = part else { return false }
+            if has_flag(state, "powered") { return game.swap_hotbar(who, pos) }
+            game.swap_with_shelf(who, pos, slot)
+        }
+        .Campfire => game.put_on_fire(who, use_.hand, pos)
+        .Pot => game.use_pot(who, use_.hand, pos)
+        _ => false
+    }
+}
+
+priv fn has_flag(state: world.BlockState, name: str) -> bool { gamedata.property(state, name) == .Some("true") }
+
+/// Puts a stack into a slot of the block at `pos`, and answers what was there.
+priv fn Game.swap_slot(
+    mut game: Game, pos: world.BlockPos, slot: u64, move stack: Option<items.ItemStack>,
+) -> Option<items.ItemStack> {
+    let .Some(kind) = game.storage_at(pos) else { return stack }
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if slot < storage.slots.len() { std.mem.swap(mut storage.slots[slot], mut stack) }
+    }
+    stack
+}
+
+/// What is in a slot of the block at `pos`.
+pub fn Game.in_slot(game: Game, pos: world.BlockPos, slot: u64) -> Option<items.ItemStack> {
+    let storage = game.chunks.systems.containers.blocks.get_view(pos)?
+    if slot < storage.slots.len() { storage.slots[slot].clone() } else { .None }
+}
+
+/// One of the stack in a hand, which the player gives away.
+priv fn Game.give_one(mut game: Game, who: u64, hand: protocol.Hand) -> Option<items.ItemStack> {
+    let .Some(stack) = game.players[who].item_in(hand).to_owned() else { return .None }
+    game.take_held(who, hand)
+    .Some(items.ItemStack { count: 1, ..stack })
+}
+
+/// Call this after a change of the items in one of these blocks. Its state and its music follow them.
+pub fn Game.settle_display(mut game: Game, pos: world.BlockPos) {
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return }
+    let entity = storage.kind
+    let filled = [slot is .Some(_) for slot in storage.slots]
+    if is_shown(entity) { game.chunks.systems.containers.news.push(pos) }
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if entity == gamedata.block_entity.JUKEBOX {
+        if has_flag(state, "has_record") == filled[0] { return }
+        if filled[0] { game.start_song(pos) } else { game.stop_song(pos) }
+    } else if entity == gamedata.block_entity.CHISELED_BOOKSHELF {
+        let now = state
+        for i in 0..filled.len() {
+            let name = "slot_${i}_occupied"
+            if has_flag(state, name) == filled[i] { continue }
+            now = with_flag(now, name, filled[i])
+            let _ = game.chunks.systems.containers.blocks.modify(pos) { mut each => each.machine = .Bookshelf(i.to_i32()) }
+        }
+        if now != state { let _ = game.change_block(pos, now) }
+    }
+}
+
+// Lecterns
+
+priv fn Game.use_lectern(
+    mut game: Game, who: u64, hand: protocol.Hand, pos: world.BlockPos, state: world.BlockState,
+) -> bool {
+    if has_flag(state, "has_book") { return hand is .Main && game.open_lectern(who, pos) }
+    let .Some(stack) = game.players[who].item_in(hand).to_owned() else { return false }
+    // Whatever else is in the main hand does not get used on a lectern.
+    if !gamedata.item_tag.LECTERN_BOOKS.contains(stack.item.id) { return hand is .Main }
+    let _ = game.swap_slot(pos, 0, game.give_one(who, hand))
+    game.set_page(pos, 0)
+    let _ = game.change_block(pos, with_flag(with_flag(state, "powered", false), "has_book", true))
+    game.update_power(pos)
+    game.slots_changed(pos)
+    game.play_block_sound(pos, gamedata.sound.ITEM_BOOK_PUT, 1.0, 1.0, .None)
+    true
+}
+
+priv fn Game.open_lectern(mut game: Game, who: u64, pos: world.BlockPos) -> bool {
+    let title = protocol.Text.translated("container.lectern").to_nbt()
+    game.open_window(who, .Lectern, gamedata.menu.LECTERN, title, .Block(pos))
+    true
+}
+
+/// Opens a page of the book on the lectern at `pos`. Answers whether it is another one.
+priv fn Game.set_page(mut game: Game, pos: world.BlockPos, page: i64) -> bool {
+    let turned = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Lectern(lectern) {
+            turned = lectern.turn_to(page, storage.slots[0])
+            storage.machine = .Lectern(lectern)
+        }
+    }
+    turned
+}
+
+/// A button in the window of a lectern.
+pub fn Game.press_lectern(mut game: Game, who: u64, button: u32) {
+    let .Block(pos) = game.players[who].window.source else { return }
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if button == TAKE_BOOK {
+        if !(game.players[who].mode is .Survival | .Creative) { return }
+        let .Some(book) = game.swap_slot(pos, 0, .None) else { return }
+        game.set_page(pos, 0)
+        let _ = game.change_block(pos, with_flag(with_flag(state, "powered", false), "has_book", false))
+        game.update_power(pos)
+        game.slots_changed(pos)
+        game.give_or_drop(who, book)
+        return
+    }
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return }
+    let .Lectern(lectern) = storage.machine else { return }
+    let page = match button {
+        PAGE_BACK => lectern.page.to_i64() - 1,
+        PAGE_ON => lectern.page.to_i64() + 1,
+        _ => if button >= FIRST_PAGE { (button - FIRST_PAGE).to_i64() } else { return },
+    }
+    if !game.set_page(pos, page) { return }
+    let rules = game.chunks.lend_rules()
+    rules.turn_page(mut game, pos, state)
+    game.finish_rules(rules)
+    game.show_event(pos, PAGE_TURNS)
+    game.slots_changed(pos)
+}
+
+// Jukeboxes
+
+priv fn Game.use_jukebox(
+    mut game: Game, who: u64, hand: protocol.Hand, pos: world.BlockPos, state: world.BlockState,
+) -> bool {
+    if has_flag(state, "has_record") {
+        if hand is .Off { return false }
+        let .Some(disc) = game.swap_slot(pos, 0, .None) else { return false }
+        game.pop_disc(pos, disc)
+        game.slots_changed(pos)
+        return true
+    }
+    let .Some(stack) = game.players[who].item_in(hand).to_owned() else { return false }
+    if !machines.is_disc(stack) { return false }
+    let _ = game.swap_slot(pos, 0, game.give_one(who, hand))
+    game.slots_changed(pos)
+    true
+}
+
+/// Throws a disc out on top. A chest there may be in the way.
+priv fn Game.pop_disc(mut game: Game, pos: world.BlockPos, move disc: items.ItemStack) {
+    let offset = if game.block_at(pos.neighbor(.Up)) is .Some(above) && gamedata.block_tag.JUKEBOX_CONTAINERS.contains(above.id) {
+        world.Vec3 { x: 0.5, y: 2.2, z: 0.5 }
+    } else {
+        world.Vec3 {
+            x: 0.5 + game.entities.random.range_f64(-0.35, 0.35)
+            y: 1.01
+            z: 0.5 + game.entities.random.range_f64(-0.35, 0.35)
+        }
+    }
+    let velocity = game.scatter()
+    let _ = game.drop_item(physics.add(physics.corner(pos), offset), velocity, disc, USUAL_PICKUP_DELAY)
+}
+
+/// Plays the disc in the jukebox at `pos` from its beginning.
+priv fn Game.start_song(mut game: Game, pos: world.BlockPos) {
+    let found: Option<machines.Song> = .None
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Jukebox(jukebox) && storage.slots[0] is .Some(disc) {
+            found = machines.song_on(disc)
+            if found is .Some(song) { jukebox.play(song) }
+            storage.machine = .Jukebox(jukebox)
+        }
+    }
+    game.show_disc(pos, true)
+    if found is .Some(song) { game.show_event(pos, SONG_STARTS, song.id.to_i32()) }
+    game.update_power(pos)
+}
+
+priv fn Game.stop_song(mut game: Game, pos: world.BlockPos) {
+    let was_playing = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Jukebox(jukebox) {
+            was_playing = jukebox.stop()
+            storage.machine = .Jukebox(jukebox)
+        }
+    }
+    game.show_disc(pos, false)
+    if was_playing { game.show_event(pos, SONG_STOPS) }
+    game.update_power(pos)
+}
+
+priv fn Game.show_disc(mut game: Game, pos: world.BlockPos, inside: bool) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let _ = game.chunks.set_block(pos, with_flag(state, "has_record", inside))
+}
+
+/// Whether the block at `pos` is a jukebox that plays. It powers what is around it.
+pub fn Game.is_playing(game: Game, pos: world.BlockPos) -> bool {
+    match game.chunks.systems.containers.blocks.get_view(pos) {
+        .Some(storage) => storage.machine is .Jukebox(jukebox) && jukebox.playing is .Some(_),
+        .None => false,
+    }
+}
+
+/// Has the jukebox at `pos` play for a tick. Answers whether there is more to do. With a chest on top,
+/// it plays the discs in there one after another.
+pub fn Game.tick_jukebox(mut game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let is_list = has_flag(state, "playlist_mode")
+    let played: machines.Played = .Nothing
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Jukebox(jukebox) {
+            played = jukebox.tick()
+            storage.machine = .Jukebox(jukebox)
+        }
+    }
+    match played {
+        .Goes { shows_note } => {
+            if shows_note {
+                game.chunks.mark_unsaved(pos.chunk())
+                let at = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: if is_list { 2.2 } else { 1.2 }, z: 0.5 })
+                // For notes, the first of these is the color.
+                let color = game.entities.random.below(4).to_f64() / 24.0
+                game.show_particles(protocol.ParticleCloud {
+                    particle: plain(gamedata.particle.NOTE)
+                    at
+                    spread: world.Vec3 { x: color, y: 0.0, z: 0.0 }
+                    speed: 1.0
+                    count: 0
+                    force: false
+                })
+            }
+            return true
+        }
+        .Ends => {
+            game.show_event(pos, SONG_STOPS)
+            game.update_power(pos)
+            game.slots_changed(pos)
+        }
+        .Nothing => (),
+    }
+    if is_list { game.play_next(pos) }
+    is_list
+}
+
+/// Swaps the disc with the next one in the chest on top. Without any there, it starts again.
+priv fn Game.play_next(mut game: Game, pos: world.BlockPos) {
+    let above = pos.neighbor(.Up)
+    if game.storage_at(above) is .None { return }
+    game.unpack_loot(above)
+    let place: i32 = -1
+    if game.chunks.systems.containers.blocks.get_view(pos) is .Some(storage) && storage.machine is .Jukebox(jukebox) {
+        place = jukebox.place
+    }
+    let next: Option<u64> = match game.chunks.systems.containers.blocks.get_view(above) {
+        .Some(chest) => machines.next_disc(chest.slots, place),
+        .None => .None,
+    }
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Jukebox(jukebox) {
+            jukebox.place = if next is .Some(slot) { slot.to_i32() } else { -1 }
+            storage.machine = .Jukebox(jukebox)
+        }
+    }
+    let old = game.in_slot(pos, 0)
+    if next is .Some(slot) {
+        let disc = game.swap_slot(above, slot, old)
+        let _ = game.swap_slot(pos, 0, disc)
+        game.start_song(pos)
+        game.slots_changed(above)
+        game.slots_changed(pos)
+    } else if old is .Some(_) {
+        game.start_song(pos)
+    }
+}
+
+// Bookshelves and shelves
+
+priv fn Game.use_bookshelf(mut game: Game, who: u64, hand: protocol.Hand, pos: world.BlockPos, part: Option<u64>) -> bool {
+    let .Some(slot) = part else { return false }
+    let inside = game.in_slot(pos, slot)
+    if inside is .None && game.players[who].item_in(hand).to_owned() is .Some(stack)
+        && gamedata.item_tag.BOOKSHELF_BOOKS.contains(stack.item.id)
+    {
+        let _ = game.swap_slot(pos, slot, game.give_one(who, hand))
+        game.slots_changed(pos)
+        let is_magic = stack.item == gamedata.item.ENCHANTED_BOOK
+        let sound = if is_magic { gamedata.sound.BLOCK_CHISELED_BOOKSHELF_INSERT_ENCHANTED } else { gamedata.sound.BLOCK_CHISELED_BOOKSHELF_INSERT }
+        game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+        return true
+    }
+    if hand is .Off { return false }
+    let .Some(book) = game.swap_slot(pos, slot, .None) else { return true }
+    game.slots_changed(pos)
+    let is_magic = book.item == gamedata.item.ENCHANTED_BOOK
+    let sound = if is_magic { gamedata.sound.BLOCK_CHISELED_BOOKSHELF_PICKUP_ENCHANTED } else { gamedata.sound.BLOCK_CHISELED_BOOKSHELF_PICKUP }
+    game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+    game.give_or_drop(who, book)
+    true
+}
+
+/// Exchanges the stack in the main hand with one on a shelf.
+priv fn Game.swap_with_shelf(mut game: Game, who: u64, pos: world.BlockPos, slot: u64) -> bool {
+    let at = hand_slot(game.players[who], .Main)
+    let held = game.players[who].inventory[at].clone()
+    let there = game.in_slot(pos, slot)
+    if held is .None && there is .None { return false }
+    let _ = game.swap_slot(pos, slot, held.clone())
+    // Creative players keep what they put on an empty place.
+    if !(game.players[who].mode is .Creative) || there is .Some(_) { game.players[who].inventory[at] = there.clone() }
+    let sound = if there is .None {
+        gamedata.sound.BLOCK_SHELF_PLACE_ITEM
+    } else if held is .None {
+        gamedata.sound.BLOCK_SHELF_TAKE_ITEM
+    } else {
+        gamedata.sound.BLOCK_SHELF_SINGLE_SWAP
+    }
+    game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+    game.slots_changed(pos)
+    true
+}
+
+/// Exchanges the right end of the hotbar with everything on the powered shelves that belong together.
+priv fn Game.swap_hotbar(mut game: Game, who: u64, pos: world.BlockPos) -> bool {
+    let chain = blocks.shelf_chain(game, pos)
+    let first = menus.HOTBAR_START + 9 - chain.len() * machines.SHELF_SLOTS
+    let any_moved = false
+    for i in 0..chain.len() {
+        for slot in 0..machines.SHELF_SLOTS {
+            let at = first + i * machines.SHELF_SLOTS + slot
+            let held = game.players[who].inventory[at].take()
+            if held is .Some(_) { any_moved = true }
+            let there = game.swap_slot(chain[i], slot, held)
+            if there is .Some(_) { any_moved = true }
+            game.players[who].inventory[at] = there
+        }
+        game.slots_changed(chain[i])
+    }
+    if any_moved { game.play_block_sound(pos, gamedata.sound.BLOCK_SHELF_MULTI_SWAP, 1.0, 1.0, .None) }
+    true
+}
+
+// Campfires
+
+/// Puts food over a campfire. Food does nothing else there, even if there is no room.
+priv fn Game.put_on_fire(mut game: Game, who: u64, hand: protocol.Hand, pos: world.BlockPos) -> bool {
+    let .Some(stack) = game.players[who].item_in(hand).to_owned() else { return false }
+    if menus.cooking_recipe(.CampfireCooking, stack.item) is .None { return false }
+    let .Some(kind) = game.storage_at(pos) else { return false }
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    let placed = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Campfire(campfire) {
+            placed = campfire.place(mut storage.slots, stack)
+            storage.machine = .Campfire(campfire)
+        }
+    }
+    if placed {
+        game.take_held(who, hand)
+        game.slots_changed(pos)
+    }
+    true
+}
+
+/// Has the campfire at `pos` cook for a tick. Answers whether there is more to do.
+pub fn Game.tick_campfire(mut game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let is_lit = has_flag(state, "lit")
+    let is_busy = false
+    let done: Vec<items.ItemStack> = []
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Campfire(campfire) {
+            is_busy = campfire.tick(mut storage.slots, is_lit, mut done)
+            storage.machine = .Campfire(campfire)
+        }
+    }
+    game.chunks.mark_unsaved(pos.chunk())
+    if !done.is_empty() { game.chunks.systems.containers.news.push(pos) }
+    for stack in move done { game.spill(pos, stack) }
+    is_busy
+}
+
+// Decorated pots
+
+priv fn Game.use_pot(mut game: Game, who: u64, hand: protocol.Hand, pos: world.BlockPos) -> bool {
+    game.unpack_loot(pos)
+    let inside = game.in_slot(pos, 0)
+    let fits = game.players[who].item_in(hand).to_owned() is .Some(stack) && match inside {
+        .Some(there) => items.can_stack(there, stack) && there.count < there.max_stack(),
+        .None => true,
+    }
+    if !fits {
+        if hand is .Off { return false }
+        game.play_block_sound(pos, gamedata.sound.BLOCK_DECORATED_POT_INSERT_FAIL, 1.0, 1.0, .None)
+        game.shake_pot(pos, POT_REFUSES)
+        return true
+    }
+    let .Some(one) = game.give_one(who, hand) else { return false }
+    let count = 1 + if inside is .Some(there) { there.count } else { 0 }
+    let share = count.to_f32() / one.max_stack().to_f32()
+    let _ = game.swap_slot(pos, 0, .Some(items.ItemStack { count, ..one }))
+    game.shake_pot(pos, POT_TAKES)
+    game.play_block_sound(pos, gamedata.sound.BLOCK_DECORATED_POT_INSERT, 1.0, 0.7 + 0.5 * share, .None)
+    game.show_particles(protocol.ParticleCloud {
+        particle: plain(gamedata.particle.DUST_PLUME)
+        at: physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 1.2, z: 0.5 })
+        spread: physics.ZERO
+        speed: 0.0
+        count: 7
+        force: false
+    })
+    game.slots_changed(pos)
+    true
+}
+
+priv fn Game.shake_pot(mut game: Game, pos: world.BlockPos, style: u8) {
+    let packets = game.packets()
+    packets.block_event(pos, 1, style, gamedata.block.DECORATED_POT)
+    game.send_to_viewers(pos.chunk(), packets)
+}
+
+priv fn plain(kind: u16) -> protocol.Particle { protocol.Particle { kind, options: .Plain } }
+
+priv fn Game.show_particles(mut game: Game, cloud: protocol.ParticleCloud) {
+    let packets = game.packets()
+    packets.particles(cloud)
+    game.send_to_viewers(cloud.at.block().chunk(), packets)
+}
+
+/// Lets what was in a lectern or jukebox fall out where it does in vanilla. `state` is that of the block,
+/// which is gone.
+pub fn Game.eject(mut game: Game, pos: world.BlockPos, state: world.BlockState, mut storage: Storage) {
+    if storage.kind == gamedata.block_entity.JUKEBOX {
+        if storage.machine is .Jukebox(jukebox) && jukebox.playing is .Some(_) { game.show_event(pos, SONG_STOPS) }
+        if storage.slots[0].take() is .Some(disc) { game.pop_disc(pos, disc) }
+    } else if storage.kind == gamedata.block_entity.LECTERN && storage.slots[0].take() is .Some(book) {
+        let front = world.BlockPos { x: 0, y: 0, z: 0 }.neighbor(blocks.facing_of(state))
+        let at = physics.add(physics.corner(pos), world.Vec3 {
+            x: 0.5 + 0.25 * front.x.to_f64(), y: 1.0, z: 0.5 + 0.25 * front.z.to_f64()
+        })
+        let velocity = game.scatter()
+        let _ = game.drop_item(at, velocity, book, USUAL_PICKUP_DELAY)
+    }
+}

@@ -987,7 +987,7 @@ async def fist_fight(target: Target) -> None:
 @survival_scenario
 async def dig_by_hand(target: Target) -> None:
     """Breaking the ground takes a moment, and gives a block of dirt."""
-    async with target.player("digger") as player:
+    async with target.operator() as player:
         x, y, z = _building_site(player)
         ground = (x, y, z)
         # Grass takes 0.9 seconds.
@@ -999,6 +999,9 @@ async def dig_by_hand(target: Target) -> None:
         await player.wait_for(lambda: player.block(ground) in protocol.AIR_STATES, "the ground to break")
         dirt = (1, protocol.ITEMS["dirt"])
         await player.wait_for(lambda: any(e.stack == dirt for e in player.entities.values()), "the dirt to drop")
+        # The next player may spawn right here, and could not walk out of a hole.
+        player.command(f"setblock {x} {y} {z} grass_block")
+        await player.wait_for(lambda: player.block(ground) not in protocol.AIR_STATES, "the hole to be filled")
 
 
 @survival_scenario
@@ -1831,6 +1834,96 @@ async def banners(target: Target) -> None:
         player.set_creative(36, 0, 0)
         player.pick(spot, True)
         await player.wait_for(lambda: made in player.windows[0], "a copy of the banner")
+
+
+@scenario
+async def books(target: Target) -> None:
+    """A player writes a book, reads it on a lectern, and signs it."""
+    async with target.player("author") as player:
+        await _clear(player)
+        player.hold(protocol.ITEMS["writable_book"])
+        await player.settle(0.3)  # The official server may read the text before it hands out the book.
+        player.write_book(0, ["one", "two", "three"])
+        draft = replace(stack("writable_book"), pages=("one", "two", "three"))
+        await player.settle(0.3)  # Nobody tells the writer what they wrote.
+        lectern = await _put(player, "lectern")
+        empty = player.block(lectern)
+        player.select(0)
+        player.place_on(lectern)
+        await player.wait_for(lambda: player.block(lectern) != empty, "the book on the lectern")
+        player.set_creative(36, 0, 0)
+        await _open(player, lectern, "lectern")
+        await player.wait_for(lambda: player.windows[player.window] == [draft], "the book in the window")
+        player.press(2)
+        await player.wait_for(lambda: player.numbers.get(0) == 1, "the second page")
+        player.press(100 + 2)
+        await player.wait_for(lambda: player.numbers.get(0) == 2, "the third page")
+        player.press(3)
+        await player.wait_for(lambda: player.block(lectern) == empty, "the lectern to be empty")
+        player.close_window()
+        await player.wait_for(lambda: player.windows[0][36] == draft, "the book in the hand")
+        player.write_book(0, ["all of it"], "Mine")
+        signed = replace(stack("written_book"), pages=("all of it",), signed=("Mine", player.name))
+        await player.wait_for(lambda: player.windows[0][36] == signed, f"the signed book, not {player.windows[0][36]}")
+        player.use(0, 0)
+        await player.wait_for(lambda: player.books_opened == 1, "the book to open")
+
+
+@scenario
+async def displays(target: Target) -> None:
+    """Jukeboxes, shelves, bookshelves and campfires take single items, show them, and give them back."""
+    async with target.player("keeper") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 2, z - 0.5)
+        player.look(0, 0)  # South, so that the fronts face the player, to the north.
+        await player.settle(0.1)
+        spot = (x, ground + 1, z)
+        shown = lambda: [(e["Slot"], e["id"], e["count"]) for e in player.data_of(spot).get("Items", [])]
+
+        async def swap(name: str) -> int:
+            if player.block(spot) not in protocol.AIR_STATES:
+                player.dig(spot)
+                await player.wait_for(lambda: player.block(spot) in protocol.AIR_STATES, "the last block to go")
+            await _put(player, name, (x, ground, z))
+            player.select(0)
+            return player.block(spot) or 0
+
+        empty = await swap("jukebox")
+        player.hold(protocol.ITEMS["music_disc_cat"])
+        player.place_on(spot)
+        await player.wait_for(lambda: player.block(spot) != empty, "the disc to go in")
+        player.set_creative(36, 0, 0)
+        player.place_on(spot)
+        await player.wait_for(lambda: player.block(spot) == empty, "the disc to come out")
+        disc = (1, protocol.ITEMS["music_disc_cat"])
+        await player.wait_for(lambda: any(e.stack == disc for e in player.entities.values()), "the disc to lie there")
+
+        empty = await swap("chiseled_bookshelf")
+        player.hold(protocol.ITEMS["book"])
+        player.touch(spot, 2, 0.9, 0.9, 0.0)  # The first place at the top, which is on the left seen from the north.
+        await player.wait_for(lambda: player.block(spot) != empty, "the book on the shelf")
+        filled = player.block(spot)
+        player.touch(spot, 2, 0.1, 0.1, 0.0)
+        await player.wait_for(lambda: player.block(spot) not in (empty, filled), "the second book")
+        player.set_creative(36, 0, 0)
+        player.touch(spot, 2, 0.1, 0.1, 0.0)
+        await player.wait_for(lambda: player.block(spot) == filled, "the second book to come out")
+        await player.wait_for(lambda: player.windows[0][36] == stack("book"), "the book in the hand")
+
+        await swap("oak_shelf")
+        player.set_creative(36, protocol.ITEMS["stone"], 5)
+        player.touch(spot, 2, 0.1, 0.5, 0.0)
+        await player.wait_for(lambda: shown() == [(2, "minecraft:stone", 5)], f"the stones on the shelf, not {shown()}")
+        player.set_creative(36, protocol.ITEMS["dirt"], 1)
+        player.touch(spot, 2, 0.1, 0.5, 0.0)
+        await player.wait_for(lambda: shown() == [(2, "minecraft:dirt", 1)], "the dirt in their place")
+        await player.wait_for(lambda: player.windows[0][36] == stack("stone", 5), "the stones back")
+
+        await swap("campfire")
+        player.hold(protocol.ITEMS["beef"])
+        player.place_on(spot)
+        await player.wait_for(lambda: shown() == [(0, "minecraft:beef", 1)], "the beef over the fire")
 
 
 @scenario
