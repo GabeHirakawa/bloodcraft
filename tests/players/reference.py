@@ -64,10 +64,12 @@ ITEMS = (
     "dispenser dropper crafter barrel lava_bucket bundle composter pumpkin_pie bone_meal "
     "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion "
     "oak_sign glow_ink_sac honeycomb "
-    "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire"
+    "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire "
+    "item_frame painting diamond"
 ).split()
 ENTITIES = (
-    "player item cow sheep pig lightning_bolt tnt falling_block arrow ender_pearl area_effect_cloud trident"
+    "player item cow sheep pig lightning_bolt tnt falling_block arrow ender_pearl area_effect_cloud trident "
+    "item_frame painting"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
