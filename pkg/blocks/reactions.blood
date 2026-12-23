@@ -185,7 +185,7 @@ priv fn runs_now(rules: Rules, pos: world.BlockPos, state: world.BlockState) -> 
 }
 
 /// A random number from `low` to `high`, both included.
-priv fn Rules.between(mut rules: Rules, low: u64, high: u64) -> u64
+pub fn Rules.between(mut rules: Rules, low: u64, high: u64) -> u64
     requires low <= high
 {
     low + rules.random.below(high - low + 1)
@@ -408,7 +408,10 @@ priv fn on_tick<L: Level>(
         }
         .Liquid | .BubbleColumn => update_bubbles(mut rules, mut level, pos),
         .BigDripleaf => rules.tick_dripleaf(mut level, pos, state),
-        .FrostedIce | .BrittleIce => rules.tick_ice(mut level, pos, state),
+        .FrostedIce => rules.tick_ice(mut level, pos, state),
+        .Cauldron | .LayeredCauldron => rules.fill_from_above(mut level, pos, state),
+        .Eyeblossom => rules.turn_eyeblossom(mut level, pos, state, false),
+        .DriedGhast => rules.soak_ghast(mut level, pos, state),
         .PointedDripstone | .SulfurSpike | .Icicle => {
             if face_in(state, .VerticalDirection) is .Up {
                 if !survives(level, pos, state) { let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH) }
@@ -591,27 +594,82 @@ priv fn Rules.dry<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos)
 priv fn Rules.tick_ice<L: Level>(
     mut rules: Rules, mut level: L, pos: world.BlockPos, ice: world.BlockState,
 ) {
-    if kind_of(ice) is .FrostedIce {
-        let others: u32 = 0
-        for face in world.FACES {
-            if same_block(level.get_block(pos.neighbor(face)), ice) { others += 1 }
-        }
-        let bright = level.light(pos, .Now).to_i32() > 11 - number_of(ice, .Age)
-        let cracks = (rules.random.below(3) == 0 || others < 4) && bright
-        if !cracks || !rules.crack(mut level, pos, ice) {
-            rules.schedule(pos, ice, rules.between(20, 40))
-            return
-        }
-    } else {
-        return
+    let others: u32 = 0
+    for face in world.FACES {
+        if same_block(level.get_block(pos.neighbor(face)), ice) { others += 1 }
     }
+    let sky = if rules.options.dimension is .End { Sky.Ignored } else { Sky.Now }
+    let shade = number_of(ice, .Age) + gamedata.facts(ice).opacity.to_i32()
+    let is_lit = level.light(pos, sky).to_i32() > 11 - shade
+    if (rules.random.below(3) == 0 || others < 4) && is_lit && rules.crack(mut level, pos, ice) {
+        rules.spread_cracks(mut level, pos, ice)
+    } else {
+        rules.schedule_crack(pos, ice)
+    }
+}
+
+/// Ice that broke takes the ice around it along.
+priv fn Rules.spread_cracks<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, ice: world.BlockState,
+) {
     for face in world.FACES {
         let beside = pos.neighbor(face)
         let state = level.get_block(beside)
-        if same_block(state, ice) && !rules.crack(mut level, beside, state) {
-            rules.schedule(beside, state, rules.between(20, 40))
-        }
+        if same_block(state, ice) && !rules.crack(mut level, beside, state) { rules.schedule_crack(beside, state) }
     }
+}
+
+priv const BRITTLE_ICE_REST: u64 = 24
+
+/// Until then, steps do not crack brittle ice again.
+priv fn Rules.schedule_crack(mut rules: Rules, pos: world.BlockPos, ice: world.BlockState) {
+    let delay = if kind_of(ice) is .BrittleIce { BRITTLE_ICE_REST } else { rules.between(20, 40) }
+    rules.schedule(pos, ice, delay)
+}
+
+/// An entity walks on the block at `pos`. Call it in every tick in which it does.
+pub fn Rules.stepped_on<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, sneaks: bool, is_alive: bool) {
+    let state = level.get_block(pos)
+    match kind_of(state) {
+        .RedStoneOre => if !sneaks { rules.light_ore(mut level, pos, state) }
+        .BrittleIce => if is_alive && !rules.block_ticks.holds(pos, gamedata.block_of(state).id) {
+            if rules.crack(mut level, pos, state) { rules.spread_cracks(mut level, pos, state) }
+            rules.schedule_crack(pos, state)
+        }
+        .TurtleEgg => if is_alive && !sneaks && rules.random.below(STEPS_PER_EGG) == 0 {
+            rules.break_egg(mut level, pos, state)
+        }
+        _ => (),
+    }
+}
+
+/// A creature lands on the block at `pos` after a fall of `distance` blocks.
+pub fn Rules.landed_on<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, distance: f64) {
+    let state = level.get_block(pos)
+    match kind_of(state) {
+        .Farmland => if rules.random.unit() < distance - 0.5 { turn_to_dirt(mut rules, mut level, pos) }
+        .TurtleEgg => if rules.random.below(LANDINGS_PER_EGG) == 0 { rules.break_egg(mut level, pos, state) }
+        _ => (),
+    }
+}
+
+priv const STEPS_PER_EGG: u64 = 100
+priv const LANDINGS_PER_EGG: u64 = 3
+
+priv fn Rules.break_egg<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, eggs: world.BlockState,
+) {
+    let pitch = 0.9 + rules.random.unit() * 0.2
+    rules.effects.push(.Sound {
+        pos, sound: gamedata.sound.ENTITY_TURTLE_EGG_BREAK, volume: 0.7, pitch: pitch.to_f32()
+    })
+    let count = number_of(eggs, .Eggs)
+    if count <= 1 {
+        let _ = rules.destroy(mut level, pos, false)
+        return
+    }
+    let _ = rules.set_block(mut level, pos, with_number(eggs, .Eggs, count - 1), QUIET)
+    rules.effects.push(.BreakShown { pos, state: eggs })
 }
 
 /// Another crack in thin ice. True if that melted it.
@@ -621,6 +679,10 @@ priv fn Rules.crack<L: Level>(
     let age = number_of(ice, .Age)
     if age < 3 {
         let _ = rules.set_block(mut level, pos, with_number(ice, .Age, age + 1), QUIET)
+        if kind_of(ice) is .BrittleIce {
+            rules.sound(pos, gamedata.sound.BLOCK_BRITTLE_ICE_CRACK)
+            if age == 0 { rules.effects.push(.Show { event: .IceCracks, pos, data: ice.id.to_i32() }) }
+        }
         return false
     }
     melt(mut rules, mut level, pos, ice)

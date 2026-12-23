@@ -1,0 +1,272 @@
+/// What the sky, the time of day and dripping water do to blocks.
+namespace blocks
+
+@derive(Copy, Eq, Show)
+pub enum Precipitation { None, Rain, Snow }
+
+/// What the weather does to one column, which depends on its biome and height.
+@derive(Copy, Eq, Show)
+pub struct Climate {
+    /// Cold enough for the top block to freeze if it is water, even under a clear sky.
+    pub freezes: bool
+    /// Cold enough for snow to settle on the top block.
+    pub snows: bool
+    /// What falls into a cauldron that is the top block.
+    pub falls: Precipitation
+}
+
+/// One in how many columns the weather visits, for each random tick of a section.
+priv const COLUMN_CHANCE: u64 = 48
+/// How bright a lamp may shine at most where water freezes and snow settles.
+priv const COLD_LIGHT: u8 = 9
+
+/// The columns that the weather visits in this tick, by x and z. Give each to `Rules.weather`.
+pub fn Rules.weather_columns(mut rules: Rules, chunks: [world.ChunkPos]) -> Vec<(i32, i32)> {
+    let found: Vec<(i32, i32)> = []
+    for chunk in chunks {
+        for _ in 0..rules.options.random_tick_speed {
+            if rules.random.below(COLUMN_CHANCE) != 0 { continue }
+            let bits = rules.random.next()
+            found.push((chunk.x * 16 + (bits & 15).to_i32(), chunk.z * 16 + ((bits >> 8) & 15).to_i32()))
+        }
+    }
+    found
+}
+
+/// Freezes water, lays snow and fills cauldrons. `above` is over the highest block of its column
+/// that stops rain.
+pub fn Rules.weather<L: Level>(mut rules: Rules, mut level: L, above: world.BlockPos, climate: Climate) {
+    let top = above.neighbor(.Down)
+    if climate.freezes && water_freezes(level, top) {
+        let _ = rules.set_block(mut level, top, gamedata.state.ICE, CHANGE)
+    }
+    if !rules.options.raining { return }
+    if climate.snows { rules.lay_snow(mut level, above) }
+    if climate.falls is .None { return }
+    let state = level.get_block(top)
+    let filled = match kind_of(state) {
+        .Cauldron => if climate.falls is .Snow {
+            gamedata.state.POWDER_SNOW_CAULDRON
+        } else {
+            gamedata.state.WATER_CAULDRON
+        }
+        .LayeredCauldron => {
+            let takes_snow = is_block(state, gamedata.block.POWDER_SNOW_CAULDRON)
+            if takes_snow != (climate.falls is .Snow) || number_of(state, .Level) == FULL_CAULDRON { return }
+            next_value(state, .Level)
+        }
+        _ => return,
+    }
+    let chance = if climate.falls is .Snow { 0.1 } else { 0.05 }
+    if rules.random.unit() < chance { let _ = rules.set_block(mut level, top, filled, CHANGE) }
+}
+
+/// Water freezes from the shore inwards.
+priv fn water_freezes<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    let state = level.get_block(pos)
+    if !(kind_of(state) is .Liquid) || !is_water_source(state) { return false }
+    if level.light(pos, .Ignored) > COLD_LIGHT { return false }
+    for face in world.HORIZONTAL_FACES {
+        if !holds(level.get_block(pos.neighbor(face)), .Water) { return true }
+    }
+    false
+}
+
+priv fn Rules.lay_snow<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let highest_layer = std.num.min(rules.options.max_snow_layers, highest(gamedata.state.SNOW, .Layers))
+    if highest_layer <= 0 || pos.y > rules.options.max_y || level.light(pos, .Ignored) > COLD_LIGHT { return }
+    let state = level.get_block(pos)
+    let is_snow = kind_of(state) is .SnowLayer
+    if !state.is_air() && !is_snow || !survives(level, pos, gamedata.state.SNOW) { return }
+    if !is_snow {
+        let _ = rules.set_block(mut level, pos, gamedata.state.SNOW, CHANGE)
+    } else if number_of(state, .Layers) < highest_layer {
+        let _ = rules.set_block(mut level, pos, next_value(state, .Layers), CHANGE)
+    }
+}
+
+/// How far a drop falls, and how long the dripstone is that it runs down, at most.
+priv const DRIP_REACH: i32 = 11
+priv const WATER_DRIP_CHANCE: f64 = 0.17578125
+priv const LAVA_DRIP_CHANCE: f64 = 0.05859375
+priv const DRIP_DELAY: u64 = 50
+
+/// Water or lava on the block that dripstone hangs from runs through both: into a cauldron below, or
+/// out of mud, which dries.
+pub fn Rules.drip<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, dripstone: world.BlockState,
+) {
+    let chance = rules.random.unit()
+    if chance >= WATER_DRIP_CHANCE || !is_spike(dripstone, .Down) { return }
+    let root = pos.neighbor(.Up)
+    if same_block(level.get_block(root), dripstone) { return }
+    let source = root.neighbor(.Up)
+    let fluid = dripping(rules, level, source) ?? return
+    if fluid is .Lava && chance >= LAVA_DRIP_CHANCE { return }
+    let tip = tip_below(level, pos, dripstone) ?? return
+    if is_block(level.get_block(source), gamedata.block.MUD) {
+        let _ = rules.set_block(mut level, source, gamedata.state.CLAY, CHANGE)
+        rules.effects.push(.Show { event: .DripstoneDrips, pos: tip, data: 0 })
+        return
+    }
+    let below = tip
+    for fallen in 1..DRIP_REACH {
+        below = below.neighbor(.Down)
+        let state = level.get_block(below)
+        if takes_drip(state, fluid) {
+            rules.effects.push(.Show { event: .DripstoneDrips, pos: tip, data: 0 })
+            rules.schedule(below, state, DRIP_DELAY + fallen.to_u64())
+            return
+        }
+        if !drips_through(state) { return }
+    }
+}
+
+/// The drop arrives, if what it came from is still there.
+pub fn Rules.fill_from_above<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, cauldron: world.BlockState,
+) {
+    let above = pos
+    for _ in 1..DRIP_REACH {
+        above = above.neighbor(.Up)
+        let state = level.get_block(above)
+        if is_spike(state, .Down) && index_of(state, .Thickness) == SPIKE_TIP && !is_waterlogged(state) {
+            let fluid = dripping(rules, level, (root_above(level, above, state) ?? return).neighbor(.Up)) ?? return
+            if !takes_drip(cauldron, fluid) || is_full_cauldron(cauldron) { return }
+            let (filled, event) = if fluid is .Lava {
+                (gamedata.state.LAVA_CAULDRON, LevelEvent.LavaFillsCauldron)
+            } else if kind_of(cauldron) is .Cauldron {
+                (gamedata.state.WATER_CAULDRON, LevelEvent.WaterFillsCauldron)
+            } else {
+                (next_value(cauldron, .Level), LevelEvent.WaterFillsCauldron)
+            }
+            let _ = rules.set_block(mut level, pos, filled, CHANGE)
+            rules.effects.push(.Show { event, pos, data: 0 })
+            return
+        }
+        if !drips_through(state) { return }
+    }
+}
+
+/// What runs down from this block without an end.
+priv fn dripping<L: Level>(rules: Rules, level: L, pos: world.BlockPos) -> Option<Fluid> {
+    let state = level.get_block(pos)
+    if is_block(state, gamedata.block.MUD) && !rules.options.ultra_warm { return .Some(.Water) }
+    let inside = fluid_of(state) ?? return .None
+    if is_any_source(state) { .Some(inside.fluid) } else { .None }
+}
+
+priv fn tip_below<L: Level>(
+    level: L, from_: world.BlockPos, dripstone: world.BlockState,
+) -> Option<world.BlockPos> {
+    let pos = from_
+    for _ in 0..DRIP_REACH {
+        let state = level.get_block(pos)
+        if !same_block(state, dripstone) || !is_spike(state, .Down) { return .None }
+        if index_of(state, .Thickness) == SPIKE_TIP { return .Some(pos) }
+        pos = pos.neighbor(.Down)
+    }
+    .None
+}
+
+/// The block that a stalactite hangs from.
+priv fn root_above<L: Level>(
+    level: L, tip: world.BlockPos, dripstone: world.BlockState,
+) -> Option<world.BlockPos> {
+    let pos = tip
+    for _ in 1..DRIP_REACH {
+        pos = pos.neighbor(.Up)
+        let state = level.get_block(pos)
+        if !same_block(state, dripstone) { return .Some(pos) }
+        if !is_spike(state, .Down) { return .None }
+    }
+    .None
+}
+
+priv fn takes_drip(state: world.BlockState, fluid: Fluid) -> bool {
+    match kind_of(state) {
+        .Cauldron => true,
+        .LayeredCauldron => fluid is .Water && is_block(state, gamedata.block.WATER_CAULDRON),
+        _ => false,
+    }
+}
+
+priv fn is_full_cauldron(state: world.BlockState) -> bool {
+    kind_of(state) is .LayeredCauldron && number_of(state, .Level) == FULL_CAULDRON
+}
+
+/// Whether a drop falls past a block: nothing may be in the four pixels around its middle.
+priv fn drips_through(state: world.BlockState) -> bool {
+    if state.is_air() { return true }
+    if fluid_of(state) is .Some(_) { return false }
+    let shape = gamedata.facts(state).collision
+    for i in 0..shape.len() {
+        let box = shape.box_at(i)
+        let beside = box.max.x <= 0.375 || box.min.x >= 0.625 || box.max.z <= 0.375 || box.min.z >= 0.625
+        if !beside { return false }
+    }
+    true
+}
+
+/// Eyeblossoms open at dusk and close at dawn, and take those around them along.
+pub fn Rules.turn_eyeblossom<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, flower: world.BlockState, by_itself: bool,
+) {
+    let opens = rules.options.eyeblossoms_open ?? return
+    if is_block(flower, gamedata.block.OPEN_EYEBLOSSOM) == opens { return }
+    let next = if opens { gamedata.state.OPEN_EYEBLOSSOM } else { gamedata.state.CLOSED_EYEBLOSSOM }
+    let _ = rules.set_block(mut level, pos, next, CHANGE)
+    for y in -2i32..3 {
+        for z in -3i32..4 {
+            for x in -3i32..4 {
+                let there = world.BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+                if level.get_block(there) != flower { continue }
+                let distance = (x * x + y * y + z * z).to_f64().sqrt()
+                let delay = rules.between((distance * 5.0).to_u64(), (distance * 10.0).to_u64())
+                rules.schedule(there, flower, delay)
+            }
+        }
+    }
+    rules.sound(pos, eyeblossom_sound(opens, by_itself))
+}
+
+pub fn Rules.turn_potted_eyeblossom<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, pot: world.BlockState,
+) {
+    let opens = rules.options.eyeblossoms_open ?? return
+    let is_open = is_block(pot, gamedata.block.POTTED_OPEN_EYEBLOSSOM)
+    if is_open == opens || !is_open && !is_block(pot, gamedata.block.POTTED_CLOSED_EYEBLOSSOM) { return }
+    let next = if opens { gamedata.state.POTTED_OPEN_EYEBLOSSOM } else { gamedata.state.POTTED_CLOSED_EYEBLOSSOM }
+    let _ = rules.set_block(mut level, pos, next, CHANGE)
+    rules.sound(pos, eyeblossom_sound(opens, true))
+}
+
+priv fn eyeblossom_sound(opens: bool, is_long: bool) -> u16 {
+    match (opens, is_long) {
+        (true, true) => gamedata.sound.BLOCK_EYEBLOSSOM_OPEN_LONG,
+        (true, false) => gamedata.sound.BLOCK_EYEBLOSSOM_OPEN,
+        (false, true) => gamedata.sound.BLOCK_EYEBLOSSOM_CLOSE_LONG,
+        (false, false) => gamedata.sound.BLOCK_EYEBLOSSOM_CLOSE,
+    }
+}
+
+priv const DRIED_GHAST_DELAY: u64 = 5000
+priv const READY_TO_HATCH: i32 = 3
+
+/// A dried ghast soaks in water step by step, and dries again outside of it.
+pub fn Rules.soak_ghast<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, ghast: world.BlockState,
+) {
+    let wet = number_of(ghast, .Hydration)
+    if !is_waterlogged(ghast) {
+        if wet > 0 { let _ = rules.set_block(mut level, pos, with_number(ghast, .Hydration, wet - 1), QUIET) }
+        return
+    }
+    if wet < READY_TO_HATCH {
+        rules.sound(pos, gamedata.sound.BLOCK_DRIED_GHAST_TRANSITION)
+        let _ = rules.set_block(mut level, pos, with_number(ghast, .Hydration, wet + 1), QUIET)
+        return
+    }
+    let _ = rules.set_block(mut level, pos, fluid_block(fluid_of(ghast)), CHANGE)
+    rules.effects.push(.Hatch { pos, state: ghast })
+}

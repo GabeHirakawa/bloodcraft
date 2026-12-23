@@ -82,6 +82,8 @@ trait over its chunks and keeps one `Rules` per dimension.
 - `Rules.set_block` is the one way to change a block with all that follows: neighbors, shapes,
   comparators, ticks. `CHANGE` is what a player or `/setblock` does. `SILENT` sets nothing off.
 - A click goes to `use_block`, then to whatever opens a screen, then to `use_item`, then to `place`.
+- Weather: go over `Rules.weather_columns`, find the highest block that stops rain in each, and call
+  `Rules.weather` above it with the climate of its biome from `terrain.BiomeWeather`.
 - `Rules.tick` runs what is due and the random ticks. `tick_moving` moves what pistons carry, after
   the entities.
 - What the rules want from the rest of the server waits in `rules.effects`, in order: items to drop,
@@ -121,6 +123,7 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
+- `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
 - `read_feature_kind` in `decoration_load.blood` lists the kinds of features that we can make. A
