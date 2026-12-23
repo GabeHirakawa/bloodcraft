@@ -19,6 +19,9 @@ MENUS: dict[str, int] = DATA["menus"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 ITEM_ENTITY: int = DATA["entity_types"]["item"]
 COW_ENTITY: int = DATA["entity_types"]["cow"]
+#: What each number for a kind of command argument means.
+ARGUMENT_TYPES: dict[int, str] = {number: name for name, number in DATA["argument_types"].items()}
+SUGGESTION_TYPES: dict[int, str] = {number: name for name, number in DATA["suggestion_types"].items()}
 AIR_STATES = frozenset(BLOCKS[name] for name in ("air", "cave_air", "void_air"))
 #: Full cubes that a scenario may build on.
 GROUND_STATES: frozenset[int] = frozenset(DATA["ground_states"])
