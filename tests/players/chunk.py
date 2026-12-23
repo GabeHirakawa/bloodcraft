@@ -25,17 +25,17 @@ def unpack_entries(longs: list[int], bits: int, count: int) -> list[int]:
     return out
 
 
-def read_container(r: Reader, count: int, min_bits: int, max_palette_bits: int) -> list[int]:
+def read_container(r: Reader, min_bits: int, global_bits: int, count: int = 4096) -> list[int]:
     """A paletted container. The array has no length prefix: bits imply it."""
     bits = r.u8()
     if bits == 0:
         return [r.varint()] * count
     palette = None
-    if bits <= max_palette_bits:
+    if bits <= 8:
         bits = max(bits, min_bits)
         palette = r.many(r.varint, 1 << bits)
-    elif min_bits == 4:
-        bits = GLOBAL_BLOCK_BITS
+    else:
+        bits = global_bits
     per_long = 64 // bits
     longs = [r.i64() for _ in range((count + per_long - 1) // per_long)]
     entries = unpack_entries(longs, bits, count)
@@ -87,14 +87,14 @@ def read_light(r: Reader) -> None:
             raise WireError(f"{name} light array is not 2048 bytes")
 
 
-def read_chunk(r: Reader, min_y: int = OVERWORLD_MIN_Y) -> Chunk:
+def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chunk:
     x, z = r.i32(), r.i32()
     heightmaps = {r.varint(): r.long_array() for _ in range(r.count(6))}
     data = Reader(r.byte_array())
     sections, biomes = [], []
     while data.remaining:
         non_air, _fluids = data.i16(), data.i16()
-        blocks = read_container(data, 4096, 4, 8)
+        blocks = read_container(data, 4, GLOBAL_BLOCK_BITS)
         if max(blocks) >= BLOCK_STATE_COUNT:
             raise WireError(f"block state {max(blocks)} does not exist")
         actual = sum(state not in AIR_STATES for state in blocks)
@@ -103,7 +103,11 @@ def read_chunk(r: Reader, min_y: int = OVERWORLD_MIN_Y) -> Chunk:
         if non_air != actual:
             raise WireError(f"section {len(sections)} claims {non_air} blocks, has {actual}")
         sections.append(blocks)
-        biomes.append(read_container(data, 64, 1, 3))
+        # One biome per block since 26.4; older versions had one per 4x4x4.
+        section_biomes = read_container(data, 1, (biome_count - 1).bit_length())
+        if max(section_biomes) >= biome_count:
+            raise WireError(f"biome {max(section_biomes)} is not among the {biome_count} in the registry")
+        biomes.append(section_biomes)
     for _ in range(r.count(1 << 16)):  # Block entities.
         r.u8(), r.i16(), r.varint(), r.nbt()
     read_light(r)

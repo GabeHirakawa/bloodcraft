@@ -145,7 +145,8 @@ async def players_see_each_other(target: Target) -> None:
             assert mover.position is not None
             x, y, z = mover.position
             mover.fly()
-            await mover.walk_to(x + 3, y + 5, z - 2)
+            await mover.walk_to(x, y + 15, z)  # Clear of trees and slopes.
+            await mover.walk_to(x + 3, y + 16, z - 2)
             goal = mover.position
 
             def arrived() -> bool:

@@ -404,7 +404,7 @@ class Player:
         self._batch_seen = 0
 
     def _play_level_chunk_with_light(self, r: Reader) -> None:
-        chunk = read_chunk(r)
+        chunk = read_chunk(r, len(self.registries.get("minecraft:worldgen/biome", [])))
         if self.dimension == "minecraft:overworld" and len(chunk.sections) != OVERWORLD_SECTIONS:
             raise WireError(f"{len(chunk.sections)} sections, the overworld has {OVERWORLD_SECTIONS}")
         self.chunks[chunk.x, chunk.z] = chunk

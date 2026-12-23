@@ -39,7 +39,6 @@ PROPERTIES = {
     "enforce-secure-profile": "false",
     "server-ip": "127.0.0.1",
     "server-port": str(PORT),
-    "level-type": "minecraft\\:flat",
     "gamemode": "creative",
     "difficulty": "peaceful",
     "spawn-protection": "0",
@@ -115,10 +114,10 @@ def wait_until_open(server: subprocess.Popen[bytes], log: Path) -> None:
     raise SystemExit(f"the official server did not start in {START_TIMEOUT} s:\n{log.read_text()[-3000:]}")
 
 
-def run(directory: Path, command: list[str]) -> int:
+def run(directory: Path, world: str, command: list[str]) -> int:
     jar = download(directory)
     (directory / "eula.txt").write_text("eula=true\n")
-    (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in PROPERTIES.items()))
+    (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in {**PROPERTIES, "level-type": f"minecraft\\:{world}"}.items()))
     shutil.rmtree(directory / WORLD, ignore_errors=True)  # Every run starts afresh.
     log = directory / "server.log"
     with log.open("wb") as output:
@@ -145,6 +144,10 @@ def main() -> int:
     parser.add_argument(
         "--accept-eula", action="store_true", help="you accept https://aka.ms/MinecraftEULA; required by run"
     )
+    parser.add_argument(
+        "--world", choices=("flat", "normal"), default="flat",
+        help="normal terrain has the mixed blocks and biomes that a flat world never sends",
+    )
     parser.add_argument("command", nargs="*", help="for run: the command to run while the server is up")
     options = parser.parse_args()
     options.directory.mkdir(parents=True, exist_ok=True)
@@ -154,7 +157,7 @@ def main() -> int:
     if not options.accept_eula:
         parser.error("run needs --accept-eula")
     default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}"]
-    return run(options.directory, options.command or default)
+    return run(options.directory, options.world, options.command or default)
 
 
 if __name__ == "__main__":

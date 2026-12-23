@@ -53,13 +53,19 @@ class Containers(unittest.TestCase):
 
     def test_a_single_value_has_no_array(self) -> None:
         reader = Reader(b"\x00\x09")
-        self.assertEqual(read_container(reader, 4096, 4, 8), [9] * 4096)
+        self.assertEqual(read_container(reader, 4, 16), [9] * 4096)
         reader.finish()
 
     def test_a_palette_index_must_exist(self) -> None:
         data = Writer().u8(4).varint(1).varint(1).raw(struct.pack(">Q", 0x2222222222222222) * 256)
         with self.assertRaises(WireError):
-            read_container(Reader(data.bytes()), 4096, 4, 8)
+            read_container(Reader(data.bytes()), 4, 16)
+
+    def test_biomes_take_one_entry_per_block(self) -> None:
+        data = Writer().u8(1).varint(2).varint(7).varint(3).raw(struct.pack(">Q", 0b10) * 64)
+        reader = Reader(data.bytes())
+        self.assertEqual(read_container(reader, 1, 7), ([7, 3] + [7] * 62) * 64)
+        reader.finish()
 
 
 if __name__ == "__main__":

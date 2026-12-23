@@ -24,7 +24,8 @@ directory you name (keep that outside the repository), and needs Java 25 and you
 python3 -m tests.players.reference /tmp/reference run --accept-eula
 ```
 
-CI does this whenever `tests/players` changes. **A new or changed scenario must pass on Mojang's
+Add `--world normal` for natural terrain, whose mixed blocks and biomes a flat world never sends. CI
+runs both whenever `tests/players` changes. **A new or changed scenario must pass on Mojang's
 server before it may fail Bloodcraft.**
 
 ## What counts as a failure
