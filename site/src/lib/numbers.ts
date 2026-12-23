@@ -38,8 +38,8 @@ export const comparisons = [
 ];
 
 export const scenarios = '72';
-export const tests = '1,212';
-export const lines = '127,372';
+export const tests = '1,213';
+export const lines = '127,385';
 
 export const results = [
 	['crowd of 100, cpu cores', '0.060', '0.623', '0.671'],

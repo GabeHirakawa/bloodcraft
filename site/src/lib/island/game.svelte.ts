@@ -26,6 +26,8 @@ export class Game {
 	#seed = 1;
 	#grown = 0;
 	#touched = false;
+	/** Someone asked for the dam to blow before the island was ready. */
+	#eager = false;
 	#ticks = 0;
 
 	#frame = 0;
@@ -55,7 +57,8 @@ export class Game {
 	/** Pulls the lever, or makes a new island once the dam is gone. */
 	act = () => {
 		this.#touched = true;
-		if (this.blown) this.#renew();
+		if (this.state !== 'ready') this.#eager = true;
+		else if (this.blown) this.#renew();
 		else this.#blow();
 	};
 
@@ -87,6 +90,8 @@ export class Game {
 			this.#pass(now);
 		};
 		this.#frame = requestAnimationFrame(next);
+		if (this.#eager) this.#blow();
+		this.#eager = false;
 	}
 
 	#pass(now: number) {
@@ -95,7 +100,7 @@ export class Game {
 		const box = this.#canvas.getBoundingClientRect();
 		if (!box.width || box.bottom < 0 || box.top > innerHeight) return;
 		const width = Math.round(Math.min(480, Math.max(300, box.width / 2)));
-		resize(this.#canvas, width, Math.round(width * 0.86));
+		const cleared = resize(this.#canvas, width, Math.round(width * 0.86));
 
 		let changed = false;
 		for (this.#debt += passed; this.#debt >= TICK; this.#debt -= TICK) changed = this.#tick() || changed;
@@ -112,7 +117,7 @@ export class Game {
 			if (!this.#calm && this.#still > 12) this.#view.yaw += passed * 0.05;
 		}
 		// Half of the frames are enough, except while someone turns it.
-		this.#skip = !this.#skip && !this.#held;
+		this.#skip = !this.#skip && !this.#held && !cleared;
 		if (!this.#skip) this.#view.draw(this.#world, this.#calm ? 0 : now / 1000);
 	}
 
@@ -128,7 +133,6 @@ export class Game {
 	}
 
 	#blow() {
-		if (this.state !== 'ready') return;
 		if (kindOf(this.#world.at(...this.#world.lever)) === Kind.lever) this.#world.use(this.#world.lever, 1);
 		this.blown = true;
 	}
@@ -184,7 +188,8 @@ export class Game {
 			last = event;
 			moved = 0;
 			this.#touch();
-			if (event.pointerType === 'mouse') canvas.setPointerCapture(event.pointerId);
+			// Touch does this by itself.
+			if (event.pointerType !== 'touch') canvas.setPointerCapture(event.pointerId);
 		});
 		on('pointermove', (event) => {
 			if (!last) {

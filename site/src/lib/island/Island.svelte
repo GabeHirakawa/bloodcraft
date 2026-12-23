@@ -42,7 +42,7 @@
 <p class="proof">
 	{#if game.state === 'broken'}
 		This browser can’t run the world, so here is a picture of it.
-	{:else if cost === null}
+	{:else if game.state === 'loading' || cost === null}
 		Loading the server’s own block rules…
 	{:else}
 		Not a video. These are the server’s own block rules, the same Blood code, running in your browser. A tick takes {cost} ms here.
