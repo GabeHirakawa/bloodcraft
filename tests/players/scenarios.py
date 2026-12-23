@@ -604,7 +604,8 @@ async def a_cows_life(target: Target) -> None:
         farmer.place_on((x, ground, z))
         find = lambda: next((e for e in farmer.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
         cow = await farmer.wait_for(find, "the cow to appear")
-        expect(cow.first == (x + 0.5, ground + 1, z + 0.5), f"the cow hatched at {cow.first}")
+        # It may take its first step before anyone hears of it.
+        expect(math.dist(cow.first, (x + 0.5, ground + 1, z + 0.5)) < 0.3, f"the cow hatched at {cow.first}")
 
         def away() -> float:
             assert farmer.position is not None
@@ -634,6 +635,60 @@ async def a_cows_life(target: Target) -> None:
         await farmer.wait_for(lambda: cow.id not in farmer.entities, "the cow to die")
         beef = protocol.ITEMS["beef"]
         await farmer.wait_for(lambda: any(e.stack and e.stack[1] == beef for e in farmer.entities.values()), "the beef")
+
+
+@scenario
+async def farm_animals(target: Target) -> None:
+    """Two cows that are fed have a calf, and a sheep gives its wool only once."""
+    async with target.player("farmer") as farmer:
+        assert farmer.position is not None
+        x, ground, z = await _workshop(farmer)
+        known = set(farmer.entities)
+
+        def born(kind: int) -> list[Entity]:
+            # Nothing appears by itself so close to a player.
+            return [
+                e for e in farmer.entities.values()
+                if e.kind == kind and e.id not in known and math.dist(e.first, (x, ground, z)) < 16
+            ]
+
+        farmer.hold(protocol.ITEMS["cow_spawn_egg"])
+        for count in (1, 2):
+            farmer.place_on((x, ground, z))
+            await farmer.wait_for(lambda: len(born(protocol.COW_ENTITY)) == count, f"cow {count}")
+        farmer.hold(protocol.ITEMS["wheat"])
+        for cow in born(protocol.COW_ENTITY):
+            farmer.use_on_entity(cow.id)
+        await farmer.wait_for(lambda: len(born(protocol.COW_ENTITY)) == 3, "the calf", 20)
+
+        farmer.hold(protocol.ITEMS["sheep_spawn_egg"])
+        farmer.place_on((x, ground, z))
+        sheep = (await farmer.wait_for(lambda: born(protocol.SHEEP_ENTITY), "the sheep"))[0]
+
+        def wool() -> int:
+            fallen = [e for e in born(protocol.ITEM_ENTITY) if math.dist(e.first, sheep.position) < 5]
+            return sum(e.stack[0] for e in fallen if e.stack is not None)
+
+        farmer.hold(protocol.ITEMS["shears"])
+        for _ in range(10):
+            # Downhill it may walk out of reach, or under a tree for a while.
+            try:
+                await farmer.walk_to(sheep.position[0], sheep.position[1] + 3, sheep.position[2])
+            except WireError:
+                await farmer.settle(1)
+                continue
+            farmer.use_on_entity(sheep.id)
+            await farmer.settle(0.5)
+            if wool():
+                break
+        expect(wool() > 0, "the sheep kept its wool")
+        await farmer.settle(0.3)
+        shorn = wool()
+        expect(1 <= shorn <= 3, f"the sheep gave {shorn} wool")
+        farmer.use_on_entity(sheep.id)
+        await farmer.settle(0.5)
+        # Stacks that lie together become one in the meantime.
+        expect(wool() <= shorn, "the sheep gave wool twice")
 
 
 async def _workshop(player: Player) -> Position:
@@ -691,17 +746,27 @@ async def splash_potions(target: Target) -> None:
         expect(abs(cloud.position[1] - ground - 1) < 0.5, f"the cloud is at {cloud.position}")
 
 
+async def _put(player: Player, block: str, below: Position) -> None:
+    """Places a block on another, again if someone stands in its way."""
+    x, y, z = below
+    player.hold(protocol.ITEMS[block])
+    for _ in range(10):
+        await player.settle(0.2)
+        player.place_on(below)
+        await player.settle(0.3)
+        if player.block((x, y + 1, z)) == protocol.BLOCKS[block]:
+            return
+    raise AssertionError(f"no {block} at {(x, y + 1, z)}, but {player.block((x, y + 1, z))}")
+
+
 @scenario
 async def falling_sand(target: Target) -> None:
     """Sand that loses its support falls as an entity and lies down as a block."""
     async with target.player("digger") as digger:
         x, ground, z = await _workshop(digger)
         for item, height in (("stone", 0), ("stone", 1), ("sand", 2)):
-            digger.hold(protocol.ITEMS[item])
-            await digger.settle(0.2)
-            digger.place_on((x, ground + height, z))
+            await _put(digger, item, (x, ground + height, z))
         sand, air = protocol.BLOCKS["sand"], protocol.AIR_STATES
-        await digger.wait_for(lambda: digger.block((x, ground + 3, z)) == sand, "the sand on the stones")
         known = set(digger.entities)
         digger.dig((x, ground + 2, z))
         falling = lambda: any(
@@ -718,9 +783,7 @@ async def tnt(target: Target) -> None:
     """Lit TNT waits for four seconds and digs a hole."""
     async with target.player("miner") as miner:
         x, ground, z = await _workshop(miner)
-        miner.hold(protocol.ITEMS["tnt"])
-        miner.place_on((x, ground, z))
-        await miner.wait_for(lambda: miner.block((x, ground + 1, z)) == protocol.BLOCKS["tnt"], "the TNT")
+        await _put(miner, "tnt", (x, ground, z))
         known = set(miner.entities)
         miner.hold(protocol.ITEMS["flint_and_steel"])
         await miner.settle(0.2)
@@ -842,7 +905,9 @@ async def operator_shield(target: Target) -> None:
         await guard.settle(0.5)
         fighter.attack(guard.entity_id)
         await guard.settle(0.7)
-        expect(not guard.hits, f"the shield let {guard.hits} through")
+        # Something else may be drowning in a pond nearby.
+        hits = [hit for hit in guard.hits if hit[0] == guard.entity_id]
+        expect(not hits, f"the shield let {hits} through")
         guard.look(0, 0)
         await guard.settle(0.2)
         fighter.attack(guard.entity_id)
@@ -916,6 +981,51 @@ async def death_and_return(target: Target) -> None:
         await jumper.respawn()
         await jumper.wait_for(lambda: jumper.vitals[-1][:2] == (20, 20), "full health")
         await watcher.wait_for(find, "the player to come back")
+
+
+#: Kinds of damage and their messages, which take a victim and maybe a killer.
+#: Clients show a template as it is, `%2$s` and all, when it wants more names than it got.
+DEATHS = (
+    ("generic", "death.attack.generic {victim}"),
+    ("arrow", "death.attack.arrow {victim} {killer}"),
+    ("player_explosion", "death.attack.explosion.player {victim} {killer}"),
+)
+
+
+@survival_scenario
+async def death_messages(target: Target) -> None:
+    """Whatever kills, the death screen and the chat name everybody whom the message is about."""
+    async with target.operator() as chief, target.player("victim") as victim:
+        await victim.settle(1)
+
+        async def dies(message: str) -> None:
+            count = len(victim.deaths)
+            await victim.wait_for(lambda: len(victim.deaths) > count, f"the death screen with {message!r}")
+            expect(victim.deaths[-1] == message, f"the death screen says {victim.deaths[-1]!r}, not {message!r}")
+            await chief.wait_for(lambda: any(line.text == message for line in chief.chat), f"{message!r} in the chat")
+            await victim.respawn()
+            await victim.wait_for(lambda: victim.vitals[-1][0] == 20, "full health")
+            # Nothing hurts players in the three seconds after they appear.
+            await victim.settle(3.5)
+
+        chief.command("gamemode creative")
+        await chief.wait_for(lambda: chief.game_mode == 1, "creative mode")
+        await victim.settle(3)
+        for kind, message in DEATHS:
+            by = " by @s" if "{killer}" in message else ""
+            chief.command(f"damage {victim.name} 1000 {kind}{by}")
+            await dies(message.format(victim=victim.name, killer=chief.name))
+
+        # Creepers are gone by the time that their explosion kills.
+        chief.command("gamerule mob_griefing false")
+        try:
+            chief.command(f"damage {victim.name} 16 generic")
+            await victim.wait_for(lambda: victim.vitals[-1][0] <= 4, "little health")
+            chief.command(f"execute at {victim.name} run summon creeper ~ ~ ~1")
+            await dies(f"death.attack.explosion.player {victim.name} entity.minecraft.creeper")
+        finally:
+            chief.command("gamerule mob_griefing true")
+            await chief.settle(0.3)
 
 
 #: Runs beside the others, since it mostly waits.
