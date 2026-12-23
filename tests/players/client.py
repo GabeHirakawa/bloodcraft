@@ -193,7 +193,7 @@ class Entity:
     #: What the server says besides. For projectiles that is who shot them, and for frames and paintings
     #: where they look, as the faces of `touch`.
     data: int = 0
-    #: How frames and paintings look, by the numbers of the fields.
+    #: How frames, paintings and armor stands look, by the numbers of the fields.
     looks: dict[int, Any] = field(default_factory=dict)
 
 
@@ -654,9 +654,10 @@ class Player:
 
     def _play_set_entity_data(self, r: Reader) -> None:
         entity = self.entities.get(r.varint())
-        if entity is not None and entity.kind in (protocol.FRAME_ENTITY, protocol.PAINTING_ENTITY):
-            # A byte, a number, a flag, an item, a direction and a painting.
-            readers = {0: r.u8, 1: r.varint, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
+        if entity is not None and entity.kind in (protocol.FRAME_ENTITY, protocol.PAINTING_ENTITY, protocol.STAND_ENTITY):
+            # A byte, a number, a fraction, an item, a flag, three angles, a direction and a painting.
+            angles = lambda: (r.f32(), r.f32(), r.f32())
+            readers = {0: r.u8, 1: r.varint, 3: r.f32, 9: angles, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
             while (index := r.u8()) != 0xFF:
                 entity.looks[index] = readers[r.varint()]()
             return
@@ -1100,9 +1101,16 @@ class Player:
         self.connection.send("attack", Writer().varint(entity))
         self.connection.send("punch")
 
-    def use_on_entity(self, entity: int) -> None:
-        """Right clicks an entity at its feet with the main hand."""
-        self.connection.send("interact", Writer().varint(entity).varint(0).u8(0).boolean(False))
+    def use_on_entity(self, entity: int, height: float = 0.0) -> None:
+        """Right clicks an entity with the main hand, at some height up to 2 above its feet."""
+        w = Writer().varint(entity).varint(0)
+        if height == 0.0:
+            w.u8(0)
+        else:
+            x, y, z = (round((part / 2 * 0.5 + 0.5) * 32766) for part in (0.0, height, 0.0))
+            bits = 2 | x << 3 | y << 18 | z << 33
+            w.u8(bits & 0xFF).u8(bits >> 8 & 0xFF).raw((bits >> 16).to_bytes(4, "big"))
+        self.connection.send("interact", w.boolean(False))
 
     async def respawn(self) -> None:
         """Leave the death screen and wait for the world."""
