@@ -406,6 +406,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
+| Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
