@@ -1,0 +1,337 @@
+/// Animals that players can tame: whose they are, how they sit, follow their owner and inherit.
+namespace bloodcraft
+
+/// What a mob keeps that only means something for animals that can have an owner.
+@derive(Copy)
+pub struct Pet {
+    /// Whoever tamed it. Wild animals have none.
+    pub owner: Option<std.Uuid>
+    /// Its owner told it to stay where it is.
+    pub stays: bool
+    /// It has actually sat down.
+    pub sits: bool
+    /// The number of the dye in its collar.
+    pub collar: u8
+    /// Which of its kind's looks and voices it has: ids in the registries of its kind.
+    pub variant: u16
+    pub voice: u16
+    /// Tilts its head at a player with something tasty.
+    pub begs: bool
+    pub anger: Anger
+    /// Water that a wolf still has in its fur, and ticks for which it still shakes that off.
+    pub wet: bool
+    pub shaking: u32
+    /// Looks until it searches for a way to its owner again.
+    follow_wait: u32
+    /// The ticks of its owner's last fights that it joined.
+    pub defended_at: u64
+    pub assisted_at: u64
+}
+
+/// The parts of a pet that clients see.
+@derive(Copy, Eq)
+priv struct PetSeen { owner: Option<std.Uuid>, sits: bool, collar: u8, variant: u16, voice: u16, begs: bool, angry_until: i64 }
+
+/// The collar of a newly tamed animal is red.
+priv const RED: u8 = 14
+/// The square of how far away its owner has to be before a pet teleports to them.
+priv const LEFT_BEHIND: f64 = 144.0
+/// Looks between two searches for a way to the owner.
+priv const FOLLOW_EVERY: u32 = 5
+/// The health of wolves that have an owner.
+priv const TAME_WOLF_HEALTH: f64 = 40.0
+
+pub fn Pet.new() -> Pet {
+    Pet {
+        owner: .None
+        stays: false
+        sits: false
+        collar: RED
+        variant: 0
+        voice: 0
+        begs: false
+        anger: Anger.new()
+        wet: false
+        shaking: 0
+        follow_wait: 0
+        defended_at: 0
+        assisted_at: 0
+    }
+}
+
+/// Whether players can tame animals of this kind.
+pub fn is_tamable(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.WOLF }
+
+pub fn Pet.seen(pet: Pet) -> PetSeen {
+    let Pet { owner, sits, collar, variant, voice, begs, anger, .. } = pet
+    PetSeen { owner, sits, collar, variant, voice, begs, angry_until: anger.until }
+}
+
+/// What clients draw a pet from, besides what every animal has.
+pub fn Pet.data(pet: Pet, kind: gamedata.EntityType) -> Vec<protocol.EntityData> {
+    if !is_tamable(kind) { return [] }
+    let flags: u8 = (if pet.sits { 1 } else { 0 }) | (if pet.owner is .Some(_) { 4 } else { 0 })
+    [
+        protocol.EntityData { index: 18, value: .Byte(flags) },
+        protocol.EntityData { index: 19, value: .Owner(pet.owner) },
+        protocol.EntityData { index: 20, value: .Bool(pet.begs) },
+        protocol.EntityData { index: 21, value: .Int(pet.collar.to_u32()) },
+        protocol.EntityData { index: 22, value: .Long(pet.anger.until) },
+        protocol.EntityData { index: 23, value: .WolfVariant(pet.variant) },
+        protocol.EntityData { index: 24, value: .WolfVoice(pet.voice) },
+    ]
+}
+
+/// Gives an animal to a player, or sets it free. That changes how much a wolf withstands, but does not
+/// heal it.
+pub fn Mob.belong_to(mut mob: Mob, kind: gamedata.EntityType, owner: Option<std.Uuid>) {
+    mob.pet.owner = owner
+    if kind != gamedata.entity.WOLF { return }
+    let max = gamedata.attribute.MAX_HEALTH
+    mob.attributes.set_base(max, if owner is .Some(_) { .Some(TAME_WOLF_HEALTH) } else { .None })
+    mob.life.most_health = mob.attribute(kind, max, mob.traits.most_health).to_f32()
+}
+
+/// Tells clients of the health that an animal can have, if it is not what they expect of its kind.
+pub fn Mob.write_most_health(mob: Mob, id: u32, mut out: protocol.Packets) {
+    let .Some(base) = mob.attributes.base(gamedata.attribute.MAX_HEALTH) else { return }
+    out.attributes(id, [protocol.AttributeState { attribute: gamedata.attribute.MAX_HEALTH, base, modifiers: [] }])
+}
+
+/// The player that an animal belongs to, while they are on the server.
+pub fn Game.owner_of(game: Game, me: Me) -> Option<u64> {
+    let .Some(owner) = game.entities.mobs[me.slot].pet.owner else { return .None }
+    game.players.find_index { player => player.profile.id == owner && !player.leaving }
+}
+
+/// The same if they are in the animal's dimension.
+priv fn Game.owner_around(game: Game, me: Me) -> Option<u64> {
+    let .Some(who) = game.owner_of(me) else { return .None }
+    if game.players[who].is_here { .Some(who) } else { .None }
+}
+
+pub fn Game.belongs_to(game: Game, me: Me, who: u64) -> bool {
+    game.entities.mobs[me.slot].pet.owner == .Some(game.players[who].profile.id)
+}
+
+/// A click on an animal that can be tamed. Answers whether it did something.
+pub fn Game.use_on_pet(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if !is_tamable(game.entities.list[me.at].kind) { return false }
+    let item: gamedata.Item = match game.players[who].item_in(hand) {
+        .Some(stack) => stack.item,
+        .None => gamedata.item.AIR,
+    }
+    if game.entities.mobs[me.slot].pet.owner is .None {
+        if item != gamedata.item.BONE || game.is_angry(me) { return false }
+        game.take_held(who, hand)
+        game.try_to_tame(who, me)
+        game.swing_hand(who, hand)
+        return true
+    }
+    let is_food = game.traits(me).food is .Some(food) && food.contains(item.id)
+    let life = game.entities.mobs[me.slot].life
+    if is_food && life.health < life.most_health {
+        let filling: f32 = if item.food() is .Some(meal) { meal.nutrition.to_f32() } else { 1.0 }
+        game.take_held(who, hand)
+        game.entities.mobs[me.slot].life.heal(2.0 * filling)
+        return true
+    }
+    let is_mine = game.belongs_to(me, who)
+    if is_mine && dye_in(item) is .Some(color) && color != game.entities.mobs[me.slot].pet.collar {
+        game.sound_at(me, gamedata.sound.ITEM_DYE_USE, .Some(who))
+        game.entities.mobs[me.slot].pet.collar = color
+        game.take_held(who, hand)
+        return true
+    }
+    if is_food && game.feed(who, me, hand) { return true }
+    if !is_mine { return false }
+    game.entities.mobs[me.slot].pet.stays = !game.entities.mobs[me.slot].pet.stays
+    game.entities.mobs[me.slot].legs.rest()
+    game.end_quarrel(me)
+    true
+}
+
+/// One try in three wins an animal over.
+priv fn Game.try_to_tame(mut game: Game, who: u64, me: Me) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    if game.entities.random.below(3) == 0 {
+        game.entities.mobs[me.slot].belong_to(game.entities.list[me.at].kind, .Some(game.players[who].profile.id))
+        game.entities.mobs[me.slot].life.health = game.entities.mobs[me.slot].life.most_health
+        game.entities.mobs[me.slot].pet.stays = true
+        game.entities.mobs[me.slot].legs.rest()
+        game.end_quarrel(me)
+        game.entities.mobs[me.slot].write_most_health(id, mut packets)
+        packets.entity_event(id, .Tamed)
+    } else {
+        packets.entity_event(id, .NotTamed)
+    }
+    game.send_to_watchers(id, packets)
+}
+
+/// Whether two animals of a kind may have young. Those that can be tamed only do so once they are.
+pub fn Game.may_mate(game: Game, me: Me, partner: Me) -> bool {
+    if !is_tamable(game.entities.list[me.at].kind) { return true }
+    let theirs = game.entities.mobs[partner.slot].pet
+    game.entities.mobs[me.slot].pet.owner is .Some(_) && theirs.owner is .Some(_) && !theirs.sits
+}
+
+/// What a young animal has from its parents: the looks of either, the owner of the one that had it, and
+/// a collar in a mix of both colors.
+pub fn Game.inherit(mut game: Game, child: Me, me: Me, partner: Me) {
+    let kind = game.entities.list[me.at].kind
+    if !is_tamable(kind) { return }
+    let mine = game.entities.mobs[me.slot].pet
+    let theirs = game.entities.mobs[partner.slot].pet
+    let variant = if game.entities.random.below(2) == 0 { mine.variant } else { theirs.variant }
+    game.entities.mobs[child.slot].pet.variant = variant
+    if mine.owner is .None { return }
+    game.entities.mobs[child.slot].belong_to(kind, mine.owner)
+    game.entities.mobs[child.slot].life.health = game.entities.mobs[child.slot].life.most_health
+    game.entities.mobs[child.slot].pet.collar = game.entities.mixed_wool(mine.collar, theirs.collar)
+}
+
+/// Whether a pet should sit now. It gets up for an owner who was just attacked, and without its owner it
+/// waits.
+pub fn Game.should_sit(game: Game, me: Me, depth: physics.Depth) -> bool {
+    let pet = game.entities.mobs[me.slot].pet
+    if pet.owner is .None && !pet.stays || depth.water > 0.0 || !game.entities.list[me.at].body.on_ground { return false }
+    let .Some(who) = game.owner_around(me) else { return true }
+    let is_near = physics.distance_squared(game.players[who].position, game.entities.list[me.at].body.position) < LEFT_BEHIND
+    let is_attacked = game.players[who].vitals.attacker is .Some((_, at)) && game.age - at <= GRUDGE_LASTS
+    pet.stays && !(is_near && is_attacked)
+}
+
+/// The square of the distance to the owner, unless something keeps the pet from going there.
+priv fn Game.way_to_owner(game: Game, me: Me) -> Option<f64> {
+    if game.entities.mobs[me.slot].pet.stays { return .None }
+    let .Some(who) = game.owner_around(me) else { return .None }
+    if game.players[who].mode is .Spectator { return .None }
+    .Some(physics.distance_squared(game.players[who].position, game.entities.list[me.at].body.position))
+}
+
+/// Whether a pet is more than `far` blocks from an owner that it can go to.
+pub fn Game.misses_owner(game: Game, me: Me, far: f64) -> bool {
+    game.way_to_owner(me) is .Some(gap) && gap >= far * far
+}
+
+pub fn Game.start_following(mut game: Game, me: Me) { game.entities.mobs[me.slot].pet.follow_wait = 0 }
+
+pub fn Game.follow_owner(mut game: Game, me: Me, pace: f64) {
+    let .Some(who) = game.owner_around(me) else { return }
+    let .Some(gap) = game.way_to_owner(me) else { return }
+    let to = game.players[who].position
+    if gap < LEFT_BEHIND {
+        game.entities.mobs[me.slot].legs.look_at(world.Vec3 { y: to.y + EYE_HEIGHT, ..to })
+    }
+    if game.entities.mobs[me.slot].pet.follow_wait > 1 {
+        game.entities.mobs[me.slot].pet.follow_wait -= 1
+        return
+    }
+    game.entities.mobs[me.slot].pet.follow_wait = FOLLOW_EVERY
+    if gap >= LEFT_BEHIND { game.catch_up(me) } else { let _ = game.go_to(me, to.block(), 1, pace, true) }
+}
+
+/// Teleports a pet that was left behind next to its owner, if there is room.
+pub fn Game.catch_up(mut game: Game, me: Me) {
+    if !(game.way_to_owner(me) is .Some(gap) && gap >= LEFT_BEHIND) { return }
+    let .Some(who) = game.owner_around(me) else { return }
+    let owner = game.players[who].position.block()
+    for _ in 0..10 {
+        let dx = game.entities.random.below(7).to_i32() - 3
+        let dz = game.entities.random.below(7).to_i32() - 3
+        if dx.abs() < 2 && dz.abs() < 2 { continue }
+        let dy = game.entities.random.below(3).to_i32() - 1
+        let pos = world.BlockPos { x: owner.x + dx, y: owner.y + dy, z: owner.z + dz }
+        if !game.can_land(me, pos) { continue }
+        game.entities.list[me.at].body.position = floor_of(pos)
+        game.entities.list[me.at].needs_sync = true
+        game.entities.mobs[me.slot].life.fallen = 0.0
+        game.entities.mobs[me.slot].legs.rest()
+        return
+    }
+}
+
+priv fn Game.can_land(mut game: Game, me: Me, pos: world.BlockPos) -> bool {
+    if !game.chunks.is_loaded(pos.chunk()) { return false }
+    if !(game.entities.finder.ground_at(game.chunks, pos) is .Walkable) { return false }
+    let under = gamedata.block_of(game.chunks.block(pos.neighbor(.Down)) ?? world.AIR)
+    if gamedata.block_tag.LEAVES.contains(under.id) { return false }
+    let body = game.entities.list[me.at].body
+    physics.is_free(game.chunks, physics.box_at(floor_of(pos), body.width, body.height))
+}
+
+/// Whom a pet should fight for its owner: whoever attacked them, or else whom they attacked.
+pub fn Game.fight_of_owner(game: Game, me: Me) -> Option<(u32, u64, Quarrel)> {
+    let pet = game.entities.mobs[me.slot].pet
+    if pet.stays { return .None }
+    let .Some(who) = game.owner_around(me) else { return .None }
+    if game.players[who].vitals.provoked is .Some((id, at)) && at != pet.defended_at
+        && game.age - at <= GRUDGE_LASTS && game.takes_on(me, id, who)
+    {
+        return .Some((id, at, .Defend))
+    }
+    if game.players[who].vitals.struck is .Some((id, at)) && at != pet.assisted_at && game.takes_on(me, id, who) {
+        return .Some((id, at, .Assist))
+    }
+    .None
+}
+
+/// Whether a pet fights this one for its owner. It spares the pets of others, but not their wolves.
+priv fn Game.takes_on(game: Game, me: Me, id: u32, owner: u64) -> bool {
+    if !game.is_fair_game(id) || game.gap(me, id) is .None { return false }
+    let sight = game.traits(me).sight
+    if game.gap(me, id) is .Some(gap) && gap > sight * sight { return false }
+    if game.find_player(id) is .Some(them) {
+        return them != owner && game.rules.on(.Pvp) && !game.are_friends(owner, them)
+    }
+    let .Some(at) = game.entities.find(id) else { return false }
+    let .Some(them) = game.mob_at(at) else { return false }
+    let kind = game.entities.list[at].kind
+    if kind == gamedata.entity.CREEPER || kind == gamedata.entity.GHAST { return false }
+    let theirs = game.entities.mobs[them.slot].pet.owner
+    if kind == gamedata.entity.WOLF { theirs != .Some(game.players[owner].profile.id) } else { theirs is .None }
+}
+
+/// Tells its owner how a pet died.
+pub fn Game.mourn(mut game: Game, me: Me, damage: Damage) {
+    if !game.rules.on(.ShowDeathMessages) { return }
+    let .Some(who) = game.owner_of(me) else { return }
+    let earlier: Option<u32> = match game.entities.mobs[me.slot].hurt_by {
+        .Some((id, at)) if game.age - at <= GRUDGE_LASTS => .Some(id),
+        _ => .None,
+    }
+    // The fall is over by now, but its damage tells how far it was.
+    let fallen = if damage.kind == gamedata.damage.FALL { damage.amount.to_f64() + 3.0 } else { 0.0 }
+    let message = game.obituary(game.name_text(.Thing(game.entities.list[me.at].id)), damage, fallen, earlier)
+    game.players[who].out.message(message)
+}
+
+pub fn Mob.add_pet_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    if !is_tamable(kind) { return }
+    let pet = mob.pet
+    match pet.owner {
+        .Some(owner) => out.insert("Owner", anvil.uuid_tag(owner)),
+        .None => { let _ = out.remove("Owner") }
+    }
+    out.insert("Sitting", nbt.Tag.from_bool(pet.stays))
+    out.insert("CollarColor", .Byte(pet.collar.to_i8()))
+    out.insert("variant", .String(gamedata.registry.WOLF_VARIANT.entry_name(pet.variant)))
+    out.insert("sound_variant", .String(gamedata.registry.WOLF_SOUND_VARIANT.entry_name(pet.voice)))
+    pet.anger.add_fields(mut out)
+}
+
+/// Reads what `add_pet_fields` wrote. The health of a tame wolf comes with its attributes.
+pub fn Mob.restore_pet(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {
+    if !is_tamable(kind) { return }
+    mob.pet.owner = saved_uuid(saved, "Owner")
+    mob.pet.stays = saved.get_bool("Sitting") ?? false
+    mob.pet.sits = mob.pet.stays
+    mob.pet.collar = (saved_number(saved, "CollarColor", 0.0, 15.0) ?? RED.to_f64()).to_u8()
+    let variant = gamedata.registry.WOLF_VARIANT.id_of(saved.get_str_view("variant") ?? "")
+    if variant is .Some(id) { mob.pet.variant = id }
+    let voice = gamedata.registry.WOLF_SOUND_VARIANT.id_of(saved.get_str_view("sound_variant") ?? "")
+    if voice is .Some(id) { mob.pet.voice = id }
+    mob.pet.anger = Anger.from_nbt(saved)
+    mob.find_voice(kind)
+}
