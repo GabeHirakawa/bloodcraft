@@ -279,6 +279,8 @@ class Player:
         #: The item that the recipe shown in the grid would make.
         self.ghost: int | None = None
         self.maps: dict[int, Map] = {}
+        #: The last sign that the server opened for writing, and whether that was its front.
+        self.editor: tuple[Position, bool] | None = None
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
         self._sequence = 0
@@ -576,6 +578,17 @@ class Player:
 
     def _play_block_update(self, r: Reader) -> None:
         self._record_block(r.block_pos(), r.varint())
+
+    def _play_block_entity_data(self, r: Reader) -> None:
+        pos = r.block_pos()
+        r.varint()
+        chunk = self.chunks.get((pos[0] >> 4, pos[2] >> 4))
+        data = r.nbt()
+        if chunk is not None:
+            chunk.block_data[pos] = data
+
+    def _play_open_sign_editor(self, r: Reader) -> None:
+        self.editor = (r.block_pos(), r.boolean())
 
     def _play_section_blocks_update(self, r: Reader) -> None:
         x, y, z = r.section_pos()
@@ -1094,6 +1107,21 @@ class Player:
         self._sequence += 1
         self.connection.send("player_action", Writer().varint(action).block_pos(pos).u8(1).varint(self._sequence))
         return self._sequence
+
+    def write_sign(self, pos: Position, lines: tuple[str, str, str, str], front: bool = True) -> None:
+        body = Writer().block_pos(pos)
+        for line in lines:
+            body.string(line)
+        self.connection.send("sign_update", body.varint(front))
+
+    def pick(self, pos: Position, with_data: bool) -> None:
+        """Press the pick block key, with or without the control key."""
+        self.connection.send("pick_item_from_block", Writer().block_pos(pos).boolean(with_data))
+
+    def data_of(self, pos: Position) -> dict[str, Any]:
+        """What the server told about a block beyond its state, such as the words on a sign."""
+        chunk = self.chunks.get((pos[0] >> 4, pos[2] >> 4))
+        return (chunk.block_data.get(pos) if chunk else None) or {}
 
     def block(self, pos: Position) -> int | None:
         chunk = self.chunks.get((pos[0] >> 4, pos[2] >> 4))

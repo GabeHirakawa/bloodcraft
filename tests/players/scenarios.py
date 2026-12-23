@@ -941,24 +941,7 @@ async def _wait_for_slots(player: Player, wanted: dict[int, Stack], timeout: flo
         await player.settle(0.1)
 
 
-def _in_reach(player: Player) -> bool:
-    """Whether something lies where the player picks it up."""
-    assert player.position is not None
-    x, y, z = player.position
-    return any(
-        e.kind == protocol.ITEM_ENTITY and max(abs(e.position[0] - x), abs(e.position[2] - z)) < 1.43
-        and -0.75 < e.position[1] - y < 2.3
-        for e in player.entities.values()
-    )
-
-
 async def _clear(player: Player) -> None:
-    # Earlier scenarios leave things lying around. Picked up later, they would be in the way.
-    await player.settle(0.3)
-    for _ in range(30):
-        if not _in_reach(player):
-            break
-        await player.settle(0.1)
     for slot in range(1, 46):
         player.set_creative(slot, 0, 0)
     await _expect_slots(player, {})
@@ -1593,6 +1576,81 @@ async def bundles(target: Target) -> None:
         player.click(37)
         await player.wait_for(lambda: shown(37) == stack("stone", 40), "the stone back in its slot")
         expect(shown(36) == replace(full, contents=(stack("dirt", 24),)), f"the bundle holds {shown(36)}")
+
+
+def _side(words: tuple[str, ...] = ("",) * 4, color: str = "black", glows: int = 0) -> dict[str, object]:
+    return {"messages": list(words), "color": color, "has_glowing_text": glows}
+
+
+@scenario
+async def signs(target: Target) -> None:
+    """A player writes on a sign, dyes it, lets it glow and waxes it, and whoever comes later can read it."""
+    async with target.player("writer") as writer:
+        await _clear(writer)
+        x, ground, z = await _clearing(writer)
+        await _fly_to(writer, x + 0.5, ground + 2, z - 1.5)
+        writer.look(0, 0)  # South, so that the sign faces the player.
+        await writer.settle(0.1)
+        sign = await _put(writer, "oak_sign", (x, ground, z))
+        await writer.wait_for(lambda: writer.editor == (sign, True), "the new sign to open")
+        words = ("Welcome", "to the", "§cmine", "")
+        writer.write_sign(sign, words)
+        shows = lambda player, wanted: player.data_of(sign) == wanted
+        read = _side(("Welcome", "to the", "mine", ""))
+        text = {"front_text": read, "back_text": _side(), "is_waxed": 0}
+        await writer.wait_for(lambda: shows(writer, text), "the words")
+        writer.write_sign(sign, ("Too", "late", "for", "this"))
+        for item, change in (("red_dye", {"color": "red"}), ("glow_ink_sac", {"has_glowing_text": 1})):
+            writer.hold(protocol.ITEMS[item])
+            writer.place_on(sign)
+            text = {**text, "front_text": {**text["front_text"], **change}}
+            await writer.wait_for(lambda: shows(writer, text), f"the sign after the {item}, not {writer.data_of(sign)}")
+        await _fly_to(writer, x + 0.5, ground + 2, z + 2.5)
+        writer.set_creative(36, 0, 0)
+        writer.place_on(sign)
+        await writer.wait_for(lambda: writer.editor == (sign, False), "the back to open")
+        writer.write_sign(sign, ("Goodbye", "", "", ""), front=False)
+        text = {**text, "back_text": _side(("Goodbye", "", "", ""))}
+        await writer.wait_for(lambda: shows(writer, text), "the words on the back")
+        writer.hold(protocol.ITEMS["honeycomb"])
+        writer.place_on(sign)
+        text = {**text, "is_waxed": 1}
+        await writer.wait_for(lambda: shows(writer, text), "the wax")
+        writer.editor = None
+        writer.set_creative(36, 0, 0)
+        writer.place_on(sign)
+        async with target.player("reader") as reader:
+            await reader.wait_for(lambda: reader.data_of(sign), "the sign", 30)
+            expect(shows(reader, text), f"the sign came as {reader.data_of(sign)}")
+        expect(writer.editor is None, "a waxed sign opened")
+
+
+@scenario
+async def banners(target: Target) -> None:
+    """A banner with a pattern keeps it when it stands somewhere, and gives it to a copy."""
+    async with target.player("herald") as player:
+        await _clear(player)
+        player.set_creative(36, protocol.ITEMS["white_banner"], 1)
+        player.set_creative(37, protocol.ITEMS["red_dye"], 1)
+        await _station(player, "loom", "loom")
+        for slot in (31, 32):
+            player.click(slot, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.numbers.get(0) == -1, "nothing to be picked")
+        player.press(4)
+        made = await player.wait_for(lambda: player.windows[player.window][3], "a new banner")
+        player.click(3)
+        player.click(31)
+        player.close_window()
+        player.select(0)
+        ground = _building_site(player)
+        player.place_on(ground)
+        spot = (ground[0], ground[1] + 1, ground[2])
+        patterns = (await player.wait_for(lambda: player.data_of(spot).get("patterns"), "the pattern on the banner"))
+        kind = player.registries["minecraft:banner_pattern"][made.layers[0][0]][0]
+        expect(patterns == [{"pattern": kind, "color": "red"}], f"the banner shows {patterns}")
+        player.set_creative(36, 0, 0)
+        player.pick(spot, True)
+        await player.wait_for(lambda: made in player.windows[0], "a copy of the banner")
 
 
 @scenario

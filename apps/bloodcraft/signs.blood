@@ -1,0 +1,228 @@
+/// Writing on signs, and coloring, lighting and waxing them.
+namespace bloodcraft
+
+/// How much farther than their reach players may walk away while they write, as in vanilla.
+priv const WRITING_LEEWAY: f64 = 4.0
+/// What clients call the sparks of wax.
+priv const WAX_EVENT: i32 = 3003
+/// The rank with which the commands on a sign run.
+priv const SIGN_LEVEL: u8 = 2
+
+/// What a sign says.
+pub struct Sign {
+    pub front: items.SignText
+    pub back: items.SignText
+    /// Nobody can change it any more.
+    pub waxed: bool
+    /// Whether clicks run its commands. Only operators can make such a sign.
+    pub runs_commands: bool
+}
+
+pub fn Sign.from_nbt(saved: nbt.Compound) -> Sign {
+    Sign {
+        front: read_side(saved, "front_text")
+        back: read_side(saved, "back_text")
+        waxed: saved.get_bool("is_waxed") ?? false
+        runs_commands: saved.get_bool("allow_op_features") ?? false
+    }
+}
+
+priv fn read_side(saved: nbt.Compound, name: str) -> items.SignText {
+    if saved.get_compound_view(name) is .Some(side) { items.SignText.from_nbt(side) ?? items.SignText.new() } else {
+        items.SignText.new()
+    }
+}
+
+/// Puts the sign into what is saved of its block.
+pub fn Sign.save_to(sign: Sign, mut saved: nbt.Compound) {
+    saved.insert("front_text", .Compound(sign.front.to_nbt()))
+    saved.insert("back_text", .Compound(sign.back.to_nbt()))
+    saved.insert("is_waxed", nbt.Tag.from_bool(sign.waxed))
+}
+
+priv fn Sign.side(sign: Sign, front: bool) -> view items.SignText from { sign } {
+    if front { sign.front } else { sign.back }
+}
+
+priv fn Sign.set_side(mut sign: Sign, front: bool, move side: items.SignText) {
+    if front { sign.front = side } else { sign.back = side }
+}
+
+/// Uses what a player holds on one side. Answers the sound of it, or `.None` if nothing changes.
+pub fn Sign.apply(mut sign: Sign, front: bool, item: gamedata.Item) -> Option<u16> {
+    if sign.waxed { return .None }
+    if item == gamedata.item.HONEYCOMB {
+        sign.waxed = true
+        return .Some(gamedata.sound.ITEM_HONEYCOMB_WAX_ON)
+    }
+    let side = sign.side(front).to_owned()
+    // Nobody would see the difference on an empty one.
+    if !side.has_words() { return .None }
+    let sound = if item == gamedata.item.INK_SAC && side.glows {
+        side.glows = false
+        gamedata.sound.ITEM_INK_SAC_USE
+    } else if item == gamedata.item.GLOW_INK_SAC && !side.glows {
+        side.glows = true
+        gamedata.sound.ITEM_GLOW_INK_SAC_USE
+    } else if menus.dye_of(item) is .Some(dye) && dye != side.dye {
+        side.dye = dye
+        gamedata.sound.ITEM_DYE_USE
+    } else {
+        return .None
+    }
+    sign.set_side(front, side)
+    .Some(sound)
+}
+
+priv fn is_sign(entity: Option<u16>) -> bool {
+    entity == .Some(gamedata.block_entity.SIGN) || entity == .Some(gamedata.block_entity.HANGING_SIGN)
+}
+
+/// The kind of the sign at `pos`, if there is one.
+priv fn Game.sign_kind(game: Game, pos: world.BlockPos) -> Option<u16> {
+    let kind = gamedata.block_of(game.chunks.block(pos)?).block_entity()
+    if is_sign(kind) { kind } else { .None }
+}
+
+/// The sign at `pos`, an empty one if nobody wrote on it.
+pub fn Game.sign_at(game: Game, pos: world.BlockPos) -> Sign {
+    Sign.from_nbt(game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new())
+}
+
+priv fn Game.put_sign(mut game: Game, pos: world.BlockPos, entity: u16, sign: Sign) {
+    let saved = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    sign.save_to(mut saved)
+    game.chunks.systems.containers.put_data(pos, entity, saved)
+}
+
+/// Whether somebody at `from_` looks at the front of a sign.
+pub fn faces_front(state: world.BlockState, pos: world.BlockPos, from_: world.Vec3) -> bool {
+    let x = from_.x - pos.x.to_f64() - 0.5
+    let z = from_.z - pos.z.to_f64() - 0.5
+    if gamedata.property(state, "rotation") is .Some(text) {
+        let yaw = (std.num.parse_i64(text) ?? 0).to_f64() * std.f64.PI / 8.0
+        return z * std.f64.cos(yaw) - x * std.f64.sin(yaw) >= 0.0
+    }
+    // One on a wall hangs back from the middle of its block, unless it has chains.
+    let hangs = gamedata.block_of(state).block_entity() == .Some(gamedata.block_entity.HANGING_SIGN)
+    let back = if hangs { 0.0 } else { 0.4375 }
+    let along = match gamedata.property(state, "facing") {
+        .Some("north") => -z,
+        .Some("south") => z,
+        .Some("west") => -x,
+        _ => x,
+    }
+    along + back >= 0.0
+}
+
+/// A click on a sign. False if something else may still come of it.
+pub fn Game.use_sign(mut game: Game, who: u64, use_: protocol.BlockUse) -> bool {
+    let pos = use_.pos
+    let .Some(entity) = game.sign_kind(pos) else { return false }
+    let state = game.chunks.block(pos) ?? world.AIR
+    let sign = game.sign_at(pos)
+    let front = faces_front(state, pos, game.players[who].position)
+    let may_build = game.players[who].mode is .Survival | .Creative
+    let is_taken = false
+    for i in 0..game.players.len() { if i != who && game.players[i].writing == .Some(pos) { is_taken = true } }
+    let held: Option<gamedata.Item> = if game.players[who].item_in(use_.hand) is .Some(stack) { .Some(stack.item) } else { .None }
+    if held is .Some(item) {
+        let has_click = sign.waxed && sign.side(front).lines.any({ line => items.click_command(line) is .Some(_) })
+        if !has_click && blocks.chains_sign(state, item, use_.face) { return false }
+        if may_build && !is_taken && sign.apply(front, item) is .Some(sound) {
+            game.put_sign(pos, entity, sign)
+            if sign.waxed {
+                let packets = game.packets()
+                packets.level_event(WAX_EVENT, pos, 0)
+                game.send_to_viewers(pos.chunk(), packets)
+            }
+            game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+            let _ = game.click_sign(who, pos, sign, front)
+            game.take_held(who, use_.hand)
+            return true
+        }
+    }
+    // Vanilla asks what an empty hand would do only once, for the main hand.
+    if !(use_.hand is .Main) { return false }
+    let ran = game.click_sign(who, pos, sign, front)
+    if sign.waxed {
+        let sound = if entity == gamedata.block_entity.HANGING_SIGN {
+            gamedata.sound.BLOCK_HANGING_SIGN_WAXED_INTERACT_FAIL
+        } else {
+            gamedata.sound.BLOCK_SIGN_WAXED_INTERACT_FAIL
+        }
+        game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+        return true
+    }
+    if ran { return true }
+    if is_taken || !may_build || !sign.side(front).is_editable() { return false }
+    game.open_sign(who, pos, front)
+    true
+}
+
+/// Runs the commands on one side of a sign. False if it has none.
+priv fn Game.click_sign(mut game: Game, who: u64, pos: world.BlockPos, sign: Sign, front: bool) -> bool {
+    let commands: Vec<str> = []
+    for line in sign.side(front).lines { if items.click_command(line) is .Some(found) { commands.push(found) } }
+    if commands.is_empty() { return false }
+    if !sign.runs_commands {
+        game.players[who].out.action_bar(protocol.Text.translated("sign.click_actions_disabled").with_color(.Red))
+        return true
+    }
+    let position = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    for line in commands { game.run_quietly(who, line, position, SIGN_LEVEL) }
+    true
+}
+
+/// Lets a player write on a sign.
+priv fn Game.open_sign(mut game: Game, who: u64, pos: world.BlockPos, front: bool) {
+    game.players[who].writing = .Some(pos)
+    // The client may not know yet that it stands there.
+    game.show_real_block(who, pos)
+    game.players[who].out.open_sign_editor(pos, front)
+}
+
+/// Lets the player who placed a sign write on it at once.
+pub fn Game.start_sign(mut game: Game, who: u64, pos: world.BlockPos) {
+    if game.sign_kind(pos) is .None { return }
+    let sign = game.sign_at(pos)
+    if !sign.waxed && sign.front.is_editable() { game.open_sign(who, pos, true) }
+}
+
+/// The player is done with a sign.
+pub fn Game.write_sign(mut game: Game, who: u64, pos: world.BlockPos, lines: [str], front: bool)
+    requires lines.len == items.SIGN_LINES
+{
+    if game.players[who].writing != .Some(pos) { return }
+    game.players[who].writing = .None
+    let .Some(entity) = game.sign_kind(pos) else { return }
+    let sign = game.sign_at(pos)
+    if sign.waxed { return }
+    let words: Vec<str> = [without_codes(line) for line in lines]
+    let side = sign.side(front).to_owned()
+    side.write(words)
+    sign.set_side(front, side)
+    game.put_sign(pos, entity, sign)
+}
+
+/// Nobody can write on a sign from afar, or keep others from it.
+pub fn Game.check_writers(mut game: Game) {
+    for player in mut game.players {
+        if player.writing is .Some(pos) && !player.can_reach(pos, WRITING_LEEWAY) { player.writing = .None }
+    }
+}
+
+/// Text without the old codes for colors, which only the server may use: `§` with a letter or digit.
+pub fn without_codes(text: str) -> str {
+    let parts = text.split("§")
+    let out = parts[0].clone()
+    for part in parts[1..] {
+        let bytes = std.bytes.of_str(part)
+        let is_code = bytes.len() > 0 && std.bytes.of_str("0123456789abcdefklmnorABCDEFKLMNOR").contains(bytes[0])
+        if is_code { out.push(part[1..part.len]) } else {
+            out.push("§")
+            out.push(part)
+        }
+    }
+    out
+}
