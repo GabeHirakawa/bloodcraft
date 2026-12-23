@@ -35,7 +35,7 @@ pub struct TickQueue {
     priv waiting: Map<TickKey, ScheduledTick>
     /// How many wait in each chunk, so that a chunk without any costs nothing to save.
     priv counts: Map<world.ChunkPos, u32>
-    /// Chunks with ticks that came up while the chunk could not change. `wake` brings them back.
+    /// Chunks with ticks that came up while they or a chunk beside them could not change. `wake` brings them back.
     priv asleep: Set<world.ChunkPos>
     /// Those that run in this tick and have not yet.
     priv running: Set<TickKey>
@@ -85,9 +85,12 @@ pub fn TickQueue.runs_now(queue: TickQueue, pos: world.BlockPos, id: u16) -> boo
     queue.running.contains(TickKey { pos, id })
 }
 
-/// Takes out what is due. What they schedule from now on waits for the next tick at least. Ticks in
-/// chunks that cannot change yet stay.
-priv fn TickQueue.take_due<L: Level>(mut queue: TickQueue, now: u64, level: L) -> Vec<ScheduledTick> {
+/// Which blocks have to be able to change before a tick runs.
+priv enum Reach { Itself, Sides }
+
+/// Takes out what is due. What they schedule from now on waits for the next tick at least. Ticks
+/// that reach into chunks that cannot change yet stay.
+priv fn TickQueue.take_due<L: Level>(mut queue: TickQueue, now: u64, level: L, reach: Reach) -> Vec<ScheduledTick> {
     let due: Vec<ScheduledTick> = []
     while due.len() < MAX_TICKS {
         let .Some(first) = queue.heap.peek_cloned() else { break }
@@ -96,7 +99,7 @@ priv fn TickQueue.take_due<L: Level>(mut queue: TickQueue, now: u64, level: L) -
         let _ = queue.heap.pop()
         let key = TickKey { pos: tick.pos, id: tick.id }
         if queue.waiting.get_cloned(key) != .Some(tick) { continue }
-        if !level.is_loaded(tick.pos) {
+        if !level.is_loaded(tick.pos) || (reach is .Sides && !sides_are_loaded(level, tick.pos)) {
             let _ = queue.asleep.insert(tick.pos.chunk())
             continue
         }
@@ -105,6 +108,11 @@ priv fn TickQueue.take_due<L: Level>(mut queue: TickQueue, now: u64, level: L) -
         due.push(tick)
     }
     due
+}
+
+/// A fluid tries once to flow to a side. What a chunk refuses then never comes.
+priv fn sides_are_loaded<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    SIDES.all { face => level.is_loaded(pos.neighbor(face)) }
 }
 
 priv fn TickQueue.remove(mut queue: TickQueue, key: TickKey) {
@@ -126,9 +134,12 @@ priv fn TickQueue.in_chunk(queue: TickQueue, chunk: world.ChunkPos) -> Vec<Sched
 }
 
 priv fn TickQueue.wake(mut queue: TickQueue, chunk: world.ChunkPos) {
-    if !queue.asleep.remove(chunk) { return }
-    // Some may still be in the heap as well. Then `take_due` drops the second one.
-    for tick in queue.in_chunk(chunk) { queue.heap.push(std.Reverse { value: tick }) }
+    for (x, z) in [(0i32, 0i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let near = world.ChunkPos { x: chunk.x + x, z: chunk.z + z }
+        if !queue.asleep.remove(near) { continue }
+        // Some may still be in the heap as well. Then `take_due` drops the second one.
+        for tick in queue.in_chunk(near) { queue.heap.push(std.Reverse { value: tick }) }
+    }
 }
 
 priv fn TickQueue.forget(mut queue: TickQueue, chunk: world.ChunkPos) {
@@ -191,8 +202,36 @@ pub fn Rules.forget_chunk(mut rules: Rules, chunk: world.ChunkPos) {
     rules.detectors.retain { pos => pos.chunk() != chunk }
 }
 
+/// Where a fluid waits for its turn, in the order in which they asked. None of them waits any more.
+pub fn Rules.take_fluid_ticks(mut rules: Rules) -> Vec<world.BlockPos> {
+    let ticks: Vec<ScheduledTick> = []
+    for tick in rules.fluid_ticks.waiting.values_view() { ticks.push(tick) }
+    ticks.sort_by_key { tick => tick.order }
+    rules.fluid_ticks = TickQueue.new()
+    [tick.pos for tick in ticks]
+}
+
+/// Lets a block of a new chunk do what waited until the land around it was there: fluids flow, water over magma
+/// bubbles, and others look at what is beside them, or go if they cannot stay.
+pub fn Rules.start_block<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let state = level.get_block(pos)
+    if fluid_of(state) is .Some(fluid) {
+        if sides_are_loaded(level, pos) {
+            rules.tick_fluid(mut level, pos, state)
+        } else {
+            rules.fluid_ticks.add(pos, fluid_id(.Some(fluid)), rules.time, .Normal)
+        }
+    }
+    if kind_of(state) is .Liquid {
+        update_bubbles(mut rules, mut level, pos)
+        return
+    }
+    let settled = rules.settle(level, pos, state)
+    if settled != state { let _ = rules.set_block(mut level, pos, settled, SILENT) }
+}
+
 pub fn Rules.run_block_ticks<L: Level>(mut rules: Rules, mut level: L) {
-    for tick in rules.block_ticks.take_due(rules.time, level) {
+    for tick in rules.block_ticks.take_due(rules.time, level, .Itself) {
         rules.block_ticks.running.remove(TickKey { pos: tick.pos, id: tick.id })
         let state = level.get_block(tick.pos)
         if gamedata.block_of(state).id == tick.id { on_tick(mut rules, mut level, tick.pos, state) }
@@ -200,7 +239,7 @@ pub fn Rules.run_block_ticks<L: Level>(mut rules: Rules, mut level: L) {
 }
 
 pub fn Rules.run_fluid_ticks<L: Level>(mut rules: Rules, mut level: L) {
-    for tick in rules.fluid_ticks.take_due(rules.time, level) {
+    for tick in rules.fluid_ticks.take_due(rules.time, level, .Sides) {
         rules.fluid_ticks.running.remove(TickKey { pos: tick.pos, id: tick.id })
         let state = level.get_block(tick.pos)
         if fluid_id(fluid_of(state)) == tick.id { rules.tick_fluid(mut level, tick.pos, state) }
