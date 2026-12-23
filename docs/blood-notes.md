@@ -24,3 +24,6 @@ entry when the pinned compiler no longer needs it.
   standard library alone. `pkg/protocol/cipher.blood` has the AES-CFB8 that Minecraft needs, at about
   25 MB/s on one core.
 - A pattern cannot bind a mutable view into an `Option`. `take` the value, change it and put it back.
+- A `fork` cannot capture a struct that holds a `Mutex` (`worker_violation`), not even with an
+  `impl std.Shareable`. It can capture the `Mutex` itself or a `Vec` of them, so the pool of
+  `pkg/terrain` is a plain `Vec<std.sync.Mutex<PoolSlot>>`.
