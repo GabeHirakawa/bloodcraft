@@ -9,7 +9,7 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses, and the text form that commands take | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
-| `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
+| `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, blasts | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
 | `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
@@ -143,9 +143,13 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   `structure_start.blood` finds the plans that reach into a chunk, up to 8 chunks away, and places the
   chunk's own part of them, while `beard.blood` shapes the ground around them as the rock is filled in.
   The pool keeps plans, so the chunks of a village share one.
-- Only structures that data packs describe with jigsaw blocks are made. Those that vanilla builds in
-  code, such as strongholds and mineshafts, are missing (`Plan.Unknown`), and so are the villagers and
-  what is in the chests.
+- `landmark.blood` plans and places structures of one or a few buildings that vanilla's code puts
+  together, such as igloos and shipwrecks. Their height comes from the land when they are placed, and
+  `landmark_load.blood` names their buildings.
+- `grown.blood` grows single features in a finished world, for saplings and bone meal. The caller gives
+  it copies of 3x3 chunks and gets the changed blocks back, so nothing here touches the loaded world.
+- Structures that vanilla builds block by block, such as strongholds and mineshafts, are missing
+  (`Plan.Unknown`), and so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -203,6 +207,16 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
   client knows at the end of the tick, and `Game.show_equipment` does the same for the others nearby.
 - `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
+
+Crafting tables, enchanting tables, anvils, grindstones, smithing tables, stonecutters, looms and
+cartography tables keep their items in the window, which gives them back when it closes.
+
+- What a station makes is in `anvil.blood`, `benches.blood` and `enchanting.blood` of `pkg/menus`.
+  `Menu.rename` and `Menu.pick` are the inputs that are not clicks.
+- What using one does outside the window, such as sounds, levels, experience and cracks in an anvil, is
+  in `apps/bloodcraft/stations.blood`. It asks `Menu.take_deeds` after each click.
+- `Packets.recipes` tells joining clients what fits these windows. Without it, a client refuses to put
+  items in a furnace or smithing table by shift and click, and shows no choices in a stonecutter.
 
 ## Blocks with items
 
@@ -293,6 +307,13 @@ are. `Me` holds both places for the length of a tick.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
 
+## Explosions and loose blocks
+
+- `explosions.blood`: `Game.explode(blast)` breaks blocks, hurts, pushes and tells clients. `pkg/physics`
+  finds the blocks that the rays reach. TNT, creepers and beds all go through it.
+- `loose_blocks.blood` has primed TNT and the blocks that fall. `pkg/blocks` decides when a block lets go
+  and says so in `rules.effects`.
+
 ## Commands
 
 `pkg/command` reads a line and says what was typed; `apps/bloodcraft` acts on it. A `Tree` is built
@@ -361,12 +382,13 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods

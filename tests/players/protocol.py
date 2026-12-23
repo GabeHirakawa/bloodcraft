@@ -24,6 +24,8 @@ BLOCK_ENTITIES: dict[str, int] = DATA["block_entities"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 ITEM_ENTITY: int = DATA["entity_types"]["item"]
 COW_ENTITY: int = DATA["entity_types"]["cow"]
+TNT_ENTITY: int = DATA["entity_types"]["tnt"]
+FALLING_BLOCK_ENTITY: int = DATA["entity_types"]["falling_block"]
 #: What each number for a kind of command argument means.
 ARGUMENT_TYPES: dict[int, str] = {number: name for name, number in DATA["argument_types"].items()}
 SUGGESTION_TYPES: dict[int, str] = {number: name for name, number in DATA["suggestion_types"].items()}

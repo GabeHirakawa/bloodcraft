@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
 from . import operators, protocol
@@ -350,6 +350,23 @@ async def redstone_lamp(target: Target) -> None:
         # Without its lamp, the lever falls off.
         builder.dig(lamp)
         await watcher.wait_for(lambda: watcher.block(lamp) == watcher.block(lever) == 0, "both blocks to go")
+        # Later scenarios would pick it up, and count one item too many.
+        lying = lambda: [
+            e
+            for e in builder.entities.values()
+            if e.stack == (1, protocol.ITEMS["lever"]) and math.dist(e.position, lamp) < 6
+        ]
+        await builder.wait_for(lying, "the lever to drop")
+        for _ in range(10):
+            # It may still slide a little while the builder comes.
+            await builder.settle(0.7)
+            if not lying():
+                break
+            # In the middle of its block, there is room beside whatever it lies against.
+            x, y, z = lying()[0].position
+            await builder.walk_to(x // 1 + 0.5, lamp[1] + 3, z // 1 + 0.5)
+            await builder.walk_to(x // 1 + 0.5, y, z // 1 + 0.5)
+        expect(not lying(), "the builder cannot pick the lever up")
 
 
 @scenario
@@ -556,7 +573,7 @@ async def a_cows_life(target: Target) -> None:
         farmer.place_on((x, ground, z))
         find = lambda: next((e for e in farmer.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
         cow = await farmer.wait_for(find, "the cow to appear")
-        expect(cow.position == (x + 0.5, ground + 1, z + 0.5), f"the cow hatched at {cow.position}")
+        expect(cow.first == (x + 0.5, ground + 1, z + 0.5), f"the cow hatched at {cow.first}")
 
         def away() -> float:
             assert farmer.position is not None
@@ -581,6 +598,64 @@ async def a_cows_life(target: Target) -> None:
         await farmer.wait_for(lambda: cow.id not in farmer.entities, "the cow to die")
         beef = protocol.ITEMS["beef"]
         await farmer.wait_for(lambda: any(e.stack and e.stack[1] == beef for e in farmer.entities.values()), "the beef")
+
+
+async def _workshop(player: Player) -> Position:
+    """Hovers over level ground that is far enough from where the others are to leave holes in it."""
+    assert player.position is not None
+    x, y, z = player.position
+    await _fly_to(player, x + 40, y + 25, z + 40)
+    cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
+    around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+    await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
+    x, ground, z = await _clearing(player)
+    # Across above the trees, and then straight down.
+    await player.walk_to(x + 0.5, player.position[1], z + 0.5, step=0.9)
+    await player.walk_to(x + 0.5, ground + 4, z + 0.5, step=0.9)
+    return x, ground, z
+
+
+@scenario
+async def falling_sand(target: Target) -> None:
+    """Sand that loses its support falls as an entity and lies down as a block."""
+    async with target.player("digger") as digger:
+        x, ground, z = await _workshop(digger)
+        for item, height in (("stone", 0), ("stone", 1), ("sand", 2)):
+            digger.hold(protocol.ITEMS[item])
+            await digger.settle(0.2)
+            digger.place_on((x, ground + height, z))
+        sand, air = protocol.BLOCKS["sand"], protocol.AIR_STATES
+        await digger.wait_for(lambda: digger.block((x, ground + 3, z)) == sand, "the sand on the stones")
+        known = set(digger.entities)
+        digger.dig((x, ground + 2, z))
+        falling = lambda: any(
+            e.kind == protocol.FALLING_BLOCK_ENTITY and e.id not in known for e in digger.entities.values()
+        )
+        await digger.wait_for(falling, "the sand to fall")
+        await digger.wait_for(lambda: digger.block((x, ground + 2, z)) == sand, "the sand to land")
+        expect(digger.block((x, ground + 3, z)) in air, "the sand is in two places")
+        await digger.wait_for(lambda: not falling(), "the falling sand to vanish")
+
+
+@scenario
+async def tnt(target: Target) -> None:
+    """Lit TNT waits for four seconds and digs a hole."""
+    async with target.player("miner") as miner:
+        x, ground, z = await _workshop(miner)
+        miner.hold(protocol.ITEMS["tnt"])
+        miner.place_on((x, ground, z))
+        await miner.wait_for(lambda: miner.block((x, ground + 1, z)) == protocol.BLOCKS["tnt"], "the TNT")
+        known = set(miner.entities)
+        miner.hold(protocol.ITEMS["flint_and_steel"])
+        await miner.settle(0.2)
+        miner.place_on((x, ground + 1, z))
+        find = lambda: next((e for e in miner.entities.values() if e.kind == protocol.TNT_ENTITY and e.id not in known), None)
+        lit = await miner.wait_for(find, "the TNT to be lit")
+        near = lambda: next((e for e in miner.explosions if math.dist(e[0], (x + 0.5, ground + 1, z + 0.5)) < 1), None)
+        at, power, reached = await miner.wait_for(near, "the explosion", 8)
+        expect(power == 4 and reached > 50, f"the explosion had a power of {power} and reached {reached} blocks")
+        await miner.wait_for(lambda: miner.block((x, ground, z)) in protocol.AIR_STATES, "the hole")
+        await miner.wait_for(lambda: lit.id not in miner.entities, "the TNT to vanish")
 
 
 @scenario
@@ -997,6 +1072,128 @@ async def hoppers(target: Target) -> None:
         player.throw(protocol.ITEMS["cobblestone"], 5)
         await _open(player, below, "generic_9x3")
         await player.wait_for(lambda: shown(1) == stack("cobblestone", 5), "the stones that fell into the hopper")
+
+
+@scenario
+async def enchanting_tables(target: Target) -> None:
+    """A table without bookshelves enchants a sword with what it promised."""
+    async with target.player("mage") as player:
+        await _clear(player)
+        spot = await _put(player, "enchanting_table")
+        player.set_creative(36, protocol.ITEMS["iron_sword"], 1)
+        player.set_creative(37, protocol.ITEMS["lapis_lazuli"], 5)
+        await _open(player, spot, "enchantment")
+        await player.wait_for(lambda: len(player.numbers) == 10, "the numbers of an empty table")
+        expect(player.numbers[0] == 0 and player.numbers[4] == -1, f"an empty table offers {player.numbers}")
+        for slot in (29, 30):  # Where the hotbar starts in this window.
+            player.click(slot, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.numbers[0] > 0 and player.numbers[7] > 0, "an offer")
+        levels = [player.numbers[i] for i in range(3)]
+        expect(levels[0] in (1, 2) and levels[1] <= 6 and levels[2] <= 8, f"offers for levels {levels}")
+        clue = (player.numbers[4], player.numbers[7])
+        player.press(0)
+        await player.wait_for(lambda: player.windows[player.window][0].enchantments, "the sword to change")
+        sword = player.windows[player.window][0]
+        expect(sword is not None and clue in sword.enchantments, f"{sword} has not got {clue}")
+        await player.wait_for(lambda: player.numbers[0] == 0, "the offers to go")
+
+
+@scenario
+async def anvils(target: Target) -> None:
+    """An anvil names things, and shows the price."""
+    async with target.player("smith") as player:
+        await _clear(player)
+        spot = await _put(player, "anvil")
+        player.set_creative(36, protocol.ITEMS["stone"], 5)
+        await _open(player, spot, "anvil")
+        player.click(30, 0, QUICK_MOVE)
+        player.rename("Pebble")
+        named = replace(stack("stone", 5), name="Pebble")
+        await player.wait_for(lambda: player.windows[player.window][2] == named, "stones with a name")
+        await player.wait_for(lambda: player.numbers.get(0) == 1, "the price of a name")
+        player.click(2)
+        await _expect_slots(player, {}, named)
+        player.click(0)
+        # Who closes the window gets the stones back.
+        player.close_window()
+        await player.wait_for(lambda: named in player.windows[0], "the stones to come back")
+
+
+async def _station(player: Player, name: str, menu: str) -> None:
+    """Puts down a station and opens it, with as much in it as shift and click moves there."""
+    await _open(player, await _put(player, name), menu)
+
+
+@scenario
+async def grindstones(target: Target) -> None:
+    """A grindstone joins two worn tools."""
+    async with target.player("grinder") as player:
+        await _clear(player)
+        for slot in (36, 37):
+            player.set_creative(slot, protocol.ITEMS["iron_pickaxe"], 1, damage=200)
+        await _station(player, "grindstone", "grindstone")
+        for slot in (30, 31):  # Where the hotbar starts in this window.
+            player.click(slot, 0, QUICK_MOVE)
+        # 50 and 50 are left of 250, and 5% make 12 more.
+        joined = replace(stack("iron_pickaxe"), damage=138)
+        await player.wait_for(lambda: player.windows[player.window][2] == joined, "a better pickaxe")
+        player.click(2)
+        await _expect_slots(player, {}, joined)
+
+
+@scenario
+async def smithing_tables(target: Target) -> None:
+    """A smithing table turns diamond into netherite, and says when things do not go together."""
+    async with target.player("smith") as player:
+        await _clear(player)
+        for slot, name in enumerate(("netherite_upgrade_smithing_template", "diamond_sword", "netherite_ingot", "lapis_lazuli")):
+            player.set_creative(36 + slot, protocol.ITEMS[name], 1)
+        await _station(player, "smithing_table", "smithing")
+        for slot in (31, 32, 34):
+            player.click(slot, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.numbers.get(0) == 1, "the sign that lapis lazuli does not fit")
+        player.click(2, 0, QUICK_MOVE)
+        player.click(33, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.windows[player.window][3] == stack("netherite_sword"), "a better sword")
+        player.click(3)
+        slots = await player.all_slots()
+        expect(slots[:4] == [None] * 4, f"the table still holds {slots[:4]}")
+        expect(player.carried == stack("netherite_sword"), f"the cursor holds {player.carried}")
+
+
+@scenario
+async def stonecutters(target: Target) -> None:
+    """A stonecutter makes the choice that a player pressed, by its place in the list."""
+    async with target.player("mason") as player:
+        await _clear(player)
+        player.set_creative(36, protocol.ITEMS["andesite"], 3)
+        await _station(player, "stonecutter", "stonecutter")
+        player.click(29, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.numbers.get(0) == -1, "nothing to be picked")
+        player.press(1)
+        await player.wait_for(lambda: player.windows[player.window][1] == stack("andesite_stairs"), "stairs")
+        await player.wait_for(lambda: player.numbers[0] == 1, "choice 1 to be picked")
+        player.click(1)
+        await _expect_slots(player, {0: stack("andesite", 2), 1: stack("andesite_stairs")}, stack("andesite_stairs"))
+
+
+@scenario
+async def looms(target: Target) -> None:
+    """A loom adds the picked pattern to a banner, and keeps it picked for the next one."""
+    async with target.player("weaver") as player:
+        await _clear(player)
+        player.set_creative(36, protocol.ITEMS["white_banner"], 2)
+        player.set_creative(37, protocol.ITEMS["red_dye"], 2)
+        await _station(player, "loom", "loom")
+        for slot in (31, 32):
+            player.click(slot, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.numbers.get(0) == -1, "nothing to be picked")
+        player.press(4)
+        await player.wait_for(lambda: player.windows[player.window][3] is not None, "a new banner")
+        made = player.windows[player.window][3]
+        expect(len(made.layers) == 1 and made.layers[0][1] == 14, f"{made} has no red layer")
+        player.click(3)
+        await _expect_slots(player, {0: stack("white_banner"), 1: stack("red_dye"), 3: made}, made)
 
 
 @scenario

@@ -9,7 +9,7 @@ import time
 import uuid
 import zlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, TypeVar
 
 from . import protocol
@@ -37,6 +37,17 @@ class ScenarioTimeout(Exception):
     """The server did not do something in time."""
 
 
+class _PatientReader(asyncio.StreamReader):
+    """Hands out what arrived before the server hung up. The usual reader forgets it when the
+    connection is reset, and with it the packet that says why a player was sent away."""
+
+    def set_exception(self, exc: Exception) -> None:
+        if isinstance(exc, ConnectionError):
+            self.feed_eof()
+        else:
+            super().set_exception(exc)
+
+
 class Connection:
     """Frames, compression and protocol state for one socket."""
 
@@ -48,7 +59,11 @@ class Connection:
 
     @classmethod
     async def open(cls, host: str, port: int) -> Connection:
-        return cls(*await asyncio.wait_for(asyncio.open_connection(host, port), 10))
+        loop = asyncio.get_running_loop()
+        reader = _PatientReader(loop=loop)
+        streams = asyncio.StreamReaderProtocol(reader, loop=loop)
+        transport, _ = await asyncio.wait_for(loop.create_connection(lambda: streams, host, port), 10)
+        return cls(reader, asyncio.StreamWriter(transport, streams, reader, loop))
 
     def send(self, name: str, body: Writer | None = None) -> None:
         packet = Writer().varint(protocol.serverbound(self.state, name)).raw(body.bytes() if body else b"").bytes()
@@ -168,6 +183,8 @@ class Entity:
     #: Where relative moves start from. Teleports leave it alone, so it can
     #: differ from the position.
     base: tuple[float, float, float]
+    #: Where it appeared. By the time a scenario looks, it may have moved.
+    first: tuple[float, float, float]
     #: What an item entity shows: how many of which item.
     stack: tuple[int, int] | None = None
 
@@ -177,6 +194,12 @@ class Stack:
     item: int
     count: int = 1
     damage: int = 0
+    name: str | None = None
+    repair_cost: int = 0
+    #: Pairs of an id and a level, also for those that a book holds.
+    enchantments: tuple[tuple[int, int], ...] = ()
+    #: Pairs of a pattern and a dye, from the bottom of a banner.
+    layers: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -235,6 +258,8 @@ class Player:
         self.hits: list[tuple[int, str, int | None]] = []
         #: Each push of the player's own body.
         self.pushes: list[tuple[float, float, float]] = []
+        #: Each explosion: where, its power and how many blocks it reached.
+        self.explosions: list[tuple[tuple[float, float, float], float, int]] = []
         #: The messages on the player's own death screens.
         self.deaths: list[str] = []
         self.levels = 0
@@ -555,7 +580,7 @@ class Player:
 
     def _play_add_entity(self, r: Reader) -> None:
         number, profile, kind, position = r.varint(), r.uuid(), r.varint(), r.vec3()
-        entity = Entity(number, profile, kind, position, position)
+        entity = Entity(number, profile, kind, position, position, position)
         r.packed_velocity()
         r.raw(3)  # Pitch, yaw and head yaw.
         r.varint()
@@ -594,6 +619,12 @@ class Player:
         entity, velocity = r.varint(), r.packed_velocity()
         if entity == self.entity_id:
             self.pushes.append(velocity)
+
+    def _play_explode(self, r: Reader) -> None:
+        self.explosions.append((r.vec3(), r.f32(), r.i32()))
+        r.optional(r.varint)  # The particle, of a kind without data.
+        r.optional(r.varint)  # The sound, from the registry.
+        r.many(lambda: (r.varint(), r.f32(), r.f32(), r.varint()))
 
     def _play_player_combat_kill(self, r: Reader) -> None:
         r.varint()
@@ -707,9 +738,12 @@ class Player:
         target = (x, y, z)
         # A server that stalls for half a second gets the moves of that time in one tick, takes them
         # for one that is too fast and sends the player back. A real client then goes on from there.
-        # Once is enough: a server that refuses the way itself does so again.
-        if not await self._walk(target, step) and not await self._walk(target, step):
-            raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
+        # The official server can say so twice, when it catches up faster than the answer arrives. One
+        # that refuses the way itself does so every time.
+        for _ in range(3):
+            if await self._walk(target, step):
+                return
+        raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
 
     async def _walk(self, target: tuple[float, float, float], step: float) -> bool:
         """Whether the server let the player go all the way."""
@@ -736,15 +770,26 @@ class Player:
         if count == 0:
             return None
         item, added, removed = r.varint(), r.varint(), r.varint()
-        damage = 0
+        known = protocol.COMPONENTS
+        stack = Stack(item, count)
         for _ in range(added):
             component = r.varint()
-            if component != protocol.COMPONENTS["damage"]:
+            if component == known["damage"]:
+                stack = replace(stack, damage=r.varint())
+            elif component == known["custom_name"]:
+                stack = replace(stack, name=r.nbt())
+            elif component == known["repair_cost"]:
+                stack = replace(stack, repair_cost=r.varint())
+            elif component in (known["enchantments"], known["stored_enchantments"]):
+                stack = replace(stack, enchantments=tuple(sorted(r.many(lambda: (r.varint(), r.varint())))))
+            elif component == known["banner_patterns"]:
+                # Patterns count from 1, because 0 would be one that is described in full.
+                stack = replace(stack, layers=tuple(r.many(lambda: (r.varint() - 1, r.varint()))))
+            else:
                 raise WireError(f"test players cannot read component {component}")
-            damage = r.varint()
         for _ in range(removed):
             r.varint()
-        return Stack(item, count, damage)
+        return stack
 
     def _play_container_set_content(self, r: Reader) -> None:
         window = r.varint()
@@ -795,14 +840,27 @@ class Player:
     def swap_hands(self) -> None:
         self.connection.send("player_action", Writer().varint(8).block_pos((0, 0, 0)).u8(0).varint(0))
 
-    def set_creative(self, slot: int, item: int, count: int) -> None:
+    def set_creative(self, slot: int, item: int, count: int, damage: int = 0) -> None:
         body = Writer().i16(slot).varint(count)
-        self.connection.send("set_creative_mode_slot", body.varint(item).varint(0).varint(0) if count else body)
+        if count:
+            body.varint(item).varint(1 if damage else 0).varint(0)
+        if damage:
+            value = Writer().varint(damage).bytes()
+            body.varint(protocol.COMPONENTS["damage"]).varint(len(value)).raw(value)
+        self.connection.send("set_creative_mode_slot", body)
 
     def click(self, slot: int, button: int = 0, kind: int = 0, state: int | None = None) -> None:
         state = self.window_states[self.window] if state is None else state
         body = Writer().varint(self.window).varint(state).i16(slot).u8(button & 0xFF).varint(kind)
         self.connection.send("container_click", body.varint(0).boolean(False))
+
+    def press(self, button: int) -> None:
+        """Press a button of the open window that is no slot."""
+        self.connection.send("container_button_click", Writer().varint(self.window).varint(button))
+
+    def rename(self, name: str) -> None:
+        """Type into the name field of an anvil."""
+        self.connection.send("rename_item", Writer().string(name))
 
     def close_window(self) -> None:
         self.connection.send("container_close", Writer().varint(self.window))

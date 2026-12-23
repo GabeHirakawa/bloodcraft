@@ -49,16 +49,23 @@ PROPERTIES = {
 #: Without properties, the state that a block has by default.
 BLOCKS = (
     *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
-    *("brewing_stand", "water", "water[level=1]", "redstone_lamp", "redstone_lamp[lit=true]"),
+    *("brewing_stand", "sand", "tnt", "water", "water[level=1]", "redstone_lamp", "redstone_lamp[lit=true]"),
 )
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
-    "beef cow_spawn_egg diamond_sword "
+    "beef cow_spawn_egg diamond_sword sand tnt flint_and_steel "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
-    "comparator red_bed"
+    "comparator red_bed enchanting_table lapis_lazuli iron_sword anvil "
+    "grindstone smithing_table stonecutter loom iron_pickaxe netherite_sword netherite_ingot "
+    "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye"
 ).split()
+COMPONENTS = ("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns")
+MENUS = (
+    *("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand", "enchantment", "anvil"),
+    *("grindstone", "smithing", "stonecutter", "loom"),
+)
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
 #: spawn on top of a tree, so that includes leaves.
@@ -141,10 +148,10 @@ def extract(directory: Path) -> None:
         "firm_states": states(FIRM),
         "cover_states": states(COVER),
         "items": {name: registry("item", name) for name in ITEMS},
-        "components": {"damage": registry("data_component_type", "damage")},
-        "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand")},
+        "components": {name: registry("data_component_type", name) for name in COMPONENTS},
+        "menus": {name: registry("menu", name) for name in MENUS},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "tnt", "falling_block")},
         **{
             field: {
                 name.removeprefix("minecraft:"): entry["protocol_id"]
