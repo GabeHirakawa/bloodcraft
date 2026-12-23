@@ -1,0 +1,216 @@
+/// `/loot`: gives, drops or puts away what a loot table comes up with.
+namespace bloodcraft
+
+/// More than the number of any slot. Nobody shall keep the server busy with more.
+priv const PAST_ALL_SLOTS: u32 = 2000
+
+/// What came out of a loot table, and the table's name if the command did not say it.
+priv struct Rolled { stacks: Vec<items.ItemStack>, table: Option<str> }
+
+pub fn Game.command_loot(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    // Vanilla looks for the source first, then for whom it is.
+    let Rolled { stacks, table } = game.roll_named(source, stage)?
+    let placed = match stage.words[1].clone() {
+        "give" => game.loot_to_players(source, stage, stacks)?,
+        "insert" => game.loot_into_block(source, stage, stacks)?,
+        "spawn" => game.loot_on_ground(source.point(stage, "targetPos"), stacks),
+        _ => game.loot_in_slots(source, stage, stacks)?,
+    }
+    let count = placed.len()
+    game.counted(count)
+    let words: Vec<protocol.Text> = if count == 1 { [protocol.Text.literal("1"), item_text(placed[0])] } else {
+        [protocol.Text.literal("$count")]
+    }
+    let ending = if table is .Some(name) {
+        words.push(protocol.Text.literal(name))
+        "_with_table"
+    } else {
+        ""
+    }
+    // Zero counts as several here too.
+    let how = if count == 1 { "single" } else { "multiple" }
+    game.report(source, protocol.Text.translated("commands.drop.success.$how$ending", words))
+}
+
+/// Everything that the second half of the command comes up with.
+priv fn Game.roll_named(mut game: Game, source: Source, stage: command.Stage) -> Rolled fails { Refusal } {
+    let caller: Option<loot.Entity> = if source.who is .Some(target) { game.loot_entity(target) } else { .None }
+    if stage.has("target") { return game.roll_kill(source, stage, caller)? }
+    let used: Option<loot.Tool> = if stage.has("pos") { game.loot_tool(source, stage)? } else { .None }
+    let event = loot.Event { this: caller, tool: used }
+    if stage.said("mine") {
+        let pos = game.loaded_block(source, stage, "pos")?
+        let state = game.chunks.block(pos) ?? world.AIR
+        let block = gamedata.block_of(state)
+        let .Some(name) = block.loot_table() else {
+            fail Refusal.new("commands.drop.no_loot_table.block", [
+                protocol.Text.translated("block.${block.name().replace(":", ".")}"),
+            ])
+        }
+        event.block = .Some(state)
+        event.above = game.chunks.block(pos.neighbor(.Up))
+        event.below = game.chunks.block(pos.neighbor(.Down))
+        let held = game.chunks.systems.containers.blocks.get_cloned(pos)
+        return Rolled { stacks: game.roll_table(name, event, held), table: .Some(name) }
+    }
+    if stage.said("fish") { let _ = game.loaded_block(source, stage, "pos")? }
+    Rolled { stacks: game.roll_table(typed_text(stage, "loot_table"), event, .None), table: .None }
+}
+
+priv fn Game.roll_kill(
+    mut game: Game, source: Source, stage: command.Stage, caller: Option<loot.Entity>,
+) -> Rolled fails { Refusal } {
+    let target = game.any_targets(source, stage, "target")?[0]
+    let kind = match target {
+        .Player(_) => gamedata.entity.PLAYER,
+        .Thing(id) => if game.thing(id) is .Some(entity) { entity.kind } else { gamedata.entity.ITEM },
+    }
+    let .Some(name) = kind.loot_table() else {
+        fail Refusal.new("commands.drop.no_loot_table.entity", [game.name_text(target)])
+    }
+    let event = loot.Event {
+        this: game.loot_entity(target)
+        attacker: caller.clone()
+        direct_attacker: caller.clone()
+        damage: .Some(gamedata.damage.MAGIC)
+        killed_by_player: source.who is .Some(.Player(_))
+    }
+    Rolled { stacks: game.roll_table(name, event, .None), table: .Some(name) }
+}
+
+priv fn Game.roll_table(
+    mut game: Game, name: str, event: loot.Event, held: Option<Storage>,
+) -> Vec<items.ItemStack> {
+    let .Some(table) = loot.Table.from_name(name) else { return [] }
+    let drops = table.roll(event, mut game.entities.random).drops
+    [finished(drop, event.block, held, mut game.entities.random) for drop in drops]
+}
+
+/// What a command says to mine or fish with.
+priv fn Game.loot_tool(game: Game, source: Source, stage: command.Stage) -> Option<loot.Tool> fails { Refusal } {
+    if stage.find("tool") is .Some(value) && value is .Stack(stack) { return tool_for_loot(.Some(stack.clone())) }
+    let is_main = stage.said("mainhand")
+    if !is_main && !stage.said("offhand") { return .None }
+    let .Some(target) = source.who else { fail Refusal.new("permissions.requires.entity") }
+    match target {
+        .Player(who) => tool_for_loot(game.players[who].item_in(if is_main { .Main } else { .Off })),
+        .Thing(id) => {
+            if !game.is_mob(id) { fail Refusal.new("commands.drop.no_held_items", [game.name_text(target)]) }
+            .None
+        }
+    }
+}
+
+priv fn Game.loot_to_players(
+    mut game: Game, source: Source, stage: command.Stage, stacks: Vec<items.ItemStack>,
+) -> Vec<items.ItemStack> fails { Refusal } {
+    let who = game.targets(source, stage, "players")?
+    let placed: Vec<items.ItemStack> = []
+    for stack in stacks {
+        for i in who { if game.give(i, stack.clone()) < stack.count.to_u32() { placed.push(stack.clone()) } }
+    }
+    placed
+}
+
+priv fn Game.loot_on_ground(mut game: Game, at: world.Vec3, stacks: Vec<items.ItemStack>) -> Vec<items.ItemStack> {
+    for stack in stacks {
+        let velocity = game.scatter()
+        let _ = game.drop_item(at, velocity, stack.clone(), USUAL_PICKUP_DELAY)
+    }
+    stacks.clone()
+}
+
+/// Puts stacks wherever a block has space for them. The rest is lost.
+priv fn Game.loot_into_block(
+    mut game: Game, source: Source, stage: command.Stage, stacks: Vec<items.ItemStack>,
+) -> Vec<items.ItemStack> fails { Refusal } {
+    let pos = game.loaded_block(source, stage, "targetPos")?
+    let kind = game.storage_at(pos) ?? { fail Refusal.new("commands.item.target.not_a_container", block_words(pos)) }
+    game.unpack_loot(pos)
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    let shape = shape_of(kind.works_as)
+    let placed: Vec<items.ItemStack> = []
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        for stack in stacks {
+            let left = stack.clone()
+            for slot in 0..storage.slots.len() {
+                if left.count > 0 && shape.takes(slot, storage.slots, left) { add_to_slot(mut storage.slots[slot], mut left) }
+            }
+            if left.count < stack.count { placed.push(stack.clone()) }
+        }
+    }
+    game.slots_changed(pos)
+    placed
+}
+
+/// Moves as much of `left` into a slot as fits.
+priv fn add_to_slot(mut slot: Option<items.ItemStack>, mut left: items.ItemStack) {
+    let there: u8 = match slot {
+        .None => 0,
+        .Some(held) => if items.can_stack(held, left) { held.count } else { return },
+    }
+    let moved = std.num.min(left.count, left.max_stack() - std.num.min(there, left.max_stack()))
+    if moved == 0 { return }
+    slot = .Some(items.ItemStack { count: there + moved, ..left.clone() })
+    left.count -= moved
+}
+
+/// Puts stacks in slots one after another, whatever is there. If a command asks for more slots than there
+/// are stacks, the others become empty.
+priv fn Game.loot_in_slots(
+    mut game: Game, source: Source, stage: command.Stage, stacks: Vec<items.ItemStack>,
+) -> Vec<items.ItemStack> fails { Refusal } {
+    let slots = named_slots(stage, "slot")
+    let first = if slots.numbers.is_empty() { 0 } else { slots.numbers[0] }
+    let count = std.num.min((stage.whole("count") ?? stacks.len().to_i32()).to_u32(), PAST_ALL_SLOTS)
+    let is_block = stage.has("targetPos")
+    let places: Vec<ItemPlace> = []
+    if is_block {
+        let pos = game.loaded_block(source, stage, "targetPos")?
+        let kind = game.storage_at(pos) ?? { fail Refusal.new("commands.item.target.not_a_container", block_words(pos)) }
+        if first.to_u64() >= kind.size {
+            fail Refusal.new("commands.item.target.no_such_slot", [protocol.Text.literal("$first")])
+        }
+        for i in 0..count {
+            // One at a time, so that slots past the end are left out but still use up a stack.
+            let one = command.Slots { name: slots.name.clone(), numbers: [first + i] }
+            places.append_move(game.places_in(pos, one, "target")?)
+        }
+    }
+    let targets: Vec<Target> = if is_block { [] } else { game.any_targets(source, stage, "entities")? }
+    let placed: Vec<items.ItemStack> = []
+    for i in 0..places.len() { if game.put_loot(places[i], stacks, i) is .Some(stack) { placed.push(stack) } }
+    for target in targets {
+        for i in 0..count.to_u64() {
+            let one = command.Slots { name: slots.name.clone(), numbers: [first + i.to_u32()] }
+            for place in game.places_on(target, one) {
+                if game.put_loot(place, stacks, i) is .Some(stack) { placed.push(stack) }
+            }
+        }
+    }
+    placed
+}
+
+/// Puts the stack `at`, or nothing if there are fewer, in a place. Answers it if the place takes it.
+priv fn Game.put_loot(mut game: Game, place: ItemPlace, stacks: Vec<items.ItemStack>, at: u64) -> Option<items.ItemStack> {
+    let stack: Option<items.ItemStack> = if at < stacks.len() { .Some(stacks[at].clone()) } else { .None }
+    if !game.put_at(place, stack) { return .None }
+    .Some(stack ?? items.ItemStack.new(gamedata.item.AIR))
+}
+
+/// What loot tables ask about somebody.
+priv fn Game.loot_entity(mut game: Game, target: Target) -> Option<loot.Entity> {
+    match target {
+        .Player(who) => .Some(loot.Entity {
+            kind: gamedata.entity.PLAYER, weapon: tool_for_loot(game.players[who].item_in(.Main))
+        }),
+        .Thing(id) => {
+            let back = game.here
+            game.visit(target)
+            defer game.enter(back)
+            let at = game.entities.find(id)?
+            if game.mob_at(at) is .Some(me) { return .Some(game.loot_mob(me)) }
+            .Some(loot.Entity { kind: game.entities.list[at].kind })
+        }
+    }
+}

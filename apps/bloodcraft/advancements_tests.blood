@@ -1,0 +1,158 @@
+/// Advancements that players reach, and `/advancement`.
+namespace bloodcraft
+
+priv fn has_reached(game: Game, who: u64, name: str) -> bool {
+    let .Some(id) = game.catalog.find(name) else { assert false }
+    game.players[who].progress.is_done(game.catalog, id)
+}
+
+/// The two players of `two_players`, who may have reached something while they settled in.
+priv fn beginners() -> Game {
+    let game = operator_and_player()
+    let _ = types(mut game, "advancement revoke @a everything")
+    game.players[0].mode = .Survival
+    game.outbox.clear()
+    game
+}
+
+test "whoever joins is told of the advancements" {
+    let game = new_game(Config { compression_threshold: THRESHOLD })
+    step(mut game, [joining(2, "Alice")])
+    step(mut game, [])
+    assert sent_to(mut game, 2).contains(number(.UpdateAdvancements))
+    // Standing somewhere already counts for some.
+    for _ in 0..LOOK_AROUND_EVERY { step(mut game, []) }
+    game.outbox.clear()
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.UpdateAdvancements))
+}
+
+test "a new item reaches an advancement, which everyone reads about once" {
+    let game = beginners()
+    game.players[0].inventory[9] = holding(gamedata.item.COBBLESTONE, 1)
+    step(mut game, [])
+    assert has_reached(game, 0, "minecraft:story/mine_stone") && !has_reached(game, 1, "minecraft:story/mine_stone")
+    let again = game.outbox.clone()
+    let alice = sent_to(mut game, 2)
+    game.outbox = again
+    assert alice.contains(number(.UpdateAdvancements)) && alice.contains(number(.SystemChat))
+    let bob = sent_to(mut game, 3)
+    assert bob.contains(number(.SystemChat)) && !bob.contains(number(.UpdateAdvancements))
+    game.players[0].inventory[10] = holding(gamedata.item.COBBLESTONE, 1)
+    step(mut game, [])
+    assert !sent_to(mut game, 3).contains(number(.SystemChat))
+}
+
+test "an item counts even if it is gone within the tick" {
+    let game = beginners()
+    step(mut game, [says(2, .Command("give Bob cobblestone")), says(2, .Command("clear Bob"))])
+    assert has_reached(game, 1, "minecraft:story/mine_stone")
+}
+
+test "a rule keeps advancements out of the chat" {
+    let game = beginners()
+    game.rules.set_flag(.ShowAdvancementMessages, false)
+    game.players[0].inventory[9] = holding(gamedata.item.COBBLESTONE, 1)
+    step(mut game, [])
+    let alice = sent_to(mut game, 2)
+    assert alice.contains(number(.UpdateAdvancements)) && !alice.contains(number(.SystemChat))
+}
+
+test "a challenge gives experience" {
+    let game = beginners()
+    assert game.players[0].vitals.total_experience == 0
+    let _ = types(mut game, "advancement grant @s only minecraft:nether/all_effects")
+    assert game.players[0].vitals.total_experience == 1000
+    // Taking it away takes nothing else.
+    let _ = types(mut game, "advancement revoke @s only minecraft:nether/all_effects")
+    assert game.players[0].vitals.total_experience == 1000
+}
+
+test "the command grants along the tree" {
+    let game = beginners()
+    let _ = types(mut game, "advancement grant Bob until minecraft:story/upgrade_tools")
+    assert has_reached(game, 1, "minecraft:story/root") && has_reached(game, 1, "minecraft:story/mine_stone")
+    assert has_reached(game, 1, "minecraft:story/upgrade_tools") && !has_reached(game, 1, "minecraft:story/smelt_iron")
+    let _ = types(mut game, "advancement revoke Bob from minecraft:story/mine_stone")
+    assert has_reached(game, 1, "minecraft:story/root") && !has_reached(game, 1, "minecraft:story/upgrade_tools")
+    let _ = types(mut game, "advancement grant Bob through minecraft:story/mine_stone")
+    assert has_reached(game, 1, "minecraft:story/enchant_item") && !has_reached(game, 1, "minecraft:end/root")
+    let _ = types(mut game, "advancement grant @a everything")
+    assert has_reached(game, 0, "minecraft:end/root") && has_reached(game, 1, "minecraft:end/root")
+}
+
+test "one of several criteria is no more than a step" {
+    let game = beginners()
+    let _ = types(mut game, "advancement grant @s only minecraft:husbandry/balanced_diet apple")
+    assert !has_reached(game, 0, "minecraft:husbandry/balanced_diet")
+    let _ = types(mut game, "tag @a[advancements={husbandry/balanced_diet={apple=true}}] add ate")
+    let _ = types(mut game, "tag @a[advancements={husbandry/balanced_diet=true}] add full")
+    assert game.players[0].tags.contains("ate") && !game.players[0].tags.contains("full")
+    assert !game.players[1].tags.contains("ate")
+}
+
+test "the server opens the tab that a player picks" {
+    let game = beginners()
+    let _ = types(mut game, "advancement grant @s only minecraft:story/root")
+    step(mut game, [says(2, .SeeAdvancements { tab: .Some("minecraft:story/root") })])
+    assert sent_to(mut game, 2).contains(number(.SelectAdvancementsTab))
+    // The same again, one that does not exist, and closing the screen.
+    step(mut game, [
+        says(2, .SeeAdvancements { tab: .Some("minecraft:story/root") })
+        says(2, .SeeAdvancements { tab: .Some("minecraft:nope") })
+        says(2, .SeeAdvancements { tab: .None })
+    ])
+    assert !sent_to(mut game, 2).contains(number(.SelectAdvancementsTab)) && !game.players[0].leaving
+}
+
+test "advancements are there after a restart, and start again if their file is damaged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let config = Config { compression_threshold: THRESHOLD }
+        let opened = open_world(DIR, flat(5))?
+        let game = Game.new(config, opened.state)
+        step_on_disk(mut game, opened.regions, [joining(2, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, opened.regions, []) }
+        game.players[0].inventory[9] = holding(gamedata.item.COBBLESTONE, 1)
+        step_on_disk(mut game, opened.regions, [])
+        assert has_reached(game, 0, "minecraft:story/mine_stone")
+        game.stop()
+        write_all(mut game, opened.regions)
+
+        let again = open_world(DIR, flat(5))?
+        let game = Game.new(config, again.state)
+        step_on_disk(mut game, again.regions, [joining(3, "Alice")])
+        step_on_disk(mut game, again.regions, [])
+        assert has_reached(game, 0, "minecraft:story/mine_stone")
+        assert !has_reached(game, 0, "minecraft:story/upgrade_tools")
+
+        let id = protocol.offline_id("Alice")
+        let path = "$DIR/players/advancements/${id.text()}.json"
+        std.sys.Fs.write(path, b"{\"minecraft:story")?
+        let disk = Disk.new(DIR, again.regions)
+        assert disk.do_job(.LoadPlayer { who: ConnectionId { raw: 4 }, id }) is
+            .Some(.PlayerLoaded { player: .Some(_), advancements: .None, .. })
+        assert std.sys.Fs.read("$path.damaged")? == b"{\"minecraft:story"
+    }
+}
+
+test "the first tick after joining is a player's first" {
+    let game = beginners()
+    // Tests answer for the disk right after a tick.
+    step(mut game, [joining(4, "Carol")])
+    assert game.players.len() == 3 && game.player_subject(2).age == 0
+    step(mut game, [])
+    assert game.player_subject(2).age == 1
+}
+
+test "conditions see a player as they are now, and as old as this life" {
+    let game = beginners()
+    game.players[0].inventory[menus.HOTBAR_START] = holding(gamedata.item.STICK, 1)
+    game.players[0].position = world.Vec3 { x: 3.5, y: -60.0, z: 4.5 }
+    let born = game.players[0].born
+    for _ in 0..5 { step(mut game, []) }
+    assert game.player_subject(0).age == game.age - born
+    let saved = predicates.Scene.saved_entity(game, game.players[0].entity) ?? nbt.Compound.new()
+    assert saved.get_view("UUID") is .Some(id) && anvil.read_uuid(id) == .Some(game.players[0].profile.id)
+    assert saved.get_list_view("Pos") is .Some(pos) && pos[0].as_f64() == .Some(3.5)
+    assert saved.get_compound_view("SelectedItem") is .Some(held) && held.get_str_view("id") == .Some("minecraft:stick")
+}
