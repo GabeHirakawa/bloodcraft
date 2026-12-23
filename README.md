@@ -19,7 +19,10 @@ blood build bloodcraft.main -o bloodcraft
 ```
 
 The address is optional. Players can join, move, chat, and break and place blocks in creative mode.
-Nothing is saved.
+
+The world is saved in the directory `world`, or in the one that `--world` names, in Minecraft's own
+format: the official server of the same version can open it, and Bloodcraft can open its worlds. What
+players carry is not saved yet. Stop the server with Ctrl-C or SIGTERM, so that it saves everything.
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
@@ -37,7 +40,8 @@ missing. It understands the names and values of the original. `ops.json`, `white
 Type commands in the server's terminal, without the slash. `op NAME` makes a player an operator, who
 can then use commands in the game.
 
-Without `--seed`, the server picks one and prints it.
+Without `--seed`, the server picks one and prints it. A world keeps the seed it began with, and a flat
+world stays flat.
 
 New players start in creative mode, or in survival with `--survival`.
 

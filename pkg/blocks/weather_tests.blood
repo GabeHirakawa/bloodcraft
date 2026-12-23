@@ -1,0 +1,198 @@
+/// Rain, snow, dripstone and other slow things. They depend on chance, so these tests try until it
+/// happens, or often enough that it would have.
+namespace blocks
+
+priv const OFTEN: u64 = 2000
+priv const TOP: world.BlockPos = world.BlockPos { x: 5, y: 64, z: 5 }
+priv const FROSTY: Climate = Climate { freezes: true, snows: true, falls: .Snow }
+priv const MILD: Climate = Climate { freezes: false, snows: false, falls: .Rain }
+
+priv fn rainy_rules() -> Rules { Rules.new(Options { raining: true }, 1) }
+
+priv fn made(state: world.BlockState, property: str, value: str) -> world.BlockState {
+    gamedata.with_property(state, property, value) ?? state
+}
+
+priv fn lake(mut yard: Yard) {
+    for x in 0..11i32 {
+        for z in 0..11i32 { yard.states.insert(.{ x, y: 64, z }, gamedata.state.WATER) }
+    }
+}
+
+test "lakes freeze from the shore, under a clear sky too" {
+    let yard = new_yard()
+    lake(mut yard)
+    let rules = Rules.new(Options {}, 1)
+    let shore = world.BlockPos { x: 0, y: 64, z: 5 }
+    rules.weather(mut yard, TOP.neighbor(.Up), FROSTY)
+    rules.weather(mut yard, shore.neighbor(.Up), MILD)
+    assert yard.get_block(TOP) == gamedata.state.WATER && yard.get_block(shore) == gamedata.state.WATER
+    rules.weather(mut yard, shore.neighbor(.Up), FROSTY)
+    assert yard.get_block(shore) == gamedata.state.ICE
+    // No snow without a storm.
+    rules.weather(mut yard, shore.neighbor(.Up), FROSTY)
+    assert yard.get_block(shore.neighbor(.Up)).is_air()
+}
+
+test "snow lets the rain through at any height, so the weather finds its top layer" {
+    for layers in ["1", "7", "8"] {
+        assert !gamedata.facts(made(gamedata.state.SNOW, "layers", layers)).has(.MotionBlocking)
+    }
+}
+
+test "snow piles up to the height that the game rule allows" {
+    let yard = new_yard()
+    yard.states.insert(TOP, gamedata.state.STONE)
+    let above = TOP.neighbor(.Up)
+    let rules = rainy_rules()
+    for _ in 0..4 { rules.weather(mut yard, above, FROSTY) }
+    assert yard.get_block(above) == gamedata.state.SNOW
+    rules.options.max_snow_layers = 3
+    for _ in 0..4 { rules.weather(mut yard, above, FROSTY) }
+    assert yard.get_block(above) == made(gamedata.state.SNOW, "layers", "3")
+    rules.options.max_snow_layers = 0
+    yard.states.insert(above, world.AIR)
+    rules.weather(mut yard, above, FROSTY)
+    assert yard.get_block(above).is_air()
+}
+
+test "rain and snow fill cauldrons, but not each other's" {
+    let yard = new_yard()
+    let rules = rainy_rules()
+    for (climate, full) in [(MILD, gamedata.state.WATER_CAULDRON), (FROSTY, gamedata.state.POWDER_SNOW_CAULDRON)] {
+        yard.states.insert(TOP, gamedata.state.CAULDRON)
+        for _ in 0..OFTEN { rules.weather(mut yard, TOP.neighbor(.Up), climate) }
+        assert yard.get_block(TOP) == made(full, "level", "3")
+    }
+    yard.states.insert(TOP, gamedata.state.WATER_CAULDRON)
+    for _ in 0..OFTEN { rules.weather(mut yard, TOP.neighbor(.Up), FROSTY) }
+    assert yard.get_block(TOP) == gamedata.state.WATER_CAULDRON
+}
+
+test "the weather visits one column in 48 for each random tick" {
+    let rules = Rules.new(Options { random_tick_speed: 3 }, 1)
+    let chunk = world.ChunkPos { x: -2, z: 7 }
+    let count: u64 = 0
+    for _ in 0..16000 {
+        for (x, z) in rules.weather_columns([chunk]) {
+            assert world.BlockPos { x, y: 0, z }.chunk() == chunk
+            count += 1
+        }
+    }
+    assert count > 850 && count < 1150
+}
+
+/// Something wet on a block that dripstone hangs from, and a cauldron four blocks below its tip.
+priv fn dripping_yard(source: world.BlockState, cauldron: world.BlockState) -> Yard {
+    let yard = new_yard()
+    yard.states.insert(TOP.neighbor(.Up), source)
+    yard.states.insert(TOP, gamedata.state.STONE)
+    let hanging = made(gamedata.state.POINTED_DRIPSTONE, "vertical_direction", "down")
+    yard.states.insert(TOP.neighbor(.Down), made(hanging, "thickness", "frustum"))
+    yard.states.insert(along(TOP, .Down, 2), made(hanging, "thickness", "tip"))
+    yard.states.insert(along(TOP, .Down, 6), cauldron)
+    yard
+}
+
+/// Lets the dripstone have random ticks until something drips, then waits for `ticks`.
+priv fn drip_once(mut rules: Rules, mut yard: Yard, ticks: u64) -> bool {
+    let root = TOP.neighbor(.Down)
+    for _ in 0..OFTEN {
+        rules.drip(mut yard, root, yard.get_block(root))
+        if !rules.effects.is_empty() { break }
+    }
+    let drips = !rules.effects.is_empty()
+    for _ in 0..ticks { rules.tick(mut yard, []) }
+    drips
+}
+
+test "drops from dripstone fill a cauldron 50 ticks later, plus one for each block they fall" {
+    let rules = Rules.new(Options { random_tick_speed: 0 }, 1)
+    let cauldron = along(TOP, .Down, 6)
+    let yard = dripping_yard(gamedata.state.WATER, gamedata.state.CAULDRON)
+    assert drip_once(mut rules, mut yard, 53)
+    assert yard.get_block(cauldron) == gamedata.state.CAULDRON
+    rules.tick(mut yard, [])
+    assert yard.get_block(cauldron) == gamedata.state.WATER_CAULDRON
+
+    let hot = dripping_yard(gamedata.state.LAVA, gamedata.state.CAULDRON)
+    rules.effects.clear()
+    assert drip_once(mut rules, mut hot, 54)
+    assert hot.get_block(cauldron) == gamedata.state.LAVA_CAULDRON
+
+    // Lava does not mix with water.
+    let mixed = dripping_yard(gamedata.state.LAVA, gamedata.state.WATER_CAULDRON)
+    rules.effects.clear()
+    assert !drip_once(mut rules, mut mixed, 54)
+}
+
+test "a drop needs a free way and a source, and mud dries to clay" {
+    let rules = Rules.new(Options { random_tick_speed: 0 }, 1)
+    let covered = dripping_yard(gamedata.state.WATER, gamedata.state.CAULDRON)
+    covered.states.insert(along(TOP, .Down, 4), gamedata.state.STONE)
+    assert !drip_once(mut rules, mut covered, 0)
+    let flowing = dripping_yard(made(gamedata.state.WATER, "level", "3"), gamedata.state.CAULDRON)
+    assert !drip_once(mut rules, mut flowing, 0)
+    let muddy = dripping_yard(gamedata.state.MUD, world.AIR)
+    assert drip_once(mut rules, mut muddy, 0)
+    assert muddy.get_block(TOP.neighbor(.Up)) == gamedata.state.CLAY
+}
+
+test "eyeblossoms open together at dusk, unless the dimension has no dusk" {
+    let yard = new_yard()
+    let far = world.BlockPos { x: TOP.x + 3, y: TOP.y, z: TOP.z - 3 }
+    for pos in [TOP, far] {
+        yard.states.insert(pos, gamedata.state.CLOSED_EYEBLOSSOM)
+        yard.states.insert(pos.neighbor(.Down), gamedata.state.GRASS_BLOCK)
+    }
+    let rules = Rules.new(Options { random_tick_speed: 0 }, 1)
+    rules.on_random_tick(mut yard, TOP, gamedata.state.CLOSED_EYEBLOSSOM)
+    assert yard.get_block(TOP) == gamedata.state.CLOSED_EYEBLOSSOM
+    rules.options.eyeblossoms_open = .Some(true)
+    rules.on_random_tick(mut yard, TOP, gamedata.state.CLOSED_EYEBLOSSOM)
+    assert yard.get_block(TOP) == gamedata.state.OPEN_EYEBLOSSOM
+    assert yard.get_block(far) == gamedata.state.CLOSED_EYEBLOSSOM
+    // 4.24 blocks away, at 5 to 10 ticks for each.
+    for _ in 0..42 { rules.tick(mut yard, []) }
+    assert yard.get_block(far) == gamedata.state.OPEN_EYEBLOSSOM
+}
+
+test "a dried ghast hatches after four soaks in water" {
+    let yard = new_yard()
+    let ghast = made(gamedata.state.DRIED_GHAST, "waterlogged", "true")
+    yard.states.insert(TOP, ghast)
+    let rules = Rules.new(Options { random_tick_speed: 0 }, 1)
+    for soaks in 0u64..4 {
+        assert yard.get_block(TOP) == made(ghast, "hydration", "$soaks")
+        rules.on_random_tick(mut yard, TOP, yard.get_block(TOP))
+        for _ in 0..5000 { rules.tick(mut yard, []) }
+    }
+    assert yard.get_block(TOP) == gamedata.state.WATER
+    assert rules.effects.contains(Effect.Hatch { pos: TOP, state: made(ghast, "hydration", "3") })
+}
+
+test "steps crack brittle ice once in 24 ticks, until it breaks" {
+    let yard = new_yard()
+    yard.states.insert(TOP, gamedata.state.BRITTLE_ICE)
+    let rules = Rules.new(Options { random_tick_speed: 0 }, 1)
+    for tick in 0u64..73 {
+        assert yard.get_block(TOP) != world.AIR
+        if tick % 24 == 1 { assert yard.get_block(TOP) == made(gamedata.state.BRITTLE_ICE, "age", "${tick / 24 + 1}") }
+        rules.stepped_on(mut yard, TOP, true, true)
+        rules.tick(mut yard, [])
+    }
+    assert yard.get_block(TOP) == world.AIR
+}
+
+test "a jump may ruin farmland, a step does not" {
+    let yard = new_yard()
+    let rules = Rules.new(Options { random_tick_speed: 0 }, 1)
+    yard.states.insert(TOP, gamedata.state.FARMLAND)
+    for _ in 0..OFTEN {
+        rules.landed_on(mut yard, TOP, 0.5)
+        rules.stepped_on(mut yard, TOP, false, true)
+    }
+    assert yard.get_block(TOP) == gamedata.state.FARMLAND
+    rules.landed_on(mut yard, TOP, 1.5)
+    assert yard.get_block(TOP) == gamedata.state.DIRT
+}
