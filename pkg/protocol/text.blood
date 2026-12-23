@@ -1,10 +1,10 @@
 /// Minecraft's rich text, which chat, disconnect reasons and names use.
 namespace protocol
 
-/// A run of text with an optional color, followed by more runs that inherit the color.
+/// A run of text with an optional style, followed by more runs that inherit the style.
 pub struct Text {
     priv content: Content
-    priv color: Option<Color>
+    priv style: Style
     priv extra: Vec<Text>
 }
 
@@ -12,6 +12,29 @@ priv enum Content {
     Literal { text: str }
     /// The client looks `key` up in the player's language and fills in `args`.
     Translated { key: str, args: Vec<Text> }
+}
+
+priv struct Style {
+    color: Option<Color>
+    italic: bool
+    underlined: bool
+    click: Option<Click>
+    hover: Option<Hover>
+    /// What a click with the shift key held adds to the line that the player types.
+    insertion: Option<str>
+}
+
+/// What a click on the text does.
+pub enum Click {
+    /// Puts a command in the chat's input, for the player to send.
+    SuggestCommand { command: str }
+    CopyToClipboard { text: str }
+}
+
+/// What pointing at the text shows.
+pub enum Hover {
+    ShowText { text: Box<Text> }
+    ShowEntity { kind: gamedata.EntityType, id: std.Uuid, name: Box<Text> }
 }
 
 @derive(Copy, Eq, Show)
@@ -35,17 +58,65 @@ pub enum Color {
 }
 
 pub fn Text.literal(text: str) -> Text {
-    Text { content: .Literal(text.clone()), color: .None, extra: [] }
+    Text { content: .Literal(text.clone()), style: Style.plain(), extra: [] }
 }
 
 /// Text that each player reads in their own language, such as `multiplayer.player.joined`.
 pub fn Text.translated(key: str, move args: Vec<Text> = []) -> Text {
-    Text { content: .Translated { key: key.clone(), args }, color: .None, extra: [] }
+    Text { content: .Translated { key: key.clone(), args }, style: Style.plain(), extra: [] }
 }
 
 pub fn Text.with_color(move text: Text, color: Color) -> Text {
-    text.color = .Some(color)
+    text.style.color = .Some(color)
     text
+}
+
+pub fn Text.italic(move text: Text) -> Text {
+    text.style.italic = true
+    text
+}
+
+pub fn Text.underlined(move text: Text) -> Text {
+    text.style.underlined = true
+    text
+}
+
+/// Clicks only work in chat, so the server list and login screens leave them out. So does `with_hover`.
+pub fn Text.with_click(move text: Text, move click: Click) -> Text {
+    text.style.click = .Some(click)
+    text
+}
+
+pub fn Text.with_hover(move text: Text, move hover: Hover) -> Text {
+    text.style.hover = .Some(hover)
+    text
+}
+
+pub fn Text.with_insertion(move text: Text, insertion: str) -> Text {
+    text.style.insertion = .Some(insertion.clone())
+    text
+}
+
+/// The words without any style. Translated text comes out as `english` spells it.
+pub fn Text.plain(text: Text, english: (str, [str]) -> str) -> str {
+    let out = match text.content {
+        .Literal(plain) => plain.clone(),
+        .Translated { key, args } => {
+            let words = [arg.plain(english) for arg in args]
+            english(key, words)
+        }
+    }
+    for part in text.extra { out.push(part.plain(english)) }
+    out
+}
+
+priv fn Style.plain() -> Style {
+    Style { color: .None, italic: false, underlined: false, click: .None, hover: .None, insertion: .None }
+}
+
+priv fn Style.is_plain(style: Style) -> bool {
+    style.color is .None && !style.italic && !style.underlined && style.click is .None
+        && style.hover is .None && style.insertion is .None
 }
 
 /// `text` followed by `next`.
@@ -56,7 +127,7 @@ pub fn Text.then(move text: Text, move next: Text) -> Text {
 
 /// The form in packets during configuration and play.
 pub fn Text.to_nbt(text: Text) -> nbt.Tag {
-    if text.color is .None && text.extra.is_empty() && text.content is .Literal(plain) {
+    if text.style.is_plain() && text.extra.is_empty() && text.content is .Literal(plain) {
         return .String(plain.clone())
     }
     .Compound(text.to_compound())
@@ -71,9 +142,49 @@ priv fn Text.to_compound(text: Text) -> nbt.Compound {
             if !args.is_empty() { out.push("with", .List([arg.to_nbt() for arg in args])) }
         }
     }
-    if text.color is .Some(color) { out.push("color", .String(color.name())) }
+    text.style.push_nbt(mut out)
     if !text.extra.is_empty() { out.push("extra", .List([part.to_nbt() for part in text.extra])) }
     out
+}
+
+priv fn Style.push_nbt(style: Style, mut out: nbt.Compound) {
+    if style.color is .Some(color) { out.push("color", .String(color.name())) }
+    if style.italic { out.push("italic", .Byte(1)) }
+    if style.underlined { out.push("underlined", .Byte(1)) }
+    if style.insertion is .Some(insertion) { out.push("insertion", .String(insertion.clone())) }
+    if style.click is .Some(click) {
+        let event = nbt.Compound.new()
+        match click {
+            .SuggestCommand(command) => {
+                event.push("action", .String("suggest_command"))
+                event.push("command", .String(command.clone()))
+            }
+            .CopyToClipboard(text) => {
+                event.push("action", .String("copy_to_clipboard"))
+                event.push("value", .String(text.clone()))
+            }
+        }
+        out.push("click_event", .Compound(event))
+    }
+    if style.hover is .Some(hover) {
+        let event = nbt.Compound.new()
+        match hover {
+            .ShowText(text) => {
+                event.push("action", .String("show_text"))
+                event.push("value", text.view().to_nbt())
+            }
+            .ShowEntity { kind, id, name } => {
+                event.push("action", .String("show_entity"))
+                event.push("id", .String(kind.name()))
+                event.push("uuid", .IntArray([
+                    (id.hi >> 32).to_u32().to_i32(), (id.hi & 0xFFFF_FFFF).to_u32().to_i32(),
+                    (id.lo >> 32).to_u32().to_i32(), (id.lo & 0xFFFF_FFFF).to_u32().to_i32(),
+                ]))
+                event.push("name", name.view().to_nbt())
+            }
+        }
+        out.push("hover_event", .Compound(event))
+    }
 }
 
 /// The form in the server list and when refusing a login.
@@ -93,10 +204,12 @@ pub fn Text.push_json(text: Text, mut out: std.bytes.Bytes) {
             }
         }
     }
-    if text.color is .Some(color) {
+    if text.style.color is .Some(color) {
         out.push_str(",\"color\":")
         std.json.push_str(mut out, color.name())
     }
+    if text.style.italic { out.push_str(",\"italic\":true") }
+    if text.style.underlined { out.push_str(",\"underlined\":true") }
     if !text.extra.is_empty() {
         out.push_str(",\"extra\":")
         push_json_list(text.extra, mut out)

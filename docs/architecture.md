@@ -14,6 +14,7 @@ A package may depend only on packages above it in this table.
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
+| `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
 | `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
@@ -101,6 +102,18 @@ parts that are missing do not hold, so fill in all that the event has.
 Each `Drop` is a stack that fits a slot, with `finishes` for the caller to apply in order. Those need
 more than the tables know: choosing enchantments that suit an item, finding a structure for a map, or
 copying components from a block entity.
+
+## Commands
+
+`pkg/command` reads a line and says what was typed; `apps/bloodcraft` acts on it. A `Tree` is built
+from usage lines such as `gamemode <mode:gamemode> [<target:players>]`, each with a number and a
+permission level. The same tree parses lines, completes them, and becomes the packet from which
+clients check and complete commands as the player types.
+
+- `Tree.parse` gives one `Stage` for each command in the line: `execute as @a run seed` has two.
+  Selectors and relative coordinates stay as typed, because they mean something else for each stage.
+- A `SyntaxError` holds vanilla's own translation key and place, so players read the usual message.
+- The answers are compared with those of the official server, so keep its wording and its oddities.
 
 ## How the server runs
 
