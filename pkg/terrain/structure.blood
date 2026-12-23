@@ -1,0 +1,366 @@
+/// What the data pack says about structures, loaded for one dimension.
+namespace terrain
+
+/// All structures that can start in a dimension, with the buildings that they consist of.
+priv struct Structures {
+    sets: Vec<StructureSet>
+    kinds: Vec<Structure>
+    pools: Vec<Pool>
+    elements: Vec<Element>
+    templates: Vec<Template>
+    /// The number of the pool that is always empty.
+    nowhere: u32
+    /// See `Beard`.
+    fading: Vec<f32>
+}
+
+priv struct Structure {
+    name: str
+    /// Which biomes it can start in, by id.
+    biomes: Vec<bool>
+    /// The step of decoration in which it goes into the land.
+    step: i32
+    /// Its place among the structures of that step, which its random numbers depend on.
+    turn: i32
+    ground: GroundShape
+    plan: Plan
+}
+
+/// How far around a building the ground can change its shape.
+const BEARD_REACH: i32 = 12
+
+/// How the land makes room for a structure.
+@derive(Copy, Eq)
+pub enum GroundShape { Untouched, Bury, ThinBeard, BoxBeard, Encapsulate }
+
+priv enum Plan {
+    /// A kind that this server cannot build.
+    Unknown
+    /// One whose biomes this dimension does not have.
+    Never
+    Jigsaw { plan: JigsawPlan }
+}
+
+/// Buildings that connect at their jigsaw blocks, starting from one in the middle.
+priv struct JigsawPlan {
+    pool: u32
+    /// The name of the joint that goes to the chosen place, if it is not the building's corner.
+    anchor: Option<u32>
+    /// How many buildings away from the first it goes on.
+    depth: i32
+    height: HeightProvider
+    /// Whether `height` counts from the ground, and whether water is ground too.
+    from_ground: Option<bool>
+    /// Whether low buildings leave room for what stands on them.
+    leaves_room: bool
+    /// How far from the middle it can reach, sideways and up.
+    reach: i32
+    reach_up: i32
+    /// How far to stay from the bottom and top of the world.
+    padding: (i32, i32)
+    aliases: Vec<PoolAlias>
+    takes_water: bool
+}
+
+/// Lets each structure draw once what stands for the name of a pool.
+priv enum PoolAlias {
+    Direct { from: u32, to: u32 }
+    Draw { from: u32, total: i32, options: Vec<(i32, u32)> }
+    DrawGroup { total: i32, options: Vec<(i32, Vec<PoolAlias>)> }
+}
+
+/// Buildings to choose from.
+priv struct Pool {
+    /// Numbers of elements, as many times as they weigh.
+    choices: Vec<u32> = []
+    /// What to try when none of the choices fits.
+    fallback: u32 = NO_POOL
+    /// The height of the tallest choice.
+    tallest: i32 = 0
+}
+
+const NO_POOL: u32 = 0xffffffff
+/// The element that ends a street or a wall by standing for nothing.
+const NOTHING: u32 = 0
+
+priv struct Element {
+    kind: ElementKind
+    /// Whether each of its columns goes to the height of the ground there, as streets do.
+    follows_ground: bool
+}
+
+priv enum ElementKind {
+    Nothing
+    Building { template: u32, joints: Vec<Vec<Joint>>, processors: Vec<Processor>, skips_air: bool, takes_water: Option<bool> }
+    /// Nothing stands for a feature that this server lacks.
+    Feature { planting: Option<Planting> }
+    /// All of these in the same place. The first has the joints.
+    Several { parts: Vec<u32> }
+}
+
+/// A `TemplateJoint` with numbers for its names.
+@derive(Copy)
+priv struct Joint {
+    at: world.BlockPos
+    front: world.Face
+    top: world.Face
+    rolls: bool
+    /// None fits every target.
+    name: Option<u32>
+    pool: u32
+    target: u32
+    choice_order: i32
+    place_order: i32
+}
+
+priv struct StructureLoader {
+    pools: Names
+    joints: Names
+    templates: Names
+    made: Structures
+    heights: HeightRange
+}
+
+/// Loads all structures that can start in one of `possible` biomes.
+priv fn load_structures(data: WorldgenData, heights: HeightRange, possible: Vec<bool>) -> Structures fails { DataError } {
+    let (sets, structures, pools) = (new_names(), new_names(), new_names())
+    let nowhere = pools.id("empty")
+    // Data packs' structures are in the order of their names, whatever sets they are in.
+    for file in data.files_in("structure/") { let _ = structures.id(file.replace("structure/", "")) }
+    let l = StructureLoader {
+        pools: move pools, joints: new_names(), templates: new_names(), heights
+        made: Structures { sets: [], kinds: [], pools: [], elements: [Element { kind: .Nothing, follows_ground: false }], templates: [], nowhere, fading: beard_fading() }
+    }
+    let files = data.files_in("structure_set/")
+    // Sets refer to each other by number, so each has its own before any is read.
+    for file in files { let _ = sets.id(file.replace("structure_set/", "")) }
+    let found: Vec<Option<StructureSet>> = []
+    for i in 0..files.len() {
+        let root = data.open(files[i])?
+        found.push(try { read_structure_set(root, sets.all[i].clone(), mut structures, mut sets)? } catch {
+            std.json.Bad { at, expected, .. } => fail bad_json(files[i], at, expected)
+            e => fail in_file(e, files[i])
+        })
+    }
+    let turns = Vec.filled(STEP_NAMES.len, 0i32)
+    for i in 0..structures.all.len() {
+        let file = "structure/${structures.all[i]}"
+        let root = data.open(file)?
+        let kind = try { read_structure(mut l, data, root, structures.all[i], possible)? } catch {
+            std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+            e => fail in_file(e, file)
+        }
+        kind.turn = turns[kind.step.to_u64()]
+        turns[kind.step.to_u64()] += 1
+        l.made.kinds.push(move kind)
+    }
+    for set in move found {
+        // One that cannot be used keeps its number, and never starts anything.
+        l.made.sets.push(set ?? StructureSet {
+            name: "", members: [], total: 0
+            spread: Spread { spacing: 4096, room: 1, triangular: false, salt: 0, share: 1.0, draw: .Salted, apart_from: .None }
+        })
+    }
+    load_pools(mut l, data)?
+    move l.made
+}
+
+priv fn read_structure(
+    mut l: StructureLoader, data: WorldgenData, json: std.json.Cursor, name: str, possible: Vec<bool>,
+) -> Structure fails { std.json.Bad, DataError } {
+    let biomes = read_biome_set(json.field("biomes")?)?
+    let fits = false
+    for i in 0..biomes.len() { if biomes[i] && possible[i] { fits = true } }
+    let ground: GroundShape = match json.str_or("terrain_adaptation", "none")? {
+        "none" => .Untouched
+        "bury" => .Bury
+        "beard_thin" => .ThinBeard
+        "beard_box" => .BoxBeard
+        "encapsulate" => .Encapsulate
+        _ => fail unsupported("unknown terrain_adaptation")
+    }
+    let step = step_named(json.field("step")?.as_str()?)?
+    // The buildings of what never starts here would only take time and memory.
+    let plan: Plan = if !fits { .Never } else if local_name(json.field("type")?.as_str()?) == "jigsaw" {
+        .Jigsaw { plan: read_jigsaw_plan(mut l, json)? }
+    } else { .Unknown }
+    Structure { name: name.clone(), biomes, step, turn: 0, ground, plan }
+}
+
+/// The steps of decoration, in order.
+const STEP_NAMES: [str; 11] = [
+    "raw_generation", "lakes", "local_modifications", "underground_structures", "surface_structures", "strongholds"
+    "underground_ores", "underground_decoration", "fluid_springs", "vegetal_decoration", "top_layer_modification"
+]
+
+priv fn step_named(name: str) -> i32 fails { DataError } {
+    for i in 0..STEP_NAMES.len { if STEP_NAMES[i] == name { return i.to_i32() } }
+    fail unsupported("unknown step $name")
+}
+
+priv fn read_jigsaw_plan(mut l: StructureLoader, json: std.json.Cursor) -> JigsawPlan fails { std.json.Bad, DataError } {
+    let reach_json = json.field("max_distance_from_center")?
+    let (reach, reach_up) = if reach_json.kind()? == .Object {
+        let up = if reach_json.opt_field("vertical")? is .Some(x) { read_ranged(x, 1, 4096)? } else { 4096 }
+        (read_ranged(reach_json.field("horizontal")?, 1, 128)?, up)
+    } else {
+        let both = read_ranged(reach_json, 1, 128)?
+        (both, both)
+    }
+    let padding: (i32, i32) = (0, 0)
+    if json.opt_field("dimension_padding")? is .Some(x) {
+        if x.kind()? == .Object {
+            padding = (if x.opt_field("bottom")? is .Some(y) { small_i32(y)? } else { 0 }, if x.opt_field("top")? is .Some(y) { small_i32(y)? } else { 0 })
+        } else {
+            let both = small_i32(x)?
+            padding = (both, both)
+        }
+    }
+    let from_ground: Option<bool> = match json.str_or("project_start_to_heightmap", "")? {
+        "" => .None
+        "WORLD_SURFACE_WG" | "WORLD_SURFACE" => .Some(true)
+        _ => .Some(false)
+    }
+    let anchor: Option<u32> = if json.opt_str("start_jigsaw_name")? is .Some(name) { .Some(l.joints.id(name)) } else { .None }
+    let aliases: Vec<PoolAlias> = if json.opt_field("pool_aliases")? is .Some(list) { read_aliases(mut l, list)? } else { [] }
+    JigsawPlan {
+        pool: l.pools.id(json.field("start_pool")?.as_str()?), anchor, depth: read_ranged(json.field("size")?, 0, 20)?
+        height: read_height_provider(json.field("start_height")?, l.heights)?, from_ground
+        leaves_room: json.field("use_expansion_hack")?.as_bool()?, reach, reach_up, padding, aliases
+        takes_water: json.str_or("liquid_settings", "apply_waterlogging")? == "apply_waterlogging"
+    }
+}
+
+priv fn read_aliases(mut l: StructureLoader, json: std.json.Cursor) -> Vec<PoolAlias> fails { std.json.Bad, DataError } {
+    let all: Vec<PoolAlias> = []
+    let list = json
+    while list.next_elem()? is .Some(item) {
+        let kind = local_name(item.field("type")?.as_str()?)
+        let total: i32 = 0
+        all.push(match kind {
+            "direct" => .Direct { from: l.pools.id(item.field("alias")?.as_str()?), to: l.pools.id(item.field("target")?.as_str()?) }
+            "random" => {
+                let from = l.pools.id(item.field("alias")?.as_str()?)
+                let options: Vec<(i32, u32)> = []
+                let targets = item.field("targets")?
+                while targets.next_elem()? is .Some(target) { options.push((read_weight(target, mut total)?, l.pools.id(target.field("data")?.as_str()?))) }
+                some_weight(total)?
+                .Draw { from, total, options }
+            }
+            "random_group" => {
+                let options: Vec<(i32, Vec<PoolAlias>)> = []
+                let groups = item.field("groups")?
+                while groups.next_elem()? is .Some(group) { options.push((read_weight(group, mut total)?, read_aliases(mut l, group.field("data")?)?)) }
+                some_weight(total)?
+                .DrawGroup { total, options }
+            }
+            _ => fail unsupported("unknown pool alias $kind")
+        })
+    }
+    all
+}
+
+/// Reads every pool that has a number. Its buildings name more pools, which get theirs on the way.
+priv fn load_pools(mut l: StructureLoader, data: WorldgenData) fails { DataError } {
+    let next: u64 = 0
+    while next < l.pools.all.len() {
+        let file = "template_pool/${l.pools.all[next]}"
+        next += 1
+        // Some aliases stand for nothing but themselves, and have no file.
+        if !data.has(file) {
+            l.made.pools.push(Pool { fallback: l.made.nowhere })
+            continue
+        }
+        let root = data.open(file)?
+        let pool = try { read_pool(mut l, data, root)? } catch {
+            std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+            e => fail in_file(e, file)
+        }
+        l.made.pools.push(move pool)
+    }
+}
+
+priv fn read_pool(mut l: StructureLoader, data: WorldgenData, json: std.json.Cursor) -> Pool fails { std.json.Bad, DataError } {
+    let pool = Pool { fallback: l.pools.id(json.field("fallback")?.as_str()?) }
+    let items = json.field("elements")?
+    while items.next_elem()? is .Some(item) {
+        let element = read_element(mut l, data, item.field("element")?)?
+        if element_bounds(l.made, element, .None) is .Some(bounds) {
+            pool.tallest = std.num.max(pool.tallest, bounds.max.y - bounds.min.y + 1)
+        }
+        for _ in 0..read_ranged(item.field("weight")?, 1, 150)? { pool.choices.push(element) }
+    }
+    pool
+}
+
+priv fn read_element(mut l: StructureLoader, data: WorldgenData, json: std.json.Cursor) -> u32 fails { std.json.Bad, DataError } {
+    let kind = local_name(json.field("element_type")?.as_str()?)
+    if kind == "empty_pool_element" { return NOTHING }
+    if json.opt_field("corner_constraint")? is .Some(_) { fail unsupported("corner constraints are not supported") }
+    let follows_ground = json.field("projection")?.as_str()? == "terrain_matching"
+    let made: ElementKind = match kind {
+        "single_pool_element" | "legacy_single_pool_element" => {
+            let name = json.field("location")?.as_str()?
+            let template = l.templates.id(name)
+            // The number is new if there is no such template yet.
+            if template.to_u64() == l.made.templates.len() {
+                // Vanilla's own data names a wall that has no file. It counts as a building of nothing.
+                l.made.templates.push(if data.has_template(name) { load_template(data, name, false)? } else {
+                    Template { width: 0, height: 0, depth: 0, palettes: [] }
+                })
+            }
+            let joints: Vec<Vec<Joint>> = []
+            for palette in l.made.templates[template.to_u64()].joints.clone() {
+                let all: Vec<Joint> = []
+                for j in palette {
+                    all.push(Joint {
+                        at: j.at, front: j.front, top: j.top, rolls: j.rolls, name: .Some(l.joints.id(j.name)), pool: l.pools.id(j.pool)
+                        target: l.joints.id(j.target), choice_order: j.choice_order, place_order: j.place_order
+                    })
+                }
+                joints.push(all)
+            }
+            let .Some(processors) = read_processors(data, json.field("processors")?)? else { fail unsupported("unknown processors") }
+            let takes_water: Option<bool> = if json.opt_str("override_liquid_settings")? is .Some(how) { .Some(how == "apply_waterlogging") } else { .None }
+            .Building { template, joints, processors, skips_air: kind == "legacy_single_pool_element", takes_water }
+        }
+        "feature_pool_element" => {
+            let name = json.field("feature")?.as_str()?
+            .Feature { planting: load_planting(data, l.heights, local_name(name), 0)? }
+        }
+        "list_pool_element" => {
+            let parts: Vec<u32> = []
+            let items = json.field("elements")?
+            while items.next_elem()? is .Some(item) { parts.push(read_element(mut l, data, item)?) }
+            if parts.is_empty() { fail unsupported("a list of no elements") }
+            // They all follow the ground if the list does.
+            for part in parts { if part != NOTHING { l.made.elements[part.to_u64()].follows_ground = follows_ground } }
+            .Several { parts }
+        }
+        _ => fail unsupported("unknown pool element $kind")
+    }
+    l.made.elements.push(Element { kind: move made, follows_ground })
+    (l.made.elements.len() - 1).to_u32()
+}
+
+/// The box that an element fills when it stands at the origin, or nothing if it has none.
+priv fn element_bounds(s: Structures, element: u32, turn: QuarterTurn) -> Option<Bounds> {
+    let origin = world.BlockPos { x: 0, y: 0, z: 0 }
+    match s.elements[element.to_u64()].kind {
+        .Nothing => .None
+        .Building { template, .. } => {
+            let t = s.templates[template.to_u64()]
+            let far = Stance { turn }.move_place(world.BlockPos { x: t.width - 1, y: t.height - 1, z: t.depth - 1 })
+            .Some(Bounds.around(origin, far))
+        }
+        .Feature { .. } => .Some(Bounds { min: origin, max: origin })
+        .Several { parts } => {
+            let all: Option<Bounds> = .None
+            for part in parts {
+                let .Some(bounds) = element_bounds(s, part, turn) else { continue }
+                all = .Some(if all is .Some(known) { known.joined(bounds) } else { bounds })
+            }
+            all
+        }
+    }
+}

@@ -1,0 +1,151 @@
+/// The shape of the ground around structures: a mound under a house, room in the rock for a city.
+namespace terrain
+
+/// What shapes the ground of one chunk.
+pub struct Beard {
+    boxes: Vec<BeardBox>
+    junctions: Vec<Junction>
+    /// How much a beard fades with the distance, by x, z and y from the lowest that it reaches.
+    fading: Vec<f32>
+}
+
+@derive(Copy)
+pub struct BeardBox {
+    bounds: Bounds
+    shape: GroundShape
+    /// The height of the ground that the building stands on.
+    ground_y: i32
+}
+
+/// How the ground of the chunk at `pos` changes for structures near it, if it does.
+priv fn new_beard(all: Structures, parts: Vec<StructurePart>, pos: world.ChunkPos) -> Option<Beard> {
+    let boxes: Vec<BeardBox> = []
+    let junctions: Vec<Junction> = []
+    let (x, z) = (pos.x * 16, pos.z * 16)
+    for part in parts {
+        let shape = all.kinds[part.kind.to_u64()].ground
+        if shape == .Untouched { continue }
+        for piece in part.pieces {
+            if !all.elements[piece.element.to_u64()].follows_ground {
+                boxes.push(BeardBox { bounds: piece.bounds, shape, ground_y: piece.bounds.min.y + piece.ground })
+            }
+            for j in piece.junctions {
+                if j.x <= x - BEARD_REACH || j.z <= z - BEARD_REACH || j.x >= x + 15 + BEARD_REACH || j.z >= z + 15 + BEARD_REACH { continue }
+                junctions.push(j)
+            }
+        }
+    }
+    if boxes.is_empty() && junctions.is_empty() { return .None }
+    .Some(Beard { boxes, junctions, fading: all.fading.clone() })
+}
+
+/// The change at one block.
+pub fn Beard.at(b: Beard, x: i32, y: i32, z: i32) -> f32 {
+    let sum: f32 = 0.0
+    for near in b.boxes { sum += box_pull(near, b.fading, x, y, z) }
+    for j in b.junctions { sum += junction_pull(j, b.fading, x, y, z) }
+    sum
+}
+
+/// Adds the change to every point of a volume. `sums` is room to work in, as large as the volume.
+pub fn Beard.add_to_volume(b: Beard, mut out: [f32], mut sums: [f32], volume: Volume) {
+    // Summed up on their own first, because the last bits depend on the order.
+    std.slice.fill(mut sums, 0.0)
+    let any = false
+    for near in b.boxes {
+        let low = moved(near.bounds.min, 0, std.num.min(near.ground_y - near.bounds.min.y, 0), 0)
+        let high = moved(near.bounds.max, 0, std.num.max(near.ground_y - near.bounds.max.y, 0), 0)
+        let touched = each_near(volume, Bounds { min: low, max: high }) { (i: u64, x: i32, y: i32, z: i32) -> () =>
+            sums[i] += box_pull(near, b.fading, x, y, z)
+        }
+        any = any || touched
+    }
+    for j in b.junctions {
+        let at = world.BlockPos { x: j.x, y: j.ground_y, z: j.z }
+        let touched = each_near(volume, Bounds { min: at, max: at }) { (i: u64, x: i32, y: i32, z: i32) -> () =>
+            sums[i] += junction_pull(j, b.fading, x, y, z)
+        }
+        any = any || touched
+    }
+    if any { for i in 0..out.len() { out[i] += sums[i] } }
+}
+
+/// Calls `f` for the points of a volume that a building in `bounds` can reach. Answers whether there are any.
+@inline(always)
+priv fn each_near(v: Volume, bounds: Bounds, f: (u64, i32, i32, i32) -> ()) -> bool {
+    let (low_x, high_x) = steps_within(v.min_x, v.step_x, v.size_x, bounds.min.x, bounds.max.x)
+    let (low_y, high_y) = steps_within(v.min_y, v.step_y, v.size_y, bounds.min.y, bounds.max.y)
+    let (low_z, high_z) = steps_within(v.min_z, v.step_z, v.size_z, bounds.min.z, bounds.max.z)
+    for x in low_x..high_x {
+        for z in low_z..high_z {
+            let start = v.index(x, 0, z)
+            for y in low_y..high_y { f(start + y, v.block_x(x), v.block_y(y), v.block_z(z)) }
+        }
+    }
+    low_x < high_x && low_y < high_y && low_z < high_z
+}
+
+/// Which steps along an axis are at most `BEARD_REACH` from a range: the first, and the one after the last.
+priv fn steps_within(from: i32, step: i32, size: u64, low: i32, high: i32) -> (u64, u64) {
+    let first = floor_div(low - BEARD_REACH - from + step - 1, step)
+    let end = floor_div(high + BEARD_REACH - from, step) + 1
+    let last = clamp_i32(end, 0, size.to_i32())
+    (clamp_i32(first, 0, last).to_u64(), last.to_u64())
+}
+
+/// How far `x` is outside of a range.
+priv fn beyond(x: i32, low: i32, high: i32) -> i32 { std.num.max(0, std.num.max(low - x, x - high)) }
+
+/// More makes rock and less makes air.
+priv fn box_pull(b: BeardBox, fading: [f32], x: i32, y: i32, z: i32) -> f32 {
+    let (low, high) = (b.bounds.min, b.bounds.max)
+    let (dx, dz) = (beyond(x, low.x, high.x), beyond(z, low.z, high.z))
+    let above = y - b.ground_y
+    match b.shape {
+        .Untouched => 0.0
+        .Bury => bury_pull(dx.to_f32(), above.to_f32() / 2.0, dz.to_f32())
+        .ThinBeard => beard_pull(fading, dx, above, dz, above) * 0.8
+        .BoxBeard => beard_pull(fading, dx, beyond(y, b.ground_y, high.y), dz, above) * 0.8
+        .Encapsulate => bury_pull(dx.to_f32() / 2.0, beyond(y, low.y, high.y).to_f32() / 2.0, dz.to_f32() / 2.0) * 0.8
+    }
+}
+
+priv fn junction_pull(j: Junction, fading: [f32], x: i32, y: i32, z: i32) -> f32 {
+    beard_pull(fading, x - j.x, y - j.ground_y, z - j.z, y - j.ground_y) * 0.4
+}
+
+priv fn bury_pull(x: f32, y: f32, z: f32) -> f32 {
+    let square = x * x + y * y + z * z
+    if square >= 36.0 { 0.0 } else { 1.0 - std.f32.sqrt(square) / 6.0 }
+}
+
+priv fn beard_pull(fading: [f32], x: i32, y: i32, z: i32, above: i32) -> f32 {
+    let size = BEARD_REACH * 2
+    let (i, j, k) = (x + BEARD_REACH, y + BEARD_REACH, z + BEARD_REACH)
+    if i < 0 || i >= size || j < 0 || j >= size || k < 0 || k >= size { return 0.0 }
+    let height = above.to_f32() + 0.5
+    let square = x.to_f32() * x.to_f32() + height * height + z.to_f32() * z.to_f32()
+    let pull = -height * quick_inverse_sqrt((square / 2.0).to_f64()).to_f32() / 2.0
+    pull * fading[((i * size + k) * size + j).to_u64()]
+}
+
+priv fn beard_fading() -> Vec<f32> {
+    let all: Vec<f32> = []
+    for x in -BEARD_REACH..BEARD_REACH {
+        for z in -BEARD_REACH..BEARD_REACH {
+            for y in -BEARD_REACH..BEARD_REACH {
+                let middle = y.to_f64() + 0.5
+                let distance = (x * x + z * z).to_f64() + middle * middle
+                all.push(std.f64.exp(-distance / 16.0).to_f32())
+            }
+        }
+    }
+    all
+}
+
+/// The well-known estimate, which the exact blocks depend on.
+@overflow(wrap)
+priv fn quick_inverse_sqrt(x: f64) -> f64 {
+    let guess = std.f64.from_bits((6910469410427058090i64 - (x.to_bits().to_i64() >> 1)).to_u64())
+    guess * (1.5 - 0.5 * x * guess * guess)
+}

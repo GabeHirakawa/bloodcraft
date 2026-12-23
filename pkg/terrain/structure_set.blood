@@ -1,0 +1,127 @@
+/// Which chunks structures start in, and which structure each gets.
+namespace terrain
+
+/// Structures of which a chunk starts one at most, with their weights.
+priv struct StructureSet {
+    name: str
+    members: Vec<(i32, u32)>
+    total: i32
+    spread: Spread
+}
+
+/// Divides the world into square cells of `spacing` chunks with one chunk to start in for each.
+priv struct Spread {
+    spacing: i32
+    /// The chosen chunk is among the first of its cell along each side.
+    room: i32
+    /// Draws twice, so that the middle is more likely.
+    triangular: bool
+    salt: i32
+    /// The share of chosen chunks that are used, and how vanilla draws that.
+    share: f32
+    draw: ShareDraw
+    /// Not within some chunks of where another set starts. That is its number.
+    apart_from: Option<(u32, i32)>
+}
+
+@derive(Copy)
+priv enum ShareDraw { Salted, Outpost, Treasure, Mineshaft }
+
+/// The chunk of a cell to start in.
+priv fn Spread.chosen(s: Spread, seed: i64, cell_x: i32, cell_z: i32) -> world.ChunkPos {
+    let r = Random.legacy(0)
+    r.set_structure_seed(seed, cell_x, cell_z, s.salt)
+    let x = if s.triangular { (r.next_below(s.room) + r.next_below(s.room)) / 2 } else { r.next_below(s.room) }
+    let z = if s.triangular { (r.next_below(s.room) + r.next_below(s.room)) / 2 } else { r.next_below(s.room) }
+    world.ChunkPos { x: cell_x * s.spacing + x, z: cell_z * s.spacing + z }
+}
+
+/// Whether a chosen chunk is among those that are used.
+@overflow(wrap)
+priv fn Spread.is_used(s: Spread, seed: i64, at: world.ChunkPos) -> bool {
+    if s.share >= 1.0 { return true }
+    let r = Random.legacy(0)
+    match s.draw {
+        .Salted => {
+            // Vanilla passes the salt and the place in the wrong order here.
+            r.set_structure_seed(seed, s.salt, at.x, at.z)
+            r.next_f32() < s.share
+        }
+        .Outpost => {
+            let (x, z) = (at.x >> 4, at.z >> 4)
+            r.set_seed((x ^ (z << 4)).to_i64() ^ seed)
+            let _ = r.next_i32()
+            r.next_below((1.0f32 / s.share).to_i32()) == 0
+        }
+        .Treasure => {
+            r.set_structure_seed(seed, at.x, at.z, 10_387_320)
+            r.next_f32() < s.share
+        }
+        .Mineshaft => {
+            r.set_large_feature_seed(seed, at.x, at.z)
+            r.next_f64() < s.share.to_f64()
+        }
+    }
+}
+
+/// The chunks within `reach` of `middle` in which a set starts a structure, if one fits there.
+priv fn chosen_chunks(sets: Vec<StructureSet>, index: u32, seed: i64, middle: world.ChunkPos, reach: i32) -> Vec<world.ChunkPos> {
+    let s = sets[index.to_u64()].spread
+    let found: Vec<world.ChunkPos> = []
+    for cell_x in floor_div(middle.x - reach, s.spacing)..floor_div(middle.x + reach, s.spacing) + 1 {
+        for cell_z in floor_div(middle.z - reach, s.spacing)..floor_div(middle.z + reach, s.spacing) + 1 {
+            let at = s.chosen(seed, cell_x, cell_z)
+            if at.x < middle.x - reach || at.x > middle.x + reach || at.z < middle.z - reach || at.z > middle.z + reach { continue }
+            if !s.is_used(seed, at) { continue }
+            if s.apart_from is .Some((other, distance)) && !chosen_chunks(sets, other, seed, at, distance).is_empty() { continue }
+            found.push(at)
+        }
+    }
+    found
+}
+
+priv fn read_structure_set(json: std.json.Cursor, name: str, mut ids: Names, mut sets: Names) -> Option<StructureSet> fails { std.json.Bad, DataError } {
+    let placement = json.field("placement")?
+    // Strongholds go in rings around the middle of the world.
+    if local_name(placement.field("type")?.as_str()?) != "random_spread" { return .None }
+    let spacing = read_ranged(placement.field("spacing")?, 1, 4096)?
+    let room = spacing - read_ranged(placement.field("separation")?, 0, 4096)?
+    if room <= 0 { fail unsupported("the spacing is not larger than the separation") }
+    let share = if placement.opt_field("frequency")? is .Some(x) { json_f32(x)? } else { 1.0 }
+    if !(share > 0.0 && share <= 1.0) { fail unsupported("the frequency is out of range") }
+    let draw: ShareDraw = match placement.str_or("frequency_reduction_method", "default")? {
+        "default" => .Salted
+        "legacy_type_1" => .Outpost
+        "legacy_type_2" => .Treasure
+        "legacy_type_3" => .Mineshaft
+        _ => fail unsupported("unknown frequency_reduction_method")
+    }
+    let apart_from: Option<(u32, i32)> = .None
+    if placement.opt_field("exclusion_zone")? is .Some(zone) {
+        apart_from = .Some((sets.id(zone.field("other_set")?.as_str()?), read_ranged(zone.field("chunk_count")?, 1, 16)?))
+    }
+    let spread = Spread {
+        spacing, room, triangular: placement.str_or("spread_type", "linear")? == "triangular", salt: json_i32(placement.field("salt")?)?
+        share, draw, apart_from
+    }
+    let members: Vec<(i32, u32)> = []
+    let total: i32 = 0
+    let items = json.field("structures")?
+    while items.next_elem()? is .Some(item) { members.push((read_weight(item, mut total)?, ids.id(item.field("structure")?.as_str()?))) }
+    if !members.is_empty() { some_weight(total)? }
+    .Some(StructureSet { name: name.clone(), members, total, spread })
+}
+
+/// Numbers for names, in the order in which they come up.
+pub struct Names { ids: Map<str, u32>, all: Vec<str> }
+
+priv fn new_names() -> Names { Names { ids: Map.new(), all: [] } }
+
+pub fn Names.id(mut n: Names, name: str) -> u32 {
+    let local = local_name(name)
+    if n.ids.lookup(local) is .Some(known) { return known }
+    let id = n.all.len().to_u32()
+    n.ids.insert(local.clone(), id)
+    n.all.push(move local)
+    id
+}

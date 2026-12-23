@@ -2,15 +2,16 @@
 namespace terrain
 
 /// One thing that all workers share while they make chunks of the same dimension: a pool is a list of
-/// these. The first half of them hold undecorated chunks and the second half decorations, each at a
-/// place that depends on its position, with a few others.
+/// these. The first third of them hold undecorated chunks, the second decorations and the last the
+/// structures that start in a chunk, each at a place that depends on its position, with a few others.
 ///
 /// A bucket stays locked while something that belongs in it is made, and whoever needs it too waits for
-/// that. A decoration takes locks of undecorated chunks, which take none, so no two workers wait for
-/// each other.
+/// that. A decoration takes locks of undecorated chunks and structures, an undecorated chunk only those
+/// of structures, and a structure takes none, so no two workers wait for each other.
 pub struct PoolBucket {
     priv bare: Vec<PoolEntry<BareChunk>>
     priv decorated: Vec<PoolEntry<Decoration>>
+    priv starts: Vec<PoolEntry<Vec<StructureStart>>>
 }
 
 /// Entries of a bucket are in the order in which they were needed, the latest last.
@@ -33,7 +34,7 @@ const DECORATION_USES: u32 = 9
 /// A plain list, because the compiler does not let threads share a struct that holds locks.
 pub fn new_chunk_pool() -> Vec<std.sync.Mutex<PoolBucket>> {
     let pool: Vec<std.sync.Mutex<PoolBucket>> = Vec.new_linear()
-    for _ in 0..POOL_BUCKETS * 2 { pool.push_linear(std.sync.Mutex.new(PoolBucket { bare: [], decorated: [] })) }
+    for _ in 0..POOL_BUCKETS * 3 { pool.push_linear(std.sync.Mutex.new(PoolBucket { bare: [], decorated: [], starts: [] })) }
     pool
 }
 
@@ -63,8 +64,7 @@ priv fn chunk_bucket(pos: world.ChunkPos, buckets: u64) -> u64 {
     mix_stafford13(x.to_u64() << 32 | z.to_u64()) % buckets
 }
 
-/// The chunk at `pos` with everything in it: so far that is terrain, ores, plants and trees, but no
-/// structures yet. It looks at the 5x5 chunks around it, so making chunks next to each other in a row
+/// The chunk at `pos` with everything in it: terrain, structures, ores, plants and trees. It looks at the 5x5 chunks around it, so making chunks next to each other in a row
 /// is much faster than making them far apart. `pool` and `s` have to be this generator's.
 pub fn WorldGenerator.generate(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
     prepare_terrain(t, pool, mut s, pos)
@@ -112,7 +112,7 @@ priv fn prepare_terrain(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>
         let at = world.ChunkPos { x: pos.x + (i / 5).to_i32() - 2, z: pos.z + (i % 5).to_i32() - 2 }
         let _ = pool[chunk_bucket(at, POOL_BUCKETS)].try_with { mut bucket => {
             if !has_entry(bucket.bare, at) {
-                keep_entry(mut bucket.bare, PoolEntry { pos: at, item: make_bare(t, mut s, at), uses: 0 }, BARE_USES)
+                keep_entry(mut bucket.bare, PoolEntry { pos: at, item: make_bare(t, pool, mut s, at), uses: 0 }, BARE_USES)
             }
         } }
     }
@@ -150,13 +150,14 @@ priv fn make_decoration(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>
         temperatures: t.temperatures.clone(), sea_level: t.seas.sea_level, made_height: t.heights.height, seed: t.seed
         extra_random: t.extra_random.at(pos.x * 16, 0, pos.z * 16)
     }
-    decorate(t.decorations, t.seed, mut land)
+    let parts = if t.structures.sets.is_empty() { [] } else { parts_near(t, pool, mut s.densities, pos) }
+    decorate(t.decorations, t.structures, parts, t.seed, mut land)
 }
 
 /// The undecorated chunk at `pos`.
 priv fn get_bare(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
     pool[chunk_bucket(pos, POOL_BUCKETS)].with { mut bucket => {
-        let entry = take_entry(mut bucket.bare, pos) ?? PoolEntry { pos, item: make_bare(t, mut s, pos), uses: 0 }
+        let entry = take_entry(mut bucket.bare, pos) ?? PoolEntry { pos, item: make_bare(t, pool, mut s, pos), uses: 0 }
         entry.uses += 1
         let bare = entry.item.clone()
         keep_entry(mut bucket.bare, move entry, BARE_USES)
@@ -164,8 +165,10 @@ priv fn get_bare(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s
     } }
 }
 
-priv fn make_bare(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
+priv fn make_bare(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
+    s.densities.beard = new_beard(t.structures, parts_near(t, pool, mut s.densities, pos), pos)
     let chunk = t.generate_terrain(mut s, pos)
+    s.densities.beard = .None
     let heights = world.Heightmaps.from_chunk(chunk, stops_heightmap)
     let biomes = chunk_biomes(chunk)
     BareChunk { chunk, heights, biomes }

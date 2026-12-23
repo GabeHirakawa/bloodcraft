@@ -137,7 +137,15 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `read_feature_kind` in `decoration_load.blood`, `read_landform` in `landform_load.blood` and
   `read_cavern` in `cavern_load.blood` list the kinds of features that we can make. A feature with a part of another kind is left out as a whole.
 - `template.blood` puts buildings from the game's structure files into the land, `processor.blood` ages
-  them and `turn.blood` turns and mirrors any block state. Structures will build on these.
+  them and `turn.blood` turns and mirrors any block state.
+- Structures go through three steps. `structure_set.blood` tells in which chunks one may start, from the
+  seed alone. `jigsaw.blood` plans it there: which buildings connect to which, and where each stands.
+  `structure_start.blood` finds the plans that reach into a chunk, up to 8 chunks away, and places the
+  chunk's own part of them, while `beard.blood` shapes the ground around them as the rock is filled in.
+  The pool keeps plans, so the chunks of a village share one.
+- Only structures that data packs describe with jigsaw blocks are made. Those that vanilla builds in
+  code, such as strongholds and mineshafts, are missing (`Plan.Unknown`), and so are the villagers and
+  what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 

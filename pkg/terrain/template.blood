@@ -9,6 +9,24 @@ pub struct Template {
     /// The same building in different materials. Each has its blocks in the order in which they go down:
     /// first full ones, then others, then those with data, and each of these from the bottom up.
     palettes: Vec<Vec<TemplateBlock>>
+    /// Where other buildings connect, for each palette.
+    joints: Vec<Vec<TemplateJoint>> = []
+}
+
+/// A jigsaw block: a side of a building where another one can connect.
+pub struct TemplateJoint {
+    at: world.BlockPos
+    front: world.Face
+    top: world.Face
+    /// Whether the other building may stand any way around.
+    rolls: bool
+    name: str
+    /// Where to choose the other building from, and the name of the joint it has to have.
+    pool: str
+    target: str
+    /// Higher ones go first: when choosing what connects here, and when going on from there.
+    choice_order: i32
+    place_order: i32
 }
 
 @derive(Copy)
@@ -25,17 +43,18 @@ const MOST_TEMPLATE: u64 = 16_777_216
 /// Vanilla's structure blocks save at most 48 blocks each way, and its own files stay within that.
 const MOST_WIDTH: i64 = 64
 
-/// Reads a structure file, named as in data packs.
-priv fn load_template(data: WorldgenData, name: str) -> Template fails { DataError } {
+/// Reads a structure file, named as in data packs. Its jigsaw blocks stay if `keeps_joints`, or become
+/// what they stand for.
+priv fn load_template(data: WorldgenData, name: str, keeps_joints: bool = true) -> Template fails { DataError } {
     let file = "structure/${local_name(name)}.nbt"
     let .Some(packed) = data.templates.get_view(local_name(name)) else { fail .Missing { file } }
     let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed.view_of(), MOST_TEMPLATE)
     let .Some(raw) = unpacked else { fail .Invalid { file, reason: "it cannot be unpacked" } }
     let decoded = nbt.decode_named(raw) catch { _ => fail .Invalid { file, reason: "it is not NBT" } }
-    read_template(decoded.value) catch { e => fail in_file(e, file) }
+    read_template(decoded.value, keeps_joints) catch { e => fail in_file(e, file) }
 }
 
-priv fn read_template(root: nbt.Compound) -> Template fails { DataError } {
+priv fn read_template(root: nbt.Compound, keeps_joints: bool) -> Template fails { DataError } {
     let (width, height, depth) = read_place(root, "size")?
     let palettes: Vec<Vec<u16>> = []
     if root.get_list_view("palettes") is .Some(all) {
@@ -49,7 +68,9 @@ priv fn read_template(root: nbt.Compound) -> Template fails { DataError } {
     }
     let .Some(blocks) = root.get_list_view("blocks") else { fail unsupported("there are no blocks") }
     let sorted: Vec<Vec<TemplateBlock>> = []
+    let joints: Vec<Vec<TemplateJoint>> = []
     for palette in palettes {
+        let found: Vec<TemplateJoint> = []
         let groups: [Vec<TemplateBlock>; 3] = [[], [], []]
         for tag in blocks {
             let .Some(block) = tag.as_compound_view() else { fail unsupported("a block is not a compound") }
@@ -57,6 +78,21 @@ priv fn read_template(root: nbt.Compound) -> Template fails { DataError } {
             let index = block.get_i64("state") ?? 0
             let state = if index >= 0 && index.to_u64() < palette.len() { palette[index.to_u64()] } else { AIR }
             let has_data = block.contains("nbt")
+            if !keeps_joints && has_data {
+                let kind = gamedata.block_of(world.BlockState { id: state })
+                // Marks where the game's own code would put something, which no structure here uses.
+                if kind == gamedata.block.STRUCTURE_BLOCK { continue }
+                if kind == gamedata.block.JIGSAW {
+                    let .Some(joint) = block.get_compound_view("nbt") else { fail unsupported("a jigsaw block without data") }
+                    found.push(read_joint(joint, world.BlockPos { x, y, z }, world.BlockState { id: state })?)
+                    // A state that cannot be read leaves the land as it is, as in vanilla.
+                    let after = read_state_text(joint.get_str_view("final_state") ?? "minecraft:air") ?? { continue }
+                    if gamedata.block_of(world.BlockState { id: after }) == gamedata.block.STRUCTURE_VOID { continue }
+                    // It stays in its place among the blocks with data.
+                    groups[2].push(TemplateBlock { at: world.BlockPos { x, y, z }, state: after, has_data: false })
+                    continue
+                }
+            }
             let group: u64 = if has_data { 2 } else if is_laid_first(state) { 0 } else { 1 }
             groups[group].push(TemplateBlock { at: world.BlockPos { x, y, z }, state, has_data })
         }
@@ -66,8 +102,56 @@ priv fn read_template(root: nbt.Compound) -> Template fails { DataError } {
             all.append_copy(groups[i])
         }
         sorted.push(all)
+        found.sort_by_key { j => (j.at.y, j.at.x, j.at.z) }
+        joints.push(found)
     }
-    Template { width, height, depth, palettes: sorted }
+    Template { width, height, depth, palettes: sorted, joints }
+}
+
+priv fn read_joint(data: nbt.Compound, at: world.BlockPos, state: world.BlockState) -> TemplateJoint fails { DataError } {
+    let sides = (gamedata.property(state, "orientation") ?? "").split("_")
+    let ends: Vec<world.Face> = []
+    for side in sides { ends.push(face_named(side)?) }
+    if ends.len() != 2 { fail unsupported("a jigsaw block without an orientation") }
+    let rolls = match data.get_str_view("joint") ?? "" {
+        "rollable" => true
+        "aligned" => false
+        _ => !ends[0].is_horizontal()
+    }
+    TemplateJoint {
+        at, front: ends[0], top: ends[1], rolls
+        name: (data.get_str_view("name") ?? "empty").to_owned(), pool: (data.get_str_view("pool") ?? "empty").to_owned()
+        target: (data.get_str_view("target") ?? "empty").to_owned()
+        choice_order: (data.get_i64("selection_priority") ?? 0).to_i32(), place_order: (data.get_i64("placement_priority") ?? 0).to_i32()
+    }
+}
+
+priv fn face_named(name: str) -> world.Face fails { DataError } {
+    match name {
+        "down" => .Down
+        "up" => .Up
+        "north" => .North
+        "south" => .South
+        "west" => .West
+        "east" => .East
+        _ => fail unsupported("unknown side $name")
+    }
+}
+
+/// Reads a block state as commands write it, such as `oak_stairs[facing=east,half=top]`.
+priv fn read_state_text(text: str) -> u16 fails { DataError } {
+    let parts: Vec<str> = []
+    for part in text.replace("]", "").split("[") { parts.push(part.clone()) }
+    let state = block_named(parts[0])?.default_state()
+    if parts.len() < 2 { return state.id }
+    for setting in parts[1].split(",") {
+        let pair: Vec<str> = []
+        for word in setting.split("=") { pair.push(word.clone()) }
+        if pair.len() != 2 { fail unsupported("cannot read the block state $text") }
+        let .Some(changed) = gamedata.with_property(state, pair[0], pair[1]) else { fail unsupported("no block state $text") }
+        state = changed
+    }
+    state.id
 }
 
 priv fn read_palette(tags: [nbt.Tag]) -> Vec<u16> fails { DataError } {
@@ -116,6 +200,21 @@ pub struct Placing {
     /// Nothing outside of it changes.
     min: world.BlockPos
     max: world.BlockPos
+    /// For the buildings of structures, which are placed chunk by chunk.
+    piece: Option<PiecePlacing> = .None
+}
+
+/// What is different for a building of a structure. Each chunk places its own part of it, so nothing
+/// may depend on how much of the building is in the chunk, and fences and such stay as they were saved.
+@derive(Copy)
+pub struct PiecePlacing {
+    /// The middle of the structure, at the height of its first building.
+    middle: world.BlockPos
+    /// Whether each column goes down or up to the ground.
+    follows_ground: bool
+    /// Whether air of the building leaves alone what is there.
+    skips_air: bool
+    takes_water: bool
 }
 
 /// Puts a building's corner at `at`, before turning. Blocks that can hold water take it from the land.
@@ -123,25 +222,27 @@ pub fn place_template(
     t: Template, how: Placing, processors: Vec<Processor>, mut land: Region, mut r: Random, at: world.BlockPos,
 ) -> bool {
     if t.palettes.is_empty() { return false }
-    let blocks = t.palettes[r.next_below(t.palettes.len().to_i32()).to_u64()]
+    let palette = if how.piece is .Some(_) {
+        let own = place_random(at)
+        own.next_below(t.palettes.len().to_i32())
+    } else { r.next_below(t.palettes.len().to_i32()) }
+    let blocks = t.palettes[palette.to_u64()]
     if blocks.is_empty() || t.width < 1 || t.height < 1 || t.depth < 1 { return false }
-    let kept: Vec<TemplateBlock> = []
-    for block in blocks {
-        let place = how.stance.move_place(block.at)
-        let moved_block = TemplateBlock { at: moved(at, place.x, place.y, place.z), ..block }
-        if !how.holds(moved_block.at) { continue }
-        if process_block(processors, land, mut r, moved_block) is .Some(result) { kept.push(result) }
-    }
+    let kept = process_all(blocks, how, processors, land, mut r, at)
+    let takes_fluid = if how.piece is .Some(p) { p.takes_water } else { true }
     let placed: Vec<world.BlockPos> = []
     let dry: Vec<world.BlockPos> = []
     let sources = PosSet {}
     for block in kept {
+        if !how.holds(block.at) { continue }
         let state = how.stance.move_state(block.state)
         let old = land.block(block.at)
         land.set(block.at, state)
         placed.push(block.at)
         if block.has_data && draws_loot(state) { let _ = r.next_i64() }
-        if is_source(state) {
+        if !takes_fluid {
+            continue
+        } else if is_source(state) {
             sources.add(block.at)
         } else if takes_water(state) {
             let_water_in(mut land, block.at, old)
@@ -149,8 +250,37 @@ pub fn place_template(
         }
     }
     soak(mut land, move dry, sources)
-    settle_blocks(placed, mut land)
+    if how.piece is .None { settle_blocks(placed, mut land) }
     true
+}
+
+/// The blocks of a building at their places in the world, as the processors leave them.
+priv fn process_all(
+    blocks: Vec<TemplateBlock>, how: Placing, processors: Vec<Processor>, land: Region, mut r: Random, at: world.BlockPos,
+) -> Vec<TemplateBlock> {
+    let kept: Vec<TemplateBlock> = []
+    let middle: Option<world.BlockPos> = if how.piece is .Some(p) { .Some(p.middle) } else { .None }
+    // What is chosen from the whole building needs all of it, also outside of this chunk.
+    let needs_all = processors.any { p => p is .Capped { .. } }
+    for block in blocks {
+        let place = how.stance.move_place(block.at)
+        let start = TemplateBlock { at: moved(at, place.x, place.y, place.z), ..block }
+        if !needs_all && !how.holds(start.at) { continue }
+        let .Some(result) = process_block(processors, land, mut r, middle, start) else { continue }
+        if how.piece is .Some(p) {
+            if p.follows_ground { result.at.y = land.height_of(.Before { map: .WorldSurface }, result.at.x, result.at.z) - 1 + block.at.y }
+            if p.skips_air && result.state == AIR { continue }
+        }
+        kept.push(result)
+    }
+    if !needs_all { return kept }
+    for processor in processors {
+        let .Capped { rules, limit } = processor else { continue }
+        let source = Random.legacy(land.seed)
+        let own = source.fork_positional().at(at.x, at.y, at.z)
+        process_capped(rules, limit, land, mut own, middle, mut kept)
+    }
+    kept
 }
 
 priv fn Placing.holds(p: Placing, at: world.BlockPos) -> bool {
