@@ -32,3 +32,6 @@ entry when the pinned compiler no longer needs it.
 - A `fork` cannot capture a struct that holds a `Mutex` (`worker_violation`), not even with an
   `impl std.Shareable`. It can capture the `Mutex` itself or a `Vec` of them, so the pool of
   `pkg/terrain` is a plain `Vec<std.sync.Mutex<PoolSlot>>`.
+- `std.f64.sin` and `cos` often differ from Java's in the last bit (about 38% of results), which moves
+  whole icebergs. `pkg/terrain/exact_trig.blood` rounds correctly, as Java nearly always does. Use it
+  where vanilla calls `Math.sin` or `Math.cos` and the result decides a block.
