@@ -1,0 +1,370 @@
+/// Dripstone, icicles and spikes of sulfur, on the floors and ceilings of caves.
+namespace terrain
+
+/// What one kind of them is made of.
+pub struct SpikeStone {
+    /// The full block that the points grow from.
+    base: gamedata.Block
+    pointed: gamedata.Block
+    /// What the base can take the place of.
+    replaceable: StateSet
+}
+
+priv fn SpikeStone.is_base(s: SpikeStone, state: u16) -> bool {
+    gamedata.block_of(world.BlockState { id: state }) == s.base || s.replaceable.contains(state)
+}
+
+/// Puts a base block at a place. False if something else has to stay there.
+priv fn place_base(s: SpikeStone, mut land: Region, at: world.BlockPos) -> bool {
+    if !s.replaceable.contains(land.block(at)) { return false }
+    land.set(at, s.base.default_state().id)
+    true
+}
+
+/// Lets a row of `height` points grow out of a base block, towards its tip. `meets` is for one whose tip
+/// touches another's, and `attached` marks the first block as one that hangs on something.
+priv fn grow_points(
+    s: SpikeStone, mut land: Region, start: world.BlockPos, way: world.Face, height: i32, meets: bool, attached: bool,
+) {
+    if !s.is_base(land.block(start.neighbor(way.opposite()))) { return }
+    let turned = with_value(s.pointed.default_state(), "vertical_direction", if way == .Up { "up" } else { "down" })
+    let at = start
+    for i in 0..height {
+        let thickness = match height - i {
+            1 => if meets { "tip_merge" } else { "tip" }
+            2 => "frustum"
+            _ => if i == 0 { "base" } else { "middle" }
+        }
+        let state = with_value(turned, "thickness", thickness)
+        if attached && i == 0 { state = with_value(state, "attached", "true") }
+        land.set(at, blocks.with_on(state, .Waterlogged, has_fluid(land, at, gamedata.fluid_tag.WATER)).id)
+        at = at.neighbor(way)
+    }
+}
+
+/// Changes a property if the block has it.
+priv fn with_value(state: world.BlockState, name: str, value: str) -> world.BlockState { gamedata.with_property(state, name, value) ?? state }
+
+priv fn has_fluid(land: Region, at: world.BlockPos, tag: gamedata.Tag) -> bool {
+    tag.contains(gamedata.facts(world.BlockState { id: land.block(at) }).fluid.to_u16())
+}
+
+/// A point or two, with more base around their root.
+pub struct Points { stone: SpikeStone, taller_chance: f32, spread_chance: f32, second_chance: f32, third_chance: f32 }
+
+priv fn place_points(p: Points, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let from_above = p.stone.is_base(land.block(at.neighbor(.Up)))
+    let from_below = p.stone.is_base(land.block(at.neighbor(.Down)))
+    if !from_above && !from_below { return false }
+    let hangs = if from_above && from_below { r.next_bool() } else { from_above }
+    let way: world.Face = if hangs { .Down } else { .Up }
+    let root = at.neighbor(way.opposite())
+    let _ = place_base(p.stone, mut land, root)
+    for face in world.HORIZONTAL_FACES {
+        if r.next_f32() > p.spread_chance { continue }
+        let place = root.neighbor(face)
+        let _ = place_base(p.stone, mut land, place)
+        if r.next_f32() > p.second_chance { continue }
+        place = place.neighbor(world.FACES[r.next_below(6).to_u64()])
+        let _ = place_base(p.stone, mut land, place)
+        if r.next_f32() > p.third_chance { continue }
+        place = place.neighbor(world.FACES[r.next_below(6).to_u64()])
+        let _ = place_base(p.stone, mut land, place)
+    }
+    let is_tall = r.next_f32() < p.taller_chance && is_air_or_water(land.block(at.neighbor(way)))
+    grow_points(p.stone, mut land, at, way, if is_tall { 2 } else { 1 }, false, false)
+    true
+}
+
+/// The open part of a column of blocks: the solid blocks below and above it, where the search found any.
+@derive(Copy)
+priv struct Gap { floor: Option<i32>, ceiling: Option<i32> }
+
+priv fn Gap.size(g: Gap) -> Option<i32> {
+    if g.floor is .Some(floor) { if g.ceiling is .Some(ceiling) { return .Some(ceiling - floor - 1) } }
+    .None
+}
+
+/// Looks up and down from a place in the open. An end counts only if `is_end` holds for it.
+priv fn find_gap(land: Region, at: world.BlockPos, reach: i32, is_inside: |u16| -> bool, is_end: |u16| -> bool) -> Option<Gap> {
+    if !is_inside(land.block(at)) { return .None }
+    let ends: [Option<i32>; 2] = [.None, .None]
+    let ways: [world.Face; 2] = [.Down, .Up]
+    for i in 0..2u64 {
+        let place = at
+        let steps: i32 = 1
+        while steps < reach && is_inside(land.block(place)) {
+            place = place.neighbor(ways[i])
+            steps += 1
+        }
+        if is_end(land.block(place)) { ends[i] = .Some(place.y) }
+    }
+    .Some(Gap { floor: ends[0], ceiling: ends[1] })
+}
+
+/// A field of points on the floor and the ceiling, highest in the middle.
+pub struct PointField {
+    stone: SpikeStone
+    reach: i32
+    height: IntProvider
+    radius: IntProvider
+    most_difference: i32
+    height_deviation: f32
+    base_depth: IntProvider
+    density: FloatProvider
+    wetness: FloatProvider
+    edge_chance: f32
+    edge_width: f32
+    middle_width: f64
+    on_floor: bool
+    on_ceiling: bool
+    attached: bool
+    in_water: bool
+}
+
+priv fn place_point_field(f: PointField, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    if !is_air_or_water(land.block(at)) { return false }
+    let height = draw_int(f.height, mut r)
+    let wetness = draw_float(f.wetness, mut r)
+    let density = draw_float(f.density, mut r)
+    let radius_x = draw_int(f.radius, mut r)
+    let radius_z = draw_int(f.radius, mut r)
+    for dx in -radius_x..radius_x + 1 {
+        for dz in -radius_z..radius_z + 1 {
+            let from_edge = std.num.min(radius_x - abs_i32(dx), radius_z - abs_i32(dz)).to_f32()
+            let chance = if from_edge > f.edge_width { 1.0 } else { lerp(from_edge / f.edge_width, f.edge_chance, 1.0).to_f64() }
+            place_point_column(f, mut land, mut r, moved(at, dx, 0, dz), abs_i32(dx) + abs_i32(dz), wetness, chance, height, density)
+        }
+    }
+    true
+}
+
+priv fn PointField.is_free(f: PointField, state: u16) -> bool {
+    if f.in_water { is_air_or_water(state) } else { gamedata.facts(world.BlockState { id: state }).has(.Air) }
+}
+
+priv fn place_point_column(
+    f: PointField, mut land: Region, mut r: Random, at: world.BlockPos, from_middle: i32, wetness: f32, chance: f64, field_height: i32,
+    density: f32,
+) {
+    let .Some(found) = find_gap(land, at, f.reach, { state => f.is_free(state) }, { state => !is_air_or_water(state) }) else { return }
+    let gap = Gap { floor: if f.on_floor { found.floor } else { .None }, ceiling: if f.on_ceiling { found.ceiling } else { .None } }
+    if gap.floor is .None && gap.ceiling is .None { return }
+    let wants_pool = r.next_f32() < wetness
+    if wants_pool && gap.floor is .Some(floor) {
+        let place = world.BlockPos { y: floor, ..at }
+        if holds_pool(f.stone, land, place) {
+            gap.floor = .Some(floor - 1)
+            land.set(place, gamedata.state.WATER.id)
+        }
+    }
+    let on_both = f.on_floor && f.on_ceiling
+    let most = if on_both { field_height } else if found.size() is .Some(size) { std.num.min(field_height, size) } else { field_height }
+    let hanging: i32 = 0
+    if r.next_f64() < chance && gap.ceiling is .Some(ceiling) {
+        let place = world.BlockPos { y: ceiling, ..at }
+        if !land.has_block(place, gamedata.block.LAVA) {
+            place_bases(f, mut land, mut r, place, .Up)
+            let limit = most
+            if on_both { if gap.floor is .Some(floor) { limit = std.num.min(field_height, ceiling - floor) } }
+            hanging = draw_point_height(f, mut r, from_middle, density, limit)
+        }
+    }
+    let standing: i32 = 0
+    if r.next_f64() < chance && gap.floor is .Some(floor) {
+        let place = world.BlockPos { y: floor, ..at }
+        if !land.has_block(place, gamedata.block.LAVA) {
+            place_bases(f, mut land, mut r, place, .Down)
+            standing = if gap.ceiling is .Some(_) {
+                std.num.max(0, hanging + r.next_between(-f.most_difference, f.most_difference))
+            } else {
+                draw_point_height(f, mut r, from_middle, density, most)
+            }
+        }
+    }
+    if gap.floor is .Some(floor) {
+        if gap.ceiling is .Some(ceiling) {
+            if ceiling - hanging <= floor + standing {
+                // They would grow into each other, so they meet somewhere in between.
+                let lowest = std.num.max(ceiling - hanging, floor + 1)
+                let highest = std.num.min(floor + standing, ceiling - 1)
+                let end = r.next_between(lowest, highest + 1)
+                hanging = ceiling - end
+                standing = end - 1 - floor
+            }
+        }
+    }
+    if gap.ceiling is .Some(ceiling) { hanging = free_length(f, land, world.BlockPos { y: ceiling - 1, ..at }, .Down, hanging) }
+    if gap.floor is .Some(floor) { standing = free_length(f, land, world.BlockPos { y: floor + 1, ..at }, .Up, standing) }
+    let meets = r.next_bool() && hanging > 0 && standing > 0 && gap.size() == Option.Some(hanging + standing)
+    if gap.ceiling is .Some(ceiling) {
+        grow_points(f.stone, mut land, world.BlockPos { y: ceiling - 1, ..at }, .Down, hanging, meets, f.attached)
+    }
+    if gap.floor is .Some(floor) {
+        grow_points(f.stone, mut land, world.BlockPos { y: floor + 1, ..at }, .Up, standing, meets, f.attached)
+    }
+}
+
+priv fn place_bases(f: PointField, mut land: Region, mut r: Random, from: world.BlockPos, way: world.Face) {
+    let at = from
+    for _ in 0..draw_int(f.base_depth, mut r) {
+        if !place_base(f.stone, mut land, at) { return }
+        at = at.neighbor(way)
+    }
+}
+
+/// How high points get, which is lower further from the middle.
+priv fn draw_point_height(f: PointField, mut r: Random, from_middle: i32, density: f32, most: i32) -> i32 {
+    if r.next_f32() > density { return 0 }
+    let t = std.num.min(from_middle.to_f64() / f.middle_width, 1.0)
+    let middle = most.to_f64() / 2.0
+    let mean = (middle + t * (0.0 - middle)).to_f32()
+    clamp(normal(mut r, mean, f.height_deviation), 0.0, most.to_f32()).to_i32()
+}
+
+priv fn free_length(f: PointField, land: Region, from: world.BlockPos, way: world.Face, wanted: i32) -> i32 {
+    let at = from
+    let free: i32 = 0
+    while free < wanted && f.is_free(land.block(at)) {
+        free += 1
+        at = at.neighbor(way)
+    }
+    free
+}
+
+/// Whether water at a place in the floor would stay there.
+priv fn holds_pool(s: SpikeStone, land: Region, at: world.BlockPos) -> bool {
+    let there = gamedata.block_of(world.BlockState { id: land.block(at) })
+    if there == gamedata.block.WATER || there == s.base || there == s.pointed { return false }
+    if has_fluid(land, at.neighbor(.Up), gamedata.fluid_tag.WATER) { return false }
+    for face in world.FACES { if !(face is .Up) && !keeps_water(land, at.neighbor(face)) { return false } }
+    true
+}
+
+priv fn keeps_water(land: Region, at: world.BlockPos) -> bool { is_base_stone(land, at) || has_fluid(land, at, gamedata.fluid_tag.WATER) }
+
+priv fn is_base_stone(land: Region, at: world.BlockPos) -> bool {
+    gamedata.block_tag.BASE_STONE_OVERWORLD.contains(gamedata.block_of(world.BlockState { id: land.block(at) }).id)
+}
+
+/// Two thick cones of base blocks that point at each other, bent by the wind.
+pub struct Cones {
+    stone: SpikeStone
+    reach: i32
+    radius: IntProvider
+    scale: FloatProvider
+    radius_ratio: f32
+    hanging_bluntness: FloatProvider
+    standing_bluntness: FloatProvider
+    wind: FloatProvider
+    least_radius_for_wind: i32
+    least_bluntness_for_wind: f64
+}
+
+@derive(Copy)
+priv struct Cone { root: world.BlockPos, way: world.Face, radius: i32, bluntness: f64, scale: f64 }
+
+/// Moves layers sideways by their height.
+@derive(Copy)
+priv struct Wind { from_y: i32, x: f64, z: f64, most: i32 }
+
+priv fn place_cones(c: Cones, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    if !is_air_or_water(land.block(at)) { return false }
+    let .Some(gap) = find_gap(land, at, c.reach, { state => is_air_or_water(state) }, { state =>
+        c.stone.is_base(state) || is_same_block(state, gamedata.state.LAVA.id)
+    }) else { return false }
+    let .Some(floor) = gap.floor else { return false }
+    let .Some(ceiling) = gap.ceiling else { return false }
+    let height = ceiling - floor - 1
+    if height < 4 { return false }
+    let (least, most) = (least_of(c.radius), most_of(c.radius))
+    let radius = r.next_between(least, clamp_i32((height.to_f32() * c.radius_ratio).to_i32(), least, most))
+    let hanging = draw_cone(c, mut r, world.BlockPos { y: ceiling - 1, ..at }, .Down, radius, c.hanging_bluntness)
+    let standing = draw_cone(c, mut r, world.BlockPos { y: floor + 1, ..at }, .Up, radius, c.standing_bluntness)
+    let wind = Wind { from_y: at.y, x: 0.0, z: 0.0, most: 0 }
+    if radius >= c.least_radius_for_wind && hanging.bluntness >= c.least_bluntness_for_wind && standing.bluntness >= c.least_bluntness_for_wind {
+        let speed = draw_float(c.wind, mut r)
+        let angle = (r.next_f32() * PI_32).to_f64()
+        wind = Wind { from_y: at.y, x: (table_cos(angle) * speed).to_f64(), z: (table_sin(angle) * speed).to_f64(), most: 16 - radius }
+    }
+    let hangs = sink_cone(mut hanging, land, wind)
+    let stands = sink_cone(mut standing, land, wind)
+    if hangs { place_cone(c.stone, hanging, mut land, mut r, wind) }
+    if stands { place_cone(c.stone, standing, mut land, mut r, wind) }
+    true
+}
+
+const PI_32: f32 = 3.1415927
+
+priv fn draw_cone(c: Cones, mut r: Random, root: world.BlockPos, way: world.Face, radius: i32, bluntness: FloatProvider) -> Cone {
+    let blunt = draw_float(bluntness, mut r).to_f64()
+    Cone { root, way, radius, bluntness: blunt, scale: draw_float(c.scale, mut r).to_f64() }
+}
+
+priv fn Wind.moves(w: Wind, at: world.BlockPos) -> world.BlockPos {
+    if w.most == 0 { return at }
+    let up = (w.from_y - at.y).to_f64()
+    moved(at, clamp_i32((w.x * up).floor().to_i32(), -w.most, w.most), 0, clamp_i32((w.z * up).floor().to_i32(), -w.most, w.most))
+}
+
+priv fn Cone.height_at(c: Cone, from_middle: f32) -> i32 {
+    let r = std.num.max(from_middle.to_f64(), c.bluntness) / c.radius.to_f64() * 0.384
+    let curve = 0.75 * std.f64.pow(r, 1.3333333333333333) - std.f64.pow(r, 0.6666666666666666) - 0.3333333333333333 * std.f64.ln(r)
+    (std.num.max(c.scale * curve, 0.0) / 0.384 * c.radius.to_f64()).to_i32()
+}
+
+/// Moves the root back until it is inside stone all around, and makes the cone thinner if that is too far.
+priv fn sink_cone(mut c: Cone, land: Region, wind: Wind) -> bool {
+    while c.radius > 1 {
+        let root = c.root
+        for _ in 0..std.num.min(10i32, c.height_at(0.0)) {
+            if land.has_block(root, gamedata.block.LAVA) { return false }
+            if is_in_stone(land, wind.moves(root), c.radius) {
+                c.root = root
+                return true
+            }
+            root = root.neighbor(c.way.opposite())
+        }
+        c.radius /= 2
+    }
+    false
+}
+
+priv fn is_in_stone(land: Region, middle: world.BlockPos, radius: i32) -> bool {
+    if is_open(land.block(middle)) { return false }
+    let step = 6.0f32 / radius.to_f32()
+    let angle: f32 = 0.0
+    while angle < PI_32 * 2.0 {
+        let x = (table_cos(angle.to_f64()) * radius.to_f32()).to_i32()
+        let z = (table_sin(angle.to_f64()) * radius.to_f32()).to_i32()
+        if is_open(land.block(moved(middle, x, 0, z))) { return false }
+        angle += step
+    }
+    true
+}
+
+priv fn place_cone(s: SpikeStone, c: Cone, mut land: Region, mut r: Random, wind: Wind) {
+    for dx in -c.radius..c.radius + 1 {
+        for dz in -c.radius..c.radius + 1 {
+            let from_middle = (dx * dx + dz * dz).to_f32().sqrt()
+            if from_middle > c.radius.to_f32() { continue }
+            let height = c.height_at(from_middle)
+            if height <= 0 { continue }
+            if r.next_f32().to_f64() < 0.2 { height = (height.to_f32() * (r.next_f32() * (1.0f32 - 0.8f32) + 0.8)).to_i32() }
+            let at = moved(c.root, dx, 0, dz)
+            let is_out = false
+            let top = if c.way == .Up { land.height_of(.Before { map: .WorldSurface }, at.x, at.z) } else { land.height.end_y() }
+            for _ in 0..height {
+                if at.y >= top { break }
+                let place = wind.moves(at)
+                if is_open(land.block(place)) {
+                    is_out = true
+                    land.set(place, s.base.default_state().id)
+                } else if is_out && is_base_stone(land, place) {
+                    break
+                }
+                at = at.neighbor(c.way)
+            }
+        }
+    }
+}

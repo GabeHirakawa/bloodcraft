@@ -1,0 +1,200 @@
+/// Hollow balls of crystal under the ground, and the dungeons that monsters come from.
+namespace terrain
+
+pub struct Geode {
+    filling: StateChoice
+    inner: StateChoice
+    /// Crystals grow on this one, which takes the place of some of the inner layer.
+    alternate: StateChoice
+    middle: StateChoice
+    outer: StateChoice
+    crystals: Vec<u16>
+    keeps: StateSet
+    invalid: StateSet
+    most_invalid: i32
+    /// How thick the filling and each layer are.
+    layers: [f64; 4]
+    crack_chance: f64
+    crack_size: f64
+    crack_offset: f64
+    crystal_chance: f64
+    alternate_chance: f64
+    only_on_alternate: bool
+    wall_distance: IntProvider
+    points: IntProvider
+    point_offset: IntProvider
+    from: i32
+    to: i32
+    noise_factor: f64
+}
+
+const GEODE_NOISE: NoiseSettings = NoiseSettings { base_octave: -4, normalization: .Legacy }
+
+priv fn place_geode(g: Geode, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let count = draw_int(g.points, mut r)
+    let seeded = Random.legacy(land.seed)
+    let noise = GEODE_NOISE.create(mut seeded)
+    let spread = count.to_f64() / most_of(g.wall_distance).to_f64()
+    let edges: [f64; 4] = [1.0 / g.layers[0].sqrt(), 0.0, 0.0, 0.0]
+    for i in 1..4u64 { edges[i] = 1.0 / (g.layers[i] + spread).sqrt() }
+    let crack_edge = 1.0 / (g.crack_size + r.next_f64() / 2.0 + (if count > 3 { spread } else { 0.0 })).sqrt()
+    let is_cracked = r.next_f32().to_f64() < g.crack_chance
+    let points: Vec<(world.BlockPos, f64)> = []
+    let invalid: i32 = 0
+    for _ in 0..count {
+        let (x, y) = (draw_int(g.wall_distance, mut r), draw_int(g.wall_distance, mut r))
+        let place = moved(at, x, y, draw_int(g.wall_distance, mut r))
+        if land.is_air(place) || g.invalid.contains(land.block(place)) {
+            invalid += 1
+            if invalid > g.most_invalid { return false }
+        }
+        points.push((place, draw_int(g.point_offset, mut r).to_f64()))
+    }
+    let crack: Vec<world.BlockPos> = []
+    if is_cracked {
+        let far = count * 2 + 1
+        let (x, z) = match r.next_below(4) {
+            0 => (far, 0i32)
+            1 => (0i32, far)
+            2 => (far, far)
+            _ => (0i32, 0i32)
+        }
+        for y in [7i32, 5, 1] { crack.push(moved(at, x, y, z)) }
+    }
+    let buds: Vec<world.BlockPos> = []
+    for z in g.from..g.to + 1 {
+        for y in g.from..g.to + 1 {
+            for x in g.from..g.to + 1 {
+                let place = moved(at, x, y, z)
+                let bump = noise.sample(place.x.to_f64(), place.y.to_f64(), place.z.to_f64()).to_f64() * g.noise_factor
+                let depth = 0.0
+                for (point, offset) in points { depth += 1.0 / (square_distance(place, point) + offset).sqrt() + bump }
+                if depth < edges[3] { continue }
+                let there = land.block(place)
+                if depth >= edges[0] {
+                    g.replace(mut land, there, place, g.filling.pick_or_same(land, mut r, place).id)
+                    continue
+                }
+                let crack_depth = 0.0
+                for point in crack { crack_depth += 1.0 / (square_distance(place, point) + g.crack_offset).sqrt() + bump }
+                if is_cracked && crack_depth >= crack_edge {
+                    g.replace(mut land, there, place, AIR)
+                } else if depth >= edges[1] {
+                    let is_alternate = r.next_f32().to_f64() < g.alternate_chance
+                    let layer = if is_alternate { g.alternate } else { g.inner }
+                    g.replace(mut land, there, place, layer.pick_or_same(land, mut r, place).id)
+                    if (!g.only_on_alternate || is_alternate) && r.next_f32().to_f64() < g.crystal_chance { buds.push(place) }
+                } else if depth >= edges[2] {
+                    g.replace(mut land, there, place, g.middle.pick_or_same(land, mut r, place).id)
+                } else {
+                    g.replace(mut land, there, place, g.outer.pick_or_same(land, mut r, place).id)
+                }
+            }
+        }
+    }
+    for bud in buds {
+        let crystal = world.BlockState { id: one_of(g.crystals, mut r) }
+        for face in world.FACES {
+            let place = bud.neighbor(face)
+            let there = land.block(place)
+            let in_water = land.is_still_water(place)
+            if !land.is_air(place) && !in_water { continue }
+            g.replace(mut land, there, place, blocks.with_on(blocks.with_facing(crystal, face), .Waterlogged, in_water).id)
+            break
+        }
+    }
+    true
+}
+
+priv fn Geode.replace(g: Geode, mut land: Region, there: u16, at: world.BlockPos, state: u16) {
+    if !g.keeps.contains(there) { land.set(at, state) }
+}
+
+priv fn square_distance(a: world.BlockPos, b: world.BlockPos) -> f64 {
+    let (x, y, z) = (a.x - b.x, a.y - b.y, a.z - b.z)
+    (x * x + y * y + z * z).to_f64()
+}
+
+/// A room of cobblestone with a spawner in the middle and up to two chests, next to a cave.
+priv fn place_dungeon(mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let width = r.next_below(2) + 3
+    let depth = r.next_below(2) + 3
+    let doors: i32 = 0
+    for x in -width..width + 1 {
+        for y in -1..5i32 {
+            for z in -depth..depth + 1 {
+                let place = moved(at, x, y, z)
+                if (y == -1 || y == 4) && !is_firm(land, place) { return false }
+                let in_wall = abs_i32(x) == width || abs_i32(z) == depth
+                if in_wall && y == 0 && land.is_air(place) && land.is_air(place.neighbor(.Up)) { doors += 1 }
+            }
+        }
+    }
+    if doors < 1 || doors > 5 { return false }
+    for x in -width..width + 1 {
+        for down in 0..5i32 {
+            let y = 3 - down
+            for z in -depth..depth + 1 {
+                let place = moved(at, x, y, z)
+                if abs_i32(x) != width && abs_i32(z) != depth && y != -1 {
+                    if !land.has_block(place, gamedata.block.CHEST) && !land.has_block(place, gamedata.block.SPAWNER) {
+                        replace_ground(mut land, place, gamedata.state.CAVE_AIR.id)
+                    }
+                } else if place.y >= land.height.min_y() && !is_firm(land, place.neighbor(.Down)) {
+                    land.set(place, gamedata.state.CAVE_AIR.id)
+                } else if is_firm(land, place) && !land.has_block(place, gamedata.block.CHEST) {
+                    let is_mossy = y == -1 && r.next_below(4) != 0
+                    replace_ground(mut land, place, if is_mossy { gamedata.state.MOSSY_COBBLESTONE.id } else { gamedata.state.COBBLESTONE.id })
+                }
+            }
+        }
+    }
+    for _ in 0..2u32 {
+        for _ in 0..3u32 {
+            let x = r.next_below(width * 2 - 1) - width + 1
+            let place = moved(at, x, 0, r.next_below(depth * 2 - 1) - depth + 1)
+            if !land.is_air(place) { continue }
+            let walls: u32 = 0
+            for face in world.HORIZONTAL_FACES { if is_firm(land, place.neighbor(face)) { walls += 1 } }
+            if walls != 1 { continue }
+            replace_ground(mut land, place, facing_room(land, place, gamedata.state.CHEST).id)
+            // Vanilla draws the seed of what is in it.
+            let _ = r.next_i64()
+            break
+        }
+    }
+    replace_ground(mut land, at, gamedata.state.SPAWNER.id)
+    // This would choose the monster.
+    let _ = r.next_below(4)
+    true
+}
+
+priv fn is_firm(land: Region, at: world.BlockPos) -> bool { gamedata.facts(world.BlockState { id: land.block(at) }).has(.Solid) }
+
+/// Changes a block unless it is one that features have to leave alone, such as bedrock.
+priv fn replace_ground(mut land: Region, at: world.BlockPos, state: u16) {
+    let there = gamedata.block_of(world.BlockState { id: land.block(at) })
+    if !gamedata.block_tag.FEATURES_CANNOT_REPLACE.contains(there.id) { land.set(at, state) }
+}
+
+/// Turns a chest so that its back is to the wall.
+priv fn facing_room(land: Region, at: world.BlockPos, chest: world.BlockState) -> world.BlockState {
+    let wall: Option<world.Face> = .None
+    let walls: u32 = 0
+    for face in world.HORIZONTAL_FACES {
+        if land.has_block(at.neighbor(face), gamedata.block.CHEST) { return chest }
+        if !hides_all(land, at.neighbor(face)) { continue }
+        wall = .Some(face)
+        walls += 1
+        if walls == 2 { break }
+    }
+    if walls == 1 && wall is .Some(face) { return blocks.with_facing(chest, face.opposite()) }
+    let front = blocks.facing_of(chest)
+    if hides_all(land, at.neighbor(front)) { front = front.opposite() }
+    if hides_all(land, at.neighbor(front)) { front = front.clockwise() }
+    if hides_all(land, at.neighbor(front)) { front = front.opposite() }
+    blocks.with_facing(chest, front)
+}
+
+/// Whether nothing can be seen through a block.
+priv fn hides_all(land: Region, at: world.BlockPos) -> bool { world.FACES.all({ face => land.is_opaque(at, face) }) }
