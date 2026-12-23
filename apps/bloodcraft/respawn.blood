@@ -1,0 +1,161 @@
+/// Where players stand when they leave a bed or come back to life.
+namespace bloodcraft
+
+/// The place that a bed or a command gave a player to come back to.
+@derive(Copy, Eq, Show)
+pub struct Respawn {
+    pub pos: world.BlockPos
+    pub turn: world.Rotation
+    /// Set by a command, so that it needs no bed.
+    pub forced: bool
+}
+
+/// Beds up to this many blocks away can matter to where someone stands beside one.
+priv const REACH_AROUND: i32 = 3
+
+/// Brings a dead player back, once the blocks around their respawn point are there to look at.
+pub fn Game.ask_respawn(mut game: Game, who: u64) {
+    if !game.players[who].vitals.life.is_dead() || game.players[who].returning is .Some(_) { return }
+    let around: Vec<world.ChunkPos> = []
+    if game.players[who].respawn is .Some(respawn) {
+        for x in [-REACH_AROUND, REACH_AROUND] {
+            for z in [-REACH_AROUND, REACH_AROUND] {
+                let chunk = world.BlockPos { x: respawn.pos.x + x, y: 0, z: respawn.pos.z + z }.chunk()
+                if !around.contains(chunk) { around.push(chunk) }
+            }
+        }
+    }
+    for chunk in around { game.chunks.want(chunk) }
+    game.players[who].returning = .Some(around)
+    game.keep_returning(who)
+}
+
+pub fn Game.keep_returning(mut game: Game, who: u64) {
+    let is_there = if game.players[who].returning is .Some(around) {
+        around.all { chunk => game.chunks.is_loaded(chunk) }
+    } else {
+        false
+    }
+    if !is_there { return }
+    game.respawn(who)
+    game.stop_returning(who)
+}
+
+pub fn Game.stop_returning(mut game: Game, who: u64) {
+    if game.players[who].returning.take() is .Some(around) {
+        for chunk in around { game.chunks.release(chunk) }
+    }
+}
+
+/// Where a player's own respawn point puts them, if it still works. Its chunks must be loaded.
+pub fn Game.own_respawn(game: Game, respawn: Respawn) -> Option<(world.Vec3, world.Rotation)> {
+    let state = game.chunks.block(respawn.pos) ?? return .None
+    if gamedata.block_tag.BEDS.contains(gamedata.block_of(state).id) && !is_straw_bed(state) {
+        let at = game.place_beside_bed(respawn.pos, state, respawn.turn.yaw) ?? return .None
+        return .Some((at, look_at_bed(at, respawn.pos)))
+    }
+    if !respawn.forced { return .None }
+    let above = game.chunks.block(respawn.pos.neighbor(.Up)) ?? world.AIR
+    // This counts fluids too, in which the original does not put anyone either.
+    if gamedata.facts(state).has(.MotionBlocking) || gamedata.facts(above).has(.MotionBlocking) { return .None }
+    let feet = middle(respawn.pos)
+    .Some((world.Vec3 { y: feet.y + 0.1, ..feet }, respawn.turn))
+}
+
+/// The turn of someone at `from_` who looks at the bed.
+pub fn look_at_bed(from_: world.Vec3, bed: world.BlockPos) -> world.Rotation {
+    let way = physics.subtract(middle(bed), from_)
+    let yaw = std.f64.atan2(way.z, way.x) * 180.0 / std.f64.PI - 90.0
+    world.Rotation { yaw: (if yaw < -180.0 { yaw + 360.0 } else { yaw }).to_f32(), pitch: 0.0 }
+}
+
+/// A free place to stand beside a bed, on the side that `yaw` looks away from if there is room.
+/// `head` is where the pillow is.
+pub fn Game.place_beside_bed(
+    game: Game, head: world.BlockPos, bed: world.BlockState, yaw: f32,
+) -> Option<world.Vec3> {
+    let ahead = blocks.facing_of(bed)
+    let right = ahead.clockwise()
+    let radians = yaw.to_f64() * std.f64.PI / 180.0
+    // Straight ahead is not to the right, whatever the rounding makes of it.
+    let looks_right = right.dx().to_f64() * -radians.sin() + right.dz().to_f64() * radians.cos() > 0.0001
+    let side = if looks_right { right.opposite() } else { right }
+    // Steps to the side and towards the head.
+    let around: [(i32, i32); 10] = [
+        (1, 0), (1, -1), (1, -2), (0, -2), (-1, -2), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1),
+    ]
+    let on_top: [(i32, i32); 2] = [(0, 0), (0, -1)]
+    let below = head.neighbor(.Down)
+    let is_bunk = gamedata.block_tag.BEDS.contains(gamedata.block_of(game.chunks.block(below) ?? world.AIR).id)
+    for careful in [true, false] {
+        if game.first_place(head, side, ahead, around, careful) is .Some(at) { return .Some(at) }
+        if is_bunk && game.first_place(below, side, ahead, around, careful) is .Some(at) { return .Some(at) }
+        if game.first_place(head, side, ahead, on_top, careful) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn Game.first_place(
+    game: Game, from_: world.BlockPos, side: world.Face, ahead: world.Face, steps: [(i32, i32)], careful: bool,
+) -> Option<world.Vec3> {
+    for (sideways, forward) in steps {
+        let pos = world.BlockPos {
+            x: from_.x + side.dx() * sideways + ahead.dx() * forward
+            y: from_.y
+            z: from_.z + side.dz() * sideways + ahead.dz() * forward
+        }
+        if game.standing_place(pos, careful) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// Where a player can stand in the block at `pos`, or on the one below. `careful` avoids what hurts.
+priv fn Game.standing_place(game: Game, pos: world.BlockPos, careful: bool) -> Option<world.Vec3> {
+    let here = game.chunks.block(pos) ?? return .None
+    let under = game.chunks.block(pos.neighbor(.Down)) ?? return .None
+    let height = if top_of(here) is .Some(top) {
+        top
+    } else if top_of(under) is .Some(top) && top >= 1.0 {
+        top - 1.0
+    } else {
+        return .None
+    }
+    if height >= 1.0 { return .None }
+    if careful && (is_dangerous(here) || height <= 0.0 && is_dangerous(under)) { return .None }
+    let above = game.chunks.block(pos.neighbor(.Up)) ?? return .None
+    for state in [here, above] {
+        if gamedata.block_tag.INVALID_SPAWN_INSIDE.contains(gamedata.block_of(state).id) { return .None }
+    }
+    let feet = world.Vec3 { y: pos.y.to_f64() + height, ..middle(pos) }
+    let kind = gamedata.entity.PLAYER
+    let body = physics.box_at(feet, kind.width().to_f64(), kind.height().to_f64())
+    if physics.is_free(game.chunks, body) { .Some(feet) } else { .None }
+}
+
+/// How high the solid part of a block reaches. Ladders and open trapdoors do not count.
+priv fn top_of(state: world.BlockState) -> Option<f64> {
+    let block = gamedata.block_of(state).id
+    if gamedata.block_tag.CLIMBABLE.contains(block) { return .None }
+    if gamedata.block_tag.TRAPDOORS.contains(block) && gamedata.property(state, "open") == .Some("true") { return .None }
+    let shape = gamedata.facts(state).collision
+    let top: Option<f64> = .None
+    for i in 0..shape.len() {
+        let high = shape.box_at(i).max.y
+        if top is .None || top is .Some(known) && high > known { top = .Some(high) }
+    }
+    top
+}
+
+/// Blocks that hurt whoever stands in or on them.
+priv fn is_dangerous(state: world.BlockState) -> bool {
+    let block = gamedata.block_of(state)
+    if gamedata.block_tag.FIRE.contains(block.id) { return true }
+    if gamedata.block_tag.CAMPFIRES.contains(block.id) { return gamedata.property(state, "lit") == .Some("true") }
+    for harmful in [
+        gamedata.block.LAVA, gamedata.block.LAVA_CAULDRON, gamedata.block.MAGMA_BLOCK, gamedata.block.WITHER_ROSE,
+        gamedata.block.SWEET_BERRY_BUSH, gamedata.block.CACTUS, gamedata.block.POWDER_SNOW,
+    ] {
+        if block == harmful { return true }
+    }
+    false
+}

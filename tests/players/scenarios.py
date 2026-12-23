@@ -323,6 +323,26 @@ async def doors(target: Target) -> None:
 
 
 @scenario
+async def beds_by_day(target: Target) -> None:
+    """A bed sets the respawn point at any time, but nobody sleeps in it by day."""
+    async with target.player("sleeper") as player:
+        # With room for the other half, whichever way the player looks.
+        ground = await _clearing(player)
+        foot = (ground[0], ground[1] + 1, ground[2])
+        await _fly_to(player, ground[0] + 0.5, ground[1] + 2, ground[2] + 0.5)
+        player.hold(protocol.ITEMS["red_bed"])
+        player.place_on(ground)
+        await player.wait_for(lambda: player.block(foot) not in protocol.AIR_STATES, "the bed")
+        for wanted in ("block.minecraft.set_spawn", "block.minecraft.bed.no_sleep"):
+            player.place_on(foot)
+            await player.wait_for(lambda: any(line.text == wanted for line in player.chat), wanted)
+        said = [line.text for line in player.chat].count("block.minecraft.set_spawn")
+        expect(said == 1, f"the respawn point was set {said} times")
+        player.dig(foot)
+        await player.wait_for(lambda: player.block(foot) == 0, "the bed to break")
+
+
+@scenario
 async def flowing_water(target: Target) -> None:
     """Water from a bucket spreads, and dries up when the bucket takes it back."""
     air, source, flowing = (protocol.BLOCKS[name] for name in ("air", "water", "water[level=1]"))
@@ -878,6 +898,64 @@ async def furnaces(target: Target) -> None:
         await _expect_slots(player, {38: stack("iron_ingot", 2)})
         player.dig(spot)
         await player.wait_for(lambda: player.window == 0, "the window to close with its furnace")
+
+
+@scenario
+async def hoppers(target: Target) -> None:
+    """A hopper carries items from the chest on it to the chest below, and picks some up itself."""
+    async with target.player("miner") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 1.5, ground + 2, z + 0.5)
+        below = await _put(player, "chest", (x, ground, z))
+        # Without sneaking, the click would open the chest.
+        player.sneak(True)
+        hopper = await _put(player, "hopper", below)
+        above = await _put(player, "chest", hopper)
+        player.sneak(False)
+        player.set_creative(36, protocol.ITEMS["stone"], 3)
+        await _open(player, above, "generic_9x3")
+        player.click(54, 0, QUICK_MOVE)
+        await player.wait_for(lambda: not any(player.windows[player.window][:27]), "the chest to empty itself")
+        player.close_window()
+        # A chest shows what is in it only without a full block on top, and a hopper is none.
+        await _open(player, below, "generic_9x3")
+        shown = lambda slot: player.windows[player.window][slot]
+        await player.wait_for(lambda: shown(0) == stack("stone", 3), "three stones to arrive")
+        player.close_window()
+        player.dig(above)
+        await player.wait_for(lambda: player.block(above) in protocol.AIR_STATES, "the upper chest to break")
+        await _fly_to(player, x + 0.5, ground + 5, z + 0.5)
+        player.look(0, 90)
+        player.throw(protocol.ITEMS["cobblestone"], 5)
+        await _open(player, below, "generic_9x3")
+        await player.wait_for(lambda: shown(1) == stack("cobblestone", 5), "the stones that fell into the hopper")
+
+
+@scenario
+async def full_chests_give_a_signal(target: Target) -> None:
+    """A comparator behind a chest lights a lamp as soon as the chest holds something."""
+    async with target.player("counter") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 3, z + 1.5)
+        # Sneaking keeps it from joining a chest that an earlier scenario left.
+        player.sneak(True)
+        chest = await _put(player, "chest", (x - 1, ground, z))
+        player.sneak(False)
+        lamp = await _put(player, "redstone_lamp", (x + 1, ground, z))
+        # It reads what is behind it as seen by who places it, so look east.
+        player.look(-90, 0)
+        await player.settle(0.1)
+        await _put(player, "comparator", (x, ground, z))
+        lit = protocol.BLOCKS["redstone_lamp[lit=true]"]
+        expect(player.block(lamp) != lit, "the lamp is lit by an empty chest")
+        player.set_creative(36, protocol.ITEMS["stone"], 3)
+        await _open(player, chest, "generic_9x3")
+        player.click(54, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.block(lamp) == lit, "the lamp to light")
+        player.click(0, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.block(lamp) != lit, "the lamp to go out")
 
 
 @scenario

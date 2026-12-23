@@ -1,0 +1,197 @@
+/// Hoppers, which carry items between blocks and pick them up from the ground.
+namespace bloodcraft
+
+/// How high above its floor the funnel of a hopper starts. It takes what lies from there to the top
+/// of the next block.
+priv const FUNNEL_BOTTOM: f64 = 0.6875
+priv const FUNNEL_TOP: f64 = 2.0
+
+/// Has a hopper work from now on. Unlike other blocks, it does so before anyone looks into it.
+pub fn Containers.add_hopper(mut all: Containers, pos: world.BlockPos) {
+    let .Some(kind) = storage_kind(gamedata.block.HOPPER) else { return }
+    let _ = all.ensure(pos, kind)
+    all.wake(pos)
+}
+
+/// A turn of the hopper at `pos`: first it gives one item away, then it takes one.
+pub fn Game.tick_hopper(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let now = game.age
+    let may_move = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Hopper(hopper) {
+            may_move = hopper.begin(now)
+            storage.machine = .Hopper(hopper)
+        }
+    }
+    if !may_move || gamedata.property(state, "enabled") == .Some("false") { return }
+    game.unpack_loot(pos)
+
+    // Its slots are ours for the turn, because the blocks around are in the same map.
+    let slots: Vec<Option<items.ItemStack>> = []
+    game.swap_hopper(pos, mut slots)
+    let moved = slots.any({ slot => slot is .Some(_) }) && game.push_out(pos, state, mut slots)
+    let held = count_items(slots)
+    if machines.has_space(slots) && game.pull_in(pos, mut slots) { moved = true }
+    let caught = count_items(slots) != held
+    game.swap_hopper(pos, mut slots)
+    if !moved {
+        // Part of a stack from the ground is no turn, but it is something to save.
+        if caught { game.slots_changed(pos) }
+        return
+    }
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Hopper(hopper) {
+            hopper.cooldown = machines.HOPPER_PAUSE
+            storage.machine = .Hopper(hopper)
+        }
+    }
+    game.slots_changed(pos)
+}
+
+priv fn count_items(slots: Vec<Option<items.ItemStack>>) -> u32 {
+    let count: u32 = 0
+    for slot in slots {
+        if slot is .Some(stack) { count += stack.count.to_u32() }
+    }
+    count
+}
+
+priv fn Game.swap_hopper(mut game: Game, pos: world.BlockPos, mut slots: Vec<Option<items.ItemStack>>) {
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        std.mem.swap(mut storage.slots, mut slots)
+    }
+}
+
+/// The blocks whose slots hoppers use as one, in order: both halves of a double chest, or one block.
+/// Empty if there is nothing that holds items.
+priv fn Game.joined_blocks(game: Game, pos: world.BlockPos) -> Vec<world.BlockPos> {
+    if game.storage_at(pos) is .None { return [] }
+    let .Some(state) = game.chunks.block(pos) else { return [] }
+    let .Some(other) = game.other_half(pos, state) else { return [pos] }
+    if gamedata.property(state, "type") == .Some("right") { [pos, other] } else { [other, pos] }
+}
+
+priv fn shape_of(works: Works) -> machines.Shape {
+    match works {
+        .Store | .Hopper => .Plain,
+        .ShulkerBox => .ShulkerBox,
+        .Furnace(_) => .Furnace,
+        .BrewingStand => .BrewingStand,
+    }
+}
+
+/// Puts one of the items into the block that the hopper points at.
+priv fn Game.push_out(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState, mut slots: Vec<Option<items.ItemStack>>,
+) -> bool {
+    let (face, side): (world.Face, machines.Side) = match gamedata.property(state, "facing") ?? "down" {
+        "north" => (.North, .Beside),
+        "south" => (.South, .Beside),
+        "west" => (.West, .Beside),
+        "east" => (.East, .Beside),
+        _ => (.Down, .Above),
+    }
+    let targets = game.joined_blocks(pos.neighbor(face))
+    for target in targets { game.unpack_loot(target) }
+    for i in 0..slots.len() {
+        let .Some(stack) = slots[i] else { continue }
+        let one = items.ItemStack { count: 1, ..stack.clone() }
+        for target in targets {
+            if !game.accept(target, one, side) { continue }
+            let _ = items.take_from(mut slots[i], 1)
+            return true
+        }
+    }
+    false
+}
+
+/// Puts a single item into the block at `pos`, if it fits.
+priv fn Game.accept(mut game: Game, pos: world.BlockPos, one: items.ItemStack, side: machines.Side) -> bool {
+    let .Some(kind) = game.storage_at(pos) else { return false }
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    let shape = shape_of(kind.works_as)
+    let now = game.age
+    let accepted = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        let was_empty = storage.is_empty()
+        accepted = shape.insert(mut storage.slots, one.clone(), side) is .None
+        if accepted && was_empty && storage.machine is .Hopper(hopper) {
+            hopper.fed(now)
+            storage.machine = .Hopper(hopper)
+        }
+    }
+    if accepted { game.slots_changed(pos) }
+    accepted
+}
+
+/// Takes one item from the block above, or a stack that lies there.
+priv fn Game.pull_in(mut game: Game, pos: world.BlockPos, mut slots: Vec<Option<items.ItemStack>>) -> bool {
+    let above = pos.neighbor(.Up)
+    let sources = game.joined_blocks(above)
+    if sources.is_empty() { return !game.is_lid(above) && game.catch_items(pos, mut slots) }
+    for source in sources {
+        game.unpack_loot(source)
+        let .Some(kind) = game.storage_at(source) else { continue }
+        let shape = shape_of(kind.works_as)
+        let taken = false
+        let _ = game.chunks.systems.containers.blocks.modify(source) { mut storage =>
+            taken = take_one(shape, mut storage.slots, mut slots)
+        }
+        if taken {
+            game.slots_changed(source)
+            return true
+        }
+    }
+    false
+}
+
+/// Moves the first item that the hopper below can take.
+priv fn take_one(
+    shape: machines.Shape, mut from_: Vec<Option<items.ItemStack>>, mut to: Vec<Option<items.ItemStack>>,
+) -> bool {
+    for slot in shape.reach(from_.len(), .Below) {
+        let .Some(stack) = from_[slot] else { continue }
+        if !shape.gives(slot, stack) { continue }
+        let one = items.ItemStack { count: 1, ..stack.clone() }
+        let plain: machines.Shape = .Plain
+        if plain.insert(mut to, one, .Above) is .Some(_) { continue }
+        let _ = items.take_from(mut from_[slot], 1)
+        return true
+    }
+    false
+}
+
+/// Whether the block above a hopper keeps items from falling in. Those that lie on it are out of
+/// reach. Beehives are full blocks that do not count.
+priv fn Game.is_lid(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return true }
+    gamedata.facts(state).has(.FullCube)
+        && !gamedata.block_tag.DOES_NOT_BLOCK_HOPPERS.contains(gamedata.block_of(state).id)
+}
+
+/// Picks up the first stack in the funnel that fits in whole. Of others, it takes what fits.
+priv fn Game.catch_items(mut game: Game, pos: world.BlockPos, mut slots: Vec<Option<items.ItemStack>>) -> bool {
+    let funnel = physics.shifted(
+        gamedata.Box {
+            min: world.Vec3 { x: 0.0, y: FUNNEL_BOTTOM, z: 0.0 }
+            max: world.Vec3 { x: 1.0, y: FUNNEL_TOP, z: 1.0 }
+        }
+        physics.corner(pos)
+    )
+    let plain: machines.Shape = .Plain
+    for at in game.entities.touching(funnel) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        let count = item.stack.count
+        let left: u8 = match plain.insert(mut slots, item.stack.clone(), .Above) {
+            .Some(rest) => rest.count,
+            .None => 0,
+        }
+        if left == 0 {
+            game.entities.list[at].gone = true
+            return true
+        }
+        if left != count { game.leave_items(at, left) }
+    }
+    false
+}

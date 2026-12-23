@@ -1,9 +1,8 @@
 /// The loaded part of the world, and the packets that show it to players.
 namespace bloodcraft
 
-/// Chunks that workers may have in hand at once. The rest wait in the `ChunkMap`, which forgets those
-/// that nobody needs any more, so a player who flies past does not leave a long queue behind.
-priv const MAX_LOADING: u64 = 128
+/// Loads to hand out ahead when the workers have shown nothing yet.
+priv const MIN_AHEAD: u64 = 8
 /// Every chunk with changes is saved within this many ticks.
 priv const AUTOSAVE_TICKS: u64 = 30 * TICKS_PER_SECOND
 
@@ -15,7 +14,9 @@ pub struct ChunkStore {
     priv encoding: Set<world.ChunkPos>
     /// Chunks that were made just now, not loaded from a save.
     priv new_land: Vec<world.ChunkPos>
-    priv loading: u64
+    /// Loads that came back since the last `queue_work`, and about how many come back in a tick.
+    priv arrived: u64
+    priv pace: u64
     pub systems: ChunkSystems
     /// Jobs for the workers. The game loop sends them on.
     pub jobs: Vec<ChunkJob>
@@ -61,7 +62,8 @@ pub fn ChunkStore.new(threshold: u32, move rules: blocks.Rules) -> ChunkStore {
         packets: []
         encoding: []
         new_land: []
-        loading: 0
+        arrived: 0
+        pace: 0
         systems: ChunkSystems { rules: .Some(rules), growing: [], containers: Containers.new() }
         jobs: []
         threshold
@@ -230,10 +232,19 @@ pub fn ChunkStore.take_changes(mut store: ChunkStore) -> Vec<world.BlockPos> {
 /// The section that a block is in, for sorting.
 pub fn section_order(pos: world.BlockPos) -> (i32, i32, i32) { (pos.x >> 4, pos.z >> 4, pos.y >> 4) }
 
-/// Keeps a chunk loaded until `release`, which has to follow once for every `want`.
+/// Keeps a chunk loaded until `release`, which has to follow once for every `want`. `load` gets it.
 pub fn ChunkStore.want(mut store: ChunkStore, pos: world.ChunkPos) { store.map.want(pos) }
 
 pub fn ChunkStore.release(mut store: ChunkStore, pos: world.ChunkPos) { store.map.release(pos) }
+
+/// Has the workers get a wanted chunk and its neighbors.
+pub fn ChunkStore.load(mut store: ChunkStore, pos: world.ChunkPos) { store.map.load(pos) }
+
+/// Whether the workers may run out of loads before the next tick. A longer queue would only make them
+/// load chunks that players have flown past by then.
+pub fn ChunkStore.has_idle_workers(store: ChunkStore) -> bool {
+    store.map.loads_left() < MIN_AHEAD + 2 * store.pace
+}
 
 /// The packet of a wanted chunk if it is ready. If not, gets a worker to make it so.
 pub fn ChunkStore.packet(mut store: ChunkStore, pos: world.ChunkPos) -> Option<Vec<u8>> {
@@ -255,14 +266,14 @@ pub fn ChunkStore.packet(mut store: ChunkStore, pos: world.ChunkPos) -> Option<V
 pub fn ChunkStore.install(mut store: ChunkStore, move result: ChunkResult) {
     match move result {
         .Loaded(prepared) => {
-            store.loading -= 1
             if prepared.is_new { store.new_land.push(prepared.chunk.pos) }
+            store.arrived += 1
             let pos = prepared.chunk.pos
             store.map.install(move prepared)
             if store.map.take_field(pos, "block_entities") is .Some(saved) { store.load_containers(pos, saved) }
         }
         .Unread(pos) => {
-            store.loading -= 1
+            store.arrived += 1
             store.map.load_failed(pos)
         }
         .Encoded { pos, version, wire } => {
@@ -313,14 +324,13 @@ pub fn ChunkStore.unsaved_left(store: ChunkStore) -> u64 { store.map.unsaved_lef
 
 /// Hands out the work that the chunks need: loads for the workers, and saves into `disk`.
 pub fn ChunkStore.queue_work(mut store: ChunkStore, mut disk: Vec<DiskJob>, game_time: i64) {
-    while store.loading < MAX_LOADING {
-        match store.map.next_job() {
-            .Some(.Load { pos }) => {
-                store.loading += 1
-                store.jobs.push(.Load(pos))
-            }
-            .Some(.Save { chunk }) => disk.push(.SaveChunk { chunk, game_time }),
-            .None => break,
+    // Falls slowly, because one tick without a finished chunk does not mean that the workers got slow.
+    store.pace = std.num.max(store.arrived, store.pace * 7 / 8)
+    store.arrived = 0
+    while store.map.next_job() is .Some(job) {
+        match move job {
+            .Load { pos } => store.jobs.push(.Load(pos)),
+            .Save { chunk } => disk.push(.SaveChunk { chunk, game_time }),
         }
     }
 }
