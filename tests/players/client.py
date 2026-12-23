@@ -76,8 +76,9 @@ class Connection:
             size = reader.varint()
             packed = reader.raw(reader.remaining)
             if size:
-                if not self.compression <= size <= MAX_PACKET:
-                    raise WireError(f"compressed packet of {size} bytes, threshold {self.compression}")
+                # Like the real client, accept packets below the threshold.
+                if not 0 < size <= MAX_PACKET:
+                    raise WireError(f"compressed packet declares {size} bytes")
                 unzip = zlib.decompressobj()
                 packed = unzip.decompress(packed, size + 1)
                 if len(packed) != size or not unzip.eof:
@@ -172,6 +173,7 @@ class Player:
         self.block_changes: list[tuple[Position, int]] = []
         self.acknowledged = -1
         self._sequence = 0
+        self._threshold = 0  # What a real client uses if the server names none.
         self._route: list[tuple[float, float, float]] = []
         self._changed = asyncio.Condition()
         self._failure: BaseException | None = None
@@ -274,6 +276,18 @@ class Player:
         await asyncio.sleep(seconds)
         self.check()
 
+    # Requests that servers and proxies wait on
+
+    def _no_cookie(self, r: Reader) -> None:
+        self.connection.send("cookie_response", Writer().string(r.string()).boolean(False))
+
+    _login_cookie_request = _configuration_cookie_request = _play_cookie_request = _no_cookie
+
+    def _pong(self, r: Reader) -> None:
+        self.connection.send("pong", Writer().raw(r.raw(4)))
+
+    _configuration_ping = _play_ping = _pong
+
     # Login
 
     def _login_login_disconnect(self, r: Reader) -> None:
@@ -303,8 +317,6 @@ class Player:
         # Compression starts here, after the acknowledgement, not when
         # setup_compression names the threshold.
         if options & 2:
-            if not hasattr(self, "_threshold"):
-                raise WireError("compression enabled without a threshold")
             self.connection.compression = self._threshold
         self.connection.state = "configuration"
         self.connection.send("custom_payload", Writer().string("minecraft:brand").string("vanilla"))
@@ -353,9 +365,6 @@ class Player:
 
     def _play_keep_alive(self, r: Reader) -> None:
         self.connection.send("keep_alive", Writer().i64(r.i64()))
-
-    def _play_ping(self, r: Reader) -> None:
-        self.connection.send("pong", Writer().raw(r.raw(4)))
 
     def _play_login(self, r: Reader) -> None:
         self.entity_id = r.i32()

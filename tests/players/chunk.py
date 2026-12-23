@@ -75,6 +75,12 @@ class Chunk:
         return None
 
 
+def check_ids(what: str, ids: list[int], count: int) -> None:
+    for number in (min(ids), max(ids)):
+        if not 0 <= number < count:
+            raise WireError(f"{what} {number} is outside 0..{count - 1}")
+
+
 def read_light(r: Reader) -> None:
     sky, block, empty_sky, empty_block = (r.bit_set() for _ in range(4))
     for name, mask, empty in (("sky", sky, empty_sky), ("block", block, empty_block)):
@@ -95,8 +101,7 @@ def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chu
     while data.remaining:
         non_air, _fluids = data.i16(), data.i16()
         blocks = read_container(data, 4, GLOBAL_BLOCK_BITS)
-        if max(blocks) >= BLOCK_STATE_COUNT:
-            raise WireError(f"block state {max(blocks)} does not exist")
+        check_ids("block state", blocks, BLOCK_STATE_COUNT)
         actual = sum(state not in AIR_STATES for state in blocks)
         # A client skips sections that claim to be empty, so players would
         # see holes where the count is wrong.
@@ -105,8 +110,7 @@ def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chu
         sections.append(blocks)
         # One biome per block since 26.4; older versions had one per 4x4x4.
         section_biomes = read_container(data, 1, (biome_count - 1).bit_length())
-        if max(section_biomes) >= biome_count:
-            raise WireError(f"biome {max(section_biomes)} is not among the {biome_count} in the registry")
+        check_ids("biome", section_biomes, biome_count)
         biomes.append(section_biomes)
     for _ in range(r.count(1 << 16)):  # Block entities.
         r.u8(), r.i16(), r.varint(), r.nbt()

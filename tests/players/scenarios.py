@@ -158,14 +158,20 @@ async def players_see_each_other(target: Target) -> None:
 
 
 def _building_site(player: Player) -> Position:
-    """Solid ground within reach, away from anyone standing at spawn."""
+    """Solid ground within reach, away from anyone standing at spawn. Bare
+    ground if there is any, else ground under one block, such as a flower."""
     assert player.position is not None
     px, py, pz = (int(part // 1) for part in player.position)
-    for dx, dz in ((dx, dz) for r in (2, 3) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r):
-        chunk = player.chunks.get((px + dx >> 4, pz + dz >> 4))
-        top = chunk.top(px + dx, pz + dz) if chunk else None
-        if top is not None and abs(top + 1 - py) <= 2 and chunk and chunk.block(px + dx, top, pz + dz) in protocol.GROUND_STATES:
-            return px + dx, top, pz + dz
+    ring = [(dx, dz) for r in (2, 3) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r]
+    for cover in (0, 1):
+        for x, z in ((px + dx, pz + dz) for dx, dz in ring):
+            chunk = player.chunks.get((x >> 4, z >> 4))
+            top = chunk.top(x, z) if chunk else None
+            if chunk is None or top is None:
+                continue
+            y = top - cover
+            if abs(y + 1 - py) <= 2 and chunk.block(x, y, z) in protocol.GROUND_STATES:
+                return x, y, z
     raise AssertionError("no solid ground near spawn to build on")
 
 
@@ -178,6 +184,9 @@ async def block_changes(target: Target) -> None:
             ground = _building_site(builder)
             spot = (ground[0], ground[1] + 1, ground[2])
             await witness.wait_for(lambda: witness.block(spot) is not None, "the building site's chunk")
+            if builder.block(spot) not in protocol.AIR_STATES:
+                builder.dig(spot)
+                await builder.wait_for(lambda: builder.block(spot) == 0, f"the plant at {spot} to break")
             builder.hold(protocol.ITEMS["stone"])
             sequence = builder.place_on(ground)
             await builder.wait_for(lambda: builder.acknowledged >= sequence, "the server to acknowledge the block")

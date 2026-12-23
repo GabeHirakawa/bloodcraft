@@ -1,7 +1,7 @@
 import struct
 import unittest
 
-from tests.players.chunk import read_container, unpack_entries
+from tests.players.chunk import check_ids, read_container, unpack_entries
 from tests.players.wire import Reader, WireError, Writer, plain_text
 
 
@@ -39,6 +39,11 @@ class Text(unittest.TestCase):
         data = b"\x0a\x08\x00\x04text\x00\x02hi\x01\x00\x01b\x01\x00"
         self.assertEqual(Reader(data).nbt(), {"text": "hi", "b": 1})
 
+    def test_nbt_lengths_cannot_be_negative(self) -> None:
+        for data in (b"\x07", b"\x09\x01", b"\x0b", b"\x0c"):
+            with self.assertRaises(WireError):
+                Reader(data + b"\xff\xff\xff\xff").nbt()
+
     def test_plain_text_keeps_arguments(self) -> None:
         component = {"translate": "chat.type.text", "with": ["bob", {"text": "a", "extra": ["b", {"": "c"}]}]}
         self.assertEqual(plain_text(component), "chat.type.text bob abc")
@@ -55,6 +60,10 @@ class Containers(unittest.TestCase):
         reader = Reader(b"\x00\x09")
         self.assertEqual(read_container(reader, 4, 16), [9] * 4096)
         reader.finish()
+
+    def test_registry_ids_cannot_be_negative(self) -> None:
+        with self.assertRaises(WireError):
+            check_ids("biome", [0, -1, 3], 10)
 
     def test_a_palette_index_must_exist(self) -> None:
         data = Writer().u8(4).varint(1).varint(1).raw(struct.pack(">Q", 0x2222222222222222) * 256)

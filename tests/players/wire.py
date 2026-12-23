@@ -169,6 +169,12 @@ class Reader:
         except UnicodeDecodeError as error:
             raise WireError(f"NBT string is not modified UTF-8: {error}") from error
 
+    def _nbt_length(self) -> int:
+        length = self.i32()
+        if length < 0:
+            raise WireError(f"NBT length {length}")
+        return length
+
     def _nbt_payload(self, tag: int, depth: int) -> Any:
         if depth > 512:
             raise WireError("NBT nested deeper than 512")
@@ -178,11 +184,11 @@ class Reader:
         if tag in scalars:
             return scalars[tag]()
         if tag == 7:
-            return self.raw(self.i32())
+            return self.raw(self._nbt_length())
         if tag == 8:
             return self._nbt_string()
         if tag == 9:
-            item, length = self.u8(), self.i32()
+            item, length = self.u8(), self._nbt_length()
             if item == 0 and length > 0:
                 raise WireError("NBT list of end tags")
             return [self._nbt_payload(item, depth + 1) for _ in range(length)]
@@ -193,9 +199,9 @@ class Reader:
                 compound[name] = self._nbt_payload(item, depth + 1)
             return compound
         if tag == 11:
-            return [self.i32() for _ in range(self.i32())]
+            return [self.i32() for _ in range(self._nbt_length())]
         if tag == 12:
-            return [self.i64() for _ in range(self.i32())]
+            return [self.i64() for _ in range(self._nbt_length())]
         raise WireError(f"unknown NBT tag {tag}")
 
 
