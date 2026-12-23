@@ -1,0 +1,240 @@
+namespace loot
+
+// Expected drops are the game's, as players know them and https://minecraft.wiki lists them.
+
+priv const ROLLS: u32 = 10000
+
+priv fn table(name: str) -> Table {
+    Table.from_name(name) ?? Table { index: TABLE_COUNT }
+}
+
+priv fn block_event(state: world.BlockState) -> Event { Event { block: .Some(state) } }
+
+priv fn holding(item: gamedata.Item, enchantments: Vec<(u16, u8)>) -> Tool {
+    Tool { item, enchantments: enchantments.clone() }
+}
+
+/// How many of `item` one roll gives on average.
+priv fn average(from: Table, event: Event, item: gamedata.Item) -> f64 {
+    let random = std.rand.seeded(1)
+    let total: u64 = 0
+    for _roll: u32 in 0..ROLLS { total += count_of(from.roll(event, mut random), item) }
+    total.to_f64() / ROLLS.to_f64()
+}
+
+priv fn count_of(loot: Loot, item: gamedata.Item) -> u64 {
+    let count: u64 = 0
+    for drop in loot.drops { if drop.item == item { count += drop.count.to_u64() } }
+    count
+}
+
+priv fn near(found: f64, expected: f64) -> bool {
+    let off = found - expected
+    off < 0.05 * expected && -off < 0.05 * expected
+}
+
+test "stone needs silk touch to drop itself" {
+    let stone = table("minecraft:blocks/stone")
+    let event = block_event(gamedata.state.STONE)
+    event.tool = .Some(holding(gamedata.item.IRON_PICKAXE, []))
+    let random = std.rand.seeded(7)
+    let plain = Drop { item: gamedata.item.COBBLESTONE, count: 1, finishes: [] }
+    assert stone.roll(event, mut random).drops == [plain]
+
+    event.tool = .Some(holding(gamedata.item.IRON_PICKAXE, [(gamedata.enchantment.SILK_TOUCH, 1)]))
+    let whole = Drop { item: gamedata.item.STONE, count: 1, finishes: [] }
+    assert stone.roll(event, mut random).drops == [whole]
+}
+
+test "fortune multiplies ore drops" {
+    let ore = table("minecraft:blocks/diamond_ore")
+    let event = block_event(gamedata.state.DIAMOND_ORE)
+    event.tool = .Some(holding(gamedata.item.IRON_PICKAXE, []))
+    assert average(ore, event, gamedata.item.DIAMOND) == 1.0
+    event.tool = .Some(holding(gamedata.item.IRON_PICKAXE, [(gamedata.enchantment.FORTUNE, 3)]))
+    // Two in five give one, and the rest two, three or four alike.
+    assert near(average(ore, event, gamedata.item.DIAMOND), 2.2)
+}
+
+test "fortune adds tries for crops and stops at a limit" {
+    let potatoes = gamedata.state.POTATOES
+    let ripe = gamedata.with_property(potatoes, "age", "7") ?? potatoes
+    let event = block_event(ripe)
+    event.tool = .Some(holding(gamedata.item.STICK, []))
+    // Two sure potatoes and three tries at 4/7.
+    let crop = table("minecraft:blocks/potatoes")
+    assert near(average(crop, event, gamedata.item.POTATO), 2.0 + 3.0 * 4.0 / 7.0)
+    assert average(crop, block_event(potatoes), gamedata.item.POTATO) == 1.0
+
+    let lamp = block_event(gamedata.state.GLOWSTONE)
+    lamp.tool = .Some(holding(gamedata.item.STICK, [(gamedata.enchantment.FORTUNE, 3)]))
+    let random = std.rand.seeded(3)
+    for _roll: u32 in 0..200 {
+        let dust = count_of(
+            table("minecraft:blocks/glowstone").roll(lamp, mut random), gamedata.item.GLOWSTONE_DUST,
+        )
+        assert dust >= 2 && dust <= 4
+    }
+}
+
+test "drops depend on the state of the block" {
+    let slab = gamedata.state.OAK_SLAB
+    let double = gamedata.with_property(slab, "type", "double") ?? slab
+    let slabs = table("minecraft:blocks/oak_slab")
+    assert average(slabs, block_event(slab), gamedata.item.OAK_SLAB) == 1.0
+    assert average(slabs, block_event(double), gamedata.item.OAK_SLAB) == 2.0
+}
+
+test "explosions destroy some drops" {
+    let event = block_event(gamedata.state.DIRT)
+    event.explosion_radius = .Some(4.0)
+    assert near(average(table("minecraft:blocks/dirt"), event, gamedata.item.DIRT), 0.25)
+}
+
+test "looting adds to what mobs drop, even to nothing" {
+    let zombie = table("minecraft:entities/zombie")
+    let event = Event { this: .Some(Entity { kind: gamedata.entity.ZOMBIE }) }
+    assert near(average(zombie, event, gamedata.item.ROTTEN_FLESH), 1.0)
+    assert average(zombie, event, gamedata.item.IRON_INGOT) == 0.0
+
+    event.killed_by_player = true
+    let sword = holding(gamedata.item.IRON_SWORD, [(gamedata.enchantment.LOOTING, 3)])
+    event.attacker = .Some(Entity { kind: gamedata.entity.PLAYER, weapon: .Some(sword) })
+    // Up to two, and three times a share between 0 and 1, rounded.
+    assert near(average(zombie, event, gamedata.item.ROTTEN_FLESH), 2.5)
+    assert average(zombie, event, gamedata.item.IRON_INGOT) > 0.0
+}
+
+test "a burning cow drops steak" {
+    let cow = table("minecraft:entities/cow")
+    let event = Event { this: .Some(Entity { kind: gamedata.entity.COW }) }
+    assert near(average(cow, event, gamedata.item.BEEF), 2.0)
+    event.this = .Some(Entity { kind: gamedata.entity.COW, on_fire: true })
+    assert average(cow, event, gamedata.item.BEEF) == 0.0
+    assert near(average(cow, event, gamedata.item.COOKED_BEEF), 2.0)
+}
+
+test "a skeleton makes a creeper drop one music disc" {
+    let event = Event {
+        this: .Some(Entity { kind: gamedata.entity.CREEPER })
+        attacker: .Some(Entity { kind: gamedata.entity.SKELETON })
+    }
+    let random = std.rand.seeded(5)
+    let discs: Set<u16> = Set.new()
+    for _roll: u32 in 0..500 {
+        let loot = table("minecraft:entities/creeper").roll(event, mut random)
+        let found: u64 = 0
+        for drop in loot.drops {
+            if drop.item != gamedata.item.GUNPOWDER {
+                found += 1
+                discs.insert(drop.item.id)
+            }
+        }
+        assert found == 1
+    }
+    assert discs.len() == gamedata.item_tag.CREEPER_DROP_MUSIC_DISCS.len().to_u64()
+}
+
+test "a sheep drops wool of its color unless it is shorn" {
+    let sheep = table("minecraft:entities/sheep")
+    let red = Entity { kind: gamedata.entity.SHEEP, variant: "red" }
+    let event = Event { this: .Some(move red) }
+    assert average(sheep, event, gamedata.item.RED_WOOL) == 1.0
+    assert average(sheep, event, gamedata.item.WHITE_WOOL) == 0.0
+    let shorn = Entity { kind: gamedata.entity.SHEEP, variant: "red", sheared: true }
+    assert average(sheep, Event { this: .Some(shorn) }, gamedata.item.RED_WOOL) == 0.0
+}
+
+test "only the smallest slimes drop slimeballs" {
+    let slime = table("minecraft:entities/slime")
+    let small = Event { this: .Some(Entity { kind: gamedata.entity.SLIME, size: 1 }) }
+    let large = Event { this: .Some(Entity { kind: gamedata.entity.SLIME, size: 4 }) }
+    assert near(average(slime, small, gamedata.item.SLIME_BALL), 1.0)
+    assert average(slime, large, gamedata.item.SLIME_BALL) == 0.0
+}
+
+test "fishing finds treasure only in open water, and more of it with luck" {
+    let fishing = table("minecraft:gameplay/fishing")
+    let hook = Entity { kind: gamedata.entity.FISHING_BOBBER }
+    assert average(fishing, Event { this: .Some(hook) }, gamedata.item.NAUTILUS_SHELL) == 0.0
+    let open = Entity { kind: gamedata.entity.FISHING_BOBBER, open_water: true }
+    let event = Event { this: .Some(open) }
+    let usual = average(fishing, event, gamedata.item.NAUTILUS_SHELL)
+    event.luck = 3.0
+    assert usual > 0.0 && average(fishing, event, gamedata.item.NAUTILUS_SHELL) > usual
+}
+
+test "what the caller has to finish comes along" {
+    let shulker = table("minecraft:blocks/shulker_box")
+    let drops = shulker.roll(block_event(gamedata.state.SHULKER_BOX), mut std.rand.seeded(1)).drops
+    assert drops.len() == 1
+    assert drops[0].finishes.contains(Finish.FromBlockEntity(gamedata.component.CONTAINER))
+
+    let random = std.rand.seeded(2)
+    let maps: u64 = 0
+    for _roll: u32 in 0..200 {
+        for drop in table("minecraft:chests/shipwreck_map").roll(Event {}, mut random).drops {
+            for finish in drop.finishes {
+                if finish is .Map(target) {
+                    assert target.structures == "minecraft:on_treasure_maps" && target.zoom == 1
+                    maps += 1
+                }
+            }
+        }
+    }
+    assert maps == 200
+}
+
+test "every block and entity names a table that exists" {
+    let found: u64 = 0
+    for id in 0..gamedata.registry.BLOCK.len() {
+        let block = gamedata.Block { id }
+        let .Some(name) = block.loot_table() else { continue }
+        assert Table.from_name(name) is .Some(_)
+        found += 1
+    }
+    for id in 0..gamedata.registry.ENTITY_TYPE.len() {
+        let kind = gamedata.EntityType { id }
+        let .Some(name) = kind.loot_table() else { continue }
+        assert Table.from_name(name) is .Some(_)
+        found += 1
+    }
+    assert found > 1000
+}
+
+test "every table rolls to stacks that fit a slot" {
+    let random = std.rand.seeded(11)
+    let sword = holding(gamedata.item.IRON_SWORD, [(gamedata.enchantment.LOOTING, 3)])
+    let player = Entity { kind: gamedata.entity.PLAYER, weapon: .Some(sword) }
+    for index in 0..TABLE_COUNT {
+        let from = Table { index }
+        assert Table.from_name(from.name()) == Option.Some(from)
+        let state = gamedata.state.STONE
+        if from.name().starts_with("minecraft:blocks/") {
+            let name = from.name().replace("blocks/", "")
+            if gamedata.Block.from_name(name) is .Some(block) { state = block.default_state() }
+        }
+        let event = block_event(state)
+        event.tool = .Some(holding(gamedata.item.SHEARS, [(gamedata.enchantment.FORTUNE, 3)]))
+        event.this = .Some(player.clone())
+        event.attacker = .Some(player.clone())
+        event.killed_by_player = true
+        event.explosion_radius = .Some(1.5)
+        for _roll: u32 in 0..5 {
+            for drop in from.roll(event, mut random).drops {
+                assert drop.count >= 1 && drop.count <= drop.item.max_stack()
+                for finish in drop.finishes {
+                    if finish is .Damage(points) { assert points < (drop.item.max_damage() ?? 0) }
+                }
+            }
+        }
+    }
+}
+
+test "decorated pots break into sherds when cracked" {
+    let pot = gamedata.state.DECORATED_POT
+    let cracked = gamedata.with_property(pot, "cracked", "true") ?? pot
+    let from = table("minecraft:blocks/decorated_pot")
+    assert from.roll(block_event(cracked), mut std.rand.seeded(1)) == Loot { drops: [], sherds: true }
+    assert average(from, block_event(pot), gamedata.item.DECORATED_POT) == 1.0
+}
