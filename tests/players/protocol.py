@@ -16,6 +16,10 @@ BLOCK_STATE_COUNT: int = DATA["block_state_count"]
 ITEMS: dict[str, int] = DATA["items"]
 COMPONENTS: dict[str, int] = DATA["components"]
 MENUS: dict[str, int] = DATA["menus"]
+#: Oak doors in all directions, by their half and whether they are open.
+DOOR_STATES: dict[tuple[str, bool], frozenset[int]] = {
+    (key.split(",")[0], key.endswith("true")): frozenset(states) for key, states in DATA["door_states"].items()
+}
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 ITEM_ENTITY: int = DATA["entity_types"]["item"]
 AIR_STATES = frozenset(BLOCKS[name] for name in ("air", "cave_air", "void_air"))

@@ -231,6 +231,80 @@ async def block_changes(target: Target) -> None:
             await witness.wait_for(lambda: witness.block(spot) == 0, f"air at {spot}")
 
 
+@scenario
+async def redstone_lamp(target: Target) -> None:
+    """A lever lights the lamp under it for everyone, and turns it off again."""
+    lit, unlit = protocol.BLOCKS["redstone_lamp[lit=true]"], protocol.BLOCKS["redstone_lamp"]
+    async with target.player("watcher") as watcher, target.player("builder") as builder:
+        ground = _building_site(builder)
+        lamp = (ground[0], ground[1] + 1, ground[2])
+        lever = (lamp[0], lamp[1] + 1, lamp[2])
+        await watcher.wait_for(lambda: watcher.block(lamp) is not None, "the building site's chunk")
+        if builder.block(lamp) not in protocol.AIR_STATES:
+            builder.dig(lamp)
+            await builder.wait_for(lambda: builder.block(lamp) == 0, f"the plant at {lamp} to break")
+        builder.hold(protocol.ITEMS["redstone_lamp"])
+        builder.place_on(ground)
+        await builder.wait_for(lambda: builder.block(lamp) == unlit, f"a lamp at {lamp}")
+        builder.hold(protocol.ITEMS["lever"])
+        builder.place_on(lamp)
+        await builder.wait_for(lambda: builder.block(lever) not in protocol.AIR_STATES, f"a lever at {lever}")
+        for state in (lit, unlit):
+            builder.place_on(lever)
+            for player in (builder, watcher):
+                await player.wait_for(lambda: player.block(lamp) == state, f"the lamp to change to state {state}")
+        # Without its lamp, the lever falls off.
+        builder.dig(lamp)
+        await watcher.wait_for(lambda: watcher.block(lamp) == watcher.block(lever) == 0, "both blocks to go")
+
+
+@scenario
+async def doors(target: Target) -> None:
+    """A door has two halves, which open and close together."""
+    async with target.player("porter") as player:
+        ground = _building_site(player)
+        lower = (ground[0], ground[1] + 1, ground[2])
+        upper = (lower[0], lower[1] + 1, lower[2])
+        if player.block(lower) not in protocol.AIR_STATES:
+            player.dig(lower)
+            await player.wait_for(lambda: player.block(lower) == 0, f"the plant at {lower} to break")
+        player.hold(protocol.ITEMS["oak_door"])
+        is_door = lambda is_open: (
+            player.block(lower) in protocol.DOOR_STATES["lower", is_open]
+            and player.block(upper) in protocol.DOOR_STATES["upper", is_open]
+        )
+        player.place_on(ground)
+        await player.wait_for(lambda: is_door(False), "a closed door")
+        player.place_on(upper)
+        await player.wait_for(lambda: is_door(True), "the door to open")
+        player.place_on(upper)
+        await player.wait_for(lambda: is_door(False), "the door to close")
+        player.dig(upper)
+        await player.wait_for(lambda: player.block(lower) == player.block(upper) == 0, "both halves to break")
+
+
+@scenario
+async def flowing_water(target: Target) -> None:
+    """Water from a bucket spreads, and dries up when the bucket takes it back."""
+    air, source, flowing = (protocol.BLOCKS[name] for name in ("air", "water", "water[level=1]"))
+    async with target.player("plumber") as player:
+        assert player.position is not None
+        cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
+        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+        await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
+        x, ground, z = _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 3, z + 0.5)
+        spot = (x, ground + 1, z)
+        beside = [(x + dx, ground + 1, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+        player.hold(protocol.ITEMS["water_bucket"])
+        player.use(0, 90)
+        await player.wait_for(lambda: player.block(spot) == source, f"water at {spot}")
+        await player.wait_for(lambda: all(player.block(pos) == flowing for pos in beside), "the water to spread")
+        player.hold(protocol.ITEMS["bucket"])
+        player.use(0, 90)
+        await player.wait_for(lambda: all(player.block(pos) == air for pos in (spot, *beside)), "the water to dry up", 20)
+
+
 async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, float]:
     """Where an entity lies once it has not moved for a second and a half."""
     for _ in range(12):
@@ -381,6 +455,23 @@ async def fist_fight(target: Target) -> None:
         expect(victim.hits.count(hit) == 1, f"the hasty second punch counted: {victim.hits}")
         await victim.wait_for(lambda: victim.vitals[-1][0] == 20, "a full stomach to heal the wound")
         print(f"  health, food and saturation went {victim.vitals}")
+
+
+@survival_scenario
+async def dig_by_hand(target: Target) -> None:
+    """Breaking the ground takes a moment, and gives a block of dirt."""
+    async with target.player("digger") as player:
+        x, y, z = _building_site(player)
+        ground = (x, y, z)
+        # Grass takes 0.9 seconds.
+        player.dig(ground)
+        await player.settle(0.2)
+        expect(player.block(ground) not in protocol.AIR_STATES, "the ground broke at once")
+        await player.settle(1.0)
+        player.dig(ground, action=3)
+        await player.wait_for(lambda: player.block(ground) in protocol.AIR_STATES, "the ground to break")
+        dirt = (1, protocol.ITEMS["dirt"])
+        await player.wait_for(lambda: any(e.stack == dirt for e in player.entities.values()), "the dirt to drop")
 
 
 @survival_scenario

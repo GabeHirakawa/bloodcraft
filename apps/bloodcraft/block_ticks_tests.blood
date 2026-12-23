@@ -1,0 +1,241 @@
+/// Blocks in a running game. What each block does is tested in pkg/blocks.
+namespace bloodcraft
+
+priv const LEVEL: i32 = -60
+
+priv fn at(x: i32, y: i32, z: i32) -> world.BlockPos { .{ x, y: LEVEL + y, z } }
+
+/// A flat world with Alice alone in it, at rest.
+priv fn alone(mode: world.GameMode) -> Game {
+    let game = new_game(Config { compression_threshold: THRESHOLD, mode })
+    step(mut game, [joining(2, "Alice")])
+    step(mut game, [says(2, .TeleportAccepted(1)), says(2, .Loaded)])
+    for _ in 0..20 { step(mut game, [says(2, .ChunkBatchReceived(64.0))]) }
+    game.players[0].on_ground = true
+    game.outbox.clear()
+    game
+}
+
+priv fn hold(mut game: Game, item: gamedata.Item, count: u8 = 1) {
+    game.players[0].inventory[menus.HOTBAR_START] = .Some(items.ItemStack.new(item, count))
+}
+
+priv fn click(pos: world.BlockPos, face: world.Face = world.Face.Up) -> ToGame {
+    says(2, .UseItemOn(protocol.BlockUse {
+        hand: .Main
+        pos
+        face
+        cursor: world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+        inside: false
+        sequence: 1
+    }))
+}
+
+priv fn digs_at(action: protocol.BlockAction, pos: world.BlockPos) -> ToGame {
+    says(2, .BlockAction { action, pos, face: .Up, sequence: 1 })
+}
+
+priv fn is_block(game: Game, pos: world.BlockPos, block: gamedata.Block) -> bool {
+    game.chunks.block(pos) is .Some(state) && gamedata.block_of(state) == block
+}
+
+priv fn dropped(game: Game, item: gamedata.Item) -> u32 {
+    let count: u32 = 0
+    for entity in game.entities.list {
+        if entity.what is .Item(there) && there.stack.item == item { count += there.stack.count.to_u32() }
+    }
+    count
+}
+
+test "a lever lights a lamp and clients hear of both" {
+    let game = alone(.Creative)
+    assert game.change_block(at(2, 0, 0), gamedata.state.REDSTONE_LAMP)
+    let lever = gamedata.with_property(gamedata.state.LEVER, "face", "floor") ?? gamedata.state.LEVER
+    assert game.change_block(at(2, 1, 0), lever)
+    step(mut game, [])
+    let _ = sent_to(mut game, 2)
+    step(mut game, [click(at(2, 1, 0))])
+    assert gamedata.property(game.chunks.block(at(2, 0, 0)) ?? world.AIR, "lit") == .Some("true")
+    // Both are in one section.
+    assert sent_to(mut game, 2).contains(number(.SectionBlocksUpdate))
+}
+
+test "water flows from a bucket and scheduled ticks survive a restart" {
+    let game = alone(.Survival)
+    hold(mut game, gamedata.item.WATER_BUCKET)
+    // Straight down in front of the feet.
+    let rotation = world.Rotation { yaw: -90.0, pitch: 45.0 }
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 1, rotation })])
+    let source = at(1, 0, 0)
+    if !is_block(game, source, gamedata.block.WATER) { source = at(2, 0, 0) }
+    assert is_block(game, source, gamedata.block.WATER)
+    assert game.players[0].item_in(.Main) is .Some(held) && held.item == gamedata.item.BUCKET
+
+    let chunk = source.chunk()
+    let fields = nbt.Compound.new()
+    add_ticks(game.chunks.systems.rules ?? new_rules(0, 0), chunk, mut fields)
+    let ticks = read_ticks(fields.remove(FLUID_TICKS), chunk)
+    assert ticks.len() == 1
+    assert ticks[0].pos == source
+    assert ticks[0].name == "minecraft:water"
+    assert ticks[0].delay > 0 && ticks[0].delay <= 5
+
+    for _ in 0..12 { step(mut game, []) }
+    assert is_block(game, source.neighbor(.East), gamedata.block.WATER)
+    // Filling the bucket again takes the source away.
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 2, rotation })])
+    assert game.players[0].item_in(.Main) is .Some(held) && held.item == gamedata.item.WATER_BUCKET
+    for _ in 0..60 { step(mut game, []) }
+    assert is_block(game, source, gamedata.block.AIR)
+}
+
+test "survival takes time, wears the tool and drops what the tool earns" {
+    let game = alone(.Survival)
+    let stone = at(1, 0, 1)
+    assert game.change_block(stone, gamedata.state.STONE)
+    hold(mut game, gamedata.item.IRON_PICKAXE)
+    step(mut game, [digs_at(.StartBreaking, stone)])
+    // Much too early: the server goes on by its own clock.
+    step(mut game, [digs_at(.FinishBreaking, stone)])
+    assert is_block(game, stone, gamedata.block.STONE)
+    for _ in 0..8 { step(mut game, []) }
+    assert is_block(game, stone, gamedata.block.AIR)
+    assert dropped(game, gamedata.item.COBBLESTONE) == 1
+    assert game.players[0].item_in(.Main) is .Some(tool) && tool.damage() == 1
+
+    // A bare hand gets nothing out of stone.
+    game.players[0].inventory[menus.HOTBAR_START] = .None
+    assert game.change_block(at(1, 0, -1), gamedata.state.STONE)
+    step(mut game, [digs_at(.StartBreaking, at(1, 0, -1))])
+    for _ in 0..150 { step(mut game, []) }
+    step(mut game, [digs_at(.FinishBreaking, at(1, 0, -1))])
+    assert is_block(game, at(1, 0, -1), gamedata.block.AIR)
+    assert dropped(game, gamedata.item.COBBLESTONE) <= 1
+}
+
+test "placing uses up the item and doors have two halves" {
+    let game = alone(.Survival)
+    hold(mut game, gamedata.item.OAK_DOOR, 2)
+    step(mut game, [click(at(2, -1, 0))])
+    assert is_block(game, at(2, 0, 0), gamedata.block.OAK_DOOR)
+    assert is_block(game, at(2, 1, 0), gamedata.block.OAK_DOOR)
+    assert game.players[0].item_in(.Main) is .Some(left) && left.count == 1
+    step(mut game, [click(at(2, 1, 0), .West)])
+    assert gamedata.property(game.chunks.block(at(2, 0, 0)) ?? world.AIR, "open") == .Some("true")
+    assert game.players[0].item_in(.Main) is .Some(left) && left.count == 1
+}
+
+test "a player on a pressure plate presses it" {
+    let game = alone(.Survival)
+    let plate = game.players[0].position.block()
+    assert game.change_block(plate, gamedata.state.STONE_PRESSURE_PLATE)
+    step(mut game, [])
+    assert gamedata.property(game.chunks.block(plate) ?? world.AIR, "powered") == .Some("true")
+}
+
+test "sand lands on the ground" {
+    let game = alone(.Creative)
+    assert game.change_block(at(3, 5, 0), gamedata.state.SAND)
+    for _ in 0..4 { step(mut game, []) }
+    assert is_block(game, at(3, 5, 0), gamedata.block.AIR)
+    assert is_block(game, at(3, 0, 0), gamedata.block.SAND)
+}
+
+test "clouds dim the sky by day" {
+    let game = alone(.Creative)
+    game.clocks[0].ticks = 6_000
+    game.weather.rain_level = 1.0
+    assert game.darkness() == 3
+    game.weather.thunder_level = 1.0
+    assert game.darkness() == 5
+}
+
+test "the sky is darkest at midnight" {
+    let game = alone(.Creative)
+    game.clocks[0].ticks = 6_000
+    assert game.darkness() == 0
+    assert sun_angle(6_000) < 0.001
+    game.clocks[0].ticks = 18_000
+    assert game.darkness() == 11
+    assert std.f64.abs(sun_angle(18_000) - std.f64.PI) < 0.001
+}
+
+test "a player who falls on farmland ruins it" {
+    let game = alone(.Survival)
+    let feet = game.players[0].position
+    let floor = below(feet)
+    assert game.change_block(floor, gamedata.state.FARMLAND)
+    let up = world.Vec3 { y: feet.y + 2.0, ..feet }
+    for (to, on_ground) in [(up, false), (feet, true)] {
+        step(mut game, [says(2, .Move(protocol.Movement { position: .Some(to), rotation: .None, on_ground }))])
+    }
+    assert is_block(game, floor, gamedata.block.DIRT)
+}
+
+test "rain falls on open ground in wet biomes only" {
+    let game = alone(.Creative)
+    game.weather.rain_level = 1.0
+    let ground = at(3, 0, 3)
+    assert game.precipitation(ground) is .Rain && blocks.Level.rains_at(game, ground)
+    assert !blocks.Level.rains_at(game, at(3, -1, 3))
+    assert game.change_block(at(3, 5, 3), gamedata.state.STONE)
+    assert !blocks.Level.rains_at(game, ground)
+}
+
+test "blocks react to /setblock, unless it is strict" {
+    let game = alone(.Creative)
+    game.players[0].level = 2
+    for (mode, stays) in [("strict", true), ("replace", false)] {
+        let command_ = "setblock 3 ${LEVEL + 5} 0 sand $mode"
+        step(mut game, [says(2, .Command(command_))])
+        for _ in 0..4 { step(mut game, []) }
+        assert is_block(game, at(3, 5, 0), gamedata.block.SAND) == stays
+        assert game.place_state(at(3, 5, 0), world.AIR, false) == stays
+    }
+    assert is_block(game, at(3, 0, 0), gamedata.block.SAND)
+}
+
+/// Blocks' share of a tick in a flat grass world around one player, where nothing moves.
+pub fn bench_tick_quiet_blocks(mut b: std.perf.Bencher) -> u64 {
+    let game = alone(.Creative)
+    let sum: u64 = 0
+    while b.step() {
+        game.tick_blocks()
+        sum += game.outbox.len()
+        game.outbox.clear()
+    }
+    sum
+}
+
+/// Sixteen lamps on clocks of two repeaters, whose light changes with them.
+pub fn bench_tick_redstone_clocks(mut b: std.perf.Bencher) -> u64 {
+    let game = alone(.Creative)
+    for i in 0i32..16 { place_clock(mut game, at(i % 4 * 6 - 12, 0, i / 4 * 6 - 12)) }
+    let sum: u64 = 0
+    while b.step() {
+        game.tick_blocks()
+        sum += game.outbox.len()
+        game.outbox.clear()
+    }
+    sum
+}
+
+/// A wire that feeds a repeater, which feeds it back, started with a block of redstone.
+priv fn place_clock(mut game: Game, corner: world.BlockPos) {
+    let east = gamedata.with_property(gamedata.state.REPEATER, "facing", "west") ?? gamedata.state.REPEATER
+    let west = gamedata.with_property(gamedata.state.REPEATER, "facing", "east") ?? gamedata.state.REPEATER
+    for (x, z) in [(0i32, 0i32), (2, 0), (0, 1), (2, 1)] {
+        let _ = game.change_block(beside(corner, x, z), gamedata.state.REDSTONE_WIRE)
+    }
+    let _ = game.change_block(beside(corner, 1, 0), east)
+    let _ = game.change_block(beside(corner, 1, 1), west)
+    let _ = game.change_block(beside(corner, 3, 0), gamedata.state.REDSTONE_LAMP)
+    let start = beside(corner, -1, 0)
+    let _ = game.change_block(start, gamedata.state.REDSTONE_BLOCK)
+    for _ in 0..3 { game.tick_blocks() }
+    let _ = game.change_block(start, world.AIR)
+}
+
+priv fn beside(corner: world.BlockPos, x: i32, z: i32) -> world.BlockPos {
+    .{ x: corner.x + x, y: corner.y, z: corner.z + z }
+}

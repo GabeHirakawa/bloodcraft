@@ -1,0 +1,428 @@
+/// Lets blocks act: `pkg/blocks` has the rules, and this gives them the world and carries out what
+/// they decide.
+namespace bloodcraft
+
+/// Entries of a saved chunk.
+pub const BLOCK_TICKS: str = "block_ticks"
+pub const FLUID_TICKS: str = "fluid_ticks"
+
+priv const NOON: u64 = 6_000
+
+pub fn new_rules(time: i64, seed: u64) -> blocks.Rules {
+    let rules = blocks.Rules.new(blocks.Options {}, seed)
+    rules.time = std.num.max(time, 0).to_u64()
+    rules
+}
+
+impl blocks.Level for Game {
+    fn get_block(level: Game, pos: world.BlockPos) -> world.BlockState { level.chunks.block(pos) ?? world.AIR }
+
+    fn store(mut level: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+        level.chunks.set_block(pos, state) is .Some(old) && old != state
+    }
+
+    fn is_loaded(level: Game, pos: world.BlockPos) -> bool { level.chunks.can_change(pos) }
+
+    fn light(level: Game, pos: world.BlockPos, sky: blocks.Sky) -> u8 {
+        let above = if sky is .Ignored { 0u8 } else { level.chunks.light(.Sky, pos) }
+        if sky is .Now | .Alone { above -= std.num.min(above, level.darkness()) }
+        if sky is .Alone { return above }
+        std.num.max(above, level.chunks.light(.Block, pos))
+    }
+
+    // Containers and item frames are not in the game yet.
+    fn container_signal(level: Game, pos: world.BlockPos) -> Option<u8> { .None }
+    fn item_frame_signal(level: Game, pos: world.BlockPos, face: world.Face) -> Option<u8> { .None }
+    fn activity(level: Game, pos: world.BlockPos) -> u8 { 0 }
+
+    fn rains_at(level: Game, pos: world.BlockPos) -> bool {
+        level.weather.is_raining() && level.chunks.rain_height(pos.x, pos.z) is .Some(height) && height <= pos.y
+            && level.precipitation(pos) is .Rain
+    }
+
+    fn entities_in(level: Game, box: gamedata.Box, who: blocks.Touching) -> u32 {
+        let count: u32 = 0
+        if !(who is .Arrows | .Minecarts) {
+            for player in level.players {
+                if player.is_present() && physics.overlaps(player.bounds(), box) { count += 1 }
+            }
+        }
+        if who is .Anything { count += level.entities.touching(box).len().to_u32() }
+        count
+    }
+}
+
+/// How much weaker the light of the sky is than at noon.
+pub fn Game.darkness(game: Game) -> u8 {
+    let time = (game.day_time() % DAY).to_f64()
+    // Minecraft's timeline of the day has these four corners.
+    let full = 1.0
+    let night = 0.26666668
+    let brightness = if time < 133.0 {
+        full - (full - night) * (133.0 - time) / 1803.0
+    } else if time <= 11867.0 {
+        full
+    } else if time < 13670.0 {
+        full - (full - night) * (time - 11867.0) / 1803.0
+    } else if time <= 22330.0 {
+        night
+    } else {
+        full - (full - night) * (24133.0 - time) / 1803.0
+    }
+    // In 32 bits like the original, or midnight comes out one too bright.
+    let light = 15.0f32 * brightness.to_f32()
+    // Clouds draw the light towards that of the night, more so in a thunderstorm.
+    let thunder = game.weather.thunder_level * game.weather.rain_level
+    let rain = std.f32.max(game.weather.rain_level - thunder, 0.0)
+    light += (4.0f32 - light) * 0.3125f32 * rain
+    light += (4.0f32 - light) * 0.52734375f32 * thunder
+    (15.0f32 - light).to_i32().to_u8()
+}
+
+/// Where the sun stands, in radians from noon. It is slower around noon and midnight.
+priv fn sun_angle(day_time: u64) -> f64 {
+    let part = ((day_time + DAY - NOON) % DAY).to_f64() / DAY.to_f64()
+    // The easing is a cubic curve through (0, 0), two control points and (1, 1). Find the place on
+    // the curve that belongs to this part of the day.
+    let low = 0.0
+    let high = 1.0
+    for _ in 0u64..24 {
+        let middle = (low + high) / 2.0
+        if curve(0.362, 0.638, middle) < part { low = middle } else { high = middle }
+    }
+    curve(0.241, 0.759, low) * std.f64.TAU
+}
+
+priv fn curve(a: f64, b: f64, t: f64) -> f64 {
+    let s = 1.0 - t
+    3.0 * s * s * t * a + 3.0 * s * t * t * b + t * t * t
+}
+
+priv fn Game.block_options(game: Game) -> blocks.Options {
+    let time = game.day_time() % DAY
+    blocks.Options {
+        random_tick_speed: std.num.max(game.rules.number(.RandomTickSpeed), 0).to_u32()
+        water_source_conversion: game.rules.on(.WaterSourceConversion)
+        lava_source_conversion: game.rules.on(.LavaSourceConversion)
+        vines_spread: game.rules.on(.SpreadVines)
+        tnt_explodes: game.rules.on(.TntExplodes)
+        fire_spreads: game.rules.number(.FireSpreadRadiusAroundPlayer) != 0
+        difficulty: game.difficulty.id()
+        turtle_hatch_chance: if time >= 21_062 && time < 21_905 { 1.0 } else { 0.002 }
+        raining: game.weather.is_raining()
+        max_snow_layers: game.rules.number(.MaxSnowAccumulationHeight)
+        // Vanilla's timeline of the day.
+        eyeblossoms_open: .Some(time >= 12_600 && time < 23_401)
+        sun_angle: sun_angle(game.day_time())
+    }
+}
+
+/// A tick of all blocks: what was scheduled, fluids, growth, then pistons and the like.
+pub fn Game.tick_blocks(mut game: Game) {
+    game.chunks.start_blocks()
+    game.press_blocks()
+    let rules = game.chunks.lend_rules()
+    rules.options = game.block_options()
+    let growing: Vec<blocks.RandomSection> = []
+    if rules.options.random_tick_speed > 0 { growing = game.chunks.growing_sections() }
+    for (x, z) in rules.weather_columns(game.chunks.ready_chunks()) {
+        let height = game.chunks.rain_height(x, z) ?? continue
+        let above = world.BlockPos { x, y: height, z }
+        rules.weather(mut game, above, game.climate(above))
+    }
+    rules.tick_waiting(mut game, growing)
+    game.finish_rules(rules)
+    // Clients move a piston's blocks themselves when they hear of it, so they need the rest first.
+    game.send_block_changes()
+    let animating = game.chunks.lend_rules()
+    animating.tick_events(mut game)
+    game.finish_rules(animating)
+}
+
+/// Moves what pistons carry, after the entities had their turn.
+pub fn Game.tick_moving_blocks(mut game: Game) {
+    let rules = game.chunks.lend_rules()
+    rules.tick_moving(mut game)
+    game.finish_rules(rules)
+}
+
+/// What falls from the clouds at `pos` when it rains.
+pub fn Game.precipitation(game: Game, pos: world.BlockPos) -> blocks.Precipitation {
+    let biome = game.chunks.biome(pos)
+    if !game.biome_weather.is_wet(biome) { return .None }
+    if game.biome_weather.is_freezing(biome, pos, game.sea_level()) { .Snow } else { .Rain }
+}
+
+/// `above` is over the top block of its column.
+priv fn Game.climate(game: Game, above: world.BlockPos) -> blocks.Climate {
+    let top = above.neighbor(.Down)
+    blocks.Climate {
+        freezes: game.biome_weather.is_freezing(game.chunks.biome(above), top, game.sea_level())
+        snows: game.precipitation(above) is .Snow
+        falls: game.precipitation(top)
+    }
+}
+
+/// Pressure plates, tripwire and rails notice who stands in them.
+priv fn Game.press_blocks(mut game: Game) {
+    let boxes: Vec<gamedata.Box> = []
+    for player in game.players { if player.is_present() { boxes.push(player.bounds()) } }
+    for entity in game.entities.list { if !entity.gone { boxes.push(entity.body.bounds()) } }
+    let touched: Vec<world.BlockPos> = []
+    for box in boxes {
+        let low = box.min.block()
+        let high = box.max.block()
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                for x in low.x..high.x + 1 {
+                    let pos = world.BlockPos { x, y, z }
+                    let .Some(state) = game.chunks.block(pos) else { continue }
+                    if !state.is_air() && blocks.notices_touch(state) { touched.push(pos) }
+                }
+            }
+        }
+    }
+    let floors: Vec<(world.BlockPos, bool)> = []
+    for player in game.players {
+        if player.is_present() && player.on_ground && !(player.mode is .Spectator) {
+            floors.push((below(player.position), player.posture.sneaking))
+        }
+    }
+    if touched.is_empty() && floors.is_empty() { return }
+    let rules = game.chunks.lend_rules()
+    for (pos, sneaks) in floors { rules.stepped_on(mut game, pos, sneaks, true) }
+    for pos in touched { rules.touched(mut game, pos) }
+    game.finish_rules(rules)
+}
+
+/// Puts a block in the world, and everything around reacts. False if nothing changed.
+pub fn Game.change_block(mut game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    game.place_state(pos, state, true)
+}
+
+/// Like `change_block`. Without `updates`, nothing reacts, as if the block had always been there.
+pub fn Game.place_state(mut game: Game, pos: world.BlockPos, state: world.BlockState, updates: bool) -> bool {
+    let rules = game.chunks.lend_rules()
+    let changed = rules.set_block(mut game, pos, state, if updates { blocks.CHANGE } else { blocks.SILENT })
+    game.finish_rules(rules)
+    changed
+}
+
+/// Breaks a block as if by itself, with its effects and perhaps its drops.
+pub fn Game.destroy_block(mut game: Game, pos: world.BlockPos, drops: bool) -> bool {
+    let rules = game.chunks.lend_rules()
+    let changed = rules.destroy(mut game, pos, drops)
+    game.finish_rules(rules)
+    changed
+}
+
+/// Call it when what a container holds has changed.
+pub fn Game.update_comparators(mut game: Game, pos: world.BlockPos) {
+    let rules = game.chunks.lend_rules()
+    rules.update_comparators(mut game, pos)
+    game.finish_rules(rules)
+}
+
+/// Gives the rules back and does what they asked for. `by` is the player who caused it. Their client
+/// has shown and played it already.
+pub fn Game.finish_rules(mut game: Game, move rules: blocks.Rules, by: Option<u64> = .None) {
+    let effects = std.mem.replace(mut rules.effects, [])
+    game.chunks.return_rules(rules)
+    for effect in effects { game.carry_out(effect, by) }
+}
+
+priv fn Game.carry_out(mut game: Game, effect: blocks.Effect, by: Option<u64>) {
+    match effect {
+        .Drop { pos, state } => {
+            if gamedata.block_of(state).loot_table() is .Some(name) { game.drop_table(name, pos, state, .None) }
+        }
+        .Harvest { pos, state } => game.drop_harvest(pos, state, by),
+        .Pop { pos, item } => game.drop_from_block(pos, items.ItemStack.new(item)),
+        .BreakShown { pos, state } => {
+            let packets = game.packets()
+            packets.block_break_effect(pos, state)
+            game.send_to_viewers(pos.chunk(), packets)
+        }
+        .Show { event, pos, data } => {
+            let packets = game.packets()
+            packets.level_event(event.id(), pos, data)
+            game.send_to_viewers(pos.chunk(), packets)
+        }
+        .Animate { pos, block, action, data } => game.animate(pos, block, action, data),
+        .Sound { pos, sound, volume, pitch } => game.play_block_sound(pos, sound, volume, pitch, by)
+        .Swing { pos, state, open } => {
+            let pitch = game.entities.random.unit_f32() * 0.1 + 0.9
+            game.play_block_sound(pos, swing_sound(state, open), 1.0, pitch, by)
+        }
+        .Click { pos, state, on } => {
+            let (sound, volume, pitch) = click_sound(state, on)
+            game.play_block_sound(pos, sound, volume, pitch, by)
+        }
+        .Ring { pos, face } => {
+            let block = gamedata.block_of(game.chunks.block(pos) ?? return)
+            game.animate(pos, block, 1, face.index().to_u8())
+            game.play_block_sound(pos, gamedata.sound.BLOCK_BELL_USE, 2.0, 1.0, .None)
+        }
+        .Push { box, way, distance, .. } => {
+            // Players' clients move them along by themselves.
+            let step = world.Vec3 {
+                x: way.dx().to_f64() * distance, y: way.dy().to_f64() * distance, z: way.dz().to_f64() * distance
+            }
+            for at in game.entities.touching(box) { game.push_entity(game.entities.list[at].id, step) }
+        }
+        .Fall { pos, state } => game.land_at_once(pos, state),
+        // These wait for what the rest of the game does not have yet: explosions, dispensers, mobs
+        // and trees.
+        .Prime { .. } | .Explode { .. } | .Dispense { .. } | .Hatch { .. } | .BuildGolem { .. }
+            | .Flourish { .. } | .GrowTree { .. } => (),
+    }
+}
+
+priv fn Game.animate(mut game: Game, pos: world.BlockPos, block: gamedata.Block, action: u8, data: u8) {
+    let packets = game.packets()
+    packets.block_event(pos, block.id, action, data)
+    game.send_to_viewers(pos.chunk(), packets)
+}
+
+pub fn Game.play_block_sound(
+    mut game: Game, pos: world.BlockPos, sound: u16, volume: f32, pitch: f32, except: Option<u64>,
+) {
+    let at = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    game.play_sound(protocol.Sound { sound, source: .Blocks, at, volume, pitch }, except)
+}
+
+/// Drops a loose block straight to where it lands. It takes the place of a falling entity.
+priv fn Game.land_at_once(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let there = pos
+    loop {
+        let below = there.neighbor(.Down)
+        let .Some(old) = game.chunks.block(below) else { break }
+        if below.y < world.OVERWORLD_HEIGHT.min_y() { return }
+        if !blocks.falls_through(old) { break }
+        there = below
+    }
+    if !game.change_block(there, state) { game.drop_from_block(pos, items.ItemStack.new(gamedata.block_of(state).item())) }
+}
+
+/// What a player gathers from a block that stays.
+priv fn Game.drop_harvest(mut game: Game, pos: world.BlockPos, state: world.BlockState, by: Option<u64>) {
+    let block = gamedata.block_of(state)
+    if block == gamedata.block.COMPOSTER {
+        game.drop_from_block(pos.neighbor(.Up), items.ItemStack.new(gamedata.item.BONE_MEAL))
+        return
+    }
+    let name = if block == gamedata.block.PUMPKIN {
+        "minecraft:carve/pumpkin"
+    } else if block == gamedata.block.ROOTED_DIRT {
+        "minecraft:till/rooted_dirt"
+    } else if block == gamedata.block.SWEET_BERRY_BUSH {
+        "minecraft:harvest/sweet_berry_bush"
+    } else if block == gamedata.block.CAVE_VINES || block == gamedata.block.CAVE_VINES_PLANT {
+        "minecraft:harvest/cave_vine"
+    } else {
+        "minecraft:harvest/beehive"
+    }
+    let tool: Option<items.ItemStack> = .None
+    if by is .Some(who) && game.players[who].item_in(.Main) is .Some(held) { tool = .Some(held.clone()) }
+    game.drop_table(name, pos, state, tool)
+}
+
+priv fn Game.drop_table(
+    mut game: Game, name: str, pos: world.BlockPos, state: world.BlockState, tool: Option<items.ItemStack>,
+) {
+    game.drop_rolled(name, pos, loot.Event {
+        block: .Some(state)
+        above: game.chunks.block(pos.neighbor(.Up))
+        below: game.chunks.block(pos.neighbor(.Down))
+        tool: tool_for_loot(tool)
+    })
+}
+
+/// The part of a sound's name that tells what a door, button or plate is made of.
+priv fn material(name: str) -> str {
+    for (part, material) in [
+        ("cherry", "cherry_wood"), ("bamboo", "bamboo_wood"), ("crimson", "nether_wood"),
+        ("warped", "nether_wood"), ("copper", "copper"), ("iron", "iron"), ("stone", "stone"),
+        ("weighted", "metal"),
+    ] {
+        if name.contains(part) { return material.clone() }
+    }
+    "wooden"
+}
+
+priv fn sound_called(name: str) -> u16 { gamedata.registry.SOUND_EVENT.id_of(name) ?? 0 }
+
+priv fn swing_sound(state: world.BlockState, open: bool) -> u16 {
+    let name = gamedata.block_of(state).name()
+    let way = if open { "open" } else { "close" }
+    let made_of = material(name)
+    if name.ends_with("_fence_gate") {
+        let kind = if made_of == "wooden" { "fence_gate" } else { "${made_of}_fence_gate" }
+        return sound_called("minecraft:block.$kind.$way")
+    }
+    if gamedata.block_of(state) == gamedata.block.BARREL { return sound_called("minecraft:block.barrel.$way") }
+    let kind = if name.ends_with("_trapdoor") { "trapdoor" } else { "door" }
+    sound_called("minecraft:block.${made_of}_$kind.$way")
+}
+
+/// The sound of a switch, with its volume and pitch.
+priv fn click_sound(state: world.BlockState, on: bool) -> (u16, f32, f32) {
+    let block = gamedata.block_of(state)
+    if block == gamedata.block.LEVER { return (gamedata.sound.BLOCK_LEVER_CLICK, 0.3, if on { 0.6 } else { 0.5 }) }
+    if block == gamedata.block.COMPARATOR {
+        return (gamedata.sound.BLOCK_COMPARATOR_CLICK, 0.3, if on { 0.55 } else { 0.5 })
+    }
+    if block == gamedata.block.TRIPWIRE_HOOK {
+        return if on { (gamedata.sound.BLOCK_TRIPWIRE_CLICK_ON, 0.4, 0.6) } else {
+            (gamedata.sound.BLOCK_TRIPWIRE_CLICK_OFF, 0.4, 0.5)
+        }
+    }
+    let name = block.name()
+    let kind = if name.ends_with("_button") { "button" } else { "pressure_plate" }
+    let way = if on { "on" } else { "off" }
+    (sound_called("minecraft:block.${material(name)}_$kind.click_$way"), 1.0, 1.0)
+}
+
+/// Writes a chunk's waiting ticks as Minecraft does.
+pub fn add_ticks(rules: blocks.Rules, chunk: world.ChunkPos, mut fields: nbt.Compound) {
+    if !rules.has_ticks(chunk) { return }
+    let (of_blocks, of_fluids) = rules.saved_ticks(chunk)
+    append_ticks(BLOCK_TICKS, of_blocks, mut fields)
+    append_ticks(FLUID_TICKS, of_fluids, mut fields)
+}
+
+priv fn append_ticks(name: str, ticks: [blocks.SavedTick], mut fields: nbt.Compound) {
+    if ticks.is_empty() { return }
+    // Those that the chunk came with are still there if it was never ready.
+    let list: Vec<nbt.Tag> = if fields.remove(name) is .Some(.List(old)) { old.clone() } else { [] }
+    for tick in ticks {
+        let entry = nbt.Compound.new()
+        entry.insert("i", .String(tick.name.clone()))
+        entry.insert("x", .Int(tick.pos.x))
+        entry.insert("y", .Int(tick.pos.y))
+        entry.insert("z", .Int(tick.pos.z))
+        entry.insert("t", .Int(tick.delay))
+        entry.insert("p", .Int(tick.priority))
+        list.push(.Compound(entry))
+    }
+    fields.insert(name.clone(), .List(list))
+}
+
+/// Reads what `add_ticks` or Minecraft wrote. Leaves out what makes no sense.
+pub fn read_ticks(saved: Option<nbt.Tag>, chunk: world.ChunkPos) -> Vec<blocks.SavedTick> {
+    let ticks: Vec<blocks.SavedTick> = []
+    let .Some(tag) = saved else { return ticks }
+    let .Some(list) = tag.as_list_view() else { return ticks }
+    for entry in list {
+        let .Some(tick) = entry.as_compound_view() else { continue }
+        let .Some(name) = tick.get_str_view("i") else { continue }
+        let pos = world.BlockPos { x: small(tick, "x"), y: small(tick, "y"), z: small(tick, "z") }
+        if pos.chunk() != chunk { continue }
+        ticks.push(blocks.SavedTick { pos, name: name.to_owned(), delay: small(tick, "t"), priority: small(tick, "p") })
+    }
+    ticks
+}
+
+priv fn small(tick: nbt.Compound, name: str) -> i32 {
+    std.num.clamp(tick.get_i64(name) ?? 0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
