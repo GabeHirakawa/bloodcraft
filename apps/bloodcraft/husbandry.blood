@@ -38,17 +38,17 @@ pub fn Game.use_on_entity(mut game: Game, who: u64, target: u32, hand: protocol.
     }
     let .Some(me) = game.mob_at(at) else { return }
     if game.entities.mobs[me.slot].life.is_dead() { return }
-    let .Some(held) = game.players[who].item_in(hand) else { return }
-    let item = held.item
     let kind = game.entities.list[at].kind
-    if mob_in(item) == .Some(kind) {
+    if game.players[who].item_in(hand).to_owned() is .Some(egg) && mob_in(egg.item) == .Some(kind) {
         if !can_have_young(kind) { return }
-        let egg = held.clone()
-        let .Some(young) = game.spawn_mob(kind, game.entities.list[at].body.position, true) else { return }
+        let .Some(young) = game.bear(me, me) else { return }
         game.entities.name_after(young, egg)
         game.take_held(who, hand)
         return
     }
+    if game.use_on_pet(who, me, hand) { return }
+    let .Some(held) = game.players[who].item_in(hand) else { return }
+    let item = held.item
     if kind == gamedata.entity.CREEPER && gamedata.item_tag.CREEPER_IGNITERS.contains(item.id) {
         game.light_creeper(who, me, hand, item)
     } else if kind == gamedata.entity.SHEEP && item == gamedata.item.SHEARS {
@@ -64,7 +64,7 @@ pub fn Game.use_on_entity(mut game: Game, who: u64, target: u32, hand: protocol.
     } else if is_cow(kind) && item == gamedata.item.BUCKET && game.entities.mobs[me.slot].youth == 0 {
         game.milk(who, me, hand)
     } else if game.traits(me).food is .Some(food) && food.contains(item.id) {
-        game.feed(who, me, hand)
+        let _ = game.feed(who, me, hand)
     }
 }
 
@@ -81,13 +81,13 @@ priv fn dye_in(item: gamedata.Item) -> Option<u8> {
 }
 
 /// Clients do not swing by themselves where only the server knows whether something happens.
-priv fn Game.swing_hand(mut game: Game, who: u64, hand: protocol.Hand) {
+pub fn Game.swing_hand(mut game: Game, who: u64, hand: protocol.Hand) {
     let packets = game.packets()
     packets.swing(game.players[who].entity, hand)
     game.show_to_all(who, packets)
 }
 
-priv fn Game.sound_at(mut game: Game, me: Me, sound: u16, except: Option<u64> = .None) {
+pub fn Game.sound_at(mut game: Game, me: Me, sound: u16, except: Option<u64> = .None) {
     game.play_sound(protocol.Sound { sound, source: .Players, at: game.entities.list[me.at].body.position }, except)
 }
 
@@ -143,19 +143,24 @@ priv fn Game.gifts(mut game: Game, me: Me, name: str) -> Vec<items.ItemStack> {
     stacks
 }
 
-/// Gives an animal its food: grown ones look for a partner, and young ones grow faster.
-priv fn Game.feed(mut game: Game, who: u64, me: Me, hand: protocol.Hand) {
+/// Gives an animal its food: grown ones look for a partner, and young ones grow faster. Answers whether
+/// it ate.
+pub fn Game.feed(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
     let Mob { youth, parent_rest, love, .. } = game.entities.mobs[me.slot]
     if youth > 0 {
         game.take_held(who, hand)
         // A tenth of the time that is left, in whole seconds.
         game.grow(me, ((youth / 20).to_f32() * 0.1).to_u32() * 20, true)
-    } else if parent_rest == 0 && love == 0 {
+        return true
+    }
+    if parent_rest == 0 && love == 0 {
         game.take_held(who, hand)
         game.entities.mobs[me.slot].love = LOVE_LASTS
         game.show_hearts(me)
         game.swing_hand(who, hand)
+        return true
     }
+    false
 }
 
 /// Makes a young animal older. What it was fed counts against it later: once grown, it takes as long
@@ -210,7 +215,7 @@ pub fn Game.partner_near(game: Game, me: Me) -> Option<u32> {
     for at in game.entities.touching(physics.inflated(body.bounds(), around)) {
         if at == me.at || game.entities.list[at].kind != kind { continue }
         let .Some(other) = game.mob_at(at) else { continue }
-        if !game.is_ready(other) { continue }
+        if !game.is_ready(other) || !game.may_mate(me, other) { continue }
         let gap = physics.distance_squared(game.entities.list[at].body.position, body.position)
         if gap >= nearest || gap > FINDS_PARTNER * FINDS_PARTNER { continue }
         nearest = gap
@@ -244,14 +249,8 @@ pub fn Game.court(mut game: Game, me: Me, pace: f64) {
 }
 
 priv fn Game.breed(mut game: Game, me: Me, partner: Me) {
-    let Entity { kind, body, .. } = game.entities.list[me.at]
-    let mine = game.entities.mobs[me.slot].color
-    let theirs = game.entities.mobs[partner.slot].color
-    if game.spawn_mob(kind, body.position, true) is .Some(id) && game.entities.find(id) is .Some(at)
-        && game.mob_at(at) is .Some(child) && kind == gamedata.entity.SHEEP
-    {
-        game.entities.mobs[child.slot].color = game.entities.mixed_wool(mine, theirs)
-    }
+    let position = game.entities.list[me.at].body.position
+    let _ = game.bear(me, partner)
     for parent in [me, partner] {
         game.entities.mobs[parent.slot].love = 0
         game.entities.mobs[parent.slot].parent_rest = REST_AFTER_BIRTH
@@ -259,12 +258,27 @@ priv fn Game.breed(mut game: Game, me: Me, partner: Me) {
     game.show_hearts(me)
     if game.rules.on(.MobDrops) {
         let points = 1 + game.entities.random.below(7).to_u32()
-        game.spawn_experience(body.position, points)
+        game.spawn_experience(position, points)
     }
 }
 
-/// The color of a lamb: what the dyes of its parents mix to, or else that of either.
-priv fn Entities.mixed_wool(mut entities: Entities, mine: u8, theirs: u8) -> u8 {
+/// Puts a young one of two parents in the world, or of one that is both. Answers its id.
+priv fn Game.bear(mut game: Game, me: Me, partner: Me) -> Option<u32> {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let .Some(id) = game.spawn_mob(kind, body.position, true) else { return .None }
+    let .Some(at) = game.entities.find(id) else { return .None }
+    let .Some(child) = game.mob_at(at) else { return .None }
+    if kind == gamedata.entity.SHEEP {
+        let mine = game.entities.mobs[me.slot].color
+        let theirs = game.entities.mobs[partner.slot].color
+        game.entities.mobs[child.slot].color = game.entities.mixed_wool(mine, theirs)
+    }
+    game.inherit(child, me, partner)
+    .Some(id)
+}
+
+/// The color of a lamb or a collar: what the dyes of its parents mix to, or else that of either.
+pub fn Entities.mixed_wool(mut entities: Entities, mine: u8, theirs: u8) -> u8 {
     let dyes: Vec<Option<items.ItemStack>> = []
     for color in [mine, theirs] {
         let .Some(dye) = gamedata.Item.from_name("minecraft:${DYES[color.to_u64()]}_dye") else { return mine }

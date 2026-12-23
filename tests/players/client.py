@@ -24,6 +24,7 @@ Position = tuple[int, int, int]
 MAX_FRAME = 2097151  # What fits the three length bytes a client accepts.
 MAX_PACKET = 8388608
 TICK = 0.05
+MOST_TICKS_WITHOUT_MOVE = 20
 
 
 class Disconnected(Exception):
@@ -296,6 +297,8 @@ class Player:
         self._threshold = 0  # What a real client uses if the server names none.
         self._route: list[tuple[float, float, float]] = []
         self._lands = False
+        self._on_ground = False
+        self._ticks_since_move = 0
         #: What the server said about the player's own body: health, food and saturation.
         self.vitals: list[tuple[float, int, float]] = []
         #: Each hit that the client saw: the victim, the kind of damage and who dealt it.
@@ -361,16 +364,26 @@ class Player:
 
     async def _tick(self) -> None:
         """Real clients send at most one move, then the end of their tick.
-        The official server disconnects a client that moves twice in a tick."""
+        The official server disconnects a client that moves twice in a tick.
+        They repeat where they are every second. The official server needs that: it looks for entities
+        to show only when somebody moves, and leaves out those whose chunk is still on its way."""
         while True:
             await asyncio.sleep(TICK)
+            self._ticks_since_move += 1
             if self._route:
                 self.position = self._route.pop(0)
-                on_ground = self._lands and not self._route
-                self.connection.send("move_player_pos", _position(self.position).u8(on_ground))
+                self._on_ground = self._lands and not self._route
+                self._send_position()
+            elif self._ticks_since_move >= MOST_TICKS_WITHOUT_MOVE and self._own_chunk() is not None:
+                self._send_position()
             self.connection.send("client_tick_end")
             async with self._changed:
                 self._changed.notify_all()
+
+    def _send_position(self) -> None:
+        assert self.position is not None
+        self._ticks_since_move = 0
+        self.connection.send("move_player_pos", _position(self.position).u8(self._on_ground))
 
     async def _read(self) -> None:
         try:
@@ -670,6 +683,18 @@ class Player:
             readers = {0: r.u8, 1: r.varint, 3: r.f32, 6: lambda: r.optional(r.nbt), 9: angles, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
             while (index := r.u8()) != 0xFF:
                 entity.looks[index] = readers[r.varint()]()
+            return
+        if entity is not None and entity.kind == protocol.WOLF_ENTITY:
+            # Also a time, the particles of its effects, an owner, a pose and the wolf's variants.
+            owner = lambda: r.uuid() if r.boolean() else None
+            readers = {0: r.u8, 1: r.varint, 2: r.varlong, 3: r.f32, 8: r.boolean, 13: owner, 20: r.varint, 25: r.varint, 26: r.varint}
+            while (index := r.u8()) != 0xFF:
+                if (kind := r.varint()) == 17:
+                    if r.varint():
+                        r.raw(r.remaining)  # No wolf in the scenarios has effects.
+                        return
+                else:
+                    entity.looks[index] = readers[kind]()
             return
         if entity is None or entity.kind != protocol.ITEM_ENTITY:
             r.raw(r.remaining)  # Some values have formats that no scenario needs.
@@ -1108,6 +1133,7 @@ class Player:
         return list(self.windows[self.window])
 
     def look(self, yaw: float, pitch: float) -> None:
+        self._ticks_since_move = 0
         self.connection.send("move_player_rot", Writer().f32(yaw).f32(pitch).u8(0))
 
     def attack(self, entity: int) -> None:
