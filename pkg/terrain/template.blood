@@ -13,6 +13,19 @@ pub struct Template {
     joints: Vec<Vec<TemplateJoint>> = []
     /// Places where the game's code puts something, in the order in which it does.
     marks: Vec<TemplateMark> = []
+    /// What jigsaw blocks become once the building stands, if they were loaded with `Joints.Last`.
+    finals: Vec<TemplateBlock> = []
+}
+
+/// What to do with the jigsaw blocks of a structure file.
+@derive(Copy, Eq)
+priv enum Joints {
+    /// They are blocks like others.
+    Keep
+    /// They connect buildings, and what they stand for goes in with the other blocks.
+    Connect
+    /// Nothing connects. They stand there until the building is done, and what is next to them sees them.
+    Last
 }
 
 /// Names what the game's code puts into a building, or into the chest below.
@@ -48,18 +61,17 @@ const MOST_TEMPLATE: u64 = 16_777_216
 /// Vanilla's structure blocks save at most 48 blocks each way, and its own files stay within that.
 const MOST_WIDTH: i64 = 64
 
-/// Reads a structure file, named as in data packs. Its jigsaw blocks stay if `keeps_joints`, or become
-/// what they stand for.
-priv fn load_template(data: WorldgenData, name: str, keeps_joints: bool = true) -> Template fails { DataError } {
+/// Reads a structure file, named as in data packs.
+priv fn load_template(data: WorldgenData, name: str, use: Joints = .Keep) -> Template fails { DataError } {
     let file = "structure/${local_name(name)}.nbt"
     let .Some(packed) = data.templates.get_view(local_name(name)) else { fail .Missing { file } }
     let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed.view_of(), MOST_TEMPLATE)
     let .Some(raw) = unpacked else { fail .Invalid { file, reason: "it cannot be unpacked" } }
     let decoded = nbt.decode_named(raw) catch { _ => fail .Invalid { file, reason: "it is not NBT" } }
-    read_template(decoded.value, keeps_joints) catch { e => fail in_file(e, file) }
+    read_template(decoded.value, use) catch { e => fail in_file(e, file) }
 }
 
-priv fn read_template(root: nbt.Compound, keeps_joints: bool) -> Template fails { DataError } {
+priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataError } {
     let (width, height, depth) = read_place(root, "size")?
     let palettes: Vec<Vec<u16>> = []
     if root.get_list_view("palettes") is .Some(all) {
@@ -75,6 +87,7 @@ priv fn read_template(root: nbt.Compound, keeps_joints: bool) -> Template fails 
     let sorted: Vec<Vec<TemplateBlock>> = []
     let joints: Vec<Vec<TemplateJoint>> = []
     let marks: Vec<TemplateMark> = []
+    let finals: Vec<TemplateBlock> = []
     for palette in palettes {
         let found: Vec<TemplateJoint> = []
         let groups: [Vec<TemplateBlock>; 3] = [[], [], []]
@@ -84,7 +97,7 @@ priv fn read_template(root: nbt.Compound, keeps_joints: bool) -> Template fails 
             let index = block.get_i64("state") ?? 0
             let state = if index >= 0 && index.to_u64() < palette.len() { palette[index.to_u64()] } else { AIR }
             let has_data = block.contains("nbt")
-            if !keeps_joints && has_data {
+            if use != .Keep && has_data {
                 let kind = gamedata.block_of(world.BlockState { id: state })
                 if kind == gamedata.block.STRUCTURE_BLOCK {
                     // All palettes have the same ones.
@@ -94,7 +107,11 @@ priv fn read_template(root: nbt.Compound, keeps_joints: bool) -> Template fails 
                     }
                     continue
                 }
-                if kind == gamedata.block.JIGSAW {
+                if kind == gamedata.block.JIGSAW && use == .Last {
+                    let .Some(joint) = block.get_compound_view("nbt") else { fail unsupported("a jigsaw block without data") }
+                    let after = read_state_text(joint.get_str_view("final_state") ?? "minecraft:air") ?? AIR
+                    if sorted.is_empty() { finals.push(TemplateBlock { at: world.BlockPos { x, y, z }, state: after, has_data: false }) }
+                } else if kind == gamedata.block.JIGSAW {
                     let .Some(joint) = block.get_compound_view("nbt") else { fail unsupported("a jigsaw block without data") }
                     found.push(read_joint(joint, world.BlockPos { x, y, z }, world.BlockState { id: state })?)
                     // A state that cannot be read leaves the land as it is, as in vanilla.
@@ -118,7 +135,7 @@ priv fn read_template(root: nbt.Compound, keeps_joints: bool) -> Template fails 
         joints.push(found)
     }
     marks.sort_by_key { m => (m.at.y, m.at.x, m.at.z) }
-    Template { width, height, depth, palettes: sorted, joints, marks }
+    Template { width, height, depth, palettes: sorted, joints, marks, finals }
 }
 
 priv fn read_joint(data: nbt.Compound, at: world.BlockPos, state: world.BlockState) -> TemplateJoint fails { DataError } {
@@ -200,6 +217,10 @@ priv fn read_place(from: nbt.Compound, name: str) -> (i32, i32, i32) fails { Dat
 /// Whether a block goes down before others because it always fills its place, unlike a shulker box.
 priv fn is_laid_first(state: u16) -> bool {
     if gamedata.block_tag.SHULKER_BOXES.contains(gamedata.block_of(world.BlockState { id: state }).id) { return false }
+    fills_place(state)
+}
+
+priv fn fills_place(state: u16) -> bool {
     let shape = gamedata.facts(world.BlockState { id: state }).collision
     if shape.len() != 1 { return false }
     let whole = shape.box_at(0)
@@ -267,6 +288,16 @@ pub fn place_template(
     soak(mut land, move dry, sources)
     if !(how.piece is .Some(p) && p.keeps_shape) { settle_blocks(placed, mut land) }
     true
+}
+
+/// Puts what jigsaw blocks stand for in their places, whatever became of those. As in vanilla, it does
+/// not turn with the building.
+priv fn place_finals(t: Template, how: Placing, mut land: Region, at: world.BlockPos) {
+    for block in t.finals {
+        let place = how.stance.move_place(block.at)
+        let there = moved(at, place.x, place.y, place.z)
+        if how.holds(there) { land.set(there, block.state) }
+    }
 }
 
 /// The blocks of a building at their places in the world, as the processors leave them.

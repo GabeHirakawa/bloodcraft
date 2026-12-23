@@ -145,7 +145,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   The pool keeps plans, so the chunks of a village share one.
 - `landmark.blood` plans and places structures of one or a few buildings that vanilla's code puts
   together, such as igloos and shipwrecks. Their height comes from the land when they are placed, and
-  `landmark_load.blood` names their buildings.
+  `landmark_load.blood` names their buildings. `portal.blood` does the same for ruined portals, and
+  spreads netherrack around them.
 - `grown.blood` grows single features in a finished world, for saplings and bone meal. The caller gives
   it copies of 3x3 chunks and gets the changed blocks back, so nothing here touches the loaded world.
 - Structures that vanilla builds block by block, such as strongholds and mineshafts, are missing
