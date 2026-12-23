@@ -866,6 +866,9 @@ async def wind_charge(target: Target) -> None:
 async def trident_storm(target: Target) -> None:
     """In a thunderstorm, a trident calls lightning onto a pig and returns."""
     async with target.operator() as fisher:
+        # Servers only tell of thunder that changes, and it may be there without rain.
+        fisher.command("weather clear")
+        await fisher.settle(1)
         fisher.command("weather thunder")
         x, ground, z = await _workshop(fisher)
         known = set(fisher.entities)
