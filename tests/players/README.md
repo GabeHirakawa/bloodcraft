@@ -34,7 +34,7 @@ Players are as strict as the real client. Bytes left over after a packet, an unk
 block state that does not exist, or a chunk section with the wrong block count fails the scenario,
 and the message names the packet. Packets that no scenario uses are counted but not decoded.
 
-Not covered yet: online mode with encryption and Mojang accounts, survival rules, inventories, mobs
+Not covered yet: online mode with encryption and Mojang accounts, survival rules, mobs
 and other dimensions.
 
 ## Updating to a new Minecraft version
