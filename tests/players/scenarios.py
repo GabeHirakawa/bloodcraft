@@ -6,25 +6,33 @@ from __future__ import annotations
 import asyncio
 import math
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
 
 from . import operators, protocol
+from .caretaker import Caretaker
 from .client import Connection, Entity, Player, Position, Refused, Stack, status
+from .wire import WireError
 
 
 @dataclass(frozen=True)
 class Target:
     host: str
     port: int
+    #: The names of all players that a scenario made.
+    guests: set[str] = field(default_factory=set)
 
     def player(self, role: str, **options: object) -> Player:
         # Fresh names, because servers remember where a player left.
-        return Player(self.host, self.port, f"{role}_{secrets.token_hex(3)}", **options)  # type: ignore[arg-type]
+        return self._guest(f"{role}_{secrets.token_hex(3)}", **options)
 
     def operator(self) -> Player:
         """The one player who may use every command. Two of them at once push each other out."""
-        return Player(self.host, self.port, operators.NAME)
+        return self._guest(operators.NAME)
+
+    def _guest(self, name: str, **options: object) -> Player:
+        self.guests.add(name)
+        return Player(self.host, self.port, name, **options)  # type: ignore[arg-type]
 
 
 Scenario = Callable[[Target], Awaitable[None]]
@@ -390,23 +398,6 @@ async def redstone_lamp(target: Target) -> None:
         # Without its lamp, the lever falls off.
         builder.dig(lamp)
         await watcher.wait_for(lambda: watcher.block(lamp) == watcher.block(lever) == 0, "both blocks to go")
-        # Later scenarios would pick it up, and count one item too many.
-        lying = lambda: [
-            e
-            for e in builder.entities.values()
-            if e.stack == (1, protocol.ITEMS["lever"]) and math.dist(e.position, lamp) < 6
-        ]
-        await builder.wait_for(lying, "the lever to drop")
-        for _ in range(10):
-            # It may still slide a little while the builder comes.
-            await builder.settle(0.7)
-            if not lying():
-                break
-            # From above, since the ground may rise around the clearing. In the middle of its block, there
-            # is room beside whatever it lies against.
-            x, y, z = lying()[0].position
-            await _fly_to(builder, x // 1 + 0.5, y, z // 1 + 0.5)
-        expect(not lying(), "the builder cannot pick the lever up")
 
 
 @scenario
@@ -624,14 +615,19 @@ async def a_cows_life(target: Target) -> None:
         before = away()
         await farmer.wait_for(lambda: away() < before - 2, "the cow to come for the wheat", 20)
 
-        farmer.hold(protocol.ITEMS["diamond_sword"])
-        hits = 0
-        while cow.id in farmer.entities and hits < 8:
-            # It flees at the first blow.
-            await farmer.walk_to(cow.position[0], cow.position[1] + 3, cow.position[2])
+        for _ in range(12):
+            if cow.id not in farmer.entities:
+                break
+            # It flees at the first blow, perhaps under a tree. Wheat brings it back out.
+            try:
+                await farmer.walk_to(cow.position[0], cow.position[1] + 3, cow.position[2])
+            except WireError:
+                farmer.hold(protocol.ITEMS["wheat"])
+                await farmer.settle(2)
+                continue
+            farmer.hold(protocol.ITEMS["diamond_sword"])
             await farmer.settle(0.7)
             farmer.attack(cow.id)
-            hits += 1
             await farmer.settle(0.3)
             if sum(hit == (cow.id, "player_attack", farmer.entity_id) for hit in farmer.hits) >= 2:
                 break
@@ -818,6 +814,11 @@ async def _face_off(attacker: Player, victim: Player) -> None:
     """Puts one player a block and a half in front of the other, on open ground."""
     await attacker.settle(1)
     x, ground, z = await _clearing(attacker)
+    if attacker.game_mode == 1:
+        # The way there may lead over a hill.
+        await asyncio.gather(
+            _fly_to(attacker, x + 0.5, ground + 1.5, z - 0.5), _fly_to(victim, x + 0.5, ground + 1.5, z + 1)
+        )
     await asyncio.gather(
         attacker.walk_to(x + 0.5, ground + 1, z - 0.5, lands=True), victim.walk_to(x + 0.5, ground + 1, z + 1, lands=True)
     )
@@ -825,6 +826,28 @@ async def _face_off(attacker: Player, victim: Player) -> None:
     seen = -1
     while seen != (seen := len(attacker.chunks) + len(victim.chunks)):
         await victim.settle(1)
+
+
+@scenario
+async def operator_shield(target: Target) -> None:
+    """A shield stops a punch from the front, but not one from behind."""
+    async with target.operator() as fighter, target.player("guard") as guard:
+        assert fighter.entity_id is not None and guard.entity_id is not None
+        await _face_off(fighter, guard)
+        guard.hold(protocol.ITEMS["shield"])
+        await guard.settle(0.3)
+        fighter.command(f"gamemode survival {guard.name}")
+        await guard.wait_for(lambda: guard.game_mode == 0, "survival mode")
+        guard.use(180, 0)
+        await guard.settle(0.5)
+        fighter.attack(guard.entity_id)
+        await guard.settle(0.7)
+        expect(not guard.hits, f"the shield let {guard.hits} through")
+        guard.look(0, 0)
+        await guard.settle(0.2)
+        fighter.attack(guard.entity_id)
+        hit = (guard.entity_id, "player_attack", fighter.entity_id)
+        await guard.wait_for(lambda: hit in guard.hits, "the punch in the back")
 
 
 @survival_scenario
@@ -899,12 +922,20 @@ async def death_and_return(target: Target) -> None:
 BACKGROUND = {"stays_connected"}
 
 
-async def run_one(run: Scenario, target: Target) -> BaseException | None:
+async def run_one(name: str, run: Scenario, target: Target, caretaker: Caretaker) -> BaseException | None:
+    target = replace(target, guests=set())
+    failure: BaseException | None = None
     try:
         await asyncio.wait_for(run(target), 120)
     except Exception as error:
-        return error
-    return None
+        failure = error
+    # Another scenario may still need its items when one in the background ends.
+    if name not in BACKGROUND:
+        try:
+            await caretaker.tidy(target.guests)
+        except Exception as error:
+            failure = failure or error
+    return failure
 
 
 PICKUP, QUICK_MOVE, SWAP, CLONE, THROW, QUICK_CRAFT, PICKUP_ALL = range(7)
@@ -937,7 +968,24 @@ async def _wait_for_slots(player: Player, wanted: dict[int, Stack], timeout: flo
         await player.settle(0.1)
 
 
+def _in_reach(player: Player) -> bool:
+    """Whether something lies where the player picks it up."""
+    assert player.position is not None
+    x, y, z = player.position
+    return any(
+        e.kind == protocol.ITEM_ENTITY and max(abs(e.position[0] - x), abs(e.position[2] - z)) < 1.43
+        and -0.75 < e.position[1] - y < 2.3
+        for e in player.entities.values()
+    )
+
+
 async def _clear(player: Player) -> None:
+    # Earlier scenarios leave things lying around. Picked up later, they would be in the way.
+    await player.settle(0.3)
+    for _ in range(30):
+        if not _in_reach(player):
+            break
+        await player.settle(0.1)
     for slot in range(1, 46):
         player.set_creative(slot, 0, 0)
     await _expect_slots(player, {})
@@ -1146,10 +1194,6 @@ async def containers(target: Target) -> None:
             await player.wait_for(lambda: player.window == 0, "the window to close with its chest")
         fallen = lambda: [e for e in guest.entities.values() if e.stack and e.stack[1] == protocol.ITEMS["stone"]]
         await guest.wait_for(lambda: sum(e.stack[0] for e in fallen() if e.stack) == 10, "ten stones to fall out")
-        # Leave none for the next scenario to trip over.
-        await guest.settle(1)
-        while fallen():
-            await _fly_to(guest, *fallen()[0].position)
 
 
 @scenario
@@ -1220,6 +1264,32 @@ async def hoppers(target: Target) -> None:
         player.throw(protocol.ITEMS["cobblestone"], 5)
         await _open(player, below, "generic_9x3")
         await player.wait_for(lambda: shown(1) == stack("cobblestone", 5), "the stones that fell into the hopper")
+
+
+@scenario
+async def composters(target: Target) -> None:
+    """Hoppers fill a composter with pies and take the bone meal out below."""
+    async with target.player("gardener") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 1.5, ground + 2, z + 0.5)
+        below = await _put(player, "hopper", (x, ground, z))
+        # Without sneaking, the click would open the hopper.
+        player.sneak(True)
+        composter = await _put(player, "composter", below)
+        above = await _put(player, "hopper", composter)
+        player.sneak(False)
+        player.set_creative(36, protocol.ITEMS["pumpkin_pie"], 8)
+        await _open(player, above, "hopper")
+        player.click(32, 0, QUICK_MOVE)
+        player.close_window()
+        await _open(player, below, "hopper")
+        shown = lambda slot: player.windows[player.window][slot]
+        await player.wait_for(lambda: shown(0) == stack("bone_meal", 1), "the bone meal to arrive")
+        player.close_window()
+        # Seven fill it, and the last one starts the next round.
+        await _open(player, above, "hopper")
+        await player.wait_for(lambda: not any(player.windows[player.window][:5]), "the last pie to go in")
 
 
 @scenario
@@ -1342,6 +1412,50 @@ async def looms(target: Target) -> None:
         expect(len(made.layers) == 1 and made.layers[0][1] == 14, f"{made} has no red layer")
         player.click(3)
         await _expect_slots(player, {0: stack("white_banner"), 1: stack("red_dye"), 3: made}, made)
+
+
+@scenario
+async def maps(target: Target) -> None:
+    """A map shows the land and its holder, and a cartography table enlarges and locks it."""
+    async with target.player("mapmaker") as player:
+        await _clear(player)
+        player.set_creative(37, protocol.ITEMS["map"], 1)
+        player.select(1)
+        player.use(0, 0)
+        find = lambda: next((slot for slot, item in enumerate(player.windows[0]) if item and item.map is not None), None)
+        slot = await player.wait_for(find, "a map in the inventory")
+        # Creative players keep the empty one.
+        expect(slot == 36, f"the map is in slot {slot}")
+        first = player.windows[0][slot].map
+        player.select(0)
+        shows = lambda number: number in player.maps and bool(player.maps[number].marks)
+        await player.wait_for(lambda: shows(first), "a marker on the map")
+        kind, x, y = player.maps[first].marks[0]
+        expect(kind == 0, f"the marker is of kind {kind}")
+        middle = (64 + (y >> 1)) * 128 + 64 + (x >> 1)
+        await player.wait_for(lambda: player.maps[first].colors[middle] >= 4, "the land where the player stands")
+
+        player.set_creative(37, protocol.ITEMS["paper"], 1)
+        player.set_creative(38, protocol.ITEMS["glass_pane"], 1)
+        await _station(player, "cartography_table", "cartography_table")
+        shown = lambda slot: player.windows[player.window][slot]
+        for item in (30, 31):  # Where the hotbar starts in this window.
+            player.click(item, 0, QUICK_MOVE)
+        await player.wait_for(lambda: shown(2) == replace(stack("filled_map"), map=first, map_work=1), "a larger map")
+        player.click(2)
+        await player.wait_for(lambda: player.carried and player.carried.map_work is None, "the map to be finished")
+        larger = player.carried.map
+        expect(larger is not None and larger > first, f"the larger map has the number {larger}, after {first}")
+        player.click(0)
+        player.click(32, 0, QUICK_MOVE)
+        await player.wait_for(lambda: shown(2) == replace(stack("filled_map"), map=larger, map_work=0), "a locked map")
+        player.click(2, 0, QUICK_MOVE)
+        done = lambda: next((item for item in player.windows[player.window][3:] if item and item.map is not None), None)
+        locked = (await player.wait_for(done, "the locked map in the inventory")).map
+        player.close_window()
+        await player.wait_for(lambda: locked in player.maps, "the locked map to show")
+        view = player.maps[locked]
+        expect(view.locked and view.scale == 1, f"the last map has scale {view.scale}, and locked is {view.locked}")
 
 
 @scenario

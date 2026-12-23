@@ -1,0 +1,132 @@
+/// Drawing the land around whoever holds a map.
+namespace maps
+
+/// How far a player sees for their map, in blocks.
+priv const REACH: i32 = 128
+/// One pixel column in this many is drawn each tick.
+priv const TURNS: i32 = 16
+/// Base colors that the shading knows.
+priv const WATER_COLOR: u8 = 12
+priv const BEDROCK_COLOR: u8 = 11
+
+/// Shades, as they are added to a color.
+priv const DARK: u8 = 0
+priv const MIDDLE: u8 = 1
+priv const BRIGHT: u8 = 2
+
+/// The land as seen from above.
+pub trait Land {
+    /// Adds every column of the square with its northwest corner at `x`, `z` to `out`. The square lies
+    /// in one chunk. False if that is not loaded.
+    fn survey(land: Self, x: i32, z: i32, side: i32, mut out: Vec<Surface>) -> bool
+}
+
+/// The topmost block of a column that maps show.
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub color: u8
+    pub y: i32
+    /// How deep the water is. 0 on land.
+    pub depth: i32 = 0
+}
+
+/// What maps show of a column in `chunk`. `top` is the lowest height with only air from there up.
+pub fn surface_of(chunk: world.Chunk, top: i32, x: i32, z: i32) -> Surface {
+    let bottom = chunk.height().min_y()
+    if top <= bottom { return Surface { color: BEDROCK_COLOR, y: top } }
+    let y = top - 1
+    let state = chunk.block(x, y, z)
+    while gamedata.map_color(state) == 0 && y > bottom {
+        y -= 1
+        state = chunk.block(x, y, z)
+    }
+    let facts = gamedata.facts(state)
+    if y <= bottom || facts.fluid == 0 { return Surface { color: gamedata.map_color(state), y } }
+    let below = y - 1
+    let depth: i32 = 0
+    loop {
+        let there = gamedata.facts(chunk.block(x, below, z))
+        below -= 1
+        depth += 1
+        if below <= bottom || there.fluid == 0 { break }
+    }
+    // Of a block in water, such as a fence, maps show only the water.
+    let color = if facts.is_sturdy(.Up) { gamedata.map_color(state) } else { fluid_color(facts.fluid) }
+    Surface { color, y, depth }
+}
+
+priv fn fluid_color(fluid: u8) -> u8 {
+    let is_lava = fluid.to_u16() == gamedata.fluid.LAVA
+    gamedata.map_color(if is_lava { gamedata.state.LAVA } else { gamedata.state.WATER })
+}
+
+/// Draws some of the land around a player at `x`, `z`. `turn` counts the calls for one player: sixteen
+/// in a row draw everything. Answers which part of the map changed.
+pub fn Chart.draw<L: Land>(mut chart: Chart, land: L, x: f64, z: f64, turn: i32) -> Option<Area> {
+    let side = 1i32 << chart.scale.to_i32()
+    // Like vanilla, this rounds towards the middle of the map.
+    let here_x = (x - chart.x.to_f64()).floor().to_i32() / side + SIZE / 2
+    let here_y = (z - chart.z.to_f64()).floor().to_i32() / side + SIZE / 2
+    let radius = REACH / side
+    let changed: Option<Area> = .None
+    let square: Vec<Surface> = []
+    let goes_on = false
+    for column in here_x - radius + 1..here_x + radius {
+        if column & (TURNS - 1) != turn & (TURNS - 1) && !goes_on { continue }
+        // Where one column changed, the next probably does too.
+        goes_on = false
+        if column < 0 || column >= SIZE { continue }
+        let north = 0.0f64
+        // From one row further north, because slopes decide the shade.
+        for row in std.num.max(here_y - radius - 1, -1)..std.num.min(here_y + radius, SIZE) {
+            square.clear()
+            let west = (chart.x / side + column - SIZE / 2) * side
+            if !land.survey(west, (chart.z / side + row - SIZE / 2) * side, side, mut square) { continue }
+            let checkered = column + row & 1
+            let (color, height) = mix(square, north, chart.scale, checkered)
+            north = height
+            if row < 0 { continue }
+            let distance = (column - here_x) * (column - here_x) + (row - here_y) * (row - here_y)
+            // The edge of what the player sees is ragged.
+            let is_edge = distance > (radius - 2) * (radius - 2)
+            if distance >= radius * radius || is_edge && checkered == 0 { continue }
+            let at = (row * SIZE + column).to_u64()
+            if chart.colors[at] == color { continue }
+            chart.colors[at] = color
+            goes_on = true
+            let pixel = Area { left: column, top: row, right: column, bottom: row }
+            changed = .Some(if changed is .Some(area) { area.joined(pixel) } else { pixel })
+        }
+    }
+    changed
+}
+
+/// The color of a pixel and the average height of its columns. `north` is that of the pixel before.
+priv fn mix(square: Vec<Surface>, north: f64, scale: u8, checkered: i32) -> (u8, f64) {
+    let count = square.len().to_i32()
+    let height = 0.0f64
+    let depth: i32 = 0
+    // Few kinds, in the order in which they came. The first of the most frequent ones wins.
+    let kinds: Vec<(u8, i32)> = []
+    for surface in square {
+        height += surface.y.to_f64() / count.to_f64()
+        depth += surface.depth
+        if kinds.find_index({ kind => kind.0 == surface.color }) is .Some(at) {
+            kinds[at].1 += 1
+        } else {
+            kinds.push((surface.color, 1))
+        }
+    }
+    let most: (u8, i32) = (0, 0)
+    for kind in kinds {
+        if kind.1 > most.1 { most = kind }
+    }
+    let shade = if most.0 == WATER_COLOR {
+        let dark = (depth / count).to_f64() * 0.1 + checkered.to_f64() * 0.2
+        if dark < 0.5 { BRIGHT } else if dark > 0.9 { DARK } else { MIDDLE }
+    } else {
+        let slope = (height - north) * 4.0 / ((1i32 << scale.to_i32()) + 4).to_f64() + (checkered.to_f64() - 0.5) * 0.4
+        if slope > 0.6 { BRIGHT } else if slope < -0.6 { DARK } else { MIDDLE }
+    }
+    (most.0 << 2 | shade, height)
+}
