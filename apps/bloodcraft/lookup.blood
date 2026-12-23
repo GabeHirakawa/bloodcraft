@@ -6,12 +6,20 @@ namespace bloodcraft
 priv const LONGEST_NAME: u64 = 16
 /// Commands that may wait at once.
 priv const MOST_WAITING: u64 = 64
+priv const UNREACHABLE: str = "Mojang does not answer questions about players right now. Try again later."
 
 /// What Mojang says about a name.
-pub struct Found { pub name: str, pub account: Option<admin.Account> }
+pub enum Answer {
+    Account { account: admin.Account }
+    Nobody
+    /// Mojang did not answer, or with something else.
+    Unknown
+}
+
+pub struct Found { pub name: str, pub answer: Answer }
 
 /// A command that needs the account of `name`. Nobody typed it but the console if `typist` is `None`.
-priv struct Waiting { name: str, line: str, typist: Option<ConnectionId> }
+priv struct Waiting { run: u64, name: str, line: str, typist: Option<ConnectionId> }
 
 pub struct Lookups {
     /// Names for the lookup task.
@@ -19,32 +27,39 @@ pub struct Lookups {
     waiting: Vec<Waiting>
     /// The answer that waiting commands run with.
     answer: Option<Found>
-    /// The command that runs now.
+    /// The command that runs now, and how many ran before it.
     line: str
+    run: u64
 }
 
-pub fn Lookups.new() -> Lookups { Lookups { asked: [], waiting: [], answer: .None, line: "" } }
+pub fn Lookups.new() -> Lookups { Lookups { asked: [], waiting: [], answer: .None, line: "", run: 0 } }
 
 /// Remembers which command runs, in case it has to wait.
-pub fn Lookups.begin(mut lookups: Lookups, line: str) { lookups.line = line.clone() }
+pub fn Lookups.begin(mut lookups: Lookups, line: str) {
+    lookups.line = line.clone()
+    lookups.run += 1
+}
 
 /// The account with a name that no list and no player here has. Fails for now if Mojang must be asked.
 pub fn Game.look_up(mut game: Game, source: Source, name: str) -> admin.Account fails { Refusal } {
     let wanted = std.text.ascii_lower_str(name)
     if game.lookups.answer is .Some(found) && found.name == wanted {
-        if found.account is .Some(account) { return account.clone() }
-        fail Refusal.new("argument.player.unknown")
+        match found.answer {
+            .Account(account) => return account.clone(),
+            .Nobody => fail Refusal.new("argument.player.unknown"),
+            .Unknown => fail Refusal { reason: protocol.Text.literal(UNREACHABLE) },
+        }
     }
     let is_name = !name.is_empty() && name.len() <= LONGEST_NAME
     if !is_name || game.config.profile_server.is_empty() || game.lookups.waiting.len() >= MOST_WAITING {
         fail Refusal.new("argument.player.unknown")
     }
     let typist: Option<ConnectionId> = if source.typist is .Some(i) { .Some(game.players[i].connection) } else { .None }
-    let line = game.lookups.line.clone()
+    let run = game.lookups.run
     if !game.lookups.waiting.any({ other => other.name == wanted }) { game.lookups.asked.push(wanted.clone()) }
     // `execute` may get here many times with one command.
-    if !game.lookups.waiting.any({ other => other.name == wanted && other.typist == typist && other.line == line }) {
-        game.lookups.waiting.push(Waiting { name: wanted, line, typist })
+    if !game.lookups.waiting.any({ other => other.run == run && other.name == wanted }) {
+        game.lookups.waiting.push(Waiting { run, name: wanted, line: game.lookups.line.clone(), typist })
     }
     fail Refusal { reason: protocol.Text.literal(""), is_waiting: true }
 }
@@ -79,24 +94,29 @@ pub fn run_lookups(names: std.sync.Channel<str>, move found: std.sync.Sink<Found
     defer std.sync.Sink.release(move found)
     loop {
         let name = names.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let account = find_account(name, profile_server)
-        let _ = found.try_send(Found { name, account })
+        let answer = find_account(name, profile_server)
+        let _ = found.try_send(Found { name, answer })
     }
 }
 
-priv fn find_account(name: str, profile_server: str) -> Option<admin.Account>
+priv fn find_account(name: str, profile_server: str) -> Answer
     needs { http.Client, std.sys.Stdio }
 {
     let request = http.ClientRequest.get(name_question(name, profile_server)).with_max_response_bytes(MAX_PROFILE)
     let reply = http.Client.execute(request) catch {
         problem => {
             std.sys.Stdio.eprintln("bloodcraft: cannot ask who $name is: $problem")
-            return .None
+            return .Unknown
         }
     }
-    if reply.status != 200 { return .None }
-    let profile = read_profile(reply.bytes()) catch { std.json.Bad { .. } | std.Malformed { .. } => return .None }
-    .Some(admin.Account { id: profile.id, name: profile.name })
+    // It refuses names that no account can have.
+    if reply.status == 204 || reply.status == 400 || reply.status == 404 { return .Nobody }
+    if reply.status != 200 {
+        std.sys.Stdio.eprintln("bloodcraft: cannot ask who $name is: status ${reply.status}")
+        return .Unknown
+    }
+    let profile = read_profile(reply.bytes()) catch { std.json.Bad { .. } | std.Malformed { .. } => return .Unknown }
+    .Account(admin.Account { id: profile.id, name: profile.name })
 }
 
 /// Operators type names, so one may hold characters that mean something in an address.
