@@ -1,0 +1,361 @@
+/// Running functions: `/function`, `/return`, `/reload` and the tags `minecraft:load` and `minecraft:tick`.
+///
+/// Functions call each other as often as they like, so their calls wait in `Runs.calls` rather than on
+/// the stack of this program. Only `/execute if function` has to know the answer at once and runs its
+/// functions in place.
+namespace bloodcraft
+
+/// The functions that are there, and those that run right now.
+pub struct Runs {
+    pub library: Library
+    /// Whether the library is new, so that `minecraft:load` has to run.
+    is_new: bool
+    /// The last is running. A function that called another waits below it.
+    pub calls: Vec<Call>
+    /// What the commands of one line called, in their order.
+    waiting: Vec<Batch>
+    /// Commands since the last one that was typed.
+    ran: u64
+    /// Set when that were too many: nothing else may run.
+    pub halted: bool
+    /// How many `/execute if function` are inside each other.
+    depth: u64
+    /// What the functions of the last `/execute if function` returned, if they did.
+    answer: Option<CommandEnd>
+    /// Set by a command whose result comes later, from the functions that it called.
+    pub comes_later: bool
+}
+
+/// A function that runs, or that waits until one it called ends.
+pub struct Call {
+    /// Its place in the library. Those with arguments have lines of their own instead.
+    script: Option<u64>
+    lines: Vec<Vec<command.Stage>>
+    name: str
+    next: u64
+    /// For whom its commands run.
+    source: Source
+    /// Who called it. They hear what it returns, and their `execute store` stores that.
+    caller: Source
+    /// Set once it returned, or is about to with what another function returns.
+    pub ended: bool
+    /// Whether what it returned is known.
+    answered: bool
+    /// The call that returns what this one does, or that adds it up.
+    above: Option<u64>
+    sum: Option<Sum>
+}
+
+/// Stands for several functions that were called with a tag.
+priv struct Sum {
+    /// Whether only the first that returns anything counts.
+    first: bool
+    /// Whether this is for `/execute if function`.
+    asked: bool
+    total: Option<CommandEnd>
+}
+
+priv struct Batch { sum: Option<Call>, calls: Vec<Call> }
+
+/// How many `/execute if function` may be inside each other, each of which takes some of the stack.
+priv const DEEPEST: u64 = 32
+
+pub fn Runs.new() -> Runs {
+    Runs {
+        library: Library.new(), is_new: false, calls: [], waiting: [], ran: 0, halted: false, depth: 0
+        answer: .None, comes_later: false
+    }
+}
+
+/// Takes in the functions that the disk task read.
+pub fn Game.install_library(mut game: Game, move library: Library, problems: [str]) {
+    game.runs.library = library
+    game.runs.is_new = true
+    for problem in problems { game.log(protocol.Text.literal(problem)) }
+}
+
+/// Asks for the data packs again. They count from a later tick on.
+pub fn Game.command_reload(mut game: Game, source: Source) {
+    game.report(source, protocol.Text.translated("commands.reload.success"))
+    game.disk.push(.LoadPacks)
+}
+
+/// Runs the functions that packs want to run on their own.
+pub fn Game.tick_functions(mut game: Game) {
+    if game.runs.is_new {
+        game.runs.is_new = false
+        game.run_tagged("minecraft:load")
+    }
+    game.run_tagged("minecraft:tick")
+}
+
+priv fn Game.run_tagged(mut game: Game, tag: str) {
+    let .Some(found) = game.runs.library.tags.get_view(tag) else { return }
+    let places = found.to_owned()
+    let source = Source { silent: true, ..game.console_source() }
+    game.start_running()
+    let calls = [game.call_of(place, source) for place in places]
+    game.runs.waiting.push(Batch { sum: .None, calls })
+    game.start_waiting()
+    game.go_on(0)
+}
+
+/// Before anything typed, or run by the server itself.
+pub fn Game.start_running(mut game: Game) {
+    game.stores.clear()
+    game.runs.ran = 0
+    game.runs.halted = false
+}
+
+priv fn Game.call_of(game: Game, place: u64, caller: Source) -> Call {
+    // What its commands say is for nobody, and nothing waits for their results.
+    let source = Source {
+        level: std.num.max(caller.level, FUNCTION_LEVEL), store: .None, frame: .None, returns: false, silent: true, ..caller
+    }
+    Call {
+        script: .Some(place), lines: [], name: game.runs.library.scripts[place].name.clone(), next: 0, source, caller
+        ended: false, answered: false, above: .None, sum: .None
+    }
+}
+
+/// The function or functions that a command names.
+priv fn Game.functions_named(game: Game, stage: command.Stage) -> Vec<u64> fails { Refusal } {
+    let .Some(value) = stage.find("name") else { return [] }
+    let .Function { name, is_tag } = value else { return [] }
+    if is_tag {
+        let .Some(places) = game.runs.library.tags.get_view(name) else {
+            fail Refusal.new("arguments.function.tag.unknown", [protocol.Text.literal(name.clone())])
+        }
+        return places.to_owned()
+    }
+    let .Some(place) = game.runs.library.places.get_cloned(name) else {
+        fail Refusal.new("arguments.function.unknown", [protocol.Text.literal(name.clone())])
+    }
+    [place]
+}
+
+pub fn Game.command_function(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let places = game.functions_named(stage)?
+    if places.is_empty() {
+        if stage.find("name") is .Some(value) && value is .Function { name, .. } {
+            fail Refusal.new("commands.function.scheduled.no_functions", [protocol.Text.literal(name.clone())])
+        }
+        return
+    }
+    let names: Vec<protocol.Text> = []
+    for place in places { names.push(protocol.Text.literal(game.runs.library.scripts[place].name)) }
+    let is_one = names.len() == 1
+    game.report(source, protocol.Text.translated(
+        "commands.function.scheduled.${if is_one { "single" } else { "multiple" }}", [listed(names)],
+    ))
+    let given = nbt.Compound.new()
+    if stage.find("arguments") is .Some(value) && value is .Markup(tag) && tag is .Compound(fields) { given = fields.clone() }
+    let calls: Vec<Call> = []
+    for place in places {
+        let call = game.call_of(place, source)
+        game.fill_in(mut call, given)?
+        calls.push(call)
+    }
+    // Nobody but the caller hears of these results, unless they are stored or returned.
+    let is_awaited = source.store is .Some(_) || source.returns && source.frame is .Some(_)
+    let sum: Option<Call> = .None
+    if is_awaited && !is_one {
+        sum = .Some(Call {
+            script: .None, lines: [], name: "", next: 0, source, caller: source, ended: false, answered: false
+            above: if source.returns { source.frame } else { .None }
+            sum: .Some(Sum { first: false, asked: false, total: .None })
+        })
+        for call in mut calls { call.caller.store = .None }
+    } else if source.returns {
+        for call in mut calls { call.above = source.frame }
+    }
+    game.runs.waiting.push(Batch { sum, calls })
+    game.runs.comes_later = true
+}
+
+/// Gives a function its arguments, if it takes any.
+priv fn Game.fill_in(game: Game, mut call: Call, given: nbt.Compound) fails { Refusal } {
+    let .Some(place) = call.script else { return }
+    let script = game.runs.library.scripts[place].script
+    if script.params.is_empty() { return }
+    let name = protocol.Text.literal(call.name)
+    call.lines = script.fill(given, game.commands.tree, FUNCTION_LEVEL) catch {
+        command.FillError.Missing { name: missing } => {
+            // Without any arguments, vanilla asks for all.
+            let why = if given.is_empty() {
+                protocol.Text.translated("commands.function.error.missing_arguments", [name])
+            } else {
+                protocol.Text.translated("commands.function.error.missing_argument", [name, protocol.Text.literal(missing)])
+            }
+            fail Refusal.new("commands.function.instantiationFailure", [protocol.Text.literal(call.name), why])
+        }
+        command.FillError.Wrong { line, reason } => fail Refusal.new("commands.function.instantiationFailure", [
+            protocol.Text.literal(call.name)
+            protocol.Text.translated("commands.function.error.parse", [name, protocol.Text.literal(line), reason])
+        ]),
+    }
+    call.script = .None
+}
+
+/// Texts with commas between them, as vanilla lists names.
+priv fn listed(names: [protocol.Text]) -> protocol.Text {
+    if names.len == 1 { return names[0].clone() }
+    let text = protocol.Text.literal("")
+    for i in 0..names.len {
+        if i > 0 { text = text.then(protocol.Text.literal(", ").with_color(.Gray)) }
+        text = text.then(names[i].clone())
+    }
+    text
+}
+
+/// Puts what a line called on top of what runs, so that the first comes first.
+pub fn Game.start_waiting(mut game: Game) {
+    let batches = std.mem.replace(mut game.runs.waiting, [])
+    while (try batches.pop()) is .Ok(batch) {
+        let above: Option<u64> = .None
+        if batch.sum.take() is .Some(sum) {
+            game.runs.calls.push(sum)
+            above = .Some(game.runs.calls.len() - 1)
+        }
+        while (try batch.calls.pop()) is .Ok(call) {
+            if above is .Some(_) { call.above = above }
+            game.runs.calls.push(call)
+        }
+    }
+}
+
+/// Runs calls until only the first `base` are left.
+pub fn Game.go_on(mut game: Game, base: u64) {
+    let most = game.rules.number(.MaxCommandSequenceLength).to_u64()
+    while game.runs.calls.len() > base {
+        if game.runs.halted {
+            game.runs.calls.truncate(base)
+            return
+        }
+        let at = game.runs.calls.len() - 1
+        let call = game.runs.calls[at]
+        let count = if call.script is .Some(place) { game.runs.library.scripts[place].script.lines.len() } else { call.lines.len() }
+        if call.ended || call.next >= count || game.is_settled(call.above) {
+            game.finish_call(at)
+            continue
+        }
+        if game.runs.ran >= most {
+            game.log(protocol.Text.literal("The functions ran $most commands, which is the limit, and stop here"))
+            game.runs.halted = true
+            continue
+        }
+        let line = call.next
+        let script = call.script
+        let source = Source { frame: .Some(at), ..call.source }
+        game.runs.calls[at].next += 1
+        let .Some(place) = script else {
+            let stages = std.mem.replace(mut game.runs.calls[at].lines[line], [])
+            game.run_stages(stages, source)
+            continue
+        }
+        // A line that asks another function may come up again before it is done, so it stays where it is.
+        if asks_function(game.runs.library.scripts[place].script.lines[line]) {
+            let stages = game.runs.library.scripts[place].script.lines[line].clone()
+            game.run_stages(stages, source)
+        } else {
+            let stages = std.mem.replace(mut game.runs.library.scripts[place].script.lines[line], [])
+            game.run_stages(stages, source)
+            game.runs.library.scripts[place].script.lines[line] = stages
+        }
+    }
+}
+
+priv fn asks_function(stages: [command.Stage]) -> bool {
+    stages.any({ stage => stage.words[0] == "execute" && stage.words.len() > 2 && stage.words[2] == "function" })
+}
+
+/// Whether one of several functions returned something already, and only the first counts.
+priv fn Game.is_settled(game: Game, above: Option<u64>) -> bool {
+    let .Some(at) = above else { return false }
+    let .Some(sum) = game.runs.calls[at].sum else { return false }
+    sum.first && sum.total is .Some(_)
+}
+
+/// Counts commands towards the limit.
+pub fn Game.count_commands(mut game: Game, count: u64) { game.runs.ran += count }
+
+/// Marks the function that a line is in as over: the line returns something.
+pub fn Game.end_function(mut game: Game, source: Source) {
+    if source.frame is .Some(at) && at < game.runs.calls.len() { game.runs.calls[at].ended = true }
+}
+
+priv fn Game.finish_call(mut game: Game, at: u64) {
+    if game.runs.calls[at].sum is .Some(sum) {
+        if sum.asked { game.runs.answer = sum.total } else if sum.total is .Some(end) { game.hand_up(at, end) }
+    } else if game.runs.calls[at].ended && !game.runs.calls[at].answered {
+        // It wanted to return what a command comes to that never ran.
+        game.hand_up(at, CommandEnd { done: false, result: 0 })
+    }
+    let _ = try game.runs.calls.pop()
+}
+
+/// Says what a function returned to all who want to know.
+pub fn Game.hand_up(mut game: Game, at: u64, end: CommandEnd) {
+    let next: Option<u64> = .Some(at)
+    let is_start = true
+    while next is .Some(i) {
+        if game.runs.calls[i].sum is .Some(sum) && !is_start {
+            let before = sum.total ?? CommandEnd { done: false, result: 0 }
+            let total = CommandEnd {
+                done: before.done || end.done
+                result: if end.done { before.result.wrapping_add(end.result) } else { before.result }
+            }
+            game.runs.calls[i].sum = .Some(Sum { total: .Some(total), ..sum })
+            return
+        }
+        is_start = false
+        game.runs.calls[i].answered = true
+        let caller = game.runs.calls[i].caller
+        if game.runs.calls[i].sum is .None {
+            let name = protocol.Text.literal(game.runs.calls[i].name)
+            game.report(caller, protocol.Text.translated("commands.function.result", [name, protocol.Text.literal("${end.result}")]))
+        }
+        game.store(caller, end)
+        next = game.runs.calls[i].above
+    }
+}
+
+/// Whether the functions of an `/execute if function` return anything but 0.
+pub fn Game.asks_functions(mut game: Game, source: Source, stage: command.Stage) -> bool fails { Refusal } {
+    let places = game.functions_named(stage) catch { Refusal { .. } => [] }
+    // Vanilla says nothing about any mistake here.
+    if places.is_empty() || game.runs.depth >= DEEPEST { fail Refusal.silent() }
+    let calls: Vec<Call> = []
+    for place in places {
+        let call = game.call_of(place, Source { store: .None, frame: .None, returns: false, silent: true, ..source })
+        game.fill_in(mut call, nbt.Compound.new()) catch { Refusal { .. } => fail Refusal.silent() }
+        calls.push(call)
+    }
+    let sum = Call {
+        script: .None, lines: [], name: "", next: 0, source, caller: source, ended: false, answered: false, above: .None
+        sum: .Some(Sum { first: true, asked: true, total: .None })
+    }
+    let base = game.runs.calls.len()
+    game.runs.waiting.push(Batch { sum: .Some(sum), calls })
+    game.start_waiting()
+    game.runs.answer = .None
+    game.runs.depth += 1
+    game.go_on(base)
+    game.runs.depth -= 1
+    let answer = game.runs.answer.take()
+    if game.runs.halted { fail Refusal.silent() }
+    answer is .Some(end) && end.done && end.result != 0
+}
+
+/// What clients complete, with a `#` before tags.
+pub fn Game.function_names(game: Game) -> Vec<str> {
+    let names = game.runs.library.places.keys_cloned()
+    for tag in game.runs.library.tags.keys_cloned() { names.push("#$tag") }
+    names
+}
+
+/// `/return 5` and `/return fail`. `Game.run_stages` ends the function.
+pub fn Game.command_return(mut game: Game, stage: command.Stage) fails { Refusal } {
+    if stage.said("fail") { fail Refusal.silent() }
+    game.result = stage.whole("value") ?? 0
+}
