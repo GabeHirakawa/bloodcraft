@@ -1,0 +1,412 @@
+/// Questions about entities and players.
+namespace predicates
+
+/// All of these hold. The cheapest question comes first.
+pub struct EntityTest { parts: Vec<EntityPart> = [] }
+
+priv enum EntityPart {
+    Kind(Entries)
+    At(PlaceTest)
+    SteppingOn(PlaceTest)
+    MovedBy(PlaceTest)
+    Away(DistanceTest)
+    Moving(MotionTest)
+    Affected(EffectTest)
+    Flagged(FlagTest)
+    /// By `Place`.
+    Wears(Vec<(Place, ItemTest)>)
+    /// Once every so many ticks.
+    Every(u64)
+    OnTeam(str)
+    Tagged(TagTest)
+    Has(ComponentTest)
+    Sized(Bounds)
+    Shorn(Option<bool>)
+    OpenWater(Option<bool>)
+    Raids { has_raid: bool, is_captain: bool }
+    Riding(EntityTest)
+    RiddenBy(EntityTest)
+    Aiming(EntityTest)
+    Struck { fires: Bounds, victim: Option<EntityTest> }
+    Plays(PlayerTest)
+    Saves(nbt.Tag)
+}
+
+priv struct MotionTest {
+    x: Bounds
+    y: Bounds
+    z: Bounds
+    speed: Bounds
+    horizontal: Bounds
+    vertical: Bounds
+    fallen: Bounds
+}
+
+@derive(Copy)
+priv struct FlagTest {
+    on_ground: Option<bool>
+    on_fire: Option<bool>
+    sneaking: Option<bool>
+    sprinting: Option<bool>
+    swimming: Option<bool>
+    flying: Option<bool>
+    baby: Option<bool>
+    in_water: Option<bool>
+    gliding: Option<bool>
+}
+
+priv struct TagTest { any_of: Option<Vec<str>>, all_of: Vec<str>, none_of: Vec<str> }
+
+/// Status effects that something has to have.
+pub struct EffectTest { doses: Vec<DoseTest> = [] }
+
+priv struct DoseTest { effect: u16, amplifier: Bounds, ticks: Bounds, ambient: Option<bool>, visible: Option<bool> }
+
+priv struct PlayerTest {
+    level: Bounds
+    food: Bounds
+    saturation: Bounds
+    modes: Option<Vec<world.GameMode>>
+    recipes: Vec<(str, bool)>
+    advancements: Vec<ReachedTest>
+    looking_at: Option<EntityTest>
+}
+
+/// Whether an advancement is done, or whether these criteria of it are.
+priv struct ReachedTest { name: str, done: Option<bool>, criteria: Vec<(str, bool)> }
+
+pub fn read_entity_test(tag: nbt.Tag) -> EntityTest fails { Malformed } {
+    let parts: Vec<EntityPart> = []
+    for entry in read_compound(tag, "an entity predicate")?.entries_view() {
+        parts.push(read_entity_part(full_name(entry.name), entry.tag)?)
+    }
+    let ordered: Vec<EntityPart> = []
+    for rank in 0..3u64 { for part in parts { if part.rank() == rank { ordered.push(part.clone()) } } }
+    EntityTest { parts: ordered }
+}
+
+priv fn EntityPart.rank(part: EntityPart) -> u64 {
+    match part {
+        .Kind(_) => 0
+        .Riding(_) | .RiddenBy(_) | .Aiming(_) | .Struck { .. } | .Plays(_) | .Saves(_) => 2
+        _ => 1
+    }
+}
+
+priv fn read_entity_part(name: str, tag: nbt.Tag) -> EntityPart fails { Malformed } {
+    match name {
+        "minecraft:entity_type" => .Kind(read_entries(tag, gamedata.registry.ENTITY_TYPE)?)
+        "minecraft:location" => .At(read_place_test(tag)?)
+        "minecraft:stepping_on" => .SteppingOn(read_place_test(tag)?)
+        "minecraft:movement_affected_by" => .MovedBy(read_place_test(tag)?)
+        "minecraft:distance" => .Away(read_distance_test(tag)?)
+        "minecraft:movement" => .Moving(read_motion_test(tag)?)
+        "minecraft:effects" => .Affected(read_effect_test(tag)?)
+        "minecraft:nbt" => .Saves(read_nbt_test(tag)?)
+        "minecraft:flags" => .Flagged(read_flag_test(tag)?)
+        "minecraft:equipment" => .Wears(read_equipment_test(tag)?)
+        "minecraft:periodic_tick" => match tag.as_i64() {
+            .Some(ticks) => if ticks > 0 { .Every(ticks.to_u64()) } else { fail malformed("$name has to be positive") }
+            .None => fail malformed("$name has to be a number")
+        }
+        "minecraft:vehicle" => .Riding(read_entity_test(tag)?)
+        "minecraft:passenger" => .RiddenBy(read_entity_test(tag)?)
+        "minecraft:targeted_entity" => .Aiming(read_entity_test(tag)?)
+        "minecraft:team" => .OnTeam(read_str(tag, name)?)
+        "minecraft:components" => .Has(ComponentTest { exact: read_exact(tag)? })
+        "minecraft:predicates" => .Has(ComponentTest { parts: read_component_parts(tag)? })
+        "minecraft:entity_tags" => {
+            let fields = read_compound(tag, name)?
+            .Tagged(TagTest {
+                any_of: optional<Vec<str>, Malformed>(fields, "any_of") { it => read_names(it)? }?
+                all_of: optional<Vec<str>, Malformed>(fields, "all_of") { it => read_names(it)? }?.unwrap_or([])
+                none_of: optional<Vec<str>, Malformed>(fields, "none_of") { it => read_names(it)? }?.unwrap_or([])
+            })
+        }
+        "minecraft:type_specific/lightning" => {
+            let fields = read_compound(tag, name)?
+            .Struck {
+                fires: bounds_in(fields, "blocks_set_on_fire")?
+                victim: optional<EntityTest, Malformed>(fields, "entity_struck") { it => read_entity_test(it)? }?
+            }
+        }
+        "minecraft:type_specific/fishing_hook" =>
+            .OpenWater(read_flag(read_compound(tag, name)?, "in_open_water")?)
+        "minecraft:type_specific/player" => .Plays(read_player_test(tag)?)
+        "minecraft:type_specific/cube_mob" => .Sized(bounds_in(read_compound(tag, name)?, "size")?)
+        "minecraft:type_specific/raider" => {
+            let fields = read_compound(tag, name)?
+            .Raids {
+                has_raid: read_flag(fields, "has_raid")?.unwrap_or(false)
+                is_captain: read_flag(fields, "is_captain")?.unwrap_or(false)
+            }
+        }
+        "minecraft:type_specific/sheep" => .Shorn(read_flag(read_compound(tag, name)?, "sheared")?)
+        "minecraft:slots" => fail malformed("this server cannot check $name yet")
+        _ => fail malformed("there is no entity predicate called $name")
+    }
+}
+
+priv fn read_names(tag: nbt.Tag) -> Vec<str> fails { Malformed } {
+    let names: Vec<str> = []
+    for one in read_list(tag, "names")? { names.push(read_str(one, "a name")?) }
+    names
+}
+
+priv fn read_motion_test(tag: nbt.Tag) -> MotionTest fails { Malformed } {
+    let fields = read_compound(tag, "movement")?
+    MotionTest {
+        x: bounds_in(fields, "x")?
+        y: bounds_in(fields, "y")?
+        z: bounds_in(fields, "z")?
+        speed: bounds_in(fields, "speed")?
+        horizontal: bounds_in(fields, "horizontal_speed")?
+        vertical: bounds_in(fields, "vertical_speed")?
+        fallen: bounds_in(fields, "fall_distance")?
+    }
+}
+
+priv fn read_flag_test(tag: nbt.Tag) -> FlagTest fails { Malformed } {
+    let fields = read_compound(tag, "flags")?
+    FlagTest {
+        on_ground: read_flag(fields, "is_on_ground")?
+        on_fire: read_flag(fields, "is_on_fire")?
+        sneaking: read_flag(fields, "is_sneaking")?
+        sprinting: read_flag(fields, "is_sprinting")?
+        swimming: read_flag(fields, "is_swimming")?
+        flying: read_flag(fields, "is_flying")?
+        baby: read_flag(fields, "is_baby")?
+        in_water: read_flag(fields, "is_in_water")?
+        gliding: read_flag(fields, "is_fall_flying")?
+    }
+}
+
+priv fn read_equipment_test(tag: nbt.Tag) -> Vec<(Place, ItemTest)> fails { Malformed } {
+    let fields = read_compound(tag, "equipment")?
+    let worn: Vec<(Place, ItemTest)> = []
+    for (name, place) in [
+        ("mainhand", Place.MainHand), ("offhand", Place.OffHand), ("feet", Place.Feet), ("legs", Place.Legs),
+        ("chest", Place.Chest), ("head", Place.Head), ("body", Place.Body), ("saddle", Place.Saddle),
+    ] {
+        if fields.get_view(name) is .Some(item) { worn.push((place, read_item_test(item)?)) }
+    }
+    worn
+}
+
+pub fn read_effect_test(tag: nbt.Tag) -> EffectTest fails { Malformed } {
+    let doses: Vec<DoseTest> = []
+    for entry in read_compound(tag, "effects")?.entries_view() {
+        let fields = read_compound(entry.tag, "an effect")?
+        doses.push(DoseTest {
+            effect: read_entry(.String(entry.name.clone()), gamedata.registry.MOB_EFFECT)?
+            amplifier: bounds_in(fields, "amplifier")?
+            ticks: bounds_in(fields, "duration")?
+            ambient: read_flag(fields, "ambient")?
+            visible: read_flag(fields, "visible")?
+        })
+    }
+    EffectTest { doses }
+}
+
+priv fn read_player_test(tag: nbt.Tag) -> PlayerTest fails { Malformed } {
+    let fields = read_compound(tag, "a player predicate")?
+    for later in ["stats", "input"] {
+        if fields.contains(later) { fail malformed("this server cannot check the $later of players yet") }
+    }
+    let food = match fields.get_view("food") {
+        .Some(it) => read_compound(it, "food")?
+        .None => nbt.Compound.new()
+    }
+    let player = PlayerTest {
+        level: bounds_in(fields, "level")?
+        food: bounds_in(food, "level")?
+        saturation: bounds_in(food, "saturation")?
+        modes: optional<Vec<world.GameMode>, Malformed>(fields, "gamemode") { it => read_modes(it)? }?
+        recipes: optional<Vec<(str, bool)>, Malformed>(fields, "recipes") { it => read_switches(it)? }?.unwrap_or([])
+        advancements: []
+        looking_at: optional<EntityTest, Malformed>(fields, "looking_at") { it => read_entity_test(it)? }?
+    }
+    if fields.get_view("advancements") is .Some(wanted) {
+        for entry in read_compound(wanted, "advancements")?.entries_view() {
+            let name = full_name(entry.name)
+            player.advancements.push(if entry.tag is .Compound(_) {
+                ReachedTest { name, done: .None, criteria: read_switches(entry.tag, false)? }
+            } else {
+                ReachedTest { name, done: read_flag(wanted_fields(wanted), entry.name)?, criteria: [] }
+            })
+        }
+    }
+    player
+}
+
+priv fn wanted_fields(tag: nbt.Tag) -> nbt.Compound {
+    match tag { .Compound(fields) => fields.clone(), _ => nbt.Compound.new() }
+}
+
+priv fn read_modes(tag: nbt.Tag) -> Vec<world.GameMode> fails { Malformed } {
+    let modes: Vec<world.GameMode> = []
+    for name in read_names(tag)? {
+        match world.GameMode.from_name(name) {
+            .Some(mode) => modes.push(mode)
+            .None => fail malformed("there is no game mode $name")
+        }
+    }
+    modes
+}
+
+/// Reads names that are each true or false.
+priv fn read_switches(tag: nbt.Tag, are_ids: bool = true) -> Vec<(str, bool)> fails { Malformed } {
+    let fields = read_compound(tag, "a list of true and false")?
+    let switches: Vec<(str, bool)> = []
+    for entry in fields.entries_view() {
+        let on = read_flag(fields, entry.name)?.unwrap_or(false)
+        switches.push((if are_ids { full_name(entry.name) } else { entry.name.clone() }, on))
+    }
+    switches
+}
+
+/// The kinds of entities that could match, or `.None` if any could. Lets callers skip the others early.
+pub fn EntityTest.kinds_view(rule: EntityTest) -> Option<view Entries> from { rule } {
+    if rule.parts.get_view(0) is .Some(part) && part is .Kind(kinds) { return .Some(kinds) }
+    .None
+}
+
+/// `origin` is what distances are measured from.
+pub fn EntityTest.matches<S: Scene>(rule: EntityTest, scene: S, origin: Option<world.Vec3>, subject: Subject) -> bool {
+    for part in rule.parts { if !part.matches(scene, origin, subject) { return false } }
+    true
+}
+
+pub fn EntityTest.is_empty(rule: EntityTest) -> bool { rule.parts.is_empty() }
+
+priv fn EntityTest.matches_id<S: Scene>(rule: EntityTest, scene: S, origin: Option<world.Vec3>, id: Option<u32>) -> bool {
+    let .Some(which) = id else { return false }
+    let .Some(subject) = scene.subject(which) else { return false }
+    rule.matches(scene, origin, subject)
+}
+
+priv fn EntityPart.matches<S: Scene>(part: EntityPart, scene: S, origin: Option<world.Vec3>, subject: Subject) -> bool {
+    match part {
+        .Kind(kinds) => kinds.has(subject.kind.id)
+        .At(place) => place.matches(scene, subject.position)
+        .SteppingOn(place) => subject.traits.on_ground && place.matches(scene, below(subject.position, 0.00001))
+        .MovedBy(place) => place.matches(scene, below(subject.position, 0.500001))
+        .Away(distance) => match origin {
+            .Some(from_) => distance.matches(from_, subject.position)
+            .None => false
+        }
+        .Moving(motion) => motion.matches(subject.velocity, subject.fallen)
+        .Affected(effects) => effects.matches(subject.effects)
+        .Flagged(flags) => flags.matches(subject.traits)
+        .Wears(worn) => {
+            if subject.equipment.is_empty() { return false }
+            for (place, item) in worn {
+                let slot = subject.equipment.get_cloned(std.arena.Ordinal.index(place)).unwrap_or(Option.None)
+                if !item.matches_slot(slot) { return false }
+            }
+            true
+        }
+        .Every(ticks) => subject.age % ticks == 0
+        .OnTeam(name) => match subject.team { .Some(team) => team == name, .None => false }
+        .Tagged(tags) => tags.matches(subject.tags)
+        .Has(components) => components.matches(subject.components)
+        .Sized(range) => match subject.size { .Some(size) => range.has(size.to_f64()), .None => false }
+        .Shorn(wanted) => match subject.shorn { .Some(shorn) => agrees(wanted, shorn), .None => false }
+        .OpenWater(wanted) => match subject.open_water { .Some(open) => agrees(wanted, open), .None => wanted is .None }
+        .Raids { has_raid, is_captain } => match subject.raider {
+            .Some(raider) => raider.has_raid == has_raid && raider.is_captain == is_captain
+            .None => false
+        }
+        .Riding(vehicle) => vehicle.matches_id(scene, origin, subject.vehicle)
+        .RiddenBy(rider) => subject.passengers.any({ id => rider.matches_id(scene, origin, .Some(id)) })
+        .Aiming(target) => target.matches_id(scene, origin, subject.target)
+        .Struck { fires, victim } => {
+            let .Some(lightning) = subject.lightning else { return false }
+            if !fires.has(lightning.fires.to_f64()) { return false }
+            match victim {
+                .Some(wanted) => lightning.victims.any({ one => wanted.matches(scene, origin, one) })
+                .None => true
+            }
+        }
+        .Plays(player) => match subject.player {
+            .Some(facts) => player.matches(scene, facts, subject.position)
+            .None => false
+        }
+        .Saves(wanted) => {
+            let .Some(id) = subject.id else { return false }
+            let .Some(saved) = scene.saved_entity(id) else { return false }
+            nbt_has(.Compound(saved), wanted)
+        }
+    }
+}
+
+/// The middle of the block that far below, as Minecraft asks about it.
+priv fn below(at: world.Vec3, depth: f64) -> world.Vec3 {
+    let pos = (world.Vec3 { x: at.x, y: at.y - depth, z: at.z }).block()
+    world.Vec3 { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 0.5, z: pos.z.to_f64() + 0.5 }
+}
+
+priv fn agrees(wanted: Option<bool>, found: bool) -> bool {
+    match wanted { .Some(value) => value == found, .None => true }
+}
+
+priv fn MotionTest.matches(rule: MotionTest, velocity: world.Vec3, fallen: f64) -> bool {
+    // Predicates count in blocks per second.
+    let x = velocity.x * 20.0
+    let y = velocity.y * 20.0
+    let z = velocity.z * 20.0
+    rule.x.has(x) && rule.y.has(y) && rule.z.has(z)
+        && rule.speed.has_root(x * x + y * y + z * z)
+        && rule.horizontal.has_root(x * x + z * z)
+        && rule.vertical.has(y.abs())
+        && rule.fallen.has(fallen)
+}
+
+priv fn FlagTest.matches(rule: FlagTest, traits: Traits) -> bool {
+    agrees(rule.on_ground, traits.on_ground) && agrees(rule.on_fire, traits.on_fire)
+        && agrees(rule.sneaking, traits.sneaking) && agrees(rule.sprinting, traits.sprinting)
+        && agrees(rule.swimming, traits.swimming) && agrees(rule.flying, traits.flying || traits.gliding)
+        && agrees(rule.baby, traits.baby) && agrees(rule.in_water, traits.in_water)
+        && agrees(rule.gliding, traits.gliding)
+}
+
+priv fn TagTest.matches(rule: TagTest, tags: Vec<str>) -> bool {
+    if rule.any_of is .Some(some) && !some.any({ name => tags.contains(name) }) { return false }
+    rule.all_of.all({ name => tags.contains(name) }) && !rule.none_of.any({ name => tags.contains(name) })
+}
+
+/// Whether all effects that it names are there.
+pub fn EffectTest.matches(rule: EffectTest, effects: [items.Effect]) -> bool {
+    rule.doses.all({ dose => effects.any({ one => dose.fits(one) }) })
+}
+
+/// Whether this one effect is one that it names.
+pub fn EffectTest.matches_dose(rule: EffectTest, effect: items.Effect) -> bool {
+    rule.doses.any({ dose => dose.fits(effect) })
+}
+
+priv fn DoseTest.fits(rule: DoseTest, effect: items.Effect) -> bool {
+    rule.effect == effect.id && rule.amplifier.has(effect.amplifier.to_f64()) && rule.ticks.has(effect.ticks.to_f64())
+        && agrees(rule.ambient, effect.ambient) && agrees(rule.visible, effect.particles)
+}
+
+priv fn PlayerTest.matches<S: Scene>(rule: PlayerTest, scene: S, player: PlayerFacts, at: world.Vec3) -> bool {
+    if !rule.level.has(player.level.to_f64()) || !rule.food.has(player.food.to_f64()) { return false }
+    if !rule.saturation.has(player.saturation.to_f64()) { return false }
+    if rule.modes is .Some(modes) && !modes.contains(player.mode) { return false }
+    for (recipe, known) in rule.recipes { if scene.has_recipe(player.id, recipe) != known { return false } }
+    for wanted in rule.advancements {
+        let .Some(done) = scene.has_reached(player.id, wanted.name, .None) else { return false }
+        if !agrees(wanted.done, done) { return false }
+        for (criterion, on) in wanted.criteria {
+            if scene.has_reached(player.id, wanted.name, .Some(criterion.clone())) != Option.Some(on) { return false }
+        }
+    }
+    match rule.looking_at {
+        .Some(wanted) => match scene.watched_by(player.id) {
+            .Some(seen) => wanted.matches(scene, .Some(at), seen)
+            .None => false
+        }
+        .None => true
+    }
+}

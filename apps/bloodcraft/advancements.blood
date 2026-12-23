@@ -1,0 +1,209 @@
+/// Advancements in the game: what sets them off, what they give, and what players see of them. The rules
+/// are in `pkg/advancements`.
+namespace bloodcraft
+
+/// Ticks between looks at where a player is.
+priv const LOOK_AROUND_EVERY: u64 = 20
+/// Slots for body armor and a saddle, which players have in vanilla without being able to use them.
+/// Conditions about empty slots count them.
+priv const HIDDEN_SLOTS: u64 = 2
+
+/// Whether anything still waits for this to happen to the player. Ask before working out facts that
+/// take time.
+pub fn Game.awaits(game: Game, who: u64, kind: advancements.TriggerKind) -> bool {
+    game.catalog.awaiting(kind).any({ listener => game.players[who].progress.awaits(game.catalog, listener) })
+}
+
+/// Tells the advancements of a player what just happened. The game has to work on the player's dimension.
+pub fn Game.trigger(mut game: Game, who: u64, kind: advancements.TriggerKind, facts: [advancements.Fact]) {
+    if !game.awaits(who, kind) { return }
+    let player = game.occasion_of(who)
+    let met: Vec<advancements.Listener> = []
+    for listener in game.catalog.awaiting(kind) {
+        if game.players[who].progress.awaits(game.catalog, listener)
+            && game.catalog.criterion_view(listener).matches(game, player, facts) { met.push(listener) }
+    }
+    for listener in met { game.grant(who, listener) }
+}
+
+/// What conditions about the player themselves are asked about.
+pub fn Game.occasion_of(game: Game, who: u64) -> predicates.Occasion {
+    predicates.Occasion {
+        origin: .Some(game.players[who].position)
+        cast: [(predicates.Party.This, game.player_subject(who))]
+    }
+}
+
+/// Marks a criterion as met, with all that follows once the advancement is done. Answers whether it was
+/// not met before.
+pub fn Game.grant(mut game: Game, who: u64, listener: advancements.Listener) -> bool {
+    match game.players[who].progress.grant(game.catalog, listener, game.now * 1000) {
+        .Nothing => return false,
+        .Further => return true,
+        .Done => (),
+    }
+    let advancement = game.catalog.node_view(listener.advancement).advancement.clone()
+    let advancements.Rewards { experience, recipes } = advancement.rewards
+    if experience > 0 { game.add_experience(who, experience.to_u32()) }
+    if !recipes.is_empty() { let _ = game.teach(who, recipes) }
+    if advancement.display is .Some(look) && look.announced && game.rules.on(.ShowAdvancementMessages) {
+        let kind = match look.frame { .Task => "task", .Challenge => "challenge", .Goal => "goal" }
+        game.announce(protocol.Text.translated("chat.type.advancement.$kind", [
+            game.name_text(.Player { who }), name_of(advancement),
+        ]))
+    }
+    true
+}
+
+/// An advancement's name in messages. Pointing at it shows what it takes.
+priv fn name_of(advancement: advancements.Advancement) -> protocol.Text {
+    let .Some(look) = advancement.display else { return protocol.Text.literal(advancement.name) }
+    let color: protocol.Color = if look.frame is .Challenge { .DarkPurple } else { .Green }
+    let details = shown_text(look.title).with_color(color)
+        .then(protocol.Text.literal("\n"))
+        .then(shown_text(look.description))
+    let title = shown_text(look.title).with_hover(.ShowText { text: Box.new(details) })
+    protocol.Text.translated("chat.square_brackets", [title]).with_color(color)
+}
+
+/// The console can only put translated text into words that it knows as such.
+priv fn shown_text(saved: nbt.Tag) -> protocol.Text {
+    if saved is .Compound(fields) && fields.entries_view().len == 1 && fields.get_str_view("translate") is .Some(key) {
+        return protocol.Text.translated(key.to_owned())
+    }
+    protocol.Text.saved(saved)
+}
+
+/// The player learned a recipe, from whatever source.
+pub fn Game.note_recipe(mut game: Game, who: u64, recipe: gamedata.Recipe) {
+    for listener in game.catalog.awaiting_recipe(recipe.name()) {
+        if game.players[who].progress.awaits(game.catalog, listener) { let _ = game.grant(who, listener) }
+    }
+}
+
+/// Looks at what every player has and where they are, and tells clients what is new.
+pub fn Game.tick_advancements(mut game: Game) {
+    let back = game.here
+    for who in 0..game.players.len() {
+        if game.players[who].leaving { continue }
+        game.enter(game.players[who].dimension)
+        game.notice_items(who)
+        if game.players[who].is_present() { game.notice_blocks(who) }
+        game.trigger(who, .Tick, [])
+        if (game.age - game.players[who].born) % LOOK_AROUND_EVERY == 0 { game.trigger(who, .Location, []) }
+        game.show_advancements(who)
+    }
+    game.enter(back)
+}
+
+/// Goes over the slots that changed since the last look. Besides each tick, this has to follow whatever
+/// may be undone within the same tick, such as a click or `/give`.
+pub fn Game.notice_items(mut game: Game, who: u64) {
+    let changed: Vec<u64> = []
+    // Not the crafting grid, which is no part of the inventory in vanilla.
+    for slot in menus.ARMOR_START..menus.INVENTORY_SLOTS {
+        if game.players[who].inventory[slot] == game.players[who].noticed[slot] { continue }
+        game.players[who].noticed[slot] = game.players[who].inventory[slot].clone()
+        changed.push(slot)
+    }
+    if changed.is_empty() { return }
+    let slots: Vec<Option<items.ItemStack>> = [
+        game.players[who].inventory[slot].clone() for slot in menus.ARMOR_START..menus.INVENTORY_SLOTS
+    ]
+    for _ in 0..HIDDEN_SLOTS { slots.push(.None) }
+    let player = game.occasion_of(who)
+    let met: Vec<advancements.Listener> = []
+    for slot in changed {
+        let now = game.players[who].inventory[slot].clone()
+        game.find_carried(who, player, slots, now, game.catalog.awaiting(.InventoryChanged), mut met)
+        if now is .Some(stack) {
+            game.find_carried(who, player, slots, now, game.catalog.awaiting_item(stack.item), mut met)
+        }
+    }
+    for listener in met { let _ = game.grant(who, listener) }
+}
+
+priv fn Game.find_carried(
+    game: Game, who: u64, player: predicates.Occasion, slots: Vec<Option<items.ItemStack>>,
+    changed: Option<items.ItemStack>, waiting: [advancements.Listener], mut met: Vec<advancements.Listener>,
+) {
+    for listener in waiting {
+        if !game.players[who].progress.awaits(game.catalog, listener) { continue }
+        let criterion: view advancements.Criterion = game.catalog.criterion_view(listener)
+        if criterion.carries(slots, changed) && criterion.matches(game, player, []) { met.push(listener) }
+    }
+}
+
+/// Goes over the kinds of blocks that a player touches.
+priv fn Game.notice_blocks(mut game: Game, who: u64) {
+    if !game.awaits(who, .EnterBlock) { return }
+    let box = physics.inflated(game.players[who].bounds(), world.Vec3 { x: -TOUCH, y: -TOUCH, z: -TOUCH })
+    let (low, high) = (box.min.block(), box.max.block())
+    let seen: Vec<world.BlockState> = []
+    for x in low.x..high.x + 1 {
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                let .Some(state) = game.chunks.block(world.BlockPos { x, y, z }) else { continue }
+                if !state.is_air() && !seen.contains(state) { seen.push(state) }
+            }
+        }
+    }
+    for state in seen { game.trigger(who, .EnterBlock, [.Block(state)]) }
+}
+
+/// Tells a client what changed. Without `toasts`, nothing pops up about what is now done.
+pub fn Game.show_advancements(mut game: Game, who: u64, toasts: bool = true) {
+    let .Some(news) = game.players[who].progress.take_news(game.catalog) else { return }
+    let progress: Vec<protocol.AdvancementProgress> = []
+    for id in news.changed {
+        let one: view advancements.Advancement = game.catalog.node_view(id).advancement
+        progress.push(protocol.AdvancementProgress {
+            name: one.name.clone()
+            criteria: [
+                (one.criteria[i].name.clone(), game.players[who].progress.time_of(
+                    advancements.Listener { advancement: id, criterion: i.to_u32() },
+                ))
+                for i in 0..one.criteria.len()
+            ]
+        })
+    }
+    let added = [game.advancement_shown(id) for id in news.added]
+    let removed = [game.catalog.node_view(id).advancement.name.clone() for id in news.removed]
+    game.players[who].out.advancements(added, removed, progress, news.is_all, toasts)
+}
+
+priv fn Game.advancement_shown(game: Game, id: u32) -> protocol.AdvancementShown {
+    let node: view advancements.Node = game.catalog.node_view(id)
+    let one: view advancements.Advancement = node.advancement
+    protocol.AdvancementShown {
+        name: one.name.clone()
+        parent: one.parent.clone()
+        display: match one.display {
+            .Some(look) => .Some(protocol.AdvancementLook {
+                title: protocol.Text.saved(look.title)
+                description: protocol.Text.saved(look.description)
+                icon: look.icon.clone()
+                frame: std.arena.Ordinal.index(look.frame).to_u8()
+                background: look.background.clone()
+                toast: look.toast
+                hidden: look.hidden
+            })
+            .None => .None
+        }
+        requirements: [[one.criteria[at.to_u64()].name.clone() for at in group] for group in one.requirements]
+        telemetry: one.telemetry
+        x: node.x
+        y: node.y
+    }
+}
+
+/// The player opened a tab of the screen. The server decides which one shows.
+pub fn Game.open_tab(mut game: Game, who: u64, name: str) {
+    let .Some(id) = game.catalog.find(name) else { return }
+    if !game.players[who].progress.select_tab(game.catalog, .Some(id)) { return }
+    let shown: Option<str> = match game.players[who].progress.tab() {
+        .Some(tab) => .Some(game.catalog.node_view(tab).advancement.name.clone())
+        .None => .None
+    }
+    game.players[who].out.advancement_tab(shown)
+}
