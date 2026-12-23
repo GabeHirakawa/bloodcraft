@@ -172,6 +172,13 @@ class Entity:
 
 
 @dataclass(frozen=True)
+class Stack:
+    item: int
+    count: int = 1
+    damage: int = 0
+
+
+@dataclass(frozen=True)
 class ChatLine:
     kind: str  # "player", "disguised" or "system"
     sender: str
@@ -207,6 +214,13 @@ class Player:
         self.chat: list[ChatLine] = []
         self.block_changes: list[tuple[Position, int]] = []
         self.acknowledged = -1
+        self.windows: dict[int, list[Stack | None]] = {}
+        self.window = 0
+        self.window_kind: int | None = None
+        self.window_states: dict[int, int] = {}
+        self.carried: Stack | None = None
+        #: What others hold and wear, by entity and then by equipment slot.
+        self.equipment: dict[int, dict[int, Stack | None]] = {}
         self._sequence = 0
         self._threshold = 0  # What a real client uses if the server names none.
         self._route: list[tuple[float, float, float]] = []
@@ -687,6 +701,92 @@ class Player:
             self._route.clear()
             raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
 
+    # Slots. A click never says what this client expects, so the server has to
+    # send every slot that the click changed.
+
+    def _item(self, r: Reader) -> Stack | None:
+        count = r.varint()
+        if count == 0:
+            return None
+        item, added, removed = r.varint(), r.varint(), r.varint()
+        damage = 0
+        for _ in range(added):
+            component = r.varint()
+            if component != protocol.COMPONENTS["damage"]:
+                raise WireError(f"test players cannot read component {component}")
+            damage = r.varint()
+        for _ in range(removed):
+            r.varint()
+        return Stack(item, count, damage)
+
+    def _play_container_set_content(self, r: Reader) -> None:
+        window = r.varint()
+        self.window_states[window] = r.varint()
+        self.windows[window] = r.many(lambda: self._item(r))
+        self.carried = self._item(r)
+
+    def _play_container_set_slot(self, r: Reader) -> None:
+        window = r.varint()
+        self.window_states[window] = r.varint()
+        slot = r.i16()
+        self.windows[window][slot] = self._item(r)
+
+    def _play_set_cursor_item(self, r: Reader) -> None:
+        self.carried = self._item(r)
+
+    def _play_open_screen(self, r: Reader) -> None:
+        self.window, self.window_kind = r.varint(), r.varint()
+        plain_text(r.nbt())
+
+    def _play_container_close(self, r: Reader) -> None:
+        r.varint()
+        self.window, self.window_kind = 0, None
+
+    def _play_set_equipment(self, r: Reader) -> None:
+        worn = self.equipment.setdefault(r.varint(), {})
+        more = True
+        while more:
+            slot = r.u8()
+            more = slot & 0x80 != 0
+            worn[slot & 0x7F] = self._item(r)
+
+    def _play_entity_event(self, r: Reader) -> None:
+        entity, event = r.i32(), r.i8()
+        if event == 55:  # Both hands swapped; the server need not send the items.
+            worn = self.equipment.setdefault(entity, {})
+            worn[0], worn[1] = worn.get(1), worn.get(0)
+
+    def select(self, slot: int) -> None:
+        self.connection.send("set_carried_item", Writer().i16(slot))
+
+    def swap_hands(self) -> None:
+        self.connection.send("player_action", Writer().varint(8).block_pos((0, 0, 0)).u8(0).varint(0))
+
+    def set_creative(self, slot: int, item: int, count: int) -> None:
+        body = Writer().i16(slot).varint(count)
+        self.connection.send("set_creative_mode_slot", body.varint(item).varint(0).varint(0) if count else body)
+
+    def click(self, slot: int, button: int = 0, kind: int = 0, state: int | None = None) -> None:
+        state = self.window_states[self.window] if state is None else state
+        body = Writer().varint(self.window).varint(state).i16(slot).u8(button & 0xFF).varint(kind)
+        self.connection.send("container_click", body.varint(0).boolean(False))
+
+    def close_window(self) -> None:
+        self.connection.send("container_close", Writer().varint(self.window))
+        self.window, self.window_kind = 0, None
+
+    async def all_slots(self) -> list[Stack | None]:
+        """The open window as the server has it: a click that does nothing, but
+        with an old state, makes the server send everything."""
+        await self.wait_for(lambda: self.window in self.windows, "the window's slots")
+        seen = self.received["play/container_set_content"]
+        self.click(-1, state=self.window_states[self.window] + 1000)
+        await self.wait_for(lambda: self.received["play/container_set_content"] > seen, "all slots again")
+        # Clicks sent just before may also have had an old state, and so made the
+        # server send everything too early. All of them arrived in the same tick.
+        await self.settle(0.2)
+        return list(self.windows[self.window])
+
     def look(self, yaw: float, pitch: float) -> None:
         self.connection.send("move_player_rot", Writer().f32(yaw).f32(pitch).u8(0))
 
@@ -715,12 +815,12 @@ class Player:
 
     def hold(self, item: int) -> None:
         """Put one creative item in the first hotbar slot and select it."""
-        self.connection.send("set_creative_mode_slot", Writer().i16(36).varint(1).varint(item).varint(0).varint(0))
-        self.connection.send("set_carried_item", Writer().i16(0))
+        self.set_creative(36, item, 1)
+        self.select(0)
 
     def throw(self, item: int, count: int) -> None:
         """Throws a new stack, as creative players do from the inventory window."""
-        self.connection.send("set_creative_mode_slot", Writer().i16(-1).varint(count).varint(item).varint(0).varint(0))
+        self.set_creative(-1, item, count)
 
     def place_on(self, pos: Position) -> int:
         """Use the held item on the top face of a block."""

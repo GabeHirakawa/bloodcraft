@@ -13,6 +13,7 @@ A package may depend only on packages above it in this table.
 | `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
+| `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
@@ -93,7 +94,12 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed.
 - Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
-  biomes of nearby chunks, so a worker is fastest on chunks next to each other.
+  chunks and biomes nearby, so a worker is fastest on chunks next to each other. `generate_terrain`
+  leaves out what decorates the land, and needs no other chunks.
+- Decoration differs from vanilla in one way, on purpose. Vanilla lets each chunk decorate on top of
+  what its neighbors left, so the world depends on where players went first. Here every chunk
+  decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
+  seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -134,6 +140,19 @@ and `ItemStack` answers for this stack: `max_stack`, `max_damage`, `enchantment_
 - `to_nbt` and `from_nbt` are Minecraft's save format. A component that `items` does not know stays in
   the stack as `Component.Other` and is saved again, but clients are not told of it.
 - `pkg/protocol/item.blood` puts stacks in packets. What a creative client made up is checked there.
+
+## Windows and crafting
+
+`pkg/menus` holds what a click does, so it can be tested without a player. `Menu.click` changes the
+window's own slots, the cursor and the player's slots, and answers with the stacks to throw on the
+ground. `craft` finds the recipe for a grid and `use_ingredients` takes one round of it.
+
+- A player's 46 slots are numbered as in the packets for their own window: result, crafting grid,
+  armor, main part, hotbar, other hand. Use the constants in `inventory.blood`.
+- To change what a player has, change `player.inventory`, or call `Game.give`, `Game.take_items` or
+  `Game.take_held`. Nobody sends slot packets: `Game.send_slots` compares every slot with what the
+  client knows at the end of the tick, and `Game.show_equipment` does the same for the others nearby.
+- A click carries the client's own idea of the result, which only decides what needs sending again.
 
 ## Loot
 

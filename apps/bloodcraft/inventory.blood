@@ -1,86 +1,367 @@
-/// The items that players carry.
+/// The items that players carry, and the windows that they move them in.
 namespace bloodcraft
+
+/// A player's open window, and what the client was told about its slots.
+pub struct Window {
+    pub menu: menus.Menu
+    /// 0 is the player's own window, which is open when no other is.
+    pub number: u32
+    /// The block that the window belongs to.
+    pub at: Option<world.BlockPos>
+    last_number: u32
+    /// Goes up with every packet about slots. A click says which one the client had seen.
+    state: u32
+    /// The same for the player's own window while another is open.
+    own_state: u32
+    known_own: Vec<Known>
+    known_players: Vec<Known>
+    known_carried: Known
+    /// The client needs all slots again.
+    outdated: bool
+}
+
+/// What the client shows in a slot, as far as the server can tell.
+priv enum Known {
+    Unsure
+    Is { slot: Option<items.ItemStack> }
+}
+
+pub fn Window.new() -> Window {
+    Window {
+        menu: menus.Menu.new(.Inventory)
+        number: 0
+        at: .None
+        last_number: 0
+        state: 0
+        own_state: 0
+        known_own: []
+        known_players: Vec.filled(menus.INVENTORY_SLOTS, .Unsure)
+        known_carried: .Unsure
+        outdated: true
+    }
+}
+
+/// The item in one of the hands.
+pub fn Player.item_in(player: Player, hand: protocol.Hand) -> view Option<items.ItemStack> from { player } {
+    player.inventory[hand_slot(player, hand)]
+}
+
+pub fn hand_slot(player: Player, hand: protocol.Hand) -> u64 {
+    if hand is .Main { menus.HOTBAR_START + player.slot.to_u64() } else { menus.OFFHAND_SLOT }
+}
+
+/// What the player wears or holds there; always empty for what only animals wear.
+pub fn Player.worn(player: Player, slot: gamedata.EquipmentSlot) -> view Option<items.ItemStack>
+    from { player }
+{
+    // Nobody can put anything in the result slot, so it stands in for the saddle and body armor.
+    player.inventory[menus.equipment_index(slot, player.slot) ?? menus.RESULT_SLOT]
+}
+
+priv fn Player.owner(player: Player) -> menus.Owner {
+    menus.Owner { selected: player.slot, creative: player.mode is .Creative }
+}
+
+/// Puts items in a player's inventory. Answers how many did not fit; in creative mode those are
+/// gone.
+pub fn Game.give(mut game: Game, who: u64, move stack: items.ItemStack) -> u32 {
+    let selected = game.players[who].slot
+    let left = menus.add(mut game.players[who].inventory, stack, selected)
+    if game.players[who].mode is .Creative { return 0 }
+    if left is .Some(rest) { rest.count.to_u32() } else { 0 }
+}
+
+/// Puts items in a player's inventory, and what does not fit on the ground.
+pub fn Game.give_or_drop(mut game: Game, who: u64, move stack: items.ItemStack) {
+    let selected = game.players[who].slot
+    let left = menus.add(mut game.players[who].inventory, stack, selected)
+    if left is .Some(rest) { let _ = game.throw_item(who, rest.clone()) }
+}
+
+/// Takes up to `count` items out of a hand. Creative players keep theirs.
+pub fn Game.take_held(mut game: Game, who: u64, hand: protocol.Hand, count: u8 = 1) {
+    if game.players[who].mode is .Creative { return }
+    let slot = hand_slot(game.players[who], hand)
+    let _ = items.take_from(mut game.players[who].inventory[slot], count)
+}
+
+/// Where `take_items` looks, in vanilla's order: the hotbar, the rows above it, armor, the other hand
+/// and the crafting grid.
+priv const TAKE_ORDER: [(u64, u64); 5] = [(36, 45), (9, 36), (5, 9), (45, 46), (1, 5)]
+
+/// Takes matching items from everything that the player carries. Answers how many there were, or
+/// how many it took if `most` limits that. A `most` of 0 only counts.
+pub fn Game.take_items(mut game: Game, who: u64, wanted: gamedata.Matcher, most: Option<u32> = .None) -> u32 {
+    let only_count = most == .Some(0)
+    let limit = if only_count { std.u32.MAX } else { most ?? std.u32.MAX }
+    let found: u32 = 0
+    for (from_, to) in TAKE_ORDER {
+        for i in from_..to {
+            found += take_matching(mut game.players[who].inventory[i], wanted, limit - found, only_count)
+        }
+    }
+    found += take_matching(mut game.players[who].window.menu.carried, wanted, limit - found, only_count)
+    if !only_count { game.players[who].update_result() }
+    found
+}
+
+priv fn take_matching(
+    mut slot: Option<items.ItemStack>, wanted: gamedata.Matcher, most: u32, only_count: bool,
+) -> u32 {
+    let .Some(stack) = slot else { return 0 }
+    if !wanted.matches(stack.item.id) { return 0 }
+    let count = std.num.min(stack.count.to_u32(), most)
+    if !only_count { let _ = items.take_from(mut slot, count.to_u8()) }
+    count
+}
+
+/// Empties a player's inventory. Gives back what falls on the ground: all but what vanishes.
+pub fn Game.empty_inventory(mut game: Game, who: u64) -> Vec<items.ItemStack> {
+    game.close_window(who)
+    let fallen: Vec<items.ItemStack> = []
+    for i in 0..game.players[who].inventory.len() {
+        let .Some(stack) = game.players[who].inventory[i].take() else { continue }
+        if stack.enchantment_level(gamedata.enchantment.VANISHING_CURSE) == 0 { fallen.push(stack) }
+    }
+    fallen
+}
+
+/// Works out what the player's own crafting grid makes, after something other than a click changed
+/// it.
+priv fn Player.update_result(mut player: Player) {
+    player.inventory[menus.RESULT_SLOT] = menus.made_by(
+        player.inventory.view_of()[menus.GRID_START..menus.GRID_END], 2,
+    )
+}
+
+/// Throws one item from the main hand, or the whole stack.
+pub fn Game.throw_held(mut game: Game, who: u64, whole_stack: bool) {
+    if game.players[who].mode is .Spectator { return }
+    let slot = hand_slot(game.players[who], .Main)
+    let count = if whole_stack { items.MAX_COUNT } else { 1 }
+    let .Some(thrown) = items.take_from(mut game.players[who].inventory[slot], count) else { return }
+    // The client took it away already.
+    game.players[who].window.known_players[slot] = .Is(game.players[who].inventory[slot].clone())
+    let _ = game.throw_item(who, thrown)
+}
+
+pub fn Game.swap_hands(mut game: Game, who: u64) {
+    if game.players[who].mode is .Spectator { return }
+    let main = hand_slot(game.players[who], .Main)
+    let held = game.players[who].inventory[main].take()
+    game.players[who].inventory[main] = game.players[who].inventory[menus.OFFHAND_SLOT].take()
+    game.players[who].inventory[menus.OFFHAND_SLOT] = held
+}
 
 pub fn Game.set_creative_slot(mut game: Game, who: u64, slot: i16, move item: Option<items.ItemStack>) {
     if !(game.players[who].mode is .Creative) { return }
-    if slot >= 0 && slot.to_u64() >= game.players[who].inventory.len() { return }
     if item is .Some(stack) {
         if stack.count > stack.max_stack() { return }
+        if slot < 0 {
+            let _ = game.throw_item(who, stack.clone())
+            return
+        }
     }
-    if slot < 0 {
-        if move item is .Some(stack) { let _ = game.throw_item(who, move stack) }
+    // The result slot takes nothing.
+    if slot < 1 || slot.to_u64() >= menus.INVENTORY_SLOTS { return }
+    let at = slot.to_u64()
+    game.players[who].window.known_players[at] = .Is(item.clone())
+    game.players[who].inventory[at] = item
+    if at < menus.GRID_END { game.players[who].update_result() }
+}
+
+/// Puts the item of a block in the player's hand. Survival players must have it already.
+pub fn Game.pick_block(mut game: Game, who: u64, pos: world.BlockPos) {
+    if game.players[who].mode is .Spectator || !game.players[who].can_reach(pos) { return }
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let item = gamedata.block_of(state).item()
+    if item == gamedata.item.AIR { return }
+    game.players[who].pick(items.ItemStack.new(item))
+}
+
+priv fn Player.pick(mut player: Player, move wanted: items.ItemStack) {
+    let found = menus.find_stack(player.inventory, wanted)
+    if found is .None && !(player.mode is .Creative) { return }
+    if found is .Some(at) && at >= menus.HOTBAR_START {
+        player.slot = (at - menus.HOTBAR_START).to_u8()
+    } else {
+        player.slot = menus.pick_slot(player.inventory, player.slot)
+        let hand = menus.HOTBAR_START + player.slot.to_u64()
+        let held = player.inventory[hand].take()
+        if found is .Some(at) {
+            player.inventory[hand] = player.inventory[at].take()
+            player.inventory[at] = held
+        } else {
+            player.inventory[hand] = .Some(wanted)
+            // What was there moves away if it can.
+            if held is .Some(_) && menus.free_slot(player.inventory) is .Some(free) {
+                player.inventory[free] = held
+            }
+        }
+    }
+    player.out.select_slot(player.slot)
+}
+
+/// Shows a player a new window in place of the one that is open.
+pub fn Game.open_window(
+    mut game: Game, who: u64, menu: menus.MenuKind, kind: u16, title: protocol.Text, at: world.BlockPos,
+) {
+    // The player's own window may still have something on the cursor.
+    if game.players[who].window.number != 0 { game.dismiss_window(who) } else { game.close_window(who) }
+    game.players[who].window.show(menu, at)
+    game.players[who].out.open_window(game.players[who].window.number, kind, title)
+}
+
+priv fn Window.show(mut window: Window, menu: menus.MenuKind, at: world.BlockPos) {
+    window.menu = menus.Menu.new(menu)
+    window.last_number = window.last_number % 100 + 1
+    window.number = window.last_number
+    window.at = .Some(at)
+    window.own_state = window.state
+    // Clicks can arrive before the client is told of the slots.
+    window.known_own = Vec.filled(window.menu.slots.len(), .Unsure)
+    window.outdated = true
+}
+
+/// Returns to the player's own window. Its slots stay as the client knows them.
+priv fn Window.go_back(mut window: Window) {
+    window.known_carried = .Is(.None)
+    if window.number == 0 { return }
+    window.menu = menus.Menu.new(.Inventory)
+    window.number = 0
+    window.at = .None
+    window.state = window.own_state
+    window.known_own.clear()
+    window.outdated = false
+}
+
+/// Closes a player's window from the server's side.
+pub fn Game.dismiss_window(mut game: Game, who: u64) {
+    game.players[who].out.close_window(game.players[who].window.number)
+    game.close_window(who)
+}
+
+/// Puts away what a window held once it is closed.
+pub fn Game.close_window(mut game: Game, who: u64) {
+    let selected = game.players[who].slot
+    let fallen = game.players[who].window.menu.close(mut game.players[who].inventory, selected)
+    game.players[who].window.go_back()
+    for stack in move fallen { let _ = game.throw_item(who, stack) }
+}
+
+pub fn Game.click_window(mut game: Game, who: u64, move asked: protocol.WindowClick) {
+    if asked.window != game.players[who].window.number { return }
+    if game.players[who].mode is .Spectator {
+        game.players[who].window.outdated = true
         return
     }
-    game.players[who].inventory[slot.to_u64()] = item
-    if slot.to_u64() == HOTBAR_START + game.players[who].slot.to_u64() { game.show_held_item(who) }
+    let owner = game.players[who].owner()
+    let fallen = game.players[who].window.menu.click(mut game.players[who].inventory, asked.click, owner)
+    if asked.state != game.players[who].window.state { game.players[who].window.outdated = true }
+    for (slot, seen) in asked.changed { game.players[who].believe(slot, seen) }
+    let carried = known_from(game.players[who].window.menu.carried, asked.carried)
+    game.players[who].window.known_carried = carried
+    for stack in move fallen { let _ = game.throw_item(who, stack) }
 }
 
-pub fn Game.show_held_item(mut game: Game, who: u64) {
-    let entity = game.players[who].entity
-    let packets = game.packets()
-    packets.equipment(entity, .Mainhand, game.players[who].held())
-    game.send_to_watchers(entity, packets)
-}
-
-/// Takes items out of a player's hand, as many as are there.
-pub fn Game.take_held(mut game: Game, who: u64, hand: protocol.Hand, count: u8) {
-    let slot = game.players[who].slot_of(hand)
-    let _ = items.take_from(mut game.players[who].inventory[slot], count)
-    game.players[who].show_slot(slot)
-    if hand is .Main { game.show_held_item(who) }
-}
-
-/// Takes everything from a player, for example because they died.
-pub fn Game.empty_inventory(mut game: Game, who: u64) -> Vec<items.ItemStack> {
-    let taken: Vec<items.ItemStack> = []
-    for slot in 0..game.players[who].inventory.len() {
-        if game.players[who].inventory[slot].take() is .Some(stack) {
-            taken.push(stack)
-            game.players[who].show_slot(slot)
-        }
-    }
-    taken
-}
-
-/// Tells the client about a slot. Packets number the slots unlike the inventory window does.
-pub fn Player.show_slot(mut player: Player, slot: u64) {
-    let number: Option<u64> = if slot >= 36 && slot < 45 {
-        .Some(slot - 36)
-    } else if slot == 45 {
-        .Some(40)
-    } else if slot >= 9 {
-        .Some(slot)
-    } else if slot >= 5 {
-        .Some(44 - slot)
+/// Notes what the client says that a slot holds.
+priv fn Player.believe(mut player: Player, slot: i16, seen: Option<protocol.SeenItem>) {
+    if slot < 0 || slot.to_u64() >= player.window.menu.slot_count() { return }
+    if player.window.menu.player_slot(slot.to_u64()) is .Some(at) {
+        player.window.known_players[at] = known_from(player.inventory[at], seen)
     } else {
-        // The crafting grid.
-        .None
+        player.window.known_own[slot.to_u64()] = known_from(player.window.menu.slots[slot.to_u64()], seen)
     }
-    if number is .Some(at) { player.out.inventory_slot(at.to_u32(), player.inventory[slot].clone()) }
 }
 
-/// Puts a stack in the first slots with room, the hotbar first. Answers how many items did not fit.
-pub fn Game.give(mut game: Game, who: u64, move stack: items.ItemStack) -> u32 {
-    let most = stack.max_stack()
-    let left = stack.count
-    // Fill up equal stacks before taking empty slots.
-    for only_equal in [true, false] {
-        for i in 0u64..36 {
-            if left == 0 { return 0 }
-            // The hotbar, then the rows above it.
-            let slot = if i < 9 { HOTBAR_START + i } else { i }
-            let had: u8 = match game.players[who].inventory[slot] {
-                .Some(held) => if items.can_stack(held, stack) { held.count } else { continue },
-                .None => if only_equal { continue } else { 0 },
-            }
-            if had >= most { continue }
-            let added = std.num.min(left, most - had)
-            left -= added
-            let now = items.ItemStack { count: had + added, ..stack.clone() }
-            game.players[who].out.inventory_slot(i.to_u32(), .Some(now.clone()))
-            game.players[who].inventory[slot] = .Some(now)
-            if slot == HOTBAR_START + game.players[who].slot.to_u64() { game.show_held_item(who) }
-        }
+priv fn known_from(slot: Option<items.ItemStack>, seen: Option<protocol.SeenItem>) -> Known {
+    if protocol.is_seen_as(slot, seen) == .Some(true) { .Is(slot.clone()) } else { .Unsure }
+}
+
+/// Tells clients about slots that hold something else than they show.
+pub fn Game.send_slots(mut game: Game) {
+    for player in mut game.players {
+        if !player.leaving { player.send_window() }
     }
-    left.to_u32()
+}
+
+priv fn Player.send_window(mut player: Player) {
+    if player.window.outdated {
+        player.send_all_slots()
+        return
+    }
+    let own = player.window.menu.slots.len()
+    for i in 0..own {
+        if player.window.known_own[i].is_right(player.window.menu.slots[i]) { continue }
+        player.window.known_own[i] = .Is(player.window.menu.slots[i].clone())
+        player.window.state += 1
+        player.out.window_slot(player.window.number, player.window.state, i.to_u16(), player.window.menu.slots[i])
+    }
+    for i in own..player.window.menu.slot_count() {
+        let at = player.window.menu.player_slot(i) ?? 0
+        if player.window.known_players[at].is_right(player.inventory[at]) { continue }
+        player.window.known_players[at] = .Is(player.inventory[at].clone())
+        player.window.state += 1
+        player.out.window_slot(player.window.number, player.window.state, i.to_u16(), player.inventory[at])
+    }
+    if !player.window.known_carried.is_right(player.window.menu.carried) {
+        player.window.known_carried = .Is(player.window.menu.carried.clone())
+        player.out.cursor_item(player.window.menu.carried)
+    }
+}
+
+priv fn Known.is_right(known: Known, slot: Option<items.ItemStack>) -> bool {
+    match known {
+        .Is(shown) => shown == slot,
+        .Unsure => false,
+    }
+}
+
+priv fn Player.send_all_slots(mut player: Player) {
+    player.window.outdated = false
+    player.window.state += 1
+    let own = player.window.menu.slots.len()
+    let known: Vec<Known> = []
+    for slot in player.window.menu.slots { known.push(.Is(slot.clone())) }
+    player.window.known_own = known
+    let first = player.window.menu.player_slot(own) ?? 0
+    let count = player.window.menu.slot_count() - own
+    for at in first..first + count { player.window.known_players[at] = .Is(player.inventory[at].clone()) }
+    player.window.known_carried = .Is(player.window.menu.carried.clone())
+    player.out.window_content(
+        player.window.number,
+        player.window.state,
+        player.window.menu.slots,
+        player.inventory.view_of()[first..first + count],
+        player.window.menu.carried,
+    )
+}
+
+/// What others see a player hold and wear.
+priv const VISIBLE: [gamedata.EquipmentSlot; 6] = [.Mainhand, .Offhand, .Feet, .Legs, .Chest, .Head]
+
+/// Tells those who see a player about new things in their hands and on their body.
+pub fn Game.show_equipment(mut game: Game) {
+    for i in 0..game.players.len() {
+        let packets = game.packets()
+        for nth in 0..VISIBLE.len() {
+            let slot = VISIBLE[nth]
+            let now = game.players[i].worn(slot)
+            let same = match game.players[i].worn_shown[nth] {
+                .Some(shown) => if now is .Some(stack) { items.can_stack(shown, stack) } else { false },
+                .None => now is .None,
+            }
+            if same { continue }
+            packets.equipment(game.players[i].entity, slot, now)
+            game.players[i].worn_shown[nth] = game.players[i].worn(slot).to_owned()
+        }
+        game.send_to_watchers(game.players[i].entity, packets)
+    }
+}
+
+/// All that a player holds and wears, for someone who sees them for the first time.
+pub fn Player.write_equipment(player: Player, mut out: protocol.Packets) {
+    for slot in VISIBLE {
+        if player.worn(slot) is .Some(_) { out.equipment(player.entity, slot, player.worn(slot)) }
+    }
 }

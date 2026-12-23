@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from . import protocol
-from .client import Connection, Entity, Player, Position, Refused, status
+from .client import Connection, Entity, Player, Position, Refused, Stack, status
 
 
 @dataclass(frozen=True)
@@ -417,3 +417,176 @@ async def run_one(run: Scenario, target: Target) -> BaseException | None:
     except Exception as error:
         return error
     return None
+
+
+PICKUP, QUICK_MOVE, SWAP, CLONE, THROW, QUICK_CRAFT, PICKUP_ALL = range(7)
+OUTSIDE = -999
+RIGHT = 1
+
+
+def stack(name: str, count: int = 1) -> Stack:
+    return Stack(protocol.ITEMS[name], count)
+
+
+async def _expect_slots(player: Player, wanted: dict[int, Stack], carried: Stack | None = None) -> None:
+    """Check every slot of the open window: those not in `wanted` must be empty."""
+    slots = await player.all_slots()
+    found = {slot: item for slot, item in enumerate(slots) if item is not None}
+    expect(found == wanted, f"slots are {found}, not {wanted}")
+    expect(player.carried == carried, f"the cursor holds {player.carried}, not {carried}")
+
+
+async def _clear(player: Player) -> None:
+    for slot in range(1, 46):
+        player.set_creative(slot, 0, 0)
+    await _expect_slots(player, {})
+
+
+@scenario
+async def inventory_clicks(target: Target) -> None:
+    """Clicks take, halve, share out, swap and gather stacks."""
+    async with target.player("clicker") as player:
+        await _clear(player)
+        player.set_creative(9, protocol.ITEMS["dirt"], 7)
+        player.click(9, RIGHT)
+        player.click(10, RIGHT)
+        await _expect_slots(player, {9: stack("dirt", 3), 10: stack("dirt")}, stack("dirt", 3))
+        # Drag over three slots, sharing evenly, then with one each.
+        player.click(OUTSIDE, 0, QUICK_CRAFT)
+        for slot in (11, 12, 13):
+            player.click(slot, 1, QUICK_CRAFT)
+        player.click(OUTSIDE, 2, QUICK_CRAFT)
+        ones = {slot: stack("dirt") for slot in (10, 11, 12, 13)}
+        await _expect_slots(player, {9: stack("dirt", 3), **ones})
+        player.click(9)
+        player.click(20, 0, PICKUP_ALL)
+        player.click(20)
+        await _expect_slots(player, {20: stack("dirt", 7)})
+        # To the hotbar and back, then to a numbered slot and the other hand.
+        player.click(20, 0, QUICK_MOVE)
+        await _expect_slots(player, {36: stack("dirt", 7)})
+        player.click(36, 0, QUICK_MOVE)
+        player.click(9, 3, SWAP)
+        player.set_creative(9, protocol.ITEMS["stone"], 5)
+        player.click(9, 3, SWAP)
+        player.click(9, 40, SWAP)
+        await _expect_slots(player, {39: stack("stone", 5), 45: stack("dirt", 7)})
+
+
+@scenario
+async def armor_slots(target: Target) -> None:
+    """Armor goes on with a shift click, and nothing else fits there."""
+    async with target.player("knight") as player:
+        await _clear(player)
+        for slot, item in ((36, "iron_helmet"), (37, "shield"), (38, "iron_boots"), (39, "golden_boots")):
+            player.set_creative(slot, protocol.ITEMS[item], 1)
+            player.click(slot, 0, QUICK_MOVE)
+        dressed = {5: stack("iron_helmet"), 8: stack("iron_boots"), 45: stack("shield"), 9: stack("golden_boots")}
+        await _expect_slots(player, dressed)
+        player.click(9)
+        player.click(6)
+        await _expect_slots(player, {slot: item for slot, item in dressed.items() if slot != 9}, stack("golden_boots"))
+        player.click(8)
+        booted = {5: stack("iron_helmet"), 8: stack("golden_boots"), 45: stack("shield")}
+        await _expect_slots(player, booted, stack("iron_boots"))
+        # Only one of a stack of skulls fits on the head.
+        player.click(20)
+        player.set_creative(36, protocol.ITEMS["skeleton_skull"], 3)
+        player.click(5, 0, SWAP)
+        await _expect_slots(player, {
+            5: stack("skeleton_skull"), 8: stack("golden_boots"), 20: stack("iron_boots"),
+            36: stack("skeleton_skull", 2), 37: stack("iron_helmet"), 45: stack("shield"),
+        })
+
+
+@scenario
+async def crafting(target: Target) -> None:
+    """The small grid and a crafting table make things and use up ingredients."""
+    table = protocol.BLOCKS["crafting_table"]
+    async with target.player("crafter") as player:
+        await _clear(player)
+        player.set_creative(36, protocol.ITEMS["oak_log"], 5)
+        player.click(36)
+        player.click(1)
+        await _expect_slots(player, {0: stack("oak_planks", 4), 1: stack("oak_log", 5)})
+        player.click(0)
+        player.click(0, RIGHT)
+        await _expect_slots(player, {0: stack("oak_planks", 4), 1: stack("oak_log", 3)}, stack("oak_planks", 8))
+        player.click(44)
+        player.click(0, 0, QUICK_MOVE)
+        await _expect_slots(player, {44: stack("oak_planks", 20)})
+
+        ground = _building_site(player)
+        spot = (ground[0], ground[1] + 1, ground[2])
+        if player.block(spot) not in protocol.AIR_STATES:
+            player.dig(spot)
+            await player.wait_for(lambda: player.block(spot) == 0, f"the plant at {spot} to break")
+        player.hold(protocol.ITEMS["crafting_table"])
+        player.place_on(ground)
+        await player.wait_for(lambda: player.block(spot) == table, f"a crafting table at {spot}")
+        player.set_creative(36, protocol.ITEMS["stick"], 2)
+        player.place_on(spot)
+        await player.wait_for(lambda: player.window in player.window_states and player.window != 0, "the crafting table to open")
+        expect(player.window_kind == protocol.MENUS["crafting"], f"a window of kind {player.window_kind} opened")
+        # Slot 0 is the result, 1 to 9 the grid; the hotbar starts at 37.
+        await _expect_slots(player, {37: stack("stick", 2), 45: stack("oak_planks", 20)})
+        player.click(45)
+        for slot in (1, 2, 3):
+            player.click(slot, RIGHT)
+        player.click(45)
+        player.click(37)
+        player.click(5, RIGHT)
+        player.click(8, RIGHT)
+        grid = {**{slot: stack("oak_planks") for slot in (1, 2, 3)}, 5: stack("stick"), 8: stack("stick")}
+        await _expect_slots(player, {0: stack("wooden_pickaxe"), **grid, 45: stack("oak_planks", 17)})
+        player.click(8)
+        await _expect_slots(player, {
+            **{slot: item for slot, item in grid.items() if slot != 8}, 45: stack("oak_planks", 17),
+        }, stack("stick"))
+        player.click(8)
+        player.click(0, 2, SWAP)
+        await _expect_slots(player, {39: stack("wooden_pickaxe"), 45: stack("oak_planks", 17)})
+        # What is left in the grid and on the cursor comes back.
+        player.click(45)
+        player.click(9, RIGHT)
+        player.close_window()
+        await player.settle(0.2)
+        await _expect_slots(player, {36: stack("oak_planks", 17), 38: stack("wooden_pickaxe")})
+
+        # Milk buckets leave their buckets in the grid.
+        await _clear(player)
+        recipe = ["milk_bucket"] * 3 + ["sugar", "egg", "sugar"] + ["wheat"] * 3
+        for slot, item in enumerate(recipe, 9):
+            player.set_creative(slot, protocol.ITEMS[item], 1)
+        player.place_on(spot)
+        await player.wait_for(lambda: player.window in player.window_states and player.window != 0, "the crafting table to open again")
+        for slot in range(1, 10):
+            player.click(slot + 9)
+            player.click(slot)
+        player.click(0)
+        await _expect_slots(player, {slot: stack("bucket") for slot in (1, 2, 3)}, stack("cake"))
+        # The window goes when the table does.
+        player.dig(spot)
+        await player.wait_for(lambda: player.window == 0, "the window to close with its table")
+
+
+@scenario
+async def hands_and_armor_show(target: Target) -> None:
+    """Others see what a player holds and wears, also when they come later."""
+    async with target.player("onlooker") as onlooker:
+        async with target.player("model") as model:
+            assert model.entity_id is not None
+            number = model.entity_id
+            await _clear(model)
+            model.set_creative(36, protocol.ITEMS["stone"], 1)
+            model.set_creative(5, protocol.ITEMS["iron_helmet"], 1)
+            model.select(0)
+            worn = lambda viewer, slot: viewer.equipment.get(number, {}).get(slot)
+            await onlooker.wait_for(lambda: worn(onlooker, 0) == stack("stone"), "stone in the main hand")
+            await onlooker.wait_for(lambda: worn(onlooker, 5) == stack("iron_helmet"), "a helmet")
+            model.swap_hands()
+            await onlooker.wait_for(lambda: worn(onlooker, 1) == stack("stone"), "stone in the other hand")
+            await onlooker.wait_for(lambda: worn(onlooker, 0) is None, "an empty main hand")
+            async with target.player("late") as late:
+                await late.wait_for(lambda: worn(late, 1) == stack("stone"), "stone in the other hand")
+                await late.wait_for(lambda: worn(late, 5) == stack("iron_helmet"), "a helmet")
