@@ -149,8 +149,9 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   spreads netherrack around them.
 - `grown.blood` grows single features in a finished world, for saplings and bone meal. The caller gives
   it copies of 3x3 chunks and gets the changed blocks back, so nothing here touches the loaded world.
-- Structures that vanilla builds block by block, such as strongholds and mineshafts, are missing
-  (`Plan.Unknown`), and so are the villagers and what is in the chests.
+- Structures that vanilla builds block by block share the tools of `site.blood`: places counted from a
+  room's entrance, boxes, and fences that connect once everything stands. `mineshaft.blood` is the
+  first. The others, such as strongholds, are missing (`Plan.Unknown`), and so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
