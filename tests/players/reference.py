@@ -65,7 +65,8 @@ ITEMS = (
     "dispenser dropper crafter barrel lava_bucket bundle composter pumpkin_pie bone_meal "
     "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion "
     "oak_sign glow_ink_sac honeycomb "
-    "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire"
+    "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire "
+    "item_frame painting diamond"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
@@ -163,7 +164,7 @@ def extract(directory: Path) -> None:
         "potions": {name: registry("potion", name) for name in ("swiftness", "harming")},
         "menus": {name: registry("menu", name) for name in MENUS},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "sheep", "tnt", "falling_block", "arrow", "ender_pearl", "area_effect_cloud")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "sheep", "tnt", "falling_block", "arrow", "ender_pearl", "area_effect_cloud", "item_frame", "painting")},
         **{
             field: {
                 name.removeprefix("minecraft:"): entry["protocol_id"]
