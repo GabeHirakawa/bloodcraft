@@ -408,9 +408,15 @@ are. `Me` holds both places for the length of a tick.
 - `minds.blood` picks goals. A more urgent goal takes the legs or the eyes from a less urgent one, as
   in vanilla, and most goals think every other tick.
 - `walking.blood` moves the body along a path from `pathing`, with vanilla's acceleration and turns.
+- `gaits.blood` moves those that do not walk: fish, squid, bats and slimes. They have no goals or paths. The
+  `Way` in a kind's traits decides who thinks and moves for it.
 - `mobs.blood` is the rest of a tick: what hurts a mob, its death and loot, and when it vanishes.
 - `husbandry.blood` is what players do with animals by hand: feeding, breeding, shearing, dyeing, milking.
   `Game.use_on_entity` starts it. Sheep that graze and hens that lay are there too.
+- `golems.blood` builds golems from blocks and has what sets them apart from other mobs. `hatching.blood` lets
+  out what comes from eggs, spawn, dried ghasts and portals. `pkg/blocks` asks for both in `rules.effects`.
+- `endermen.blood` has whom endermen notice, how they teleport and the blocks that they carry (`Mob.haunt`).
+  `witches.blood` has the potions that witches throw and drink (`Mob.brew`).
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
