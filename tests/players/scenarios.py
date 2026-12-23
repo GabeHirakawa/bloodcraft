@@ -882,7 +882,10 @@ async def trident_storm(target: Target) -> None:
             fisher.dig(pit)
             await fisher.wait_for(lambda: fisher.block(pit) in protocol.AIR_STATES, "the pit")
         fisher.place_on((x, ground - 2, z))
-        pig = await fisher.wait_for(lambda: new(protocol.PIG_ENTITY), "the pig")
+        # Pigs of the world may come into view just now.
+        in_pit = lambda pig: math.dist(pig.position, (x + 0.5, ground - 1, z + 0.5)) < 1.5
+        pigs = lambda: [e for e in fisher.entities.values() if e.kind == protocol.PIG_ENTITY and e.id not in known and in_pit(e)]
+        pig = (await fisher.wait_for(pigs, "the pig"))[0]
         fisher.hold_enchanted(protocol.ITEMS["trident"], loyalty=3, channeling=1)
         # Lightning only answers a trident once the storm has come up, which takes five seconds or more.
         await fisher.wait_for(lambda: fisher.thunder > 0.95, "the thunder", 30)
@@ -898,7 +901,7 @@ async def trident_storm(target: Target) -> None:
                 # Not one that strikes somewhere by chance.
                 struck = struck or (is_hit() and bolt is not None and math.dist(bolt.position, pig.position) < 2)
                 await fisher.settle(0.05)
-        expect(is_hit(), f"no trident hit the pig, only {fisher.hits}")
+        expect(is_hit(), f"no trident hit the pig at {pig.position} from {fisher.position}, only {fisher.hits}")
         expect(struck, "no lightning struck the pig")
         await fisher.wait_for(lambda: not new(protocol.TRIDENT_ENTITY), "the trident to come back")
         fisher.command("weather clear")
