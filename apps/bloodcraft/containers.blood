@@ -27,6 +27,8 @@ pub struct Storage {
     /// The name that it got on an anvil.
     pub name: Option<nbt.Tag>
     pub machine: Machine
+    /// Whether it is among those that work every tick.
+    awake: bool
     /// The id in `minecraft:block_entity_type`.
     kind: u16
     /// Saved fields that nothing here uses.
@@ -38,6 +40,7 @@ pub enum Machine {
     None
     Furnace(machines.Furnace)
     BrewingStand(machines.BrewingStand)
+    Hopper(machines.Hopper)
 }
 
 @derive(Copy)
@@ -76,7 +79,7 @@ priv struct StorageKind {
 }
 
 @derive(Copy)
-priv enum Works { Store, ShulkerBox, Furnace(machines.FurnaceKind), BrewingStand }
+priv enum Works { Store, ShulkerBox, Furnace(machines.FurnaceKind), BrewingStand, Hopper }
 
 /// What is left of the block that just broke at `pos`.
 pub fn Containers.take_kept(mut containers: Containers, pos: world.BlockPos) -> Option<Storage> {
@@ -95,11 +98,16 @@ priv fn keeps_items(old: gamedata.Block, new: gamedata.Block) -> bool {
 /// Call this after every change of a block.
 pub fn Game.settle_storage(mut game: Game, pos: world.BlockPos, old: world.BlockState, new: world.BlockState) {
     let before = gamedata.block_of(old)
-    if before.block_entity() is .None || keeps_items(before, gamedata.block_of(new)) { return }
-    let _ = game.chunks.systems.containers.take_kept(pos)
-    if game.block_removed(pos, old) is .Some(storage) {
-        game.chunks.systems.containers.kept.insert(pos, storage)
+    let after = gamedata.block_of(new)
+    if keeps_items(before, after) { return }
+    if before.block_entity() is .Some(_) {
+        let _ = game.chunks.systems.containers.take_kept(pos)
+        if game.block_removed(pos, old) is .Some(storage) {
+            game.chunks.systems.containers.kept.insert(pos, storage)
+        }
     }
+    // Only now, or it would lose its slots with those of the block before.
+    if after == gamedata.block.HOPPER { game.chunks.systems.containers.add_hopper(pos) }
 }
 
 pub fn Containers.new() -> Containers { Containers { blocks: [], chunks: [], open: [], kept: [], busy: [] } }
@@ -109,8 +117,16 @@ pub fn Storage.new(kind: StorageKind) -> Storage {
         .Store | .ShulkerBox => .None,
         .Furnace(which) => .Furnace(machines.Furnace.new(which)),
         .BrewingStand => .BrewingStand(machines.BrewingStand.new()),
+        .Hopper => .Hopper(machines.Hopper.new()),
     }
-    Storage { slots: Vec.filled(kind.size, .None), name: .None, machine, kind: kind.entity, rest: nbt.Compound.new() }
+    Storage {
+        slots: Vec.filled(kind.size, .None)
+        name: .None
+        machine
+        awake: false
+        kind: kind.entity
+        rest: nbt.Compound.new()
+    }
 }
 
 pub fn Storage.is_empty(storage: Storage) -> bool { storage.slots.all({ slot => slot is .None }) }
@@ -156,7 +172,13 @@ priv fn storage_kind(block: gamedata.Block) -> Option<StorageKind> {
         return .Some(StorageKind { entity: kind, size: 9, menu: gamedata.menu.GENERIC_3X3, title: "container.dropper" })
     }
     if kind == gamedata.block_entity.HOPPER {
-        return .Some(StorageKind { entity: kind, size: 5, menu: gamedata.menu.HOPPER, title: "container.hopper" })
+        return .Some(StorageKind {
+            entity: kind
+            size: machines.HOPPER_SLOTS
+            menu: gamedata.menu.HOPPER
+            title: "container.hopper"
+            works_as: .Hopper
+        })
     }
     if kind == gamedata.block_entity.FURNACE {
         return .Some(furnace_like(kind, .Furnace, gamedata.menu.FURNACE, "container.furnace"))
@@ -235,7 +257,7 @@ pub fn Game.open_container(mut game: Game, who: u64, pos: world.BlockPos) -> boo
     game.unpack_loot(pos, .Some(who))
     let title = game.custom_name(pos) ?? protocol.Text.translated(kind.title).to_nbt()
     let menu: menus.MenuKind = match kind.works_as {
-        .Store => .Storage(kind.size.to_u8()),
+        .Store | .Hopper => .Storage(kind.size.to_u8()),
         .ShulkerBox => .ShulkerBox,
         .Furnace(which) => .Furnace(which.recipes()),
         .BrewingStand => .BrewingStand,
@@ -277,7 +299,7 @@ priv fn Game.is_covered(game: Game, pos: world.BlockPos) -> bool {
 }
 
 /// Where the other half of a double chest is, if this is one of two that belong together.
-priv fn Game.other_half(game: Game, pos: world.BlockPos, state: world.BlockState) -> Option<world.BlockPos> {
+pub fn Game.other_half(game: Game, pos: world.BlockPos, state: world.BlockState) -> Option<world.BlockPos> {
     let half = gamedata.property(state, "type")?
     let facing = gamedata.property(state, "facing")?
     if half == "single" { return .None }
@@ -380,20 +402,55 @@ pub fn Game.check_windows(mut game: Game) {
             now.push(OpenBlock { pos, block, viewers: 1 })
         }
     }
+    let counted: Vec<world.BlockPos> = []
     for each in now {
         let before = match earlier.find_index({ old => old.pos == each.pos && old.block == each.block }) {
             .Some(at) => earlier[at].viewers,
             .None => 0u32,
         }
+        if each.viewers != before && each.block == gamedata.block.TRAPPED_CHEST { counted.push(each.pos) }
         game.show_viewers(each, before)
     }
     for old in earlier {
         let is_open = now.any({ each => each.pos == old.pos && each.block == old.block })
         // A block that is gone makes no sound.
         if is_open || game.block_at(old.pos) != .Some(old.block) { continue }
+        if old.block == gamedata.block.TRAPPED_CHEST { counted.push(old.pos) }
         game.show_viewers(OpenBlock { viewers: 0, ..old }, old.viewers)
     }
     game.chunks.systems.containers.open = now
+    // Only now, because the power of a trapped chest is the number of its viewers.
+    for pos in counted { game.update_power(pos) }
+}
+
+/// How strongly a comparator reads the block at `pos`: from 0 when empty to 15 when full. `.None` if
+/// it cannot hold items. Loot that nobody has seen yet does not count.
+pub fn Game.fullness(game: Game, pos: world.BlockPos) -> Option<u8> {
+    let state = game.chunks.block(pos)?
+    let kind = storage_kind(gamedata.block_of(state))?
+    let parts: Vec<world.BlockPos> = [pos]
+    if game.other_half(pos, state) is .Some(other) { parts.push(other) }
+    // A chest that cannot open gives no signal.
+    if gamedata.property(state, "type") is .Some(_) && parts.any({ part => game.is_covered(part) }) {
+        return .Some(0)
+    }
+    let filled: f32 = 0.0
+    for part in parts {
+        let .Some(storage) = game.chunks.systems.containers.blocks.get_view(part) else { continue }
+        for slot in storage.slots {
+            if slot is .Some(stack) { filled += stack.count.to_f32() / stack.max_stack().to_f32() }
+        }
+    }
+    if filled == 0.0 { return .Some(0) }
+    .Some((filled / (kind.size * parts.len()).to_f32() * 14.0).floor().to_u8() + 1)
+}
+
+/// How many players look into the block at `pos`, up to 15.
+pub fn Game.viewers_of(game: Game, pos: world.BlockPos) -> u8 {
+    for each in game.chunks.systems.containers.open {
+        if each.pos == pos { return std.num.min(each.viewers, 15).to_u8() }
+    }
+    0
 }
 
 /// Lets everyone nearby see and hear that a block opened or closed.
@@ -489,7 +546,8 @@ pub fn Game.block_removed(mut game: Game, pos: world.BlockPos, old: world.BlockS
     for i in 0..game.players.len() {
         if game.players[i].window.source.shows(pos) { game.dismiss_window(i) }
     }
-    game.unpack_loot(pos)
+    // This can run in the middle of a change of blocks, which tells the comparators itself.
+    let _ = game.roll_loot(pos, .None)
     let .Some(storage) = game.chunks.systems.containers.take(pos) else { return .None }
     if gamedata.block_of(old).block_entity() != .Some(gamedata.block_entity.SHULKER_BOX) {
         for slot in mut storage.slots {
