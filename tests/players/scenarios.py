@@ -8,7 +8,7 @@ import secrets
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from . import protocol
+from . import operators, protocol
 from .client import Connection, Entity, Player, Position, Refused, Stack, status
 
 
@@ -20,6 +20,10 @@ class Target:
     def player(self, role: str, **options: object) -> Player:
         # Fresh names, because servers remember where a player left.
         return Player(self.host, self.port, f"{role}_{secrets.token_hex(3)}", **options)  # type: ignore[arg-type]
+
+    def operator(self) -> Player:
+        """The one player who may use every command. Two of them at once push each other out."""
+        return Player(self.host, self.port, operators.NAME)
 
 
 Scenario = Callable[[Target], Awaitable[None]]
@@ -196,6 +200,56 @@ async def private_message(target: Target) -> None:
         await alice.wait_for(lambda: [line for line in alice.chat if text in line.text], "a copy for the sender")
         await eve.settle(0.3)
         expect(not any(text in line.text for line in eve.chat), "a private message reached someone else")
+
+
+@scenario
+async def operator_items(target: Target) -> None:
+    """An operator hands out and takes items and experience."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        chief.command("clear")
+        chief.command(f"give {bob.name} stone 70")
+        await _expect_slots(bob, {36: stack("stone", 64), 37: stack("stone", 6)})
+        chief.command(f"clear {bob.name} stone 10")
+        await _expect_slots(bob, {36: stack("stone", 54), 37: stack("stone", 6)})
+        chief.command("give @s dirt")
+        await _expect_slots(chief, {36: stack("dirt")})
+        chief.command(f"experience set {bob.name} 7 levels")
+        await bob.wait_for(lambda: bob.levels == 7, "seven levels")
+        chief.command(f"clear {bob.name}")
+        await _expect_slots(bob, {})
+
+
+@scenario
+async def operator_players(target: Target) -> None:
+    """An operator changes a player's game mode, moves them and sends them away."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        chief.command(f"tp {bob.name} 100.5 150 -20.5")
+        await bob.wait_for(lambda: bob.position == (100.5, 150, -20.5), "being teleported")
+        chief.command(f"gamemode spectator {bob.name}")
+        await bob.wait_for(lambda: bob.game_mode == 3, "spectator mode")
+        chief.command(f"kick {bob.name} time to go")
+        try:
+            await bob.wait_for(lambda: False, "being kicked")
+        except Refused as refused:
+            expect("time to go" in str(refused), f"the reason is {refused}")
+
+
+@scenario
+async def operator_blocks(target: Target) -> None:
+    """An operator places and copies blocks, which everyone sees."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, y, z = _building_site(bob)
+        stone, air = protocol.BLOCKS["stone"], protocol.BLOCKS["air"]
+        chief.command(f"tp @s {bob.name}")
+        chief.command(f"fill {x} {y + 20} {z} {x + 1} {y + 20} {z} stone")
+        await bob.wait_for(lambda: bob.block((x + 1, y + 20, z)) == stone, "two blocks of stone")
+        chief.command(f"clone {x} {y + 20} {z} {x + 1} {y + 20} {z} {x} {y + 22} {z} replace move")
+        await bob.wait_for(lambda: bob.block((x + 1, y + 22, z)) == stone, "the moved stone")
+        await bob.wait_for(lambda: bob.block((x, y + 20, z)) == air, "the stone to leave its place")
+        chief.command(f"setblock {x} {y + 22} {z} air")
+        await bob.wait_for(lambda: bob.block((x, y + 22, z)) == air, "the stone to vanish")
+        chief.command(f"fill {x} {y + 22} {z} {x + 1} {y + 22} {z} air")
+        await bob.wait_for(lambda: bob.block((x + 1, y + 22, z)) == air, "the rest to vanish")
 
 
 @scenario
