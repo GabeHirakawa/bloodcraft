@@ -52,6 +52,9 @@ do not allocate.
   `gamedata.sound.BLOCK_STONE_BREAK`, `gamedata.block_tag.LOGS`.
 - `facts(state)` answers light, collision, piston and heightmap questions about a state.
   `property` and `with_property` read and change its properties.
+- `Item` knows what a plain stack does: stack size, wear, food, mining speed, attribute modifiers,
+  fuel. `Recipe` lists crafting, cooking, stonecutting and smithing recipes, and `brew` answers for
+  brewing stands. Matching a crafting grid is a game rule, so it is not here.
 - `synced_registry(i)` lists the registries to send during configuration, in order.
 
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read

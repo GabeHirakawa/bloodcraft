@@ -1,0 +1,261 @@
+namespace datagen
+
+/// A recipe from the data pack, by its file's name.
+pub struct NamedRecipe { pub name: str, pub json: std.json.Value }
+
+/// The data pack's folder of recipes, and the folder of brewing recipes in it.
+pub const RECIPE_FOLDER: str = "generated/data/minecraft/recipe"
+pub const BREWING_FOLDER: str = "generated/data/minecraft/recipe/brewing"
+
+/// Every recipe directly in `directory`, in name order. Fails on a folder nobody planned for, so
+/// that a new Minecraft version cannot hide recipes in one.
+pub fn load_recipes(work: str, directory: str) -> Vec<NamedRecipe>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Unexpected }
+{
+    let recipes: Vec<NamedRecipe> = []
+    for entry in std.sys.Fs.list(std.path.join(work, directory))? {
+        if "$directory/${entry.name}" == BREWING_FOLDER { continue }
+        if !entry.name.ends_with(".json") {
+            fail Unexpected { message: "unexpected $directory/${entry.name}" }
+        }
+        let name = "minecraft:${entry.name[..entry.name.len() - 5]}"
+        recipes.push(NamedRecipe { name, json: load<std.json.Value>(work, "$directory/${entry.name}")? })
+    }
+    recipes.sort_by { a, b => a.name.cmp(b.name) }
+    recipes
+}
+
+/// The ingredients and lists of all recipes so far.
+priv struct Ingredients { rows: Vec<str>, listed: Vec<u64> }
+
+pub fn recipes_file(registries: Registries, sets: Vec<RegistryTags>, recipes: Vec<NamedRecipe>)
+    -> Vec<u8> fails { Unexpected }
+{
+    let rows: Vec<str> = []
+    let ingredients = Ingredients { rows: [], listed: [] }
+    for recipe in recipes {
+        let json = recipe.json.clone()
+        let kind = text(json, "type").replace("minecraft:", "")
+        let first = ingredients.rows.len()
+        let width: u64 = 0
+        if kind == "crafting_shaped" {
+            width = push_pattern(registries, sets, recipe, mut ingredients)?
+        } else if kind == "crafting_shapeless" {
+            let .Some(list) = json.get_view("ingredients") else {
+                fail Unexpected { message: "${recipe.name} has no ingredients" }
+            }
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(one) {
+                    push_ingredient(registries, sets, one, mut ingredients)?
+                }
+            }
+        } else {
+            for path in ingredient_fields(kind)? {
+                let .Some(one) = at_path(json, path) else {
+                    fail Unexpected { message: "${recipe.name} has no $path" }
+                }
+                push_ingredient(registries, sets, one, mut ingredients)?
+            }
+        }
+
+        let item = Option<str>.None
+        let count: u64 = 1
+        let effect = Option<str>.None
+        let effect_ticks: u64 = 0
+        if json.get_view("result") is .Some(result) {
+            if result.get_view("id") is .Some(id) { item = id.as_str() }
+            count = number(result, "count", 1)
+            if result.get_view("components") is .Some(components) {
+                let stew = "minecraft:suspicious_stew_effects"
+                let .Some(effects) = components.get_view(stew) else {
+                    fail Unexpected { message: "${recipe.name} makes an item with new components" }
+                }
+                if components.len() != 1 || effects.len() != 1 {
+                    fail Unexpected { message: "${recipe.name} makes an item with new components" }
+                }
+                if effects.at_view(0) is .Some(one) {
+                    effect = .Some(text(one, "id"))
+                    effect_ticks = number(one, "duration", 160)
+                }
+            }
+        }
+        let max_material: u64 = 1
+        // `gamedata.Recipe.max_material` promises that the result grows with the material.
+        let grows = match json.get_view("add_material_count_to_result") {
+            .Some(flag) => flag.as_bool() ?? false,
+            .None => false,
+        }
+        if json.get_view("material_count") is .Some(range) {
+            if number(range, "min", 0) == 1 { max_material = number(range, "max", 1) }
+        }
+        let counts = json.get_view("material_count") is .Some(_)
+        if grows != counts || counts != (max_material > 1) {
+            fail Unexpected { message: "${recipe.name} counts its material in a new way" }
+        }
+        let pattern = Option<str>.None
+        if kind == "smithing_trim" { pattern = .Some(text(json, "pattern")) }
+        let experience: f64 = 0.0
+        if json.get_view("experience") is .Some(x) { experience = x.as_f64() ?? 0.0 }
+
+        let cook_ticks = number(json, "cookingtime", 0)
+        if cooks(kind) && cook_ticks == 0 {
+            fail Unexpected { message: "${recipe.name} has no cookingtime" }
+        }
+
+        let row = "RecipeRow { name: \"${recipe.name}\", kind: RecipeKind.${variant(kind)}"
+        row.push(", group: \"${text(json, "group")}\", width: $width")
+        row.push(", first_ingredient: $first")
+        row.push(", ingredient_count: ${ingredients.rows.len() - first}")
+        row.push(", result: ${registries.id_or_none("minecraft:item", item)?}")
+        row.push(", result_count: $count, max_material: $max_material")
+        row.push(", effect: ${registries.id_or_none("minecraft:mob_effect", effect)?}")
+        row.push(", effect_ticks: $effect_ticks")
+        row.push(", cook_ticks: $cook_ticks")
+        row.push(", experience: ${float(experience)}")
+        row.push(", trim_pattern: ${registries.id_or_none("minecraft:trim_pattern", pattern)?} }")
+        rows.push(move row)
+    }
+    expect_u16(ingredients.rows.len(), "recipe ingredients")?
+
+    let source = Source.new("gamedata")
+    source.rows("RECIPES", "RecipeRow", rows)
+    source.rows("INGREDIENTS", "Matcher", ingredients.rows)
+    source.numbers("LISTED_ITEMS", "u16", ingredients.listed)
+    Source.finish(move source)
+}
+
+pub fn brewing_file(registries: Registries, recipes: Vec<NamedRecipe>) -> Vec<u8>
+    fails { Unexpected }
+{
+    let rows: Vec<str> = []
+    for recipe in recipes {
+        let input = potion(
+            registries, recipe, "input/item", "input/potion_contents/potions",
+        )?
+        let output = potion(
+            registries, recipe, "output/id", "output/components/minecraft:potion_contents/potion",
+        )?
+        let reagent = registries.id("minecraft:item", text_at(recipe, "reagent/item")?)?
+        rows.push("BrewingRow { input: $input, reagent: Item { id: $reagent }, output: $output }")
+    }
+    let source = Source.new("gamedata")
+    source.rows("BREWING", "BrewingRow", rows)
+    Source.finish(move source)
+}
+
+/// A `gamedata.Potion` from the names at two paths of a brewing recipe.
+priv fn potion(registries: Registries, recipe: NamedRecipe, item: str, contents: str) -> str
+    fails { Unexpected }
+{
+    let item_id = registries.id("minecraft:item", text_at(recipe, item)?)?
+    let potion_id = registries.id("minecraft:potion", text_at(recipe, contents)?)?
+    "Potion { item: Item { id: $item_id }, contents: $potion_id }"
+}
+
+priv fn text_at(recipe: NamedRecipe, path: str) -> str fails { Unexpected } {
+    if at_path(recipe.json, path) is .Some(value) {
+        if value.as_str() is .Some(found) { return found }
+    }
+    fail Unexpected { message: "${recipe.name} has no text at $path" }
+}
+
+priv fn cooks(kind: str) -> bool {
+    match kind {
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" => true,
+        _ => false,
+    }
+}
+
+/// The fields that hold each kind's ingredients, in the order `gamedata.RecipeKind` documents.
+priv fn ingredient_fields(kind: str) -> Vec<str> fails { Unexpected } {
+    match kind {
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" | "stonecutting" => ["ingredient"],
+        "smithing_transform" | "smithing_trim" => ["template", "base", "addition"],
+        "crafting_transmute" => ["input", "material"],
+        "crafting_dye" | "crafting_special_firework_star_fade" => ["target", "dye"],
+        "crafting_imbue" | "crafting_special_bookcloning" => ["source", "material"],
+        "crafting_decorated_pot" => ["back", "left", "right", "front"],
+        "crafting_special_repairitem" => [],
+        "crafting_special_mapextending" => ["map", "material"],
+        "crafting_special_bannerduplicate" => ["banner"],
+        "crafting_special_shielddecoration" => ["banner", "target"],
+        "crafting_special_firework_rocket" => ["shell", "fuel", "star"],
+        "crafting_special_firework_star" => [
+            "fuel", "dye", "trail", "twinkle", "shapes/large_ball", "shapes/star",
+            "shapes/creeper", "shapes/burst",
+        ],
+        _ => fail Unexpected { message: "unknown recipe type $kind" },
+    }
+}
+
+/// Adds a shaped recipe's cells and returns its width.
+priv fn push_pattern(
+    registries: Registries, sets: Vec<RegistryTags>, recipe: NamedRecipe, mut ingredients: Ingredients,
+) -> u64 fails { Unexpected } {
+    let width: u64 = 0
+    let .Some(cells) = recipe.json.get_view("key") else {
+        fail Unexpected { message: "${recipe.name} has no key" }
+    }
+    if recipe.json.get_view("pattern") is .Some(lines) {
+        for y in 0..lines.len() {
+            let line = match lines.at_view(y) { .Some(l) => l.as_str() ?? "", .None => "" }
+            if y > 0 && line.len() != width {
+                fail Unexpected { message: "${recipe.name} has rows of different widths" }
+            }
+            width = line.len()
+            for x in 0..width {
+                if line.byte(x) == ' ' {
+                    ingredients.rows.push("Matcher.Nothing")
+                } else {
+                    let .Some(one) = cells.get_view(line[x..x + 1]) else {
+                        fail Unexpected { message: "${recipe.name} does not say what a cell is" }
+                    }
+                    push_ingredient(registries, sets, one, mut ingredients)?
+                }
+            }
+        }
+    }
+    if width == 0 { fail Unexpected { message: "${recipe.name} has no pattern" } }
+    width
+}
+
+/// Adds an ingredient: an item, a tag after `#`, or a list of items.
+priv fn push_ingredient(
+    registries: Registries, sets: Vec<RegistryTags>, one: std.json.Value, mut ingredients: Ingredients,
+) fails { Unexpected } {
+    if one.as_str() is .Some(spec) {
+        ingredients.rows.push(matcher(registries, sets, "minecraft:item", spec)?)
+        return
+    }
+    let first = ingredients.listed.len()
+    for i in 0..one.len() {
+        let name = match one.at_view(i) { .Some(n) => n.as_str() ?? "", .None => "" }
+        ingredients.listed.push(registries.id("minecraft:item", name)?)
+    }
+    ingredients.rows.push(
+        "Matcher.Listed(ItemList { first: $first, count: ${one.len()} })"
+    )
+}
+
+/// The value under keys separated by `/`.
+priv fn at_path(json: std.json.Value, path: str) -> Option<std.json.Value> {
+    let value = json.clone()
+    for key in path.split("/") {
+        let next = match value.get_view(key) {
+            .Some(inner) => Option.Some(inner.to_owned()),
+            .None => Option<std.json.Value>.None,
+        }
+        let .Some(inner) = move next else { return .None }
+        value = move inner
+    }
+    .Some(move value)
+}
+
+/// A text field, or empty if there is none.
+priv fn text(json: std.json.Value, key: str) -> str {
+    match json.get_view(key) { .Some(value) => value.as_str() ?? "", .None => "" }
+}
+
+priv fn number(json: std.json.Value, key: str, otherwise: u64) -> u64 {
+    match json.get_view(key) { .Some(value) => value.as_u64() ?? otherwise, .None => otherwise }
+}
