@@ -712,7 +712,7 @@ async def enchanted_sword(target: Target) -> None:
         await knight.wait_for(lambda: cow.id not in knight.entities, "the cow to die")
 
 
-async def _workshop(player: Player) -> Position:
+async def _workshop(player: Player, suits: Callable[[Position], bool] = lambda _: True) -> Position:
     """Hovers over level ground that is far enough from where the others are to leave holes in it."""
     assert player.position is not None
     x, y, z = player.position
@@ -720,7 +720,7 @@ async def _workshop(player: Player) -> Position:
     cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
     around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
     await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
-    x, ground, z = await _clearing(player)
+    x, ground, z = await _clearing(player, suits)
     # Across above the trees, and then straight down.
     await player.walk_to(x + 0.5, player.position[1], z + 0.5, step=0.9)
     await player.walk_to(x + 0.5, ground + 4, z + 0.5, step=0.9)
@@ -765,19 +765,6 @@ async def splash_potions(target: Target) -> None:
         find = lambda: next((e for e in brewer.entities.values() if e.kind == protocol.CLOUD_ENTITY), None)
         cloud = await brewer.wait_for(find, "the cloud")
         expect(abs(cloud.position[1] - ground - 1) < 0.5, f"the cloud is at {cloud.position}")
-
-
-async def _put(player: Player, block: str, below: Position) -> None:
-    """Places a block on another, again if someone stands in its way."""
-    x, y, z = below
-    player.hold(protocol.ITEMS[block])
-    for _ in range(10):
-        await player.settle(0.2)
-        player.place_on(below)
-        await player.settle(0.3)
-        if player.block((x, y + 1, z)) == protocol.BLOCKS[block]:
-            return
-    raise AssertionError(f"no {block} at {(x, y + 1, z)}, but {player.block((x, y + 1, z))}")
 
 
 @scenario
@@ -850,6 +837,10 @@ async def archery(target: Target) -> None:
         await _come_to_rest(archer, arrow)
         expect(ground < arrow.position[1] < ground + 1.2, f"the arrow stopped at {arrow.position}")
 
+        # Between walls the cow cannot walk away under a tree.
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            await _put(archer, "stone", await _put(archer, "stone", (x + dx, ground, z + dz)))
+        archer.select(0)
         known = set(archer.entities)
         archer.hold(protocol.ITEMS["cow_spawn_egg"])
         archer.place_on((x, ground, z))
@@ -860,8 +851,6 @@ async def archery(target: Target) -> None:
         for _ in range(8):
             if is_hit():
                 break
-            await archer.walk_to(cow.position[0], cow.position[1] + 5, cow.position[2])
-            await archer.settle(0.2)
             await _shoot(archer, *_aim(archer, (cow.position[0], cow.position[1] + 0.7, cow.position[2])))
             await archer.settle(0.5)
         expect(is_hit(), f"no arrow hit the cow, only {archer.hits}")
@@ -871,18 +860,19 @@ async def archery(target: Target) -> None:
 async def ender_pearl(target: Target) -> None:
     """A pearl takes its thrower to where it lands."""
     async with target.player("wanderer") as wanderer:
-        x, ground, z = await _workshop(wanderer)
+        spot = await _workshop(wanderer, lambda spot: _open_side(wanderer, spot, 5) is not None)
+        dx, dz = _open_side(wanderer, spot, 5) or (0, 0)
         wanderer.hold(protocol.ITEMS["ender_pearl"])
         await wanderer.settle(0.3)
         before, moves = wanderer.position, wanderer.teleports
         assert before is not None
-        wanderer.use(0, 60)
+        wanderer.use(math.degrees(math.atan2(-dx, dz)), 60)
         find = lambda: next((e for e in wanderer.entities.values() if e.kind == protocol.PEARL_ENTITY and e.data == wanderer.entity_id), None)
         pearl = await wanderer.wait_for(find, "the pearl")
         expect(1.3 < math.hypot(*pearl.velocity) < 1.7, f"the pearl left at {pearl.velocity}")
         await wanderer.wait_for(lambda: wanderer.teleports > moves, "the pearl to land")
         assert wanderer.position is not None
-        way = wanderer.position[2] - before[2]
+        way = dx * (wanderer.position[0] - before[0]) + dz * (wanderer.position[2] - before[2])
         expect(1 < way < 5 and wanderer.position[1] < before[1], f"the pearl led from {before} to {wanderer.position}")
 
 
@@ -1264,8 +1254,14 @@ async def _put(player: Player, name: str, ground: Position | None = None) -> Pos
         await player.wait_for(lambda: player.block(spot) == 0, f"the plant at {spot} to break")
     player.select(8)
     player.set_creative(44, protocol.ITEMS[name], 1)
-    player.place_on(ground)
-    await player.wait_for(lambda: player.block(spot) not in protocol.AIR_STATES, f"a {name} at {spot}")
+    for _ in range(20):
+        player.place_on(ground)
+        await player.settle(0.2)
+        if player.block(spot) not in protocol.AIR_STATES:
+            break
+        await player.settle(0.3)  # An animal may stand there.
+    else:
+        raise AssertionError(f"no {name} at {spot}")
     player.set_creative(44, 0, 0)
     return spot
 
