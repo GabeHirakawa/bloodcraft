@@ -1,0 +1,144 @@
+/// The cipher around a connection in online mode: AES-128 in 8-bit feedback mode.
+///
+/// `std.crypto` offers AES only as part of AES-GCM, so the block cipher is here. It looks up tables,
+/// which leaks a little about the key to someone who can time this machine's cache. The key guards
+/// one game connection, and constant-time code is far slower one block at a time.
+namespace protocol
+
+/// One direction of an encrypted connection. The order of calls matters: each byte depends on those
+/// before it.
+pub struct StreamCipher {
+    priv round_keys: [u32; 44]
+    /// The last 16 bytes of ciphertext.
+    priv high: u64
+    priv low: u64
+}
+
+/// Traps unless `key` and `start` have 16 bytes.
+pub fn StreamCipher.new(key: [u8], start: [u8]) -> StreamCipher
+    requires key.len == 16 && start.len == 16
+{
+    let r = std.bytes.Reader.new(start)
+    StreamCipher { round_keys: expand_key(key), high: r.u64_be() ?? 0, low: r.u64_be() ?? 0 }
+}
+
+/// Encrypts `bytes` in place.
+pub fn StreamCipher.encrypt(mut cipher: StreamCipher, mut bytes: [u8]) {
+    let high = cipher.high
+    let low = cipher.low
+    for i in 0..bytes.len {
+        let sent = bytes[i] ^ mask(cipher.round_keys, high, low)
+        bytes[i] = sent
+        high = high << 8 | low >> 56
+        low = low << 8 | sent.to_u64()
+    }
+    cipher.high = high
+    cipher.low = low
+}
+
+/// Decrypts `bytes` in place.
+pub fn StreamCipher.decrypt(mut cipher: StreamCipher, mut bytes: [u8]) {
+    let high = cipher.high
+    let low = cipher.low
+    for i in 0..bytes.len {
+        let received = bytes[i]
+        bytes[i] = received ^ mask(cipher.round_keys, high, low)
+        high = high << 8 | low >> 56
+        low = low << 8 | received.to_u64()
+    }
+    cipher.high = high
+    cipher.low = low
+}
+
+/// The first byte of the encrypted block, the only one this mode uses. That lets the last two
+/// rounds skip the rest of the block.
+priv fn mask(keys: [u32; 44], high: u64, low: u64) -> u8 {
+    let a = (high >> 32).to_u32() ^ keys[0]
+    let b = (high & 0xFFFF_FFFF).to_u32() ^ keys[1]
+    let c = (low >> 32).to_u32() ^ keys[2]
+    let d = (low & 0xFFFF_FFFF).to_u32() ^ keys[3]
+    let at: u64 = 4
+    while at < 36 {
+        let e = column(a, b, c, d) ^ keys[at]
+        let f = column(b, c, d, a) ^ keys[at + 1]
+        let g = column(c, d, a, b) ^ keys[at + 2]
+        d = column(d, a, b, c) ^ keys[at + 3]
+        a = e
+        b = f
+        c = g
+        at += 4
+    }
+    let last = column(a, b, c, d) ^ keys[36]
+    SBOX[(last >> 24).to_u64()] ^ (keys[40] >> 24).to_u8()
+}
+
+/// One column after a round's SubBytes, ShiftRows and MixColumns.
+@inline
+priv fn column(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    ROUND[(a >> 24).to_u64()]
+        ^ ROUND[(b >> 16 & 0xFF).to_u64()].rotate_right(8)
+        ^ ROUND[(c >> 8 & 0xFF).to_u64()].rotate_right(16)
+        ^ ROUND[(d & 0xFF).to_u64()].rotate_right(24)
+}
+
+priv fn expand_key(key: [u8]) -> [u32; 44] requires key.len == 16 {
+    let keys: [u32; 44] = [0; 44]
+    let r = std.bytes.Reader.new(key)
+    for i in 0u64..4 { keys[i] = r.u32_be() ?? 0 }
+    let round: u8 = 1
+    for i in 4u64..44 {
+        let word = keys[i - 1]
+        if i % 4 == 0 {
+            word = substitute(word.rotate_left(8)) ^ round.to_u32() << 24
+            round = double(round)
+        }
+        keys[i] = keys[i - 4] ^ word
+    }
+    keys
+}
+
+priv fn substitute(word: u32) -> u32 {
+    SBOX[(word >> 24).to_u64()].to_u32() << 24
+        | SBOX[(word >> 16 & 0xFF).to_u64()].to_u32() << 16
+        | SBOX[(word >> 8 & 0xFF).to_u64()].to_u32() << 8
+        | SBOX[(word & 0xFF).to_u64()].to_u32()
+}
+
+/// Multiplies by x in AES's field.
+priv fn double(value: u8) -> u8 {
+    (value & 0x7F) << 1 ^ (if value >= 0x80 { 0x1B } else { 0 })
+}
+
+/// The S-box, by walking the field with a generator and its inverse in step (FIPS 197, 5.1.1).
+priv fn make_sbox() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let value: u8 = 1
+    let inverse: u8 = 1
+    for _ in 0..255 {
+        value = value ^ double(value)
+        inverse ^= (inverse & 0x7F) << 1
+        inverse ^= (inverse & 0x3F) << 2
+        inverse ^= (inverse & 0x0F) << 4
+        if inverse >= 0x80 { inverse ^= 0x09 }
+        let turned = inverse ^ inverse.rotate_left(1) ^ inverse.rotate_left(2) ^ inverse.rotate_left(3)
+            ^ inverse.rotate_left(4)
+        out[value.to_u64()] = turned ^ 0x63
+    }
+    out[0] = 0x63
+    out
+}
+
+/// SubBytes and MixColumns of a byte in the first row, as a big-endian column.
+priv fn make_round() -> [u32; 256] {
+    let sbox = make_sbox()
+    let out: [u32; 256] = [0; 256]
+    for i in 0u64..256 {
+        let s = sbox[i]
+        let two = double(s)
+        out[i] = two.to_u32() << 24 | s.to_u32() << 16 | s.to_u32() << 8 | (two ^ s).to_u32()
+    }
+    out
+}
+
+priv const SBOX: [u8; 256] = make_sbox()
+priv const ROUND: [u32; 256] = make_round()

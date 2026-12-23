@@ -116,6 +116,8 @@ sockets <-> network task <-> channels <-> game task <-> channels <-> workers
 
 - The network task turns bytes into typed packets and hands them over in order. It drops a connection
   that breaks the protocol or stops reading.
+- Four account tasks ask Mojang whether players own their accounts, because an answer can take
+  seconds. The session waits in between and the network task goes on.
 - Workers get owned values and give back owned values. The game task installs a loaded chunk at the
   start of a tick.
 
