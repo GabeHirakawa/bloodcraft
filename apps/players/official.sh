@@ -11,18 +11,14 @@ if [ $# -lt 5 ] || [ "$1" != --accept-eula ]; then
     sed -n 's/^# //; 2,4p' "$0" >&2
     exit 2
 fi
+root=$(cd "$(dirname "$0")/../.." && pwd)
 players=$(realpath "$2") world=$4 port=$5
 mkdir -p "$3"
 cd "$3"
 shift 5
 java=${JAVA_HOME:+$JAVA_HOME/bin/}java
 
-# 26.4.1
-sha1=20079a472e74225dc17f924ae69eb7710b372f58
-if ! echo "$sha1  server.jar" | sha1sum --check --status 2>/dev/null; then
-    curl -fsS --retry 3 -o server.jar "https://piston-data.mojang.com/v1/objects/$sha1/server.jar"
-    echo "$sha1  server.jar" | sha1sum --check --quiet
-fi
+"$root/tools/official/download.sh" .
 
 # On peaceful, players in survival mode heal too fast to look at.
 case " $* " in
