@@ -278,8 +278,8 @@ others in the same tick.
 
 1. **Messages from players.** `Game.handle` in `actions.blood` only sends each packet to the file
    that knows its rules.
-2. **The world moves on.** Time and weather today; scheduled and random block ticks, then entities, go here,
-   before `send_block_changes`.
+2. **The world moves on.** Time and weather today; scheduled and random block ticks, then
+   entities, go here, before `send_block_changes`.
 3. **Players hear about it**: changed blocks, entities that moved, chunks, pings.
 4. `flush` hands every player's packets to the network task.
 
@@ -288,6 +288,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
+| Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file |
+| Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |

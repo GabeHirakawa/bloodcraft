@@ -23,6 +23,8 @@ entry when the pinned compiler no longer needs it.
 - `std.crypto` has no AES block or stream cipher, only AES-GCM, and the intrinsic behind it is for the
   standard library alone. `pkg/protocol/cipher.blood` has the AES-CFB8 that Minecraft needs, at about
   25 MB/s on one core.
+- A pattern cannot name a `str` constant; compare in a guard, as `_ if name == OPS_FILE` does.
+- `std.os.peer_addr` only knows IPv4. A player who joins over IPv6 has no address that a ban could name.
 - A pattern cannot bind a mutable view into an `Option`. `take` the value, change it and put it back.
 - Two traits in the workspace with a method of the same name make a dot call on a generic value ambiguous
   (`dot_call`), even in a package that does not depend on both. Give trait methods names of their own:
