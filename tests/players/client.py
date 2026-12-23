@@ -859,10 +859,17 @@ class Player:
         self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
         return self._sequence
 
-    def dig(self, pos: Position) -> int:
-        """Start breaking a block, which is all a creative player needs."""
+    def use(self, yaw: float, pitch: float) -> int:
+        """Use the held item on whatever is in this direction."""
         self._sequence += 1
-        self.connection.send("player_action", Writer().varint(0).block_pos(pos).u8(1).varint(self._sequence))
+        self.look(yaw, pitch)
+        self.connection.send("use_item", Writer().varint(0).varint(self._sequence).f32(yaw).f32(pitch))
+        return self._sequence
+
+    def dig(self, pos: Position, action: int = 0) -> int:
+        """Start breaking a block, which is all a creative player needs. Action 3 says that it broke."""
+        self._sequence += 1
+        self.connection.send("player_action", Writer().varint(action).block_pos(pos).u8(1).varint(self._sequence))
         return self._sequence
 
     def block(self, pos: Position) -> int | None:

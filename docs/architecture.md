@@ -7,7 +7,7 @@ A package may depend only on packages above it in this table.
 | Package | Holds | I/O | Owner thread |
 |---|---|---|---|
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
-| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
+| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses, and the text form that commands take | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
 | `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
@@ -130,8 +130,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
-- `read_feature_kind` in `decoration_load.blood` lists the kinds of features that we can make. A
-  feature with a part of another kind is left out as a whole.
+- `read_feature_kind` in `decoration_load.blood` and `read_landform` in `landform_load.blood` list the
+  kinds of features that we can make. A feature with a part of another kind is left out as a whole.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -306,8 +306,8 @@ others in the same tick.
 
 1. **Messages from players.** `Game.handle` in `actions.blood` only sends each packet to the file
    that knows its rules.
-2. **The world moves on.** Time and weather today; scheduled and random block ticks, then
-   entities, go here, before `send_block_changes`.
+2. **The world moves on.** Time and weather, then players, scheduled and random block ticks,
+   and entities, all before `send_block_changes`.
 3. **Players hear about it**: changed blocks, entities that moved, chunks, pings.
 4. `flush` hands every player's packets to the network task.
 
@@ -322,14 +322,18 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
-| Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
+| Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
+| Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in
   a package without I/O under `pkg/`.
-- Change blocks only with `ChunkStore.set_block`. It records what to tell players and to encode again.
+- Change blocks with `game.change_block`, `place_state` or `destroy_block`, so that everything around
+  reacts. For anything else in `blocks.Rules`, take them with `game.chunks.lend_rules()` and give them
+  back with `game.finish_rules`, which also does what they asked for. Only the rules themselves use
+  `ChunkStore.set_block`, which records what to tell players and to encode again.
 - Build a packet once with `game.packets()` and append it to everyone who needs it. For what happens
   to an entity, `send_to_watchers` does that.
 - New packets go in `pkg/protocol`: clientbound ones as methods of `Packets`, in a file per subject.
