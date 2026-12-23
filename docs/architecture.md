@@ -163,6 +163,10 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `generate` also answers what the chunk's chests, spawners, bee nests and the like hold, in the format of
   saves, from `contents.blood`. The app takes it in like the block entities of a chunk that was saved. A
   chest has the name of a loot table and vanilla's seed for it, so it gives the same items as there.
+- Fluids that border on air, such as a spring in a cave wall, begin to flow once a chunk and all around it are
+  in the world. `Generated.restless` lists them, together with water that will bubble over magma, but without
+  those that are shut in. The list travels in the chunk's field `PostProcessing`, as in saves of the
+  official server, and `blocks.Rules.start_block` starts each one.
 - `inhabitants.blood` moves in those who live in structures, and minecarts, item frames and End crystals.
   They stand where vanilla's do, but what vanilla rolls when a mob spawns, such as the profession of a
   villager or the color of a cat, isn't done. The app gets them as saved entities, which it wakes with the chunk.
