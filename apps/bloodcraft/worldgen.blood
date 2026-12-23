@@ -2,14 +2,27 @@
 namespace bloodcraft
 
 /// How a world is made. It never changes, so the workers share it.
-pub enum ChunkSource {
-    /// Vanilla's classic superflat. It needs no files.
-    Flat
-    Terrain { overworld: terrain.WorldGenerator }
+pub struct ChunkSource {
+    /// By the index of the dimension. A dimension without one is flat, which needs no files.
+    generators: Vec<Option<terrain.WorldGenerator>>
 }
 
 /// What one worker keeps between the chunks that it makes.
-pub struct ChunkMaker { priv scratch: Option<terrain.ChunkScratch> }
+pub struct ChunkMaker {
+    /// By the index of the dimension, from the first chunk there on: they are large.
+    scratches: Vec<Option<terrain.ChunkScratch>>
+}
+
+/// Chunks that are half done, for each dimension by its index. All workers share them.
+pub fn new_chunk_pools() -> Vec<Vec<std.sync.Mutex<terrain.PoolBucket>>> {
+    let pools: Vec<Vec<std.sync.Mutex<terrain.PoolBucket>>> = Vec.new_linear()
+    for _ in world.DIMENSIONS { pools.push_linear(terrain.new_chunk_pool()) }
+    pools
+}
+
+pub fn release_chunk_pools(move pools: Vec<Vec<std.sync.Mutex<terrain.PoolBucket>>>) {
+    pools.drain_with { move pool => terrain.release_chunk_pool(move pool) }
+}
 
 /// More than any official server takes.
 pub const MOST_SERVER_JAR: u64 = 268_435_456
@@ -17,48 +30,57 @@ pub const MOST_SERVER_JAR: u64 = 268_435_456
 /// How many chunks to search for a place to spawn: a square of 11 by 11.
 priv const SPAWN_SEARCH_CHUNKS: i32 = 121
 
-/// Terrain like vanilla's for `seed`. The numbers that shape it come from Mojang's `server.jar`,
+/// Flat land in every dimension: vanilla's classic superflat, and something to stand on in the others.
+pub fn ChunkSource.flat() -> ChunkSource { ChunkSource { generators: [.None, .None, .None] } }
+
+/// Terrain like vanilla's for `seed`. In a `flat` world, only the overworld is flat. The numbers that shape it come from Mojang's `server.jar`,
 /// whose bytes these are.
-pub fn ChunkSource.from_server_jar(jar: [u8], seed: i64) -> ChunkSource fails { terrain.DataError } {
+pub fn ChunkSource.from_server_jar(jar: [u8], seed: i64, flat: bool) -> ChunkSource fails { terrain.DataError } {
     let data = terrain.WorldgenData.from_server_jar(jar, protocol.MINECRAFT_VERSION)?
-    let overworld = terrain.WorldGenerator.load(
-        data, "minecraft:normal", "minecraft:overworld", seed, world.OVERWORLD_HEIGHT,
-    )?
-    .Terrain { overworld }
+    let generators: Vec<Option<terrain.WorldGenerator>> = []
+    for dimension in world.DIMENSIONS {
+        generators.push(if flat && dimension is .Overworld {
+            .None
+        } else {
+            .Some(terrain.WorldGenerator.load(data, "minecraft:normal", dimension.name(), seed, dimension.height())?)
+        })
+    }
+    ChunkSource { generators }
 }
 
 pub fn ChunkSource.maker(source: ChunkSource) -> ChunkMaker {
-    match source {
-        .Flat => ChunkMaker { scratch: .None },
-        .Terrain { overworld } => ChunkMaker { scratch: .Some(overworld.new_scratch()) },
-    }
+    ChunkMaker { scratches: [.None for _ in source.generators] }
 }
 
-/// Makes the chunk at `pos`. `maker` comes from the same source, and all workers share `pool`.
-pub fn ChunkSource.make(source: ChunkSource, pool: Vec<std.sync.Mutex<terrain.PoolBucket>>, mut maker: ChunkMaker, pos: world.ChunkPos) -> world.Chunk {
-    match source {
-        .Flat => flat_chunk(pos),
-        .Terrain { overworld } => {
-            let scratch = maker.scratch.take() ?? overworld.new_scratch()
-            let chunk = overworld.generate(pool, mut scratch, pos)
-            maker.scratch = .Some(scratch)
-            chunk
-        }
-    }
+/// Makes the chunk at `pos`. `maker` comes from the same source, and all workers share the dimension's
+/// `pool`.
+pub fn ChunkSource.make(
+    source: ChunkSource,
+    dimension: world.Dimension,
+    pool: Vec<std.sync.Mutex<terrain.PoolBucket>>,
+    mut maker: ChunkMaker,
+    pos: world.ChunkPos,
+) -> world.Chunk {
+    let nth = dimension.index()
+    let .Some(generator) = source.generators[nth] else { return flat_chunk(dimension, pos) }
+    let scratch = maker.scratches[nth].take() ?? generator.new_scratch()
+    let chunk = generator.generate(pool, mut scratch, pos)
+    maker.scratches[nth] = .Some(scratch)
+    chunk
 }
 
-/// Where vanilla's world with this seed has its spawn point: the first place to stand near the chunk
+/// Where in the overworld vanilla's world with this seed has its spawn point: the first place to stand near the chunk
 /// where it begins. Usually looks at one chunk, and at worst at 121.
 pub fn ChunkSource.find_spawn(source: ChunkSource) -> world.Vec3 {
     let pool = terrain.new_chunk_pool()
     defer terrain.release_chunk_pool(move pool)
     let maker = source.maker()
     let origin = source.origin(mut maker)
-    if place_to_stand(source.make(pool, mut maker, origin)) is .Some(place) { return place }
+    if place_to_stand(source.make(.Overworld, pool, mut maker, origin)) is .Some(place) { return place }
     // Walks around that chunk in vanilla's spiral. The order decides which place wins.
     let (x, z, dx, dz) = (1i32, 0i32, 1i32, 0i32)
     for _ in 1..SPAWN_SEARCH_CHUNKS {
-        let chunk = source.make(pool, mut maker, world.ChunkPos { x: origin.x + x, z: origin.z + z })
+        let chunk = source.make(.Overworld, pool, mut maker, world.ChunkPos { x: origin.x + x, z: origin.z + z })
         if place_to_stand(chunk) is .Some(place) { return place }
         if x == z || x < 0 && x == -z || x > 0 && x == 1 - z {
             let turned = -dz
@@ -73,15 +95,11 @@ pub fn ChunkSource.find_spawn(source: ChunkSource) -> world.Vec3 {
 }
 
 priv fn ChunkSource.origin(source: ChunkSource, mut maker: ChunkMaker) -> world.ChunkPos {
-    match source {
-        .Flat => world.ChunkPos { x: 0, z: 0 },
-        .Terrain { overworld } => {
-            let scratch = maker.scratch.take() ?? overworld.new_scratch()
-            let origin = overworld.origin(mut scratch)
-            maker.scratch = .Some(scratch)
-            origin
-        }
-    }
+    let .Some(overworld) = source.generators[0] else { return world.ChunkPos { x: 0, z: 0 } }
+    let scratch = maker.scratches[0].take() ?? overworld.new_scratch()
+    let origin = overworld.origin(mut scratch)
+    maker.scratches[0] = .Some(scratch)
+    origin
 }
 
 /// The first column of a chunk where a player can stand on dry ground.
@@ -135,14 +153,35 @@ priv fn java_hash(text: str) -> i32 {
     hash
 }
 
-priv fn flat_chunk(pos: world.ChunkPos) -> world.Chunk {
-    let chunk = world.Chunk.empty(pos, world.OVERWORLD_HEIGHT, gamedata.biome.PLAINS)
-    for x in 0i32..16 {
-        for z in 0i32..16 {
-            let _ = chunk.set_block(x, -64, z, gamedata.state.BEDROCK)
-            let _ = chunk.set_block(x, -63, z, gamedata.state.DIRT)
-            let _ = chunk.set_block(x, -62, z, gamedata.state.DIRT)
-            let _ = chunk.set_block(x, -61, z, gamedata.state.GRASS_BLOCK)
+priv fn flat_chunk(dimension: world.Dimension, pos: world.ChunkPos) -> world.Chunk {
+    match dimension {
+        .Overworld => layers(dimension, pos, gamedata.biome.PLAINS, [
+            (-64, gamedata.state.BEDROCK),
+            (-63, gamedata.state.DIRT),
+            (-62, gamedata.state.DIRT),
+            (-61, gamedata.state.GRASS_BLOCK),
+        ]),
+        // Up to vanilla's sea of lava.
+        .Nether => {
+            let blocks = [(y, gamedata.state.NETHERRACK) for y in 0i32..32]
+            blocks[0] = (0, gamedata.state.BEDROCK)
+            layers(dimension, pos, gamedata.biome.NETHER_WASTES, blocks)
+        }
+        // Right below the platform on which vanilla lets players arrive.
+        .End => {
+            let blocks = [(y, gamedata.state.END_STONE) for y in 44i32..48]
+            layers(dimension, pos, gamedata.biome.THE_END, blocks)
+        }
+    }
+}
+
+priv fn layers(
+    dimension: world.Dimension, pos: world.ChunkPos, biome: world.Biome, blocks: [(i32, world.BlockState)],
+) -> world.Chunk {
+    let chunk = world.Chunk.empty(pos, dimension.height(), biome)
+    for (y, state) in blocks {
+        for x in 0i32..16 {
+            for z in 0i32..16 { let _ = chunk.set_block(x, y, z, state) }
         }
     }
     chunk

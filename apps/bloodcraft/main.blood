@@ -111,8 +111,8 @@ pub fn main() -> u8
         return 2
     }
     config.world_seed = opened.generation.seed
-    let source: ChunkSource = .Flat
-    if server_jar is .Some(path) && !opened.generation.flat {
+    let source = ChunkSource.flat()
+    if server_jar is .Some(path) {
         std.sys.Stdio.eprintln("bloodcraft: making terrain for seed ${opened.generation.seed}")
         let jar = std.sys.Fs.read_regular_bounded(path, MOST_SERVER_JAR) catch {
             std.sys.IoError { kind, .. } => {
@@ -120,14 +120,14 @@ pub fn main() -> u8
                 return 1
             }
         }
-        match (try ChunkSource.from_server_jar(jar.view_of(), opened.generation.seed)) {
+        match (try ChunkSource.from_server_jar(jar.view_of(), opened.generation.seed, opened.generation.flat)) {
             .Ok(made) => source = made,
             .Err(e) => {
                 std.sys.Stdio.eprintln("bloodcraft: cannot make terrain from $path: $e")
                 return 1
             }
         }
-        config.flat = false
+        config.flat = opened.generation.flat
         // This makes chunks until it finds a place to stand, so only a new world pays for it.
         if !opened.state.level.initialized { config.spawn = source.find_spawn() }
     }
@@ -178,9 +178,9 @@ priv fn run_server(
     defer std.sync.Channel.release(move to_game)
     let to_network: std.sync.Channel<ToNetwork> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move to_network)
-    let jobs: std.sync.Channel<ChunkJob> = std.sync.Channel.unbounded()
+    let jobs: std.sync.Channel<ChunkOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
-    let results: std.sync.Channel<ChunkResult> = std.sync.Channel.unbounded()
+    let results: std.sync.Channel<ChunkAnswer> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move results)
 
     let file_jobs: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
@@ -210,8 +210,8 @@ priv fn run_server(
     let ready: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
     defer std.sync.Channel.close_drain(move ready) { move waker => std.sys.Waker.release(move waker) }
 
-    let unfinished = terrain.new_chunk_pool()
-    defer terrain.release_chunk_pool(move unfinished)
+    let unfinished = new_chunk_pools()
+    defer release_chunk_pools(move unfinished)
 
     let threshold = config.compression_threshold
     let workers = config.workers
@@ -288,8 +288,8 @@ priv fn run_game(
     to_game: std.sync.Channel<ToGame>,
     to_network: std.sync.Channel<ToNetwork>,
     waker: std.sys.Waker,
-    jobs: std.sync.Channel<ChunkJob>,
-    results: std.sync.Channel<ChunkResult>,
+    jobs: std.sync.Channel<ChunkOrder>,
+    results: std.sync.Channel<ChunkAnswer>,
     disk_jobs: std.sync.Channel<DiskJob>,
     disk_results: std.sync.Channel<DiskResult>,
     signals: std.sys.SignalWatcher,
@@ -313,9 +313,9 @@ priv fn run_game(
         let began = std.sys.Clock.now()
         next += game.pace.tick_ns()
 
-        let finished: Vec<ChunkResult> = []
+        let finished: Vec<ChunkAnswer> = []
         let _ = results.drain(mut finished)
-        for result in move finished { game.chunks.install(move result) }
+        for answer in move finished { game.install_chunk(move answer) }
         let written: Vec<DiskResult> = []
         let _ = disk_results.drain(mut written)
         for result in move written { game.install(move result) }
@@ -334,7 +334,7 @@ priv fn run_game(
         game.tick(move messages, std.sys.Clock.now() / 1_000_000)
 
         game.finish_tick(std.sys.Clock.now() - began)
-        for job in move std.mem.replace(mut game.chunks.jobs, []) { let _ = jobs.try_send(move job) }
+        for job in move std.mem.replace(mut game.work, []) { let _ = jobs.try_send(move job) }
         send_orders(mut game, to_network, waker, disk_jobs)
         for name in move std.mem.replace(mut game.lookups.asked, []) { let _ = names.try_send(move name) }
         send_news(mut game, file_jobs, shown)
@@ -372,24 +372,20 @@ priv fn finish_saving(
     disk_results: std.sync.Channel<DiskResult>,
 ) needs { std.sys.Clock, std.sys.Stdio } {
     for attempt in 0..SAVE_ATTEMPTS {
-        if attempt > 0 {
-            std.sys.Clock.sleep(SAVE_PAUSE)
-            game.chunks.retry()
-            game.chunks.save_all()
-        }
-        game.chunks.queue_saves(mut game.entities, mut game.disk, game.time())
+        if attempt > 0 { std.sys.Clock.sleep(SAVE_PAUSE) }
+        game.queue_saves(attempt > 0)
         for job in move std.mem.replace(mut game.disk, []) { let _ = disk_jobs.try_send(move job) }
-        while game.chunks.saves_left() > 0 {
+        while game.saves_left() > 0 {
             let result = disk_results.recv() catch { std.sync.ChannelClosed { .. } => return }
             game.install(move result)
         }
-        if game.chunks.unsaved_left() == 0 { break }
+        if game.unsaved_left() == 0 { break }
     }
     let _ = disk_jobs.try_send(.Finish)
     loop {
         let result = disk_results.recv() catch { std.sync.ChannelClosed { .. } => return }
         let .Finished(lost) = result else { continue }
-        lost += game.chunks.unsaved_left()
+        lost += game.unsaved_left()
         std.sys.Stdio.eprintln(if lost == 0 {
             "bloodcraft: the world is saved"
         } else {

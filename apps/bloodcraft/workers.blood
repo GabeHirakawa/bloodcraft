@@ -2,45 +2,49 @@
 namespace bloodcraft
 
 /// Does jobs until the game closes `jobs`. Several workers may share the two channels. `regions` is
-/// where the dimension's region files are.
+/// where the region files of each dimension are, by its index, and `pools` its unfinished chunks.
 pub fn run_worker(
-    jobs: std.sync.Channel<ChunkJob>,
-    move results: std.sync.Sink<ChunkResult>,
-    regions: Folders,
+    jobs: std.sync.Channel<ChunkOrder>,
+    move results: std.sync.Sink<ChunkAnswer>,
+    regions: Vec<Folders>,
     threshold: u32,
     source: ChunkSource,
-    pool: Vec<std.sync.Mutex<terrain.PoolBucket>>,
+    pools: Vec<Vec<std.sync.Mutex<terrain.PoolBucket>>>,
 ) needs { std.sys.Fs, std.sys.Stdio } {
     let maker = source.maker()
     defer std.sync.Sink.release(move results)
     loop {
-        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let _ = results.try_send(do_job(move job, regions, threshold, source, pool, mut maker))
+        let order = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = results.try_send(do_job(move order, regions, threshold, source, pools, mut maker))
     }
 }
 
 priv fn do_job(
-    move job: ChunkJob,
-    regions: Folders,
+    move order: ChunkOrder,
+    regions: Vec<Folders>,
     threshold: u32,
     source: ChunkSource,
-    pool: Vec<std.sync.Mutex<terrain.PoolBucket>>,
+    pools: Vec<Vec<std.sync.Mutex<terrain.PoolBucket>>>,
     mut maker: ChunkMaker,
-) -> ChunkResult
+) -> ChunkAnswer
     needs { std.sys.Fs, std.sys.Stdio }
 {
-    match move job {
-        .Load(pos) => load_chunk(pos, regions, source, pool, mut maker),
-        .Grow(growing) => .Grown(source.grow(growing)),
+    let ChunkOrder { dimension, job } = move order
+    let nth = dimension.index()
+    let result: ChunkResult = match move job {
+        .Load(pos) => load_chunk(dimension, pos, regions[nth], source, pools[nth], mut maker),
+        .Grow(growing) => .Grown(source.grow(dimension, growing)),
         .Encode(snapshot) => {
             .Encoded {
                 pos: snapshot.chunk.pos, version: snapshot.version, wire: encode_chunk(snapshot, threshold)
             }
         }
     }
+    ChunkAnswer { dimension, result }
 }
 
 priv fn load_chunk(
+    dimension: world.Dimension,
     pos: world.ChunkPos,
     regions: Folders,
     source: ChunkSource,
@@ -50,21 +54,21 @@ priv fn load_chunk(
     needs { std.sys.Fs, std.sys.Stdio }
 {
     try {
-        if anvil.load_chunk(regions.chunks, pos, world.OVERWORLD_HEIGHT)? is .Some(saved) {
+        if anvil.load_chunk(regions.chunks, pos, dimension.height())? is .Some(saved) {
             let entities = load_entities(pos, regions)?
             return .Loaded { prepared: chunks.Prepared.from_saved(saved), entities }
         }
     } catch {
         std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("bloodcraft: cannot read the chunk at ${pos.x} ${pos.z} from $path: $kind")
+            std.sys.Stdio.eprintln("bloodcraft: cannot read the chunk at ${pos.x} ${pos.z} in ${dimension.name()} from $path: $kind")
             return .Unread(pos)
         }
         // Like vanilla, rather a new piece of land than a hole that nobody can enter.
         damage => std.sys.Stdio.eprintln(
-            "bloodcraft: the chunk at ${pos.x} ${pos.z} is damaged and is made anew: $damage",
+            "bloodcraft: the chunk at ${pos.x} ${pos.z} in ${dimension.name()} is damaged and is made anew: $damage",
         )
     }
-    .Loaded { prepared: chunks.Prepared.from_generated(source.make(pool, mut maker, pos)), entities: [] }
+    .Loaded { prepared: chunks.Prepared.from_generated(source.make(dimension, pool, mut maker, pos)), entities: [] }
 }
 
 /// A damaged list of entities is as good as none, and no reason to lose the chunk.
