@@ -33,18 +33,17 @@ apps/players/run.sh /tmp/players bloodcraft /tmp/play
 `operators` makes two players operators: the one in the scenarios about commands, and the caretaker,
 who removes every item and animal after each scenario.
 
-Against Mojang's own server, which checks the players themselves. This downloads the server into the
-directory that you name (keep that outside the repository), and needs Java 25 and your acceptance of
-the [Minecraft EULA](https://aka.ms/MinecraftEULA):
+[`official.sh`](official.sh) plays on Mojang's own server, which checks the players themselves. It
+downloads the server into the directory that you name (keep that outside the repository), and needs
+Java 25 and your acceptance of the [Minecraft EULA](https://aka.ms/MinecraftEULA). What follows the port
+goes to the players:
 
 ```sh
-python3 -m tests.players.reference /tmp/reference run --accept-eula --world normal -- \
-    /tmp/players 127.0.0.1:25570
+apps/players/official.sh --accept-eula /tmp/players /tmp/official normal 25570 --only join
 ```
 
-**A new or changed scenario must pass on Mojang's server before it may fail Bloodcraft.** Try both
-`--world flat` and `--world normal`. With `--mode survival` before the `--` and `--survival` at the end,
-this plays the scenarios for survival mode.
+**A new or changed scenario must pass on Mojang's server before it may fail Bloodcraft.** Try both `flat`
+and `normal`, and `flat` with `--survival` if it needs survival mode.
 
 ## Write a scenario
 

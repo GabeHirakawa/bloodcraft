@@ -33,7 +33,7 @@ pub fn Game.wake_entities(mut game: Game) {
         game.entities.archive.recorded.insert(chunk)
         let _ = game.entities.archive.strangers.remove(chunk)
         for tag in move saved {
-            if !game.wake_entity(tag) { game.entities.archive.strangers.push_entry(chunk, tag) }
+            if game.wake_entity(tag) is .None { game.entities.archive.strangers.push_entry(chunk, tag) }
         }
     }
 }
@@ -193,59 +193,24 @@ priv fn short(value: i64) -> nbt.Tag { .Short(std.num.clamp(value, -0x8000, 0x7F
 
 priv fn doubles(v: world.Vec3) -> nbt.Tag { .List([.Double(v.x), .Double(v.y), .Double(v.z)]) }
 
-/// Puts a saved entity in the world. False if this server does not know its kind or the save makes no sense.
-pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool { game.wake(saved) is .Some(_) }
-
-/// Like `wake_entity`, for those who need the new entity's id.
-pub fn Game.wake(mut game: Game, saved: nbt.Compound) -> Option<u32> {
-    let .Some(kind) = gamedata.EntityType.from_name(saved.get_str_view("id") ?? "") else { return .None }
-    let .Some(position) = vector(saved, "Pos") else { return .None }
+/// Puts a saved entity in the world. Answers its id, or `.None` if this server does not know its kind or
+/// the save makes no sense.
+pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> Option<u32> {
+    let kind = gamedata.EntityType.from_name(saved.get_str_view("id")?)?
+    let position = vector(saved, "Pos")?
     let far = 3.0e7
     if position.x.abs() > far || position.z.abs() > far || position.y.abs() > far { return .None }
-    let id = if kind == gamedata.entity.ITEM {
-        let .Some(stack) = items.ItemStack.from_nbt(saved.get_compound_view("Item") ?? nbt.Compound.new()) else {
-            return .None
-        }
-        game.add_entity(kind, position, physics.ZERO, .Item(DroppedItem {
-            stack
-            pickup_delay: (saved_number(saved, "PickupDelay", 0.0, 32767.0) ?? 0.0).to_u32()
-            age: (saved_number(saved, "Age", -32768.0, 32767.0) ?? 0.0).to_i32()
-            owner: saved_uuid(saved, "Owner")
-        }))
-    } else if kind == gamedata.entity.EXPERIENCE_ORB {
-        game.add_entity(kind, position, physics.ZERO, .Experience(Orb {
-            value: (saved_number(saved, "Value", 0.0, 32767.0) ?? 0.0).to_u32()
-            count: (saved_number(saved, "Count", 1.0, 1.0e6) ?? 1.0).to_u32()
-            age: (saved_number(saved, "Age", 0.0, 32767.0) ?? 0.0).to_u32()
-        }))
-    } else if kind == gamedata.entity.FALLING_BLOCK {
-        let .Some(block) = FallingBlock.from_nbt(saved) else { return .None }
-        game.add_entity(kind, position, physics.ZERO, .Falling(block))
-    } else if kind == gamedata.entity.TNT {
-        let fuse = (saved_number(saved, "fuse", 0.0, 32767.0) ?? TNT_FUSE.to_f64()).to_i32()
-        game.add_entity(kind, position, physics.ZERO, .Tnt(PrimedTnt { fuse, owner: saved_uuid(saved, "owner") }))
-    } else if kind == gamedata.entity.ARROW || kind == gamedata.entity.SPECTRAL_ARROW || kind == gamedata.entity.TRIDENT {
-        game.add_entity(kind, position, physics.ZERO, .Arrow(Arrow.from_nbt(saved, kind)))
-    } else if kind == gamedata.entity.AREA_EFFECT_CLOUD {
-        game.add_entity(kind, position, physics.ZERO, .Cloud(Cloud.from_nbt(saved)))
-    } else if kind == gamedata.entity.DRAGON_FIREBALL {
-        game.add_entity(kind, position, physics.ZERO, .Fireball(Fireball { shooter: Shooter { id: .None, is_past: true } }))
-    } else if kind == gamedata.entity.END_CRYSTAL {
-        game.add_entity(kind, position, physics.ZERO, .Crystal(Crystal.from_nbt(saved)))
+    let id = if thing_from(kind, saved) is .Some(thing) {
+        game.add_entity(kind, position, physics.ZERO, thing)
     } else if is_hanging(kind) {
-        let .Some(hanging) = Hanging.from_nbt(kind, position, saved) else { return .None }
-        game.hang(kind, hanging)
+        game.hang(kind, Hanging.from_nbt(kind, position, saved)?)
     } else if kind == gamedata.entity.ARMOR_STAND {
         game.add_stand(position, 0.0, Stand.from_nbt(saved))
-    } else if Thrown.from_nbt(kind, saved) is .Some(thrown) {
-        game.add_entity(kind, position, physics.ZERO, .Thrown(thrown))
     } else {
-        let age = saved_number(saved, "Age", -1.0e6, 0.0) ?? 0.0
-        let is_baby = age < 0.0 || (saved.get_bool("IsBaby") ?? false)
-        let .Some(id) = game.spawn_mob(kind, position, is_baby) else { return .None }
-        id
+        if kind == gamedata.entity.ITEM || kind == gamedata.entity.FALLING_BLOCK { return .None }
+        game.spawn_mob(kind, position, childhood_left(saved) > 0)?
     }
-    let .Some(at) = game.entities.find(id) else { return .None }
+    let at = game.entities.find(id)?
     game.entities.list[at].restore(saved)
     game.entities.straighten(at)
     if game.entities.list[at].what is .Mob { slot } {
@@ -254,6 +219,101 @@ pub fn Game.wake(mut game: Game, saved: nbt.Compound) -> Option<u32> {
     }
     if game.entities.dragon(id) is .Some(nth) { game.entities.dragons[nth].restore(saved) }
     .Some(id)
+}
+
+/// What a saved entity is, unless it is a mob or makes no sense.
+priv fn thing_from(kind: gamedata.EntityType, saved: nbt.Compound) -> Option<What> {
+    if kind == gamedata.entity.ITEM {
+        return .Some(.Item(DroppedItem {
+            stack: items.ItemStack.from_nbt(saved.get_compound_view("Item")?)?
+            pickup_delay: (saved_number(saved, "PickupDelay", 0.0, 32767.0) ?? 0.0).to_u32()
+            age: (saved_number(saved, "Age", -32768.0, 32767.0) ?? 0.0).to_i32()
+            owner: saved_uuid(saved, "Owner")
+        }))
+    }
+    if kind == gamedata.entity.EXPERIENCE_ORB {
+        return .Some(.Experience(Orb {
+            value: (saved_number(saved, "Value", 0.0, 32767.0) ?? 0.0).to_u32()
+            count: (saved_number(saved, "Count", 1.0, 1.0e6) ?? 1.0).to_u32()
+            age: (saved_number(saved, "Age", 0.0, 32767.0) ?? 0.0).to_u32()
+        }))
+    }
+    if kind == gamedata.entity.FALLING_BLOCK { return .Some(.Falling(FallingBlock.from_nbt(saved))) }
+    if kind == gamedata.entity.TNT {
+        let fuse = (saved_number(saved, "fuse", 0.0, 32767.0) ?? TNT_FUSE.to_f64()).to_i32()
+        return .Some(.Tnt(PrimedTnt { fuse, owner: saved_uuid(saved, "owner") }))
+    }
+    if kind == gamedata.entity.ARROW || kind == gamedata.entity.SPECTRAL_ARROW || kind == gamedata.entity.TRIDENT {
+        return .Some(.Arrow(Arrow.from_nbt(saved, kind)))
+    }
+    if kind == gamedata.entity.AREA_EFFECT_CLOUD { return .Some(.Cloud(Cloud.from_nbt(saved))) }
+    if kind == gamedata.entity.DRAGON_FIREBALL {
+        return .Some(.Fireball(Fireball { shooter: Shooter { id: .None, is_past: true } }))
+    }
+    if kind == gamedata.entity.END_CRYSTAL { return .Some(.Crystal(Crystal.from_nbt(saved))) }
+    .Some(.Thrown(Thrown.from_nbt(kind, saved)?))
+}
+
+/// For how many ticks a saved mob stays young. 0 if it is grown.
+priv fn childhood_left(saved: nbt.Compound) -> u32 {
+    let age = saved_number(saved, "Age", -1.0e6, 0.0) ?? 0.0
+    if age < 0.0 { (-age).to_u32() } else if saved.get_bool("IsBaby") ?? false { CHILDHOOD } else { 0 }
+}
+
+/// Gives an entity other data, as if it had been saved with it. It stays who and what it is. Fields
+/// that are missing go back to what a new one has.
+pub fn Game.reload_entity(mut game: Game, id: u32, saved: nbt.Compound) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let Entity { kind, uuid, rotation, .. } = game.entities.list[at]
+    let thing = thing_from(kind, saved)
+    // An item on the ground that is no item any more is gone.
+    if kind == gamedata.entity.ITEM && thing is .None {
+        game.remove_entity(id)
+        return
+    }
+    if vector(saved, "Pos") is .Some(to) {
+        let place = in_bounds(to)
+        if place != game.entities.list[at].body.position { game.move_entity(id, place, rotation) }
+    }
+    if thing is .Some(it) {
+        // Saves do not name the player who shot it.
+        let shooter = game.shooter_of(at)
+        game.entities.list[at].what = it
+        game.entities.list[at].health = THING_HEALTH
+        if shooter is .Some(who) { game.entities.list[at].remember(who) }
+    }
+    if is_hanging(kind) && Hanging.from_nbt(kind, game.entities.list[at].body.position, saved) is .Some(hanging) {
+        game.entities.list[at].what = .Hanging(hanging)
+    }
+    if kind == gamedata.entity.ARMOR_STAND {
+        game.entities.list[at].what = .Stand(Stand.from_nbt(saved))
+        game.entities.list[at].fit_stand()
+    }
+    game.entities.list[at].name = .None
+    game.entities.list[at].tags = Set.new()
+    game.entities.list[at].body.velocity = physics.ZERO
+    game.entities.list[at].restore(saved)
+    game.entities.list[at].uuid = uuid
+    game.entities.straighten(at)
+    game.entities.list[at].needs_sync = true
+    game.entities.list[at].changed = true
+    game.entities.list[at].is_edited = true
+    if game.mob_at(at) is .Some(me) {
+        let life = game.entities.mobs[me.slot].life
+        game.entities.mobs[me.slot].life = combat.Life {
+            protection: life.protection, last_hit: life.last_hit, ..combat.Life.new(life.most_health)
+        }
+        game.entities.mobs[me.slot].youth = childhood_left(saved)
+        game.entities.mobs[me.slot].parent_rest = 0
+        // What its attributes made of it starts over too.
+        if game.entities.species[kind.id.to_u64()].traits is .Some(usual) { game.entities.mobs[me.slot].traits = usual }
+        game.entities.mobs[me.slot].restore(kind, saved)
+        game.entities.list[at].body.step_height = game.traits(me).step_height
+        if saved.get_f64("Health") is .None {
+            game.entities.mobs[me.slot].life.health = game.entities.mobs[me.slot].life.most_health
+        }
+        game.fit_body(me)
+    }
 }
 
 priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
@@ -273,6 +333,7 @@ priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
         }
     }
     if saved_uuid(saved, "UUID") is .Some(uuid) { entity.uuid = uuid }
+    entity.is_weightless = saved.get_bool("NoGravity") ?? false
     entity.body.on_ground = saved.get_bool("OnGround") ?? false
     entity.passage.cooldown = (saved_number(saved, "PortalCooldown", 0.0, 300.0) ?? 0.0).to_u32()
     if !(entity.what is .Mob { .. }) && saved_number(saved, "Health", 0.0, 5.0) is .Some(health) { entity.health = health.to_f32() }
@@ -292,6 +353,7 @@ priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound
     mob.life.most_health = mob.attribute(kind, gamedata.attribute.MAX_HEALTH, mob.traits.most_health).to_f32()
     restore_life(mut mob.life, saved)
     mob.persistent = saved.get_bool("PersistenceRequired") ?? false
+    mob.is_still = saved.get_bool("NoAI") ?? false
     mob.fuse.charged = saved.get_bool("powered") ?? false
     mob.fuse.lit = saved.get_bool("ignited") ?? false
     if saved_number(saved, "Age", -1.0e6, 1.0e6) is .Some(age) {
@@ -306,13 +368,13 @@ priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound
     mob.color = (saved_number(saved, "Color", 0.0, 15.0) ?? 0.0).to_u8()
 }
 
-priv fn saved_uuid(saved: nbt.Compound, name: str) -> Option<std.Uuid> {
+pub fn saved_uuid(saved: nbt.Compound, name: str) -> Option<std.Uuid> {
     uuid_in(saved.get_view(name)?)
 }
 
-priv fn uuid_in(tag: nbt.Tag) -> Option<std.Uuid> {
-    let .IntArray(parts) = tag else { return .None }
-    if parts.len() != 4 { return .None }
+pub fn uuid_in(tag: nbt.Tag) -> Option<std.Uuid> {
+    let parts = tag.as_ints_view()?
+    if parts.len != 4 { return .None }
     .Some(std.Uuid { hi: join_ints(parts[0], parts[1]), lo: join_ints(parts[2], parts[3]) })
 }
 

@@ -1,0 +1,330 @@
+/// `/data`: reading and changing what blocks, entities and the storage of commands keep.
+namespace bloodcraft
+
+/// Something that keeps data.
+pub enum DataPlace {
+    Block { pos: world.BlockPos }
+    Thing { target: Target }
+    /// The name of data that belongs to commands alone.
+    Storage { name: str }
+}
+
+/// What commands have stored, by name.
+pub struct CommandStorage { by_name: std.BTreeMap<str, nbt.Compound> }
+
+pub fn CommandStorage.new() -> CommandStorage { CommandStorage { by_name: std.BTreeMap.new() } }
+
+pub fn CommandStorage.names(storage: CommandStorage) -> Vec<str> { storage.by_name.keys_cloned() }
+
+/// What each file of the save has: one for each namespace, which comes first.
+pub fn CommandStorage.save(storage: CommandStorage) -> Vec<(str, nbt.Compound)> {
+    let files: Vec<(str, nbt.Compound)> = []
+    for (name, data) in storage.by_name.entries_cloned() {
+        let colon = name.find(":") catch { std.NotFound { .. } => continue }
+        let space = name[0..colon].clone()
+        // Names are sorted, so those of a namespace come one after another.
+        if files.is_empty() || files[files.len() - 1].0 != space { files.push((space, nbt.Compound.new())) }
+        files[files.len() - 1].1.insert(name[colon + 1..name.len()].clone(), .Compound(data.clone()))
+    }
+    let wrapped_up: Vec<(str, nbt.Compound)> = []
+    for (space, contents) in move files { wrapped_up.push((space, in_field("contents", contents))) }
+    wrapped_up
+}
+
+priv fn in_field(name: str, fields: nbt.Compound) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.insert(name.clone(), .Compound(fields.clone()))
+    out
+}
+
+pub fn CommandStorage.load(mut storage: CommandStorage, space: str, saved: nbt.Compound) {
+    let .Some(contents) = saved.get_compound_view("contents") else { return }
+    for entry in contents.entries_view() {
+        if entry.tag is .Compound(data) { storage.by_name.insert("$space:${entry.name}", data.clone()) }
+    }
+}
+
+/// The place that an argument names, after a word that says what kind it is.
+pub fn Game.data_place(mut game: Game, source: Source, stage: command.Stage, name: str) -> DataPlace fails { Refusal } {
+    let .Some(value) = stage.find(name) else { return .Storage("") }
+    match value {
+        .Place(_) => {
+            let pos = game.loaded_block(source, stage, name)?
+            if game.data_of_block(pos) is .None { fail Refusal.new("commands.data.block.invalid") }
+            .Block(pos)
+        }
+        .Targets(_) => .Thing(game.any_targets(source, stage, name)?[0]),
+        _ => .Storage(typed_text(stage, name)),
+    }
+}
+
+/// All data of a place, in the form of saves.
+pub fn Game.data_in(game: Game, place: DataPlace) -> nbt.Compound {
+    match place {
+        .Block(pos) => game.data_of_block(pos) ?? nbt.Compound.new(),
+        .Thing(target) => game.data_of_target(target),
+        .Storage(name) => game.storage.by_name.get_cloned(name) ?? nbt.Compound.new(),
+    }
+}
+
+pub fn Game.change_data(mut game: Game, place: DataPlace, move data: nbt.Compound) fails { Refusal } {
+    match place {
+        .Block(pos) => game.change_block_data(pos, data),
+        .Thing(target) => match target {
+            .Player(_) => { fail Refusal.new("commands.data.entity.invalid") }
+            .Thing(id) => {
+                let back = game.here
+                game.visit(target)
+                game.reload_entity(id, data)
+                game.enter(back)
+            }
+        },
+        .Storage(name) => { game.storage.by_name.insert(name.clone(), data) }
+    }
+}
+
+/// `.None` if there is no block that keeps data.
+priv fn Game.data_of_block(game: Game, pos: world.BlockPos) -> Option<nbt.Compound> {
+    let block = gamedata.block_of(game.chunks.block(pos)?)
+    let entity = block.block_entity()?
+    let data = game.chunks.systems.containers.saved_at(pos) ?? nbt.Compound.new()
+    if data.is_empty() && storage_kind(block) is .Some(kind) { data = Storage.new(kind).to_saved(pos) }
+    if is_sign(.Some(entity)) { Sign.from_nbt(data).save_to(mut data) }
+    if block == gamedata.block.COMPARATOR { data.insert("OutputSignal", .Int(game.comparator_signal(pos))) }
+    data.insert("id", .String(gamedata.registry.BLOCK_ENTITY_TYPE.entry_name(entity)))
+    data.insert("x", .Int(pos.x))
+    data.insert("y", .Int(pos.y))
+    data.insert("z", .Int(pos.z))
+    .Some(data)
+}
+
+priv fn Game.change_block_data(mut game: Game, pos: world.BlockPos, move data: nbt.Compound) {
+    let block = gamedata.block_of(game.chunks.block(pos) ?? return)
+    let .Some(entity) = block.block_entity() else { return }
+    if block == gamedata.block.COMPARATOR {
+        let rules = game.chunks.lend_rules()
+        rules.set_comparator_output(pos, std.num.clamp((data.get_i64("OutputSignal") ?? 0).to_i32(), 0, 15))
+        game.finish_rules(rules)
+        return
+    }
+    // It stays what and where it is, whatever the data says.
+    data.insert("id", .String(gamedata.registry.BLOCK_ENTITY_TYPE.entry_name(entity)))
+    game.chunks.systems.containers.put_saved(pos, block, data)
+    game.slots_changed(pos)
+}
+
+/// What a save would keep of an entity, whichever dimension it is in.
+priv fn Game.data_of_entity(game: Game, id: u32) -> Option<nbt.Compound> {
+    let dimension = game.dimension_of(id)?
+    if dimension == game.here { return .Some(game.entities.saved(game.entities.find(id)?)) }
+    let there = game.parked[dimension.index()].entities
+    .Some(there.saved(there.find(id)?))
+}
+
+pub fn Game.data_of_target(game: Game, target: Target) -> nbt.Compound {
+    match target {
+        .Player(who) => {
+            let player = game.players[who]
+            let data = player.to_saved().to_nbt(player.profile.id)
+            // Vanilla shows it here, but does not save it.
+            if player.item_in(.Main) is .Some(held) { data.insert("SelectedItem", .Compound(held.to_nbt())) }
+            data
+        }
+        .Thing(id) => {
+            let data = game.data_of_entity(id) ?? nbt.Compound.new()
+            // Only saves say what kind of entity it is.
+            let _ = data.remove("id")
+            data
+        }
+    }
+}
+
+/// One of the answers about a place: `modified`, `query` or `get`.
+priv fn Game.data_answer(game: Game, place: DataPlace, what: str, move args: Vec<protocol.Text>) -> protocol.Text {
+    let kind = match place {
+        .Block(_) => "block",
+        .Thing(_) => "entity",
+        .Storage(_) => "storage",
+    }
+    let words: Vec<protocol.Text> = match place {
+        .Block(pos) => block_words(pos),
+        .Thing(target) => [game.name_text(target)],
+        .Storage(name) => [protocol.Text.literal(name)],
+    }
+    let all: Vec<protocol.Text> = []
+    // The path comes before the place, everything else behind it.
+    if what == "get" { all.push(args[0].clone()) }
+    for word in move words { all.push(word) }
+    for i in (if what == "get" { 1u64 } else { 0 })..args.len() { all.push(args[i].clone()) }
+    protocol.Text.translated("commands.data.$kind.$what", all)
+}
+
+pub fn path_of(stage: command.Stage, name: str) -> Option<nbt.Path> {
+    if stage.find(name) is .Some(value) && value is .Path(path) { .Some(path.clone()) } else { .None }
+}
+
+pub fn path_refusal(error: nbt.PathError) -> Refusal {
+    match error {
+        .Missing(upto) => Refusal.new("arguments.nbtpath.nothing_found", [protocol.Text.literal(upto)]),
+        .NoList(found) => Refusal.new("commands.data.modify.expected_list", [plain_tag(found)]),
+        .NoCompound(found) => Refusal.new("commands.data.modify.expected_object", [plain_tag(found)]),
+        .BadIndex(index) => Refusal.new("commands.data.modify.invalid_index", [protocol.Text.literal("$index")]),
+        .TooDeep => Refusal.new("arguments.nbtpath.too_deep"),
+    }
+}
+
+priv fn plain_tag(tag: nbt.Tag) -> protocol.Text { protocol.Text.literal(tag.to_snbt()) }
+
+/// The one value at the end of a path.
+pub fn single_value(path: nbt.Path, data: nbt.Compound) -> nbt.Tag fails { Refusal } {
+    let found = path.need(.Compound(data.clone())) catch { e => fail path_refusal(e) }
+    if found.len() > 1 { fail Refusal.new("commands.data.get.multiple") }
+    found[0].clone()
+}
+
+pub fn Game.command_data(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let place = game.data_place(source, stage, "target")?
+    let before = game.data_in(place)
+    if stage.words[1] == "get" { return game.show_data(source, stage, place, before)? }
+    let root: nbt.Tag = .Compound(before.clone())
+    let changed: u64 = match stage.words[1].clone() {
+        "merge" => {
+            let .Some(value) = stage.find("nbt") else { return }
+            let .Markup(typed) = value else { return }
+            let .Compound(fields) = typed else { return }
+            if typed.is_deeper_than(nbt.MAX_DEPTH) { fail path_refusal(.TooDeep) }
+            let merged = before.clone()
+            merged.merge(fields)
+            root = .Compound(merged)
+            if root.is_same(.Compound(before)) { 0 } else { 1 }
+        }
+        "remove" => {
+            let .Some(path) = path_of(stage, "path") else { return }
+            path.remove(mut root)
+        }
+        _ => game.modify_data(source, stage, mut root)?,
+    }
+    if changed == 0 { fail Refusal.new("commands.data.merge.failed") }
+    if move root is .Compound(data) { game.change_data(place, data)? }
+    game.counted(changed)
+    game.report(source, game.data_answer(place, "modified", []))
+}
+
+/// Applies `/data modify` to `root`. Answers in how many places that changed something.
+priv fn Game.modify_data(mut game: Game, source: Source, stage: command.Stage, mut root: nbt.Tag) -> u64 fails { Refusal } {
+    let .Some(path) = path_of(stage, "targetPath") else { return 0 }
+    let values = game.data_given(source, stage)?
+    if values.is_empty() { return 0 }
+    // After `data`, `modify` and the kind of place.
+    let how = stage.words[3].clone()
+    let all = nbt.Compound.new()
+    if how == "merge" {
+        for value in values {
+            if value.is_deeper_than(nbt.MAX_DEPTH) { fail path_refusal(.TooDeep) }
+            let .Compound(fields) = value else { fail path_refusal(.NoCompound(value.clone())) }
+            all.merge(fields)
+        }
+    }
+    try {
+        match how {
+            "set" => path.set(mut root, values[values.len() - 1])?,
+            "append" => path.insert(mut root, -1, values)?,
+            "prepend" => path.insert(mut root, 0, values)?,
+            "insert" => path.insert(mut root, stage.whole("index") ?? 0, values)?,
+            _ => path.merge(mut root, all)?,
+        }
+    } catch { e => fail path_refusal(e) }
+}
+
+/// What `/data modify` works with: a value in the command, or those at the end of another path.
+priv fn Game.data_given(mut game: Game, source: Source, stage: command.Stage) -> Vec<nbt.Tag> fails { Refusal } {
+    if stage.find("value") is .Some(value) && value is .Markup(tag) { return [tag.clone()] }
+    let data = game.data_in(game.data_place(source, stage, "source")?)
+    let found: Vec<nbt.Tag> = match path_of(stage, "sourcePath") {
+        .Some(path) => path.need(.Compound(data)) catch { e => fail path_refusal(e) },
+        .None => [.Compound(data)],
+    }
+    if !stage.said("string") { return found }
+    let texts: Vec<nbt.Tag> = []
+    for tag in found {
+        let .Some(text) = text_in(tag) else { fail Refusal.new("commands.data.modify.expected_value", [plain_tag(tag)]) }
+        texts.push(.String(cut_out(text, stage.whole("start") ?? 0, stage.whole("end"))?))
+    }
+    texts
+}
+
+/// A number or a string as text. `.None` for whatever has parts.
+priv fn text_in(tag: nbt.Tag) -> Option<str> {
+    match tag {
+        .Compound(_) | .List(_) | .ByteArray(_) | .IntArray(_) | .LongArray(_) => .None,
+        .String(text) => .Some(text.clone()),
+        _ => .Some(number_parts(tag).0),
+    }
+}
+
+/// Part of a text. Counts as Java does, in halves of the characters outside the first plane, and from
+/// the end if a number is negative.
+priv fn cut_out(text: str, start: i32, end: Option<i32>) -> str fails { Refusal } {
+    let size = utf16_length(text).to_i64()
+    let first = if start < 0 { size + start.to_i64() } else { start.to_i64() }
+    let last = if end is .Some(at) { if at < 0 { size + at.to_i64() } else { at.to_i64() } } else { size }
+    if first < 0 || last > size || first > last {
+        fail Refusal.new("commands.data.modify.invalid_substring", [
+            protocol.Text.literal("$first"), protocol.Text.literal("$last"),
+        ])
+    }
+    let out = ""
+    let at: i64 = 0
+    for c in text.chars() {
+        let next = at + (if c > 0xFFFF { 2i64 } else { 1 })
+        if at >= first && next <= last { std.text.push_scalar(mut out, c) }
+        at = next
+    }
+    out
+}
+
+priv fn Game.show_data(
+    mut game: Game, source: Source, stage: command.Stage, place: DataPlace, data: nbt.Compound,
+) fails { Refusal } {
+    let .Some(path) = path_of(stage, "path") else {
+        return game.answer(source, game.data_answer(place, "query", [tag_text(.Compound(data.clone()))]))
+    }
+    let found = single_value(path, data)?
+    if stage.find("scale") is .Some(value) && value is .Fraction(scale) {
+        let .Some(number) = found.as_f64() else {
+            fail Refusal.new("commands.data.get.invalid", [protocol.Text.literal(path.text)])
+        }
+        game.result = (number * scale).floor().to_i32()
+        return game.answer(source, game.data_answer(place, "get", [
+            protocol.Text.literal(path.text), decimal(scale, 2), protocol.Text.literal("${game.result}"),
+        ]))
+    }
+    game.result = match found {
+        .Compound(fields) => fields.len().to_i32(),
+        .String(text) => utf16_length(text).to_i32(),
+        _ => if found.size() is .Some(size) { size.to_i32() } else { (found.as_f64() ?? 0.0).floor().to_i32() },
+    }
+    game.answer(source, game.data_answer(place, "query", [tag_text(found)]))
+}
+
+/// For `execute store`: puts a number somewhere, or gives up without a word, as vanilla does.
+pub fn Game.store_data(mut game: Game, place: DataPlace, path: nbt.Path, kind: str, number: f64) {
+    let value: nbt.Tag = match kind {
+        "byte" => .Byte(number.to_i32().to_i8()),
+        "short" => .Short(number.to_i32().to_i16()),
+        "int" => .Int(number.to_i32()),
+        "long" => .Long(number.to_i64()),
+        "float" => .Float(number.to_f32()),
+        _ => .Double(number),
+    }
+    let root: nbt.Tag = .Compound(game.data_in(place))
+    let changed = path.set(mut root, value) ?? 0
+    if changed == 0 { return }
+    // Of a player, nothing can change.
+    if place is .Thing(target) && target is .Player(_) { return }
+    if move root is .Compound(data) { let _ = try game.change_data(place, data) }
+}
+
+priv fn Game.comparator_signal(game: Game, pos: world.BlockPos) -> i32 {
+    if game.chunks.systems.rules is .Some(rules) { rules.comparator_output(pos) } else { 0 }
+}

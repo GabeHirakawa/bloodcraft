@@ -2,6 +2,10 @@ namespace command
 
 /// What clients call the registry of recipes, which `gamedata` keeps in a table of its own.
 pub const RECIPES: str = "minecraft:recipe"
+/// The same for advancements, which data packs can add.
+pub const ADVANCEMENTS: str = "minecraft:advancement"
+
+priv const LOOT_TABLES: str = "minecraft:loot_table"
 
 /// What an argument of a command may be. The names in usage lines are in `kind_named`.
 @derive(Copy, Eq, Show)
@@ -61,9 +65,19 @@ pub enum Kind {
     ResourceOrTag { registry: gamedata.Registry }
     /// One that a recipe book can show. The others are refused only when the command runs.
     Recipe
+    /// One that `Tree.know_advancements` heard of.
+    Advancement
     Slots
+    /// Names one slot, unlike `Slots`.
+    OneSlot
+    /// A loot table, for chests or for fishing. Either takes all of them.
+    LootTable { fishing: bool }
     /// Data in the text form of NBT, in curly brackets.
     Compound
+    /// Any value in the text form of NBT.
+    Nbt
+    /// A path to values inside NBT, such as `Inventory[0].id`.
+    NbtPath
     /// The name of a function, or of a tag of functions after a `#`.
     Function
 }
@@ -75,6 +89,7 @@ pub enum Value {
     Fraction { value: f64 }
     Text { text: str }
     Markup { tag: nbt.Tag }
+    Path { path: nbt.Path }
     Targets { selector: Selector }
     Place { place: Place }
     Turn { turn: Turn }
@@ -107,17 +122,20 @@ pub fn BlockPattern.matches(pattern: BlockPattern, state: world.BlockState) -> b
     pattern.properties.all { wanted => gamedata.property(state, wanted.0) == .Some(wanted.1.clone()) }
 }
 
+pub fn Reader.boolean(mut r: Reader) -> bool fails { SyntaxError } {
+    let start = r.at
+    let word = r.unquoted()
+    if word == "true" || word == "false" { return word == "true" }
+    r.at = start
+    if word.is_empty() { fail r.error("parsing.bool.expected") }
+    fail r.error("parsing.bool.invalid", [protocol.Text.literal(word)])
+}
+
 /// Reads one argument. Stops at the first character that cannot belong to it.
 pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError } {
     let start = r.at
     match kind {
-        .Bool => {
-            let word = r.unquoted()
-            if word == "true" || word == "false" { return .Flag(word == "true") }
-            r.at = start
-            if word.is_empty() { fail r.error("parsing.bool.expected") }
-            fail r.error("parsing.bool.invalid", [protocol.Text.literal(word)])
-        }
+        .Bool => .Flag(r.boolean()?),
         .Integer { min, max } => {
             let value = r.integer()?
             r.check_bounds(value.to_f64(), whole_bound(min), whole_bound(max), "integer", start)?
@@ -255,7 +273,7 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
             fail r.error("argument.anchor.invalid", [protocol.Text.literal(word)])
         }
         .Axes => r.axes()?,
-        .Dimension | .Identifier => .Text(r.identifier()?),
+        .Dimension | .Identifier | .Advancement => .Text(r.identifier()?),
         .IntRange => .Range(r.range(true)?),
         .Time { min } => {
             let amount = r.fraction("float")?
@@ -274,11 +292,23 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
         }
         .Resource(registry) => .Entry(r.entry(registry)?),
         .Slots => .Slots(r.slots()?),
-        .Compound => {
-            let tag = r.value()?
-            if !(tag is .Compound(_)) { fail r.error("argument.nbt.expected.compound") }
-            .Markup(tag)
+        .OneSlot => {
+            let slots = r.slots()?
+            if slots.numbers.len() > 1 { fail r.error("slot.only_single_allowed", [protocol.Text.literal(slots.name)]) }
+            .Slots(slots)
         }
+        .LootTable(_) => {
+            let name = r.identifier()?
+            if loot.Table.from_name(name) is .None {
+                fail r.error("argument.resource_or_id.no_such_element", [
+                    protocol.Text.literal(name), protocol.Text.literal(LOOT_TABLES),
+                ])
+            }
+            .Text(name)
+        }
+        .Compound => .Markup(.Compound(r.compound()?)),
+        .Nbt => .Markup(r.value()?),
+        .NbtPath => .Path(r.path()?),
         .Function => {
             let is_tag = r.eat('#')
             .Function { name: r.identifier()?, is_tag }
@@ -361,7 +391,7 @@ priv fn Reader.entry(mut r: Reader, registry: gamedata.Registry) -> u16 fails { 
     registry.id_of(name) ?? { fail r.not_found(name, registry.name()) }
 }
 
-priv fn Reader.not_found(r: Reader, name: str, registry: str) -> SyntaxError {
+pub fn Reader.not_found(r: Reader, name: str, registry: str) -> SyntaxError {
     r.error("argument.resource.not_found", [protocol.Text.literal(name), protocol.Text.literal(registry)])
 }
 

@@ -1,0 +1,176 @@
+/// How far one player is.
+namespace advancements
+
+pub struct Progress {
+    /// When each criterion was met, in milliseconds since 1970. Lacks what was never begun.
+    times: Map<u32, Vec<Option<i64>>>
+    /// What the client knows of.
+    visible: Set<u32>
+    /// What the client has to hear.
+    changed: Set<u32>
+    /// Trees in which advancements may appear or vanish.
+    stale_roots: Set<u32>
+    /// Whether the client has to forget what it heard before.
+    is_new: bool
+    tab: Option<u32>
+    /// Saved advancements that this server does not know, such as those of a pack that is off, as JSON.
+    strangers: Vec<(str, str)>
+    /// Whether anything changed since `Progress.save`.
+    unsaved: bool
+}
+
+/// What granting a criterion did.
+@derive(Copy, Eq, Show)
+pub enum Step { Nothing, Further, Done }
+
+/// What a client has to hear.
+pub struct News {
+    /// Whether this is all there is.
+    pub is_all: bool
+    pub added: Vec<u32>
+    pub removed: Vec<u32>
+    /// Those whose progress changed.
+    pub changed: Vec<u32>
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { times: [], visible: [], changed: [], stale_roots: [], is_new: true, tab: .None, strangers: [], unsaved: false }
+}
+
+/// Whether one criterion of each group is met.
+pub fn Progress.is_done(progress: Progress, catalog: Catalog, id: u32) -> bool {
+    let .Some(times) = progress.times.get_view(id) else { return false }
+    catalog.nodes[id.to_u64()].advancement.requirements.all({ group =>
+        group.any({ criterion => times[criterion.to_u64()] is .Some(_) })
+    })
+}
+
+/// When a criterion was met.
+pub fn Progress.time_of(progress: Progress, listener: Listener) -> Option<i64> {
+    let .Some(times) = progress.times.get_view(listener.advancement) else { return .None }
+    times[listener.criterion.to_u64()]
+}
+
+/// Whether anything of it is done.
+pub fn Progress.has_begun(progress: Progress, id: u32) -> bool {
+    match progress.times.get_view(id) {
+        .Some(times) => times.any({ time => time is .Some(_) })
+        .None => false
+    }
+}
+
+/// Whether a criterion still matters. Once an advancement is done, nothing waits for the rest of it.
+pub fn Progress.awaits(progress: Progress, catalog: Catalog, listener: Listener) -> bool {
+    progress.time_of(listener) is .None && !progress.is_done(catalog, listener.advancement)
+}
+
+/// Marks a criterion as met at the time `now`.
+pub fn Progress.grant(mut progress: Progress, catalog: Catalog, listener: Listener, now: i64) -> Step {
+    if progress.time_of(listener) is .Some(_) { return .Nothing }
+    let id = listener.advancement
+    let was_done = progress.is_done(catalog, id)
+    if !progress.times.contains(id) {
+        progress.times.insert(id, [.None for _ in 0..catalog.nodes[id.to_u64()].advancement.criteria.len()])
+    }
+    let _ = progress.times.modify(id) { times => times[listener.criterion.to_u64()] = .Some(now) }
+    progress.unsaved = true
+    let _ = progress.changed.insert(id)
+    if was_done || !progress.is_done(catalog, id) { return .Further }
+    let _ = progress.stale_roots.insert(catalog.root_of(id))
+    .Done
+}
+
+/// Takes a criterion back. Answers whether it was met.
+pub fn Progress.revoke(mut progress: Progress, catalog: Catalog, listener: Listener) -> bool {
+    if progress.time_of(listener) is .None { return false }
+    let id = listener.advancement
+    let was_done = progress.is_done(catalog, id)
+    let _ = progress.times.modify(id) { times => times[listener.criterion.to_u64()] = .None }
+    progress.unsaved = true
+    let _ = progress.changed.insert(id)
+    if was_done && !progress.is_done(catalog, id) { let _ = progress.stale_roots.insert(catalog.root_of(id)) }
+    true
+}
+
+/// Has the client start over, as after joining.
+pub fn Progress.start_over(mut progress: Progress, catalog: Catalog) {
+    progress.visible = []
+    progress.is_new = true
+    progress.tab = .None
+    for id in 0..catalog.len() {
+        if !progress.has_begun(id) { continue }
+        let _ = progress.changed.insert(id)
+        let _ = progress.stale_roots.insert(catalog.root_of(id))
+    }
+}
+
+/// What changed for the client since the last time. `.None` if nothing did.
+pub fn Progress.take_news(mut progress: Progress, catalog: Catalog) -> Option<News> {
+    if progress.stale_roots.is_empty() && progress.changed.is_empty() {
+        progress.is_new = false
+        return .None
+    }
+    let news = News { is_all: progress.is_new, added: [], removed: [], changed: [] }
+    progress.is_new = false
+    for root in sorted(progress.stale_roots) {
+        let shown: Vec<(u32, bool)> = []
+        let _ = find_visible(catalog, progress, root, .Undecided, .Undecided, mut shown)
+        for (id, shows) in shown {
+            if shows && progress.visible.insert(id) {
+                news.added.push(id)
+                let _ = progress.changed.insert(id)
+            } else if !shows && progress.visible.remove(id) {
+                news.removed.push(id)
+            }
+        }
+    }
+    progress.stale_roots = []
+    news.changed = [id for id in sorted(progress.changed) if progress.visible.contains(id)]
+    progress.changed = []
+    if news.added.is_empty() && news.removed.is_empty() && news.changed.is_empty() { return .None }
+    .Some(news)
+}
+
+/// What an advancement means for those up to two steps below it.
+@derive(Copy, Eq)
+priv enum Look { Shown, Hidden, Undecided }
+
+/// Decides for a whole tree. Players see what they did, all that leads there, and two steps beyond.
+/// Answers whether anything from `id` down is done.
+priv fn find_visible(
+    catalog: Catalog, progress: Progress, id: u32, parent: Look, grandparent: Look, mut shown: Vec<(u32, bool)>,
+) -> bool {
+    let done = progress.is_done(catalog, id)
+    let own: Look = match catalog.nodes[id.to_u64()].advancement.display {
+        .None => .Hidden
+        .Some(display) => if done { .Shown } else if display.hidden { .Hidden } else { .Undecided }
+    }
+    let any_done = done
+    for child in catalog.nodes[id.to_u64()].children {
+        if find_visible(catalog, progress, child, own, parent, mut shown) { any_done = true }
+    }
+    let decided = if own is .Undecided { if parent is .Undecided { grandparent } else { parent } } else { own }
+    shown.push((id, any_done || decided is .Shown))
+    any_done
+}
+
+/// Picks the tab that the screen opens with. Only roots that show have one. Answers whether it is another.
+pub fn Progress.select_tab(mut progress: Progress, catalog: Catalog, tab: Option<u32>) -> bool {
+    let chosen: Option<u32> = match tab {
+        .Some(id) if catalog.nodes[id.to_u64()].parent is .None
+            && catalog.nodes[id.to_u64()].advancement.display is .Some(_) => tab
+        _ => .None
+    }
+    if chosen == progress.tab { return false }
+    progress.tab = chosen
+    true
+}
+
+pub fn Progress.tab(progress: Progress) -> Option<u32> { progress.tab }
+
+/// In the order of ids, so that packets and tests do not depend on hashes.
+priv fn sorted(ids: Set<u32>) -> Vec<u32> {
+    let list = ids.items()
+    list.sort()
+    list
+}

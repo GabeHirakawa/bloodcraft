@@ -1,0 +1,104 @@
+namespace command
+
+priv fn path_of(text: str) -> nbt.Path fails { SyntaxError } {
+    let r = Reader.new(text)
+    r.path()?
+}
+
+priv fn value_of(text: str) -> nbt.Tag fails { SyntaxError } {
+    let r = Reader.new(text)
+    r.value()?
+}
+
+/// What the path finds, in the text form.
+priv fn found(path: str, root: str) -> str fails { SyntaxError } {
+    let tags = path_of(path)?.find(value_of(root)?)
+    let texts: Vec<str> = [tag.to_snbt() for tag in tags]
+    let all = ""
+    for text in texts { all = if all == "" { text.clone() } else { "$all $text" } }
+    all
+}
+
+test "paths find what Minecraft's own server finds" {
+    let root = "{a:{b:1},l:[{n:1b,c:[1]},{n:2b,c:[2,3]}],i:[I;5,6],\"x y\":3}"
+    let known = [
+        ("a", "{b:1}"), ("a.b", "1"), ("a{b:1}", "{b:1}"), ("a{b:2}", ""), ("a{b:1}.b", "1"),
+        ("l[0].n", "1b"), ("l[-1].n", "2b"), ("l[2]", ""), ("l[-3]", ""), ("l[].n", "1b 2b"),
+        ("l[].c[]", "1 2 3"), ("l[{n:2b}].c", "[2,3]"), ("l[{c:[3]}].n", "2b"), ("l[{c:[]}]", ""),
+        ("i[1]", "6"), ("i[]", "5 6"), ("\"x y\"", "3"), ("{a:{b:1}}.a.b", "1"), ("{a:{b:2}}.a", ""), ("a.b.c", ""),
+    ]
+    for (path, wanted) in known { assert found(path, root)?.replace(" ", "") == wanted.replace(" ", "") }
+}
+
+test "paths say how far they led" {
+    let root = value_of("{a:{b:1},l:[]}")?
+    let known = [("a.c.d", "a.c"), ("z", "z"), ("l[0].x", "l[0]"), ("a.b", "")]
+    for (path, wanted) in known {
+        let told = try path_of(path)?.need(root)
+        let upto = if told is .Err(.Missing(upto)) { upto.clone() } else { "" }
+        assert upto == wanted
+    }
+}
+
+priv enum Edit { Set, Merge, Insert { index: i32 }, Remove }
+
+priv fn Edit.apply(edit: Edit, path: nbt.Path, mut root: nbt.Tag, value: str) -> u64 fails { nbt.PathError } {
+    let r = Reader.new(value)
+    let tag = (r.value() catch { SyntaxError => nbt.Tag.Byte(0) })
+    match edit {
+        .Set => path.set(mut root, tag)?,
+        .Insert(index) => path.insert(mut root, index, [tag])?,
+        .Merge => if tag is .Compound(fields) { path.merge(mut root, fields)? } else { 0 },
+        .Remove => path.remove(mut root),
+    }
+}
+
+test "paths change what Minecraft's own server changes" {
+    let known: [(Edit, str, str, str, str, i64)] = [
+        (.Set, "a.b", "{}", "1", "{a:{b:1}}", 1),
+        (.Set, "a.b", "{a:{b:1}}", "1", "{a:{b:1}}", 0),
+        (.Set, "l[]", "{l:[1,2]}", "2", "{l:[2,2]}", 1),
+        (.Set, "l[]", "{}", "2", "{l:[2]}", 1),
+        (.Set, "l[{n:1}].m", "{l:[{n:2}]}", "3", "{l:[{n:2},{n:1,m:3}]}", 1),
+        (.Set, "a{n:1}.m", "{}", "3", "{a:{n:1,m:3}}", 1),
+        (.Set, "i[0]", "{i:[I;5,6]}", "7.9d", "{i:[I;7,6]}", 1),
+        (.Set, "i[0]", "{i:[I;5,6]}", "\"x\"", "{i:[I;5,6]}", 0),
+        (.Set, "l[1]", "{l:[1]}", "2", "{l:[1]}", 0),
+        (.Set, "l[1].a", "{l:[1]}", "2", "", -1),
+        (.Insert(0), "l", "{l:[1,2]}", "0", "{l:[0,1,2]}", 1),
+        (.Insert(-1), "l", "{}", "0", "{l:[0]}", 1),
+        (.Insert(-2), "l", "{l:[1,2]}", "0", "{l:[1,0,2]}", 1),
+        (.Insert(3), "l", "{l:[1,2]}", "0", "", -1),
+        (.Insert(0), "a", "{a:1}", "0", "", -1),
+        (.Merge, "a", "{a:{b:1,c:{d:1}}}", "{c:{e:2}}", "{a:{b:1,c:{d:1,e:2}}}", 1),
+        (.Merge, "a", "{a:{b:1}}", "{b:1}", "{a:{b:1}}", 0),
+        (.Merge, "a", "{a:1}", "{b:1}", "", -1),
+        (.Remove, "l[-1]", "{l:[1,2,3]}", "", "{l:[1,2]}", 1),
+        (.Remove, "l[]", "{l:[1,2,3]}", "", "{l:[]}", 3),
+        (.Remove, "l[{a:1}]", "{l:[{a:1},{b:1},{a:1}]}", "", "{l:[{b:1}]}", 2),
+        (.Remove, "a.b", "{a:{b:1}}", "", "{a:{}}", 1),
+        (.Remove, "a.c", "{a:{b:1}}", "", "{a:{b:1}}", 0),
+    ]
+    for (edit, path, before, value, after, count) in known {
+        let root = value_of(before)?
+        let steps = path_of(path)?
+        let done = try edit.apply(steps, mut root, value)
+        match done {
+            .Ok(changed) => {
+                assert (changed.to_i64(), root.to_snbt()) == (count, value_of(after)?.to_snbt())
+            }
+            .Err(_) => { assert count == -1 }
+        }
+    }
+}
+
+test "bad paths are refused where they go wrong" {
+    let known = [
+        ("", "arguments.nbtpath.node.invalid", 0u64), ("a..b", "arguments.nbtpath.node.invalid", 2),
+        ("\"\"", "arguments.nbtpath.node.invalid", 2),
+    ]
+    for (text, reason, at) in known {
+        let told = try path_of(text)
+        assert told is .Err(error) && error.at == at && error.reason.plain({ key, _args => key.clone() }) == reason
+    }
+}

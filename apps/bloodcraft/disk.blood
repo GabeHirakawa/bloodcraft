@@ -8,6 +8,8 @@ pub enum DiskJob {
     SaveChunk { dimension: world.Dimension, chunk: anvil.SavedChunk, game_time: i64, entities: Option<Vec<nbt.Compound>> }
     LoadPlayer { who: ConnectionId, id: std.Uuid }
     SavePlayer { id: std.Uuid, player: anvil.SavedPlayer }
+    /// Only for players whose advancements changed.
+    SaveAdvancements { id: std.Uuid, json: str }
     SaveLevel { state: WorldState }
     LoadMap { number: u32 }
     /// Reads the functions of the world's data packs that are enabled, and of new ones.
@@ -23,7 +25,7 @@ pub enum DiskResult {
     /// The chunk is not on the disk, so the game has to keep it.
     ChunkFailed { dimension: world.Dimension, chunk: anvil.SavedChunk, entities: Option<Vec<nbt.Compound>> }
     /// `.None` for someone who never played here.
-    PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer> }
+    PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer>, advancements: Option<std.json.Value> }
     /// There is a save, but it cannot be read. Letting the player in would replace it.
     PlayerDamaged { who: ConnectionId }
     /// `.None` if there is no such map, or none that can be read.
@@ -52,6 +54,7 @@ pub struct WorldState {
     pub sequences: RandomSequences
     pub fight: DragonFight
     pub schedule: Vec<Planned>
+    pub storage: CommandStorage
 }
 
 pub fn WorldState.new(name: str) -> WorldState {
@@ -74,6 +77,7 @@ pub fn WorldState.new(name: str) -> WorldState {
         sequences: RandomSequences.new()
         fight: DragonFight {}
         schedule: []
+        storage: CommandStorage.new()
     }
 }
 
@@ -131,6 +135,14 @@ pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
     if anvil.read_data(anvil.dimension_dir(dir, world.Dimension.End.name())?, FIGHT)? is .Some(saved) {
         state.fight = DragonFight.load(saved)
     }
+    let data = std.path.join(dir, "data")
+    if std.sys.Fs.exists(data)? {
+        // Each namespace has its own folder and file.
+        for entry in std.sys.Fs.list(data)? {
+            if !(entry.kind is .Dir) { continue }
+            if anvil.read_data(dir, "${entry.name}:$STORAGE")? is .Some(saved) { state.storage.load(entry.name, saved) }
+        }
+    }
     if anvil.read_data(dir, SCHEDULE)? is .Some(saved) { state.schedule = load_schedule(saved) }
     if anvil.read_data(dir, SCOREBOARD)? is .Some(saved) {
         state.teams = scores.Teams.load(saved)
@@ -142,6 +154,7 @@ pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
 priv const BOSS_BARS: str = "minecraft:custom_boss_events"
 priv const SEQUENCES: str = "minecraft:random_sequences"
 priv const FIGHT: str = "minecraft:ender_dragon_fight"
+priv const STORAGE: str = "command_storage"
 priv const SCHEDULE: str = "minecraft:scheduled_events"
 priv const SCOREBOARD: str = "minecraft:scoreboard"
 priv const GAME_RULES: str = "minecraft:game_rules"
@@ -191,12 +204,13 @@ pub struct Disk {
     regions: Vec<Folders>
     /// The newest saves that the disk refused, perhaps because it was full.
     players: Map<std.Uuid, anvil.SavedPlayer>
+    advancements: Map<std.Uuid, str>
     maps: Map<u32, nbt.Compound>
     level: Option<WorldState>
 }
 
 pub fn Disk.new(dir: str, regions: Vec<Folders>) -> Disk {
-    Disk { dir: dir.clone(), regions: regions.clone(), players: [], maps: [], level: .None }
+    Disk { dir: dir.clone(), regions: regions.clone(), players: [], advancements: [], maps: [], level: .None }
 }
 
 /// Does jobs until the game closes `jobs`, and what was asked before that.
@@ -239,12 +253,13 @@ pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
             }
         }
         .LoadPlayer { who, id } => {
-            // Newer than what is on the disk.
-            if (try disk.players.get(id)) is .Ok(player) {
-                return .Some(.PlayerLoaded { who, player: .Some(player) })
-            }
             try {
-                .Some(.PlayerLoaded { who, player: anvil.read_player(disk.dir, id)? })
+                // What waits is newer than what is on the disk.
+                let player: Option<anvil.SavedPlayer> = match disk.players.lookup(id) {
+                    .Some(waiting) => .Some(waiting),
+                    .None => anvil.read_player(disk.dir, id)?,
+                }
+                .Some(.PlayerLoaded { who, player, advancements: disk.load_advancements(id)? })
             } catch {
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
@@ -259,6 +274,11 @@ pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
         .SavePlayer { id, player } => {
             disk.players.insert(id, player)
             disk.write_player(id)
+            .None
+        }
+        .SaveAdvancements { id, json } => {
+            disk.advancements.insert(id, json)
+            disk.write_advancements(id)
             .None
         }
         .LoadMap { number } => {
@@ -316,10 +336,12 @@ pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
 priv fn Disk.write_rest(mut disk: Disk) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let ids = [id for id in disk.players.keys()]
     for id in ids { disk.write_player(id) }
+    let others = [id for id in disk.advancements.keys()]
+    for id in others { disk.write_advancements(id) }
     disk.write_level()
     let maps = [number for number in disk.maps.keys()]
     for number in maps { disk.write_map(number) }
-    disk.players.len() + disk.maps.len() + (if disk.level is .Some(_) { 1 } else { 0 })
+    disk.players.len() + disk.advancements.len() + disk.maps.len() + (if disk.level is .Some(_) { 1 } else { 0 })
 }
 
 /// Writes a player who waits in `players`. They stay there if the disk refuses.
@@ -331,6 +353,33 @@ priv fn Disk.write_player(mut disk: Disk, id: std.Uuid) needs { std.sys.Fs, std.
     } catch {
         std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
         e => std.sys.Stdio.eprintln("bloodcraft: cannot save the player ${id.text()}: $e")
+    }
+}
+
+/// Those of a player who has a damaged file are lost, as in vanilla. That is no reason to keep them out.
+priv fn Disk.load_advancements(disk: Disk, id: std.Uuid) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
+{
+    if disk.advancements.get_view(id) is .Some(waiting) { return try std.json.Value.parse(waiting) }
+    try {
+        anvil.read_advancements(disk.dir, id)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot read the advancements of ${id.text()}, so they start again: $e")
+            .None
+        }
+    }
+}
+
+/// The same as `write_player` for a player's advancements.
+priv fn Disk.write_advancements(mut disk: Disk, id: std.Uuid) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(json) = disk.advancements.lookup(id) else { return }
+    try {
+        anvil.write_advancements(disk.dir, id, json)?
+        let _ = disk.advancements.remove(id)
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind")
     }
 }
 
@@ -379,6 +428,8 @@ priv fn save_state(dir: str, state: WorldState, now_ms: i64)
         anvil.write_data(dir, LAST_MAP, last)?
     }
     anvil.write_data(dir, SEQUENCES, state.sequences.save())?
+    let files = state.storage.save()
+    for (space, saved) in move files { anvil.write_data(dir, "$space:$STORAGE", saved)? }
     anvil.write_data(dir, SCHEDULE, save_schedule(state.schedule))?
     anvil.write_clocks(dir, state.clocks)?
     anvil.write_weather(dir, state.weather)?
