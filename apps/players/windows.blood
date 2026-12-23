@@ -1,0 +1,246 @@
+/// Slots: the inventory, and the windows of blocks. A click never says what this client expects to
+/// happen, so the server has to send every slot that the click changed.
+namespace players
+
+pub struct Window {
+    /// What the server calls the present state. It takes a click with another one as out of date.
+    state: i32
+    slots: Vec<Option<Stack>>
+}
+
+/// What a click does, besides taking and putting down.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Click {
+    Take
+    /// With shift, to the other half of the window.
+    Send
+    /// With a key of the hotbar, which is the button, or with 40 for the other hand.
+    Swap
+    Clone
+    Throw
+    /// Part of a drag over several slots.
+    Drag
+    /// A double click, for all of the same kind.
+    Gather
+}
+
+/// The slot to name when a click is beside the window.
+pub const OUTSIDE: i16 = -999
+pub const RIGHT: i8 = 1
+
+pub fn Player.has_window(player: Player) -> bool { player.windows.contains(player.window) }
+
+/// How many slots the open window has, with those of the player.
+pub fn Player.slot_count(player: Player) -> u64 {
+    if player.windows.get_view(player.window) is .Some(window) { window.slots.len() } else { 0 }
+}
+
+/// What is in a slot of the open window, or of the inventory if none is open.
+pub fn Player.slot(player: Player, slot: u64) -> Option<Stack> { player.slot_in(player.window, slot) }
+
+/// What is in a slot of the inventory, whatever is open.
+pub fn Player.pocket(player: Player, slot: u64) -> Option<Stack> { player.slot_in(0, slot) }
+
+priv fn Player.slot_in(player: Player, number: i32, slot: u64) -> Option<Stack> {
+    let .Some(window) = player.windows.get_view(number) else { return .None }
+    if slot < window.slots.len() { window.slots[slot].clone() } else { .None }
+}
+
+/// The first slot from `first` on, in the open window, that holds something like this.
+pub fn Player.find_slot(player: Player, suits: Stack -> bool, first: u64 = 0) -> Option<u64> {
+    let .Some(window) = player.windows.get_view(player.window) else { return .None }
+    for slot in first..window.slots.len() {
+        if window.slots[slot] is .Some(it) && suits(it) { return .Some(slot) }
+    }
+    .None
+}
+
+/// Whether these stacks, by slot, are all that the open window holds.
+pub fn Player.has_only(player: Player, wanted: Vec<(u64, Stack)>) -> bool {
+    for slot in 0..player.slot_count() {
+        let expected: Option<Stack> = .None
+        for (at, it) in wanted { if at == slot { expected = .Some(it.clone()) } }
+        if player.slot(slot) != expected { return false }
+    }
+    true
+}
+
+/// How to call what is in the open window in a report.
+pub fn Player.told_slots(player: Player) -> str {
+    let text = ""
+    for slot in 0..player.slot_count() {
+        if player.slot(slot) is .Some(it) { text.push("$slot: ${it.told()}; ") }
+    }
+    if text.is_empty() { "nothing" } else { text }
+}
+
+/// Something that the open window shows besides slots, by the number that the game gives it.
+pub fn Player.gauge(player: Player, index: i16) -> Option<i16> { player.numbers.lookup(index) }
+
+pub fn Player.see_window(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let state = r.varint()?
+    let slots: Vec<Option<Stack>> = []
+    for _ in 0..r.count(1024)? { slots.push(r.slot()?) }
+    player.windows.insert(number, Window { state, slots })
+    player.carried = r.slot()?
+}
+
+pub fn Player.see_slot(mut player: Player, mut r: Reader) fails { Trouble } {
+    let number = r.varint()?
+    let state = r.varint()?
+    let slot = r.i16()?
+    let it = r.slot()?
+    let .Some(at) = player.windows.index_of_opt(number) else { fail broken("a slot of window $number, which never opened") }
+    if slot < 0 || slot.to_u64() >= player.windows.values_view()[at].slots.len() {
+        fail broken("slot $slot, which window $number does not have")
+    }
+    player.windows.with_value_mut(at) { mut window =>
+        window.state = state
+        window.slots[slot.to_u64()] = it.clone()
+    }
+}
+
+pub fn Player.click(mut player: Player, slot: i16, button: i8 = 0, kind: Click = .Take) {
+    let state = if player.windows.get_view(player.window) is .Some(window) { window.state } else { 0 }
+    player.click_in(state, slot, button, kind)
+}
+
+priv fn Player.click_in(mut player: Player, state: i32, slot: i16, button: i8, kind: Click) {
+    let body = Body.empty()
+    body.varint(player.window)
+    body.varint(state)
+    body.i16(slot)
+    body.i8(button)
+    body.number(kind.index().to_u32())
+    body.varint(0) // No slots that would have changed,
+    body.boolean(false) // and nothing on the cursor.
+    player.send(.ContainerClick, body)
+}
+
+/// Clicks with shift, which sends the stack to the other half of the window.
+pub fn Player.send_over(mut player: Player, slot: i16) { player.click(slot, 0, .Send) }
+
+/// Closes the open window.
+pub fn Player.close_window(mut player: Player) {
+    let body = Body.empty()
+    body.varint(player.window)
+    player.send(.ContainerClose, body)
+    player.window = 0
+    player.menu = .None
+}
+
+/// Presses a button of the open window that is no slot.
+pub fn Player.press(mut player: Player, button: i32) {
+    let body = Body.empty()
+    body.varint(player.window)
+    body.varint(button)
+    player.send(.ContainerButtonClick, body)
+}
+
+/// Types into the name field of an anvil.
+pub fn Player.rename(mut player: Player, name: str) {
+    let body = Body.empty()
+    body.string(name)
+    player.send(.RenameItem, body)
+}
+
+/// Scrolls to an item in the bundle in a slot, or to none with -1.
+pub fn Player.point_in_bundle(mut player: Player, slot: i32, index: i32) {
+    let body = Body.empty()
+    body.varint(slot)
+    body.varint(index)
+    player.send(.BundleItemSelected, body)
+}
+
+/// Opens or shuts a cell of a crafter.
+pub fn Player.switch_cell(mut player: Player, slot: i32, is_open: bool) {
+    let body = Body.empty()
+    body.varint(slot)
+    body.varint(player.window)
+    body.boolean(is_open)
+    player.send(.ContainerSlotStateChanged, body)
+}
+
+/// The first entry of the recipe book that makes an item.
+pub fn Player.recipe_for(player: Player, item: gamedata.Item) -> Option<BookEntry> {
+    player.recipes.find { entry => entry.makes == .Some(item) }
+}
+
+/// Clicks a recipe in the book, with shift for as many as possible.
+pub fn Player.place_recipe(mut player: Player, entry: BookEntry, everything: bool = false) {
+    let body = Body.empty()
+    body.varint(player.window)
+    body.varint(entry.number)
+    body.boolean(everything)
+    player.send(.PlaceRecipe, body)
+}
+
+/// Opens or shuts one of the recipe books.
+pub fn Player.leave_book(mut player: Player, book: i32, state: BookState) {
+    let body = Body.empty()
+    body.varint(book)
+    body.boolean(state.is_open)
+    body.boolean(state.filters)
+    player.send(.RecipeBookChangeSettings, body)
+}
+
+/// Looks at a new recipe in the book.
+pub fn Player.see_recipe(mut player: Player, entry: BookEntry) {
+    let body = Body.empty()
+    body.varint(entry.number)
+    player.send(.RecipeBookSeenRecipe, body)
+}
+
+/// Makes the server send the open window as it has it. A click that does nothing, but with a state that
+/// is out of date, does that.
+pub fn Stage.refresh(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    stage.wait(who, "the slots of the window") { player => player.has_window() }?
+    let seen = stage.players[who].count(.ContainerSetContent)
+    stage.players[who].click_in(-1, -1, 0, .Take)
+    stage.wait(who, "all slots again") { player => player.count(.ContainerSetContent) > seen }?
+    // Clicks sent just before may also have been out of date, and so made the server send everything
+    // too early. All of them arrived in the same tick.
+    stage.settle(200)?
+}
+
+/// Checks every slot of the open window: those not in `wanted` must be empty.
+pub fn Stage.expect_slots(mut stage: Stage, who: u64, wanted: Vec<(u64, Stack)>, carried: Option<Stack> = .None)
+    needs { Outside } fails { Trouble }
+{
+    stage.refresh(who)?
+    let player = stage.players[who]
+    if !player.has_only(wanted) {
+        let text = ""
+        for (slot, it) in wanted { text.push("$slot: ${it.told()}; ") }
+        fail .Unmet { why: "the slots hold ${player.told_slots()}, not $text" }
+    }
+    expect(player.carried == carried, "the cursor holds ${told(player.carried)}, not ${told(carried)}")?
+}
+
+/// Like `expect_slots`, for what someone else's command does. It can take longer than the answer to this
+/// player's own request, because the server reads each connection by itself.
+pub fn Stage.wait_for_slots(mut stage: Stage, who: u64, wanted: Vec<(u64, Stack)>) needs { Outside } fails { Trouble } {
+    for _ in 0..30 {
+        if (try stage.expect_slots(who, wanted)) is .Ok(_) { return }
+        stage.settle(100)?
+    }
+    stage.expect_slots(who, wanted)?
+}
+
+/// Empties the inventory.
+pub fn Stage.clear(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    for slot in 1i16..46 { stage.players[who].set_creative(slot, gamedata.item.AIR, 0) }
+    stage.expect_slots(who, [])?
+}
+
+/// Uses a block and waits for its window.
+pub fn Stage.open_window(mut stage: Stage, who: u64, spot: world.BlockPos, menu: u16) needs { Outside } fails { Trouble } {
+    let name = gamedata.registry.MENU.entry_name(menu)
+    let before = stage.players[who].window
+    let _ = stage.players[who].place_on(spot)
+    stage.wait(who, "$name to open") { player =>
+        player.window != 0 && player.window != before && player.has_window()
+    }?
+    expect(stage.players[who].menu == .Some(menu), "a window of kind ${stage.players[who].menu} opened, not $name")?
+}

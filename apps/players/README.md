@@ -6,7 +6,7 @@ share no networking code with the server, on purpose: a misreading of the protoc
 cannot hide here. Only the names and numbers of blocks, items and entities come from `pkg/gamedata`,
 and a wrong one fails on Mojang's server.
 
-The scenarios in [`tests/players`](../../tests/players/README.md), in Python, are moving here.
+The last scenarios in [`tests/players`](../../tests/players/README.md), in Python, are moving here.
 
 ## Run them
 
@@ -16,6 +16,7 @@ blood build players.main -o /tmp/players
 bloodcraft 127.0.0.1:25565 --offline --world /tmp/world
 /tmp/players 127.0.0.1:25565
 /tmp/players 127.0.0.1:25565 --only join --only chunks
+/tmp/players 127.0.0.1:25566 --survival          # for a server that runs with --survival
 /tmp/players list
 ```
 
@@ -32,12 +33,14 @@ python3 -m tests.players.reference /tmp/reference run --accept-eula --world norm
 ```
 
 **A new or changed scenario must pass on Mojang's server before it may fail Bloodcraft.** Try both
-`--world flat` and `--world normal`.
+`--world flat` and `--world normal`. With `--mode survival` before the `--` and `--survival` at the end,
+this plays the scenarios for survival mode.
 
 ## Write a scenario
 
 A scenario is a function in the `scenarios_*.blood` file that fits its subject. Add its name to
-`Scenario` in `scenarios.blood` and its call to `Scenario.play`.
+`Scenario` in `scenarios.blood` and its call to `Scenario.play`. Those that need survival mode go to the
+end of the list.
 
 ```blood
 /// A placed block shows up for another player.
@@ -59,6 +62,9 @@ priv fn block_shows(mut stage: Stage) needs { Outside } fails { Trouble } {
   `stage.settle` only to see that something does not happen.
 - `stage.clearing` finds level ground, and `stage.fly_to` goes there over trees and hills. Do not count
   on the ground at the spawn position.
+- `stage.workshop` flies to level ground far from the others, for scenarios that leave holes. `stage.put`
+  places a block, and `Stage.clear`, `open_window` and `expect_slots` in `windows.blood` are for items.
+  `stack(gamedata.item.STONE, 5)` is a stack, and `Stack { damage: 3, ..stack(item) }` one with more to it.
 - A packet that no scenario has needed goes unread. To read it, add it to `Player.see_play` in
   `play.blood`, and read all of it.
 
