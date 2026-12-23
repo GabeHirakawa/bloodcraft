@@ -133,10 +133,12 @@ def wait_until_open(server: subprocess.Popen[bytes], log: Path) -> None:
     raise SystemExit(f"the official server did not start in {START_TIMEOUT} s:\n{log.read_text()[-3000:]}")
 
 
-def run(directory: Path, world: str, seed: int, command: list[str]) -> int:
+def run(directory: Path, world: str, mode: str, seed: int, command: list[str]) -> int:
     jar = download(directory)
     (directory / "eula.txt").write_text("eula=true\n")
-    properties = {**PROPERTIES, "level-type": f"minecraft\\:{world}", "level-seed": str(seed)}
+    properties = {**PROPERTIES, "level-type": f"minecraft\\:{world}", "level-seed": str(seed), "gamemode": mode}
+    if mode == "survival":
+        properties["difficulty"] = "easy"  # On peaceful, players heal too fast to look at.
     (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in properties.items()))
     shutil.rmtree(directory / WORLD, ignore_errors=True)  # Every run starts afresh.
     log = directory / "server.log"
@@ -168,6 +170,7 @@ def main() -> int:
         "--world", choices=("flat", "normal"), default="flat",
         help="normal terrain has the mixed blocks and biomes that a flat world never sends",
     )
+    parser.add_argument("--mode", choices=("creative", "survival"), default="creative", help="which scenarios to run")
     parser.add_argument("--seed", type=int, default=1, help="the world seed (default: %(default)s)")
     parser.add_argument("command", nargs="*", help="for run: the command to run while the server is up")
     options = parser.parse_args()
@@ -177,8 +180,8 @@ def main() -> int:
         return 0
     if not options.accept_eula:
         parser.error("run needs --accept-eula")
-    default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}"]
-    return run(options.directory, options.world, options.seed, options.command or default)
+    default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}", "--mode", options.mode]
+    return run(options.directory, options.world, options.mode, options.seed, options.command or default)
 
 
 if __name__ == "__main__":

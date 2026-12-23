@@ -32,6 +32,8 @@ Trees and structures are still to come.
 
 Without `--seed`, the server picks one and prints it.
 
+New players start in creative mode, or in survival with `--survival`.
+
 Mojang's session server confirms every player's account, and connections are encrypted. `--offline`
 turns both off and lets anyone join under any name, so use it only for tests and trusted networks.
 `--session-server URL` asks another server. `--max-players N` changes how many can play at once, 100
