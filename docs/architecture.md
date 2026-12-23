@@ -304,7 +304,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
-| Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file |
+| Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
