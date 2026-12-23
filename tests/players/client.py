@@ -9,7 +9,7 @@ import time
 import uuid
 import zlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, TypeVar
 
 from . import protocol
@@ -177,6 +177,12 @@ class Stack:
     item: int
     count: int = 1
     damage: int = 0
+    name: str | None = None
+    repair_cost: int = 0
+    #: Pairs of an id and a level, also for those that a book holds.
+    enchantments: tuple[tuple[int, int], ...] = ()
+    #: Pairs of a pattern and a dye, from the bottom of a banner.
+    layers: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -730,15 +736,26 @@ class Player:
         if count == 0:
             return None
         item, added, removed = r.varint(), r.varint(), r.varint()
-        damage = 0
+        known = protocol.COMPONENTS
+        stack = Stack(item, count)
         for _ in range(added):
             component = r.varint()
-            if component != protocol.COMPONENTS["damage"]:
+            if component == known["damage"]:
+                stack = replace(stack, damage=r.varint())
+            elif component == known["custom_name"]:
+                stack = replace(stack, name=r.nbt())
+            elif component == known["repair_cost"]:
+                stack = replace(stack, repair_cost=r.varint())
+            elif component in (known["enchantments"], known["stored_enchantments"]):
+                stack = replace(stack, enchantments=tuple(sorted(r.many(lambda: (r.varint(), r.varint())))))
+            elif component == known["banner_patterns"]:
+                # Patterns count from 1, because 0 would be one that is described in full.
+                stack = replace(stack, layers=tuple(r.many(lambda: (r.varint() - 1, r.varint()))))
+            else:
                 raise WireError(f"test players cannot read component {component}")
-            damage = r.varint()
         for _ in range(removed):
             r.varint()
-        return Stack(item, count, damage)
+        return stack
 
     def _play_container_set_content(self, r: Reader) -> None:
         window = r.varint()
@@ -789,14 +806,27 @@ class Player:
     def swap_hands(self) -> None:
         self.connection.send("player_action", Writer().varint(8).block_pos((0, 0, 0)).u8(0).varint(0))
 
-    def set_creative(self, slot: int, item: int, count: int) -> None:
+    def set_creative(self, slot: int, item: int, count: int, damage: int = 0) -> None:
         body = Writer().i16(slot).varint(count)
-        self.connection.send("set_creative_mode_slot", body.varint(item).varint(0).varint(0) if count else body)
+        if count:
+            body.varint(item).varint(1 if damage else 0).varint(0)
+        if damage:
+            value = Writer().varint(damage).bytes()
+            body.varint(protocol.COMPONENTS["damage"]).varint(len(value)).raw(value)
+        self.connection.send("set_creative_mode_slot", body)
 
     def click(self, slot: int, button: int = 0, kind: int = 0, state: int | None = None) -> None:
         state = self.window_states[self.window] if state is None else state
         body = Writer().varint(self.window).varint(state).i16(slot).u8(button & 0xFF).varint(kind)
         self.connection.send("container_click", body.varint(0).boolean(False))
+
+    def press(self, button: int) -> None:
+        """Press a button of the open window that is no slot."""
+        self.connection.send("container_button_click", Writer().varint(self.window).varint(button))
+
+    def rename(self, name: str) -> None:
+        """Type into the name field of an anvil."""
+        self.connection.send("rename_item", Writer().string(name))
 
     def close_window(self) -> None:
         self.connection.send("container_close", Writer().varint(self.window))

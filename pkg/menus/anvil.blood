@@ -1,0 +1,217 @@
+/// What an anvil makes, and what it asks for that.
+namespace menus
+
+/// More levels than this only creative players can pay.
+priv const TOO_EXPENSIVE: u32 = 40
+/// The longest name, in the units of Java's strings.
+priv const MAX_NAME: u64 = 50
+priv const ANVIL_SECOND: u64 = 1
+priv const ANVIL_RESULT: u64 = 2
+
+/// What a window knows apart from its slots.
+pub struct Work {
+    /// The text in an anvil's name field.
+    name: str
+    /// The levels that an anvil asks for.
+    pub price: u32
+    /// How many items it takes from the second slot.
+    uses: u8
+    choice: Choice
+    /// Since the last `Menu.take_deeds`.
+    deeds: Deeds
+}
+
+/// What a player did with a station that has effects outside the window.
+@derive(Copy, Eq, Show)
+pub struct Deeds {
+    /// How many things they took out of it.
+    pub made: u32 = 0
+    /// The levels to pay.
+    pub levels: u32 = 0
+    /// What a grindstone took off is worth.
+    pub experience: u32 = 0
+}
+
+pub fn Work.new() -> Work { Work { name: "", price: 0, uses: 0, choice: Choice {}, deeds: Deeds {} } }
+
+/// Tells what the clicks so far did, once.
+pub fn Menu.take_deeds(mut menu: Menu) -> Deeds {
+    let done = menu.work.deeds
+    menu.work.deeds = Deeds {}
+    done
+}
+
+/// Changes the name field of an anvil. Refuses names that are too long.
+pub fn Menu.rename(mut menu: Menu, name: str, owner: Owner) {
+    if !(menu.kind is .Anvil) { return }
+    let kept = ""
+    let units = 0u64
+    for c in name.chars() {
+        // Control characters and the sign that starts a color.
+        if c < 0x20 || c == 0x7F || c == 0xA7 { continue }
+        units += if c > 0xFFFF { 2 } else { 1 }
+        if units > MAX_NAME { return }
+        std.text.push_scalar(mut kept, c)
+    }
+    menu.work.name = kept
+    menu.forge(owner)
+}
+
+/// Works out again what the anvil makes.
+priv fn Menu.forge(mut menu: Menu, owner: Owner) {
+    let forged = forge(menu.slots[0], menu.slots[ANVIL_SECOND], menu.work.name, owner.creative)
+    menu.work.price = forged.price
+    menu.work.uses = forged.uses
+    menu.slots[ANVIL_RESULT] = forged.result
+}
+
+priv struct Forged { result: Option<items.ItemStack>, price: u32, uses: u8 }
+
+priv fn Forged.nothing() -> Forged { Forged { result: .None, price: 0, uses: 0 } }
+
+/// `creative` players put any enchantment on any item, at any price.
+priv fn forge(
+    input: Option<items.ItemStack>, second: Option<items.ItemStack>, name: str, creative: bool,
+) -> Forged {
+    let .Some(old) = input else { return Forged.nothing() }
+    if old.components.is_removed(gamedata.component.ENCHANTMENTS) { return Forged.nothing() }
+    let made = old.clone()
+    let earlier = old.repair_cost()
+    let price: u64 = 0
+    let tax = earlier.to_u64()
+    // Enchantments take the whole stack, and material only what it needs.
+    let uses: u8 = items.MAX_COUNT
+    if second is .Some(other) {
+        tax += other.repair_cost().to_u64()
+        earlier = std.num.max(earlier, other.repair_cost())
+        if old.max_damage() is .Some(_) && old.item.repaired_by().matches(other.item.id) {
+            uses = mend(mut made, other.count)
+            if uses == 0 { return Forged.nothing() }
+            price = uses.to_u64()
+        } else {
+            let .Some(more) = join(old, mut made, other, creative) else { return Forged.nothing() }
+            price = more
+        }
+    }
+    let naming = rename(old, mut made, name)
+    if naming { price += 1 }
+    if price == 0 { return Forged.nothing() }
+    let only_naming = naming && price == 1
+    let total = std.num.min(tax + price, 0x7FFF_FFFF).to_u32()
+    if only_naming {
+        // A new name is never too expensive, and does not make the next one dearer.
+        total = std.num.min(total, TOO_EXPENSIVE - 1)
+        uses = 0
+    } else {
+        earlier = std.num.min(earlier.to_u64() * 2 + 1, 0x7FFF_FFFF).to_u32()
+    }
+    made.set_repair_cost(earlier)
+    let affordable = total < TOO_EXPENSIVE || creative
+    Forged { result: if affordable { .Some(made) } else { .None }, price: total, uses }
+}
+
+/// Mends an item with up to `count` pieces of its material, a quarter each. Answers how many it took.
+priv fn mend(mut stack: items.ItemStack, count: u8) -> u8 {
+    let quarter = (stack.max_damage() ?? 0) / 4
+    let used: u8 = 0
+    while used < count {
+        let mended = std.num.min(stack.damage(), quarter)
+        if mended == 0 { break }
+        stack.set_damage(stack.damage() - mended)
+        used += 1
+    }
+    used
+}
+
+/// Adds the durability and the enchantments of another item, or those of a book. Answers the levels
+/// for that, or `.None` if the two do not go together.
+priv fn join(
+    old: items.ItemStack, mut made: items.ItemStack, other: items.ItemStack, creative: bool,
+) -> Option<u64> {
+    let is_book = other.item == gamedata.item.ENCHANTED_BOOK
+    let limit = old.max_damage()
+    if !is_book && (old.item != other.item || limit is .None) { return .None }
+    let price: u64 = 0
+    if !is_book && limit is .Some(most) {
+        // The two together, and 12% on top.
+        let left = most - old.damage() + ((other.max_damage() ?? 0) - other.damage()) + most * 12 / 100
+        let damage = if left >= most { 0 } else { most - left }
+        if damage < made.damage() {
+            made.set_damage(damage)
+            price += 2
+        }
+    }
+    let there = enchantments_of(old)
+    let any_fits = false
+    let any_fails = false
+    for added in enchantments_of(other) {
+        let kind = gamedata.Enchantment { id: added.id }
+        let fits = creative || old.item == gamedata.item.ENCHANTED_BOOK || kind.fits(old.item)
+        let level = added.level
+        for each in there {
+            if each.id == added.id {
+                level = if each.level == level { level + 1 } else { std.num.max(each.level, level) }
+            } else if !kind.goes_with(gamedata.Enchantment { id: each.id }) {
+                fits = false
+                price += 1
+            }
+        }
+        if !fits {
+            any_fails = true
+            continue
+        }
+        any_fits = true
+        level = std.num.min(level, kind.max_level())
+        there = [each for each in there if each.id != added.id]
+        there.push(items.Enchantment { id: added.id, level })
+        let fee = kind.anvil_cost().to_u64()
+        if is_book { fee = std.num.max(fee / 2, 1) }
+        price += fee * level.to_u64()
+        if old.count > 1 { price = TOO_EXPENSIVE.to_u64() }
+    }
+    if any_fails && !any_fits { return .None }
+    made.set_enchantments(move there)
+    .Some(price)
+}
+
+/// Those at work, or for an enchanted book the ones it holds.
+priv fn enchantments_of(stack: items.ItemStack) -> Vec<items.Enchantment> {
+    if stack.item == gamedata.item.ENCHANTED_BOOK { stack.stored_enchantments() } else { stack.enchantments() }
+}
+
+/// Gives the item the name in the field, or takes its own away if the field is empty. Answers whether
+/// anything changed.
+priv fn rename(old: items.ItemStack, mut made: items.ItemStack, name: str) -> bool {
+    let named: Option<nbt.Tag> = .None
+    if old.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(found) && found is .CustomName(text) {
+        named = .Some(text.clone())
+    }
+    if name.trim().is_empty() {
+        if named is .None { return false }
+        made.components.reset(gamedata.component.CUSTOM_NAME)
+        return true
+    }
+    if named is .Some(text) && plain(text) == name { return false }
+    made.components.set(.CustomName(nbt.Tag.String(name.clone())))
+    true
+}
+
+/// The words of a text in Minecraft's format, without colors and the like.
+priv fn plain(text: nbt.Tag, depth: u32 = 0) -> str {
+    if depth > 16 { return "" }
+    match text {
+        .String(words) => words.clone(),
+        .List(parts) => {
+            let all = ""
+            for part in parts { all.push(plain(part, depth + 1)) }
+            all
+        }
+        .Compound(fields) => {
+            let own = fields.get_str_view("text") ?? ""
+            let all = own.to_owned()
+            for part in fields.get_list_view("extra") ?? [] { all.push(plain(part, depth + 1)) }
+            all
+        }
+        _ => "",
+    }
+}

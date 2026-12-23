@@ -17,6 +17,7 @@ priv struct Table {
     /// How many are the window's own.
     own: u64
     carried: Option<items.ItemStack>
+    work: Work
     dropped: Vec<items.ItemStack>
 }
 
@@ -25,7 +26,8 @@ priv fn lay_table(mut menu: Menu, mut inventory: Vec<Option<items.ItemStack>>, o
     std.mem.swap(mut all, mut menu.slots)
     let own = all.len()
     for i in 0..inventory.len() { all.push(inventory[i].take()) }
-    Table { kind: menu.kind, owner, all, own, carried: menu.carried.take(), dropped: [] }
+    let work = std.mem.replace(mut menu.work, Work.new())
+    Table { kind: menu.kind, owner, all, own, carried: menu.carried.take(), work, dropped: [] }
 }
 
 /// Puts everything back where it belongs. Gives back what fell on the ground.
@@ -34,11 +36,12 @@ priv fn clear_table(
     mut menu: Menu,
     mut inventory: Vec<Option<items.ItemStack>>,
 ) -> Vec<items.ItemStack> {
-    let Table { all, own, carried, dropped, .. } = move table
+    let Table { all, own, carried, work, dropped, .. } = move table
     for i in 0..inventory.len() { inventory[i] = all[own + i].take() }
     all.truncate(own)
     menu.slots = all
     menu.carried = carried
+    menu.work = work
     dropped
 }
 
@@ -51,9 +54,15 @@ priv fn Table.slot_count(table: Table) -> u64 {
     if table.kind is .Inventory { INVENTORY_SLOTS } else { table.own + SHARED_SLOTS }
 }
 
-/// Whether the slot shows what crafting would make.
+/// Whether the slot shows what could be made.
 priv fn Table.is_result(table: Table, slot: u64) -> bool {
-    table.kind is .Inventory | .Crafting && slot == RESULT_SLOT
+    match table.kind {
+        .Inventory | .Crafting => slot == RESULT_SLOT,
+        .Stonecutter => slot == 1,
+        .Anvil | .Grindstone | .Cartography => slot == 2,
+        .Smithing | .Loom => slot == 3,
+        _ => false,
+    }
 }
 
 /// The cells of the crafting grid as a range of `all`, and its width.
@@ -61,7 +70,7 @@ priv fn Table.grid(table: Table) -> Option<(u64, u64, u64)> {
     match table.kind {
         .Inventory => .Some((GRID_START, GRID_END, 2)),
         .Crafting => .Some((1, 10, 3)),
-        .Storage(_) | .ShulkerBox | .Furnace(_) | .BrewingStand => .None,
+        _ => .None,
     }
 }
 
@@ -89,6 +98,15 @@ priv fn Table.may_place(table: Table, slot: u64, stack: items.ItemStack) -> bool
             POWDER_SLOT => stack.item == BREWING_FUEL,
             _ => is_bottle(stack.item),
         },
+        .Grindstone => can_grind(stack),
+        .Smithing => fits_smithing(slot.to_u8(), stack.item),
+        .Loom => match slot {
+            0 => gamedata.item_tag.BANNERS.contains(stack.item.id),
+            LOOM_DYE => gamedata.item_tag.LOOM_DYES.contains(stack.item.id),
+            _ => gamedata.item_tag.LOOM_PATTERNS.contains(stack.item.id),
+        },
+        .Cartography => if slot == 0 { is_drawn_map(stack) } else { changes_maps(stack.item) },
+        .Enchanting => slot != LAPIS_SLOT || stack.item == gamedata.item.LAPIS_LAZULI,
         _ => true,
     }
 }
@@ -110,6 +128,9 @@ pub fn is_shulker_box(item: gamedata.Item) -> bool {
 }
 
 priv fn Table.may_take(table: Table, slot: u64) -> bool {
+    if table.kind is .Anvil && table.is_result(slot) {
+        return table.work.price > 0 && (table.owner.creative || table.owner.levels >= table.work.price)
+    }
     if table.owner.creative || table.armor_of(slot) is .None { return true }
     let .Some(stack) = table.all[table.at(slot)] else { return true }
     stack.enchantment_level(gamedata.enchantment.BINDING_CURSE) == 0
@@ -120,6 +141,7 @@ priv fn Table.limit(table: Table, slot: u64, stack: items.ItemStack) -> u8 {
     let single = match table.kind {
         .Furnace(_) => slot == FUEL_SLOT && stack.item == gamedata.item.BUCKET,
         .BrewingStand => slot < REAGENT_SLOT,
+        .Enchanting => slot == ENCHANTED_SLOT,
         _ => table.armor_of(slot) is .Some(_),
     }
     if single { 1 } else { stack.max_stack() }
@@ -134,15 +156,39 @@ priv fn Table.holds(table: Table, slot: u64, stack: items.ItemStack) -> bool {
     if table.all[table.at(slot)] is .Some(there) { items.can_stack(there, stack) } else { false }
 }
 
-/// Works out what the grid makes now.
+/// Works out what the grid or the station makes now.
 priv fn Table.refresh(mut table: Table) {
-    let .Some((from_, to, width)) = table.grid() else { return }
+    if table.kind is .Anvil {
+        let forged = forge(table.all[0], table.all[ANVIL_SECOND], table.work.name, table.owner.creative)
+        table.work.price = forged.price
+        table.work.uses = forged.uses
+        table.all[ANVIL_RESULT] = forged.result
+        return
+    }
+    let .Some((from_, to, width)) = table.grid() else {
+        update_bench(mut table)
+        return
+    }
     table.all[RESULT_SLOT] = made_by(table.all.view_of()[from_..to], width)
 }
 
 /// What follows when a player takes from a slot: a crafted item uses up its ingredients.
 priv fn Table.taken_from(mut table: Table, slot: u64) {
-    let .Some((from_, to, width)) = table.grid() else { return }
+    if table.kind is .Anvil && table.is_result(slot) {
+        table.work.deeds.made += 1
+        table.work.deeds.levels += table.work.price
+        table.all[0] = .None
+        let _ = items.take_from(mut table.all[ANVIL_SECOND], table.work.uses)
+    }
+    if table.kind is .Anvil {
+        table.refresh()
+        return
+    }
+    let .Some((from_, to, width)) = table.grid() else {
+        if table.is_result(slot) { use_bench(mut table) }
+        table.refresh()
+        return
+    }
     if table.is_result(slot) {
         if craft(table.all.view_of()[from_..to], width) is .Some(crafted) {
             let recipe = crafted.recipe
@@ -348,6 +394,50 @@ priv fn Table.move_from(mut table: Table, slot: u64, move stack: items.ItemStack
             if is_bottle(stack.item) { return table.spread(stack, 0, REAGENT_SLOT, false) }
             table.between_rows(slot, stack)
         }
+        .Enchanting => {
+            if slot < table.own { return table.spread(stack, 2, 38, true) }
+            let to = if stack.item == gamedata.item.LAPIS_LAZULI { LAPIS_SLOT } else { ENCHANTED_SLOT }
+            table.spread(stack, to, to + 1, false)
+        }
+        .Anvil => {
+            if slot < table.own { return table.spread(stack, 3, 39, slot == ANVIL_RESULT) }
+            table.spread(stack, 0, ANVIL_RESULT, false)
+        }
+        .Grindstone | .Smithing | .Stonecutter | .Loom | .Cartography => {
+            if slot < table.own {
+                return table.spread(stack, table.own, table.own + SHARED_SLOTS, table.is_result(slot))
+            }
+            match table.bench_slots(stack) {
+                .Some((from_, to)) => table.spread(stack, from_, to, false),
+                .None => table.between_rows(slot, stack),
+            }
+        }
+    }
+}
+
+/// Where shift and click sends an item from the player's slots: a range of the station's, or `.None`
+/// to go between the hotbar and the rows above.
+priv fn Table.bench_slots(table: Table, stack: items.ItemStack) -> Option<(u64, u64)> {
+    match table.kind {
+        .Grindstone => if table.count(0) == 0 || table.count(1) == 0 { .Some((0, 2)) } else { .None },
+        .Smithing => {
+            for place in 0u8..3 {
+                if table.count(place.to_u64()) == 0 && fits_smithing(place, stack.item) { return .Some((0, 3)) }
+            }
+            .None
+        }
+        .Stonecutter => if cuts_of(stack.item).is_empty() { .None } else { .Some((0, 1)) },
+        .Loom => {
+            for slot in 0u64..3 {
+                if table.may_place(slot, stack) { return .Some((slot, slot + 1)) }
+            }
+            .None
+        }
+        .Cartography => {
+            if is_drawn_map(stack) { return .Some((0, 1)) }
+            if changes_maps(stack.item) { .Some((1, 2)) } else { .None }
+        }
+        _ => .None,
     }
 }
 
@@ -447,11 +537,14 @@ priv fn Table.gather(mut table: Table, slot: u64, backwards: bool) {
     if table.count(slot) != 0 && table.may_take(slot) { return }
     let count = table.slot_count()
     let limit = carried.max_stack()
+    // The original forgot these three.
+    let takes_results = table.kind is .Anvil | .Grindstone | .Loom
     for pass in 0..2 {
         for step in 0..count {
             if carried.count >= limit { break }
             let from_ = if backwards { count - 1 - step } else { step }
-            if table.is_result(from_) || !table.holds(from_, carried) || !table.may_take(from_) { continue }
+            if table.is_result(from_) && !takes_results { continue }
+            if !table.holds(from_, carried) || !table.may_take(from_) { continue }
             if pass == 0 && table.count(from_) == limit { continue }
             if table.take(from_, items.MAX_COUNT, limit - carried.count) is .Some(more) {
                 carried.count += more.count
