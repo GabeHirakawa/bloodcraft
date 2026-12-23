@@ -272,6 +272,27 @@ async def operator_mobs(target: Target) -> None:
 
 
 @scenario
+async def operator_scores(target: Target) -> None:
+    """An operator puts a player on a team and shows their score."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        goal, team = f"g{bob.name}", f"t{bob.name}"
+        chief.command(f"team add {team}")
+        chief.command(f"team join {team} {bob.name}")
+        await bob.wait_for(lambda: bob.name in bob.teams.get(team, ()), "the team to form")
+        chief.command(f"scoreboard objectives add {goal} dummy")
+        chief.command(f"scoreboard players set {bob.name} {goal} 5")
+        chief.command(f"scoreboard objectives setdisplay sidebar {goal}")
+        await bob.wait_for(lambda: bob.displays.get(1) == goal and bob.scores.get((bob.name, goal)) == 5, "the score")
+        chief.command(f"scoreboard players add @a[team={team},scores={{{goal}=5}}] {goal} 2")
+        await bob.wait_for(lambda: bob.scores.get((bob.name, goal)) == 7, "the score to rise")
+        chief.command(f"scoreboard players reset {bob.name}")
+        await bob.wait_for(lambda: (bob.name, goal) not in bob.scores, "the score to go")
+        chief.command(f"scoreboard objectives remove {goal}")
+        chief.command(f"team remove {team}")
+        await bob.wait_for(lambda: team not in bob.teams, "the team to go")
+
+
+@scenario
 async def players_see_each_other(target: Target) -> None:
     """Joining, moving and leaving all show up for another player."""
     async with target.player("watcher") as watcher:
@@ -632,6 +653,46 @@ async def _workshop(player: Player) -> Position:
     await player.walk_to(x + 0.5, player.position[1], z + 0.5, step=0.9)
     await player.walk_to(x + 0.5, ground + 4, z + 0.5, step=0.9)
     return x, ground, z
+
+
+@scenario
+async def golden_apple(target: Target) -> None:
+    """A golden apple gives its effects, and milk takes them away."""
+    async with target.player("eater") as eater:
+        effects = protocol.EFFECTS
+        eater.hold(protocol.ITEMS["golden_apple"])
+        await eater.settle(0.2)
+        eater.use(0, 0)
+        await eater.wait_for(lambda: len(eater.effects) == 2, "the effects of the apple")
+        wanted = {effects["regeneration"]: (1, 100), effects["absorption"]: (0, 2400)}
+        expect(eater.effects == wanted, f"the apple gave {eater.effects}")
+        eater.hold(protocol.ITEMS["milk_bucket"])
+        await eater.settle(0.2)
+        eater.use(0, 0)
+        await eater.wait_for(lambda: not eater.effects, "the milk to end the effects")
+
+
+@scenario
+async def splash_potions(target: Target) -> None:
+    """A splash potion works where it breaks, and a lingering one leaves a cloud."""
+    async with target.player("brewer") as brewer:
+        x, ground, z = await _workshop(brewer)
+        speed = protocol.EFFECTS["speed"]
+        await brewer.walk_to(x + 0.5, ground + 1, z + 0.5, lands=True)
+        brewer.hold_potion(protocol.ITEMS["splash_potion"], protocol.POTIONS["swiftness"])
+        await brewer.settle(0.2)
+        brewer.use(0, 90)
+        await brewer.wait_for(lambda: speed in brewer.effects, "the potion to work")
+        level, ticks = brewer.effects[speed]
+        expect(level == 0 and 2700 < ticks <= 3600, f"the potion gave level {level} for {ticks} ticks")
+
+        brewer.effects.clear()
+        brewer.hold_potion(protocol.ITEMS["lingering_potion"], protocol.POTIONS["harming"])
+        await brewer.settle(0.2)
+        brewer.use(0, 90)
+        find = lambda: next((e for e in brewer.entities.values() if e.kind == protocol.CLOUD_ENTITY), None)
+        cloud = await brewer.wait_for(find, "the cloud")
+        expect(abs(cloud.position[1] - ground - 1) < 0.5, f"the cloud is at {cloud.position}")
 
 
 @scenario

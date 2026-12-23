@@ -1,0 +1,115 @@
+/// Status effects: what each does to a body, and which ones potions and meals give.
+namespace datagen
+
+/// From `extracted/effects.json`.
+@derive(std.Json)
+pub struct Effect {
+    pub name: str
+    pub color: u64
+    pub instant: bool
+    pub sound: Option<str>
+    pub modifiers: Vec<EffectModifier>
+}
+
+@derive(std.Json)
+pub struct EffectModifier { pub attribute: str, pub id: str, pub amount: f64, pub operation: str }
+
+/// From `extracted/potions.json`.
+@derive(std.Json)
+pub struct Potion { pub name: str, pub effects: Vec<Dose> }
+
+@derive(std.Json)
+pub struct Dose { pub id: str, pub duration: u64, pub amplifier: u64 = 0 }
+
+/// One entry of `on_consume_effects`. Its `type` says which fields it has.
+@derive(std.Json)
+pub struct ConsumeEffect {
+    @std.Json(rename: "type") pub kind: str
+    pub effects: Option<std.json.Value>
+    pub probability: f64 = 1.0
+    pub diameter: f64 = 16.0
+    pub sound: Option<str>
+}
+
+pub fn effects_file(registries: Registries, effects: Vec<Effect>, potions: Vec<Potion>) -> Vec<u8>
+    fails { Unexpected }
+{
+    let rows: Vec<str> = []
+    let modifiers: Vec<str> = []
+    for at in 0..effects.len() {
+        let effect = effects[at]
+        in_order(registries, "minecraft:mob_effect", effect.name, at)?
+        let sound = registries.id_or_none("minecraft:sound_event", effect.sound)?
+        let row = "EffectRow { color: ${effect.color}, instant: ${effect.instant}, sound: $sound"
+        row.push(", first_modifier: ${modifiers.len()}, modifier_count: ${effect.modifiers.len()} }")
+        rows.push(move row)
+        for each in effect.modifiers {
+            let attribute = registries.id("minecraft:attribute", each.attribute)?
+            modifiers.push(
+                "EffectModifier { attribute: $attribute, id: \"${each.id}\", amount: ${float(each.amount)}, operation: ModifierOperation.${variant(each.operation)} }"
+            )
+        }
+    }
+    let doses: Vec<str> = []
+    let starts: Vec<u64> = [0]
+    for at in 0..potions.len() {
+        in_order(registries, "minecraft:potion", potions[at].name, at)?
+        for each in potions[at].effects { doses.push(dose(registries, each)?) }
+        starts.push(doses.len())
+    }
+    let source = Source.new("gamedata")
+    source.rows("EFFECTS", "EffectRow", rows)
+    source.rows("EFFECT_MODIFIERS", "EffectModifier", modifiers)
+    source.rows("POTION_DOSES", "Dose", doses)
+    source.numbers("POTION_STARTS", "u16", starts)
+    Source.finish(move source)
+}
+
+priv fn in_order(registries: Registries, registry: str, name: str, at: u64) fails { Unexpected } {
+    if registries.id(registry, name)? != at { fail Unexpected { message: "$name is out of order" } }
+}
+
+priv fn dose(registries: Registries, dose: Dose) -> str fails { Unexpected } {
+    let effect = registries.id("minecraft:mob_effect", dose.id)?
+    "Dose { effect: $effect, ticks: ${dose.duration}, amplifier: ${dose.amplifier} }"
+}
+
+/// The rows for what eating or drinking an item does besides feeding.
+pub fn aftermath_rows(registries: Registries, effects: Vec<ConsumeEffect>) -> Vec<str> fails { Unexpected } {
+    let rows: Vec<str> = []
+    for effect in effects {
+        match effect.kind {
+            "minecraft:apply_effects" => {
+                let given = effect.effects ?? std.json.Value.Null
+                // One roll decides on all of them, and a row has a roll of its own.
+                if effect.probability < 1.0 && given.len() != 1 {
+                    fail Unexpected { message: "several effects depend on one chance" }
+                }
+                for i in 0..given.len() {
+                    let .Some(value) = given.at_view(i) else { continue }
+                    let each = Dose {
+                        id: ((value.get_view("id") ?? std.json.Value.Null).as_str_view() ?? "").to_owned()
+                        duration: whole(value, "duration")
+                        amplifier: whole(value, "amplifier")
+                    }
+                    rows.push("Aftermath.Doses { dose: ${dose(registries, each)?}, chance: ${float(effect.probability)} }")
+                }
+            }
+            "minecraft:remove_effects" => {
+                let name = (effect.effects ?? std.json.Value.Null).as_str_view() ?? ""
+                rows.push("Aftermath.Removes { effect: ${registries.id("minecraft:mob_effect", name)?} }")
+            }
+            "minecraft:clear_all_effects" => rows.push("Aftermath.Clears"),
+            "minecraft:teleport_randomly" => rows.push("Aftermath.Teleports { diameter: ${float(effect.diameter)} }"),
+            "minecraft:play_sound" => {
+                rows.push("Aftermath.Sounds { sound: ${registries.id("minecraft:sound_event", effect.sound ?? "")?} }")
+            }
+            other => fail Unexpected { message: "unknown effect of a meal: $other" },
+        }
+    }
+    rows
+}
+
+priv fn whole(value: std.json.Value, name: str) -> u64 {
+    match value.get_view(name) { .Some(number) => number.as_u64() ?? 0, .None => 0 }
+}

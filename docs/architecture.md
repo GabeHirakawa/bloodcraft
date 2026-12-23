@@ -11,7 +11,7 @@ A package may depend only on packages above it in this table.
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, blasts | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
-| `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
+| `pkg/combat` | Health, hunger, damage, melee and status effects: what a blow, a fall or a potion does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
@@ -25,7 +25,7 @@ A package may depend only on packages above it in this table.
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `pkg/admin` | What the owner of a server writes down: `server.properties`, operators, whitelist, bans, and who may join | none | Add commands and server administration |
-| `pkg/scores` | The teams of a world and who is on them, with their form in the save | none | Add commands and server administration |
+| `pkg/scores` | The teams, objectives and scores of a world, with their form in the save | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks` and `loot` from extracted JSON | files | Generate blocks, items and registries |
@@ -297,6 +297,16 @@ health, absorption, air, fire, and the half second after a blow in which only a 
 - Clients move their own players. A push from the server waits in `Vitals.push` until the end of the
   tick and then goes to that player alone.
 
+## Status effects
+
+`combat.Effects` holds the effects on one body: how they stack, wear off and change its attributes.
+
+- `effects.blood` gives and ends them, for a player or a mob as a `Patient`: `Game.treat` for a dose of
+  anything, `Game.add_effect`, `Game.end_effect`, `Game.end_all_effects`.
+- Ask `Player.attribute` or `Game.mob_attribute` for a number that items or effects may change, never the
+  base value. `Game.show_attributes` tells players about theirs.
+- `splashes.blood` breaks splash and lingering potions, and has the clouds that those leave.
+
 ## Mobs
 
 A mob is an `Entity` whose `What` names a place in `game.entities.mobs`, where its health, legs and mind
@@ -398,6 +408,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
+| Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
@@ -410,6 +421,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Arrows, bows, thrown items | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
+| Status effects, potions | `effects.blood`, `splashes.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |

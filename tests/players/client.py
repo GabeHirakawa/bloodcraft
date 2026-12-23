@@ -243,6 +243,9 @@ class Player:
         self.entities: dict[int, Entity] = {}
         self.tab_list: dict[uuid.UUID, str] = {}
         self.chat: list[ChatLine] = []
+        self.scores: dict[tuple[str, str], int] = {}  # By holder and objective.
+        self.displays: dict[int, str] = {}  # The objective in each display slot.
+        self.teams: dict[str, set[str]] = {}
         self.commands: Commands | None = None
         self.block_changes: list[tuple[Position, int]] = []
         self.acknowledged = -1
@@ -276,6 +279,8 @@ class Player:
         #: The messages on the player's own death screens.
         self.deaths: list[str] = []
         self.levels = 0
+        #: Our own status effects: the amplifier and the ticks that each had left when we heard of it.
+        self.effects: dict[int, tuple[int, int]] = {}
         self._changed = asyncio.Condition()
         self._failure: BaseException | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -616,6 +621,17 @@ class Player:
     def _play_set_health(self, r: Reader) -> None:
         self.vitals.append((r.f32(), r.varint(), r.f32()))
 
+    def _play_update_mob_effect(self, r: Reader) -> None:
+        entity, effect, amplifier, ticks = r.varint(), r.varint(), r.varint(), r.varint()
+        r.u8()  # How to show it.
+        if entity == self.entity_id:
+            self.effects[effect] = (amplifier, ticks)
+
+    def _play_remove_mob_effect(self, r: Reader) -> None:
+        entity, effect = r.varint(), r.varint()
+        if entity == self.entity_id:
+            self.effects.pop(effect, None)
+
     def _play_set_experience(self, r: Reader) -> None:
         r.f32()  # How full the bar is.
         self.levels = r.varint()
@@ -738,6 +754,31 @@ class Player:
         r.boolean()
         self.chat.append(ChatLine("system", "", text))
 
+    def _play_set_display_objective(self, r: Reader) -> None:
+        slot, name = r.varint(), r.string()
+        self.displays[slot] = name
+
+    def _play_set_score(self, r: Reader) -> None:
+        holder, objective, value = r.string(), r.string(), r.varint()
+        self.scores[holder, objective] = value
+        r.raw(r.remaining)
+
+    def _play_reset_score(self, r: Reader) -> None:
+        holder, objective = r.string(), r.string() if r.boolean() else None
+        for key in [k for k in self.scores if k[0] == holder and objective in (None, k[1])]:
+            del self.scores[key]
+
+    def _play_set_player_team(self, r: Reader) -> None:
+        name, action = r.string(), r.u8()
+        if action == 1:
+            del self.teams[name]
+        elif action == 0:
+            self.teams[name] = set()
+        elif action in (3, 4):
+            members = {r.string() for _ in range(r.varint())}
+            self.teams[name] = self.teams[name] | members if action == 3 else self.teams[name] - members
+        r.raw(r.remaining)
+
     def _play_commands(self, r: Reader) -> None:
         self.commands = Commands(r)
 
@@ -798,6 +839,11 @@ class Player:
             elif component == known["banner_patterns"]:
                 # Patterns count from 1, because 0 would be one that is described in full.
                 stack = replace(stack, layers=tuple(r.many(lambda: (r.varint() - 1, r.varint()))))
+            elif component == known["potion_contents"]:
+                r.optional(r.varint), r.optional(r.i32)
+                if r.varint():
+                    raise WireError("test players cannot read potions with effects of their own")
+                r.optional(r.string)
             elif component == known["bundle_contents"]:
                 stack = replace(stack, contents=tuple(r.many(lambda: self._stack(r, r.varint(), r.varint()))))
             else:
@@ -965,6 +1011,15 @@ class Player:
     def hold(self, item: int) -> None:
         """Put one creative item in the first hotbar slot and select it."""
         self.set_creative(36, item, 1)
+        self.select(0)
+
+    def hold_potion(self, item: int, potion: int) -> None:
+        """Like `hold`, for a bottle with one of the registered potions in it."""
+        # The potion, then no color, no effects and no name of its own.
+        contents = Writer().boolean(True).varint(potion).boolean(False).varint(0).boolean(False)
+        body = Writer().i16(36).varint(1).varint(item).varint(1).varint(0)
+        body.varint(protocol.COMPONENTS["potion_contents"]).varint(len(contents.bytes())).raw(contents.bytes())
+        self.connection.send("set_creative_mode_slot", body)
         self.select(0)
 
     def throw(self, item: int, count: int) -> None:

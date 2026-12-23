@@ -15,6 +15,8 @@ BLOCKS: dict[str, int] = DATA["block_states"]
 BLOCK_STATE_COUNT: int = DATA["block_state_count"]
 ITEMS: dict[str, int] = DATA["items"]
 COMPONENTS: dict[str, int] = DATA["components"]
+EFFECTS: dict[str, int] = DATA["effects"]
+POTIONS: dict[str, int] = DATA["potions"]
 MENUS: dict[str, int] = DATA["menus"]
 #: Oak doors in all directions, by their half and whether they are open.
 DOOR_STATES: dict[tuple[str, bool], frozenset[int]] = {
@@ -27,6 +29,7 @@ COW_ENTITY: int = DATA["entity_types"]["cow"]
 TNT_ENTITY: int = DATA["entity_types"]["tnt"]
 ARROW_ENTITY: int = DATA["entity_types"]["arrow"]
 PEARL_ENTITY: int = DATA["entity_types"]["ender_pearl"]
+CLOUD_ENTITY: int = DATA["entity_types"]["area_effect_cloud"]
 FALLING_BLOCK_ENTITY: int = DATA["entity_types"]["falling_block"]
 #: What each number for a kind of command argument means.
 ARGUMENT_TYPES: dict[int, str] = {number: name for name, number in DATA["argument_types"].items()}

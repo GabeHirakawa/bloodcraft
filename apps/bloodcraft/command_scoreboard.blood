@@ -1,0 +1,337 @@
+/// `/scoreboard`, `/trigger` and `/execute if score`.
+namespace bloodcraft
+
+/// An objective's title for messages. Pointing at it shows the name that commands use.
+priv fn objective_text(objective: scores.Objective) -> protocol.Text {
+    protocol.Text.translated("chat.square_brackets", [
+        protocol.Text.saved(objective.title).with_hover(.ShowText(Box.new(protocol.Text.literal(objective.name)))),
+    ])
+}
+
+/// The place of the objective that an argument names.
+priv fn Game.objective(game: Game, stage: command.Stage, argument: str) -> u64 fails { Refusal } {
+    let name = typed_text(stage, argument)
+    game.scores.find(name) ?? { fail Refusal.new("arguments.objective.notFound", [protocol.Text.literal(name)]) }
+}
+
+/// The same for one whose scores commands may change.
+priv fn Game.open_objective(game: Game, stage: command.Stage, argument: str) -> u64 fails { Refusal } {
+    let at = game.objective(stage, argument)?
+    if game.scores.objectives[at].is_read_only() {
+        fail Refusal.new("arguments.objective.readonly", [protocol.Text.literal(game.scores.objectives[at].name)])
+    }
+    at
+}
+
+pub fn Game.command_objectives(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let key = "commands.scoreboard.objectives"
+    match stage.words[2].clone() {
+        "list" => {
+            let titles = [objective_text(objective) for objective in game.scores.objectives]
+            game.answer(source, if titles.is_empty() { protocol.Text.translated("$key.list.empty") } else {
+                protocol.Text.translated("$key.list.success", [
+                    protocol.Text.literal("${titles.len()}"), with_commas(titles),
+                ])
+            })
+        }
+        "add" => {
+            let name = typed_text(stage, "objective")
+            if game.scores.find(name) is .Some(_) { fail Refusal.new("$key.add.duplicate") }
+            let title: nbt.Tag = .String(name.clone())
+            if stage.has("displayName") { title = game.resolved_text(source, stage, "displayName")? }
+            let objective = scores.Objective.new(name, typed_text(stage, "criteria"), title)
+            let shown = objective_text(objective)
+            game.scores.objectives.push(objective)
+            game.report(source, protocol.Text.translated("$key.add.success", [shown]))
+        }
+        "remove" => {
+            let at = game.objective(stage, "objective")?
+            let shown = objective_text(game.scores.objectives[at])
+            game.remove_objective(at)
+            game.report(source, protocol.Text.translated("$key.remove.success", [shown]))
+        }
+        "setdisplay" => {
+            let place = typed_text(stage, "slot")
+            let .Some(slot) = scores.slot_named(place) else { return }
+            if !stage.has("objective") {
+                if game.scores.slots[slot] is .None { fail Refusal.new("$key.display.alreadyEmpty") }
+                game.display(slot, .None)
+                game.report(source, protocol.Text.translated("$key.display.cleared", [protocol.Text.literal(place)]))
+                return
+            }
+            let at = game.objective(stage, "objective")?
+            if game.scores.slots[slot] == .Some(game.scores.objectives[at].name.clone()) {
+                fail Refusal.new("$key.display.alreadySet")
+            }
+            game.display(slot, .Some(at))
+            game.report(source, protocol.Text.translated("$key.display.set", [
+                protocol.Text.literal(place), protocol.Text.saved(game.scores.objectives[at].title),
+            ]))
+        }
+        "modify" => game.change_objective(source, stage)?,
+        _ => (),
+    }
+}
+
+/// Changes how an objective looks. As in vanilla, there is no answer if it looks like that already.
+priv fn Game.change_objective(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let at = game.objective(stage, "objective")?
+    let key = "commands.scoreboard.objectives.modify"
+    let name = protocol.Text.literal(game.scores.objectives[at].name)
+    let answer = match stage.words[3].clone() {
+        "displayname" => {
+            let title = game.resolved_text(source, stage, "displayName")?
+            if game.scores.objectives[at].title == title { return }
+            game.scores.objectives[at].title = title
+            protocol.Text.translated("$key.displayname", [name, objective_text(game.scores.objectives[at])])
+        }
+        "rendertype" => {
+            let hearts = stage.said("hearts")
+            if game.scores.objectives[at].hearts == hearts { return }
+            game.scores.objectives[at].hearts = hearts
+            protocol.Text.translated("$key.rendertype", [objective_text(game.scores.objectives[at])])
+        }
+        "displayautoupdate" => {
+            let on = stage.find("value") is .Some(value) && value is .Flag(asked) && asked
+            if game.scores.objectives[at].updates_names == on { return }
+            game.scores.objectives[at].updates_names = on
+            protocol.Text.translated("$key.displayAutoUpdate.${if on { "enable" } else { "disable" }}", [
+                name, objective_text(game.scores.objectives[at]),
+            ])
+        }
+        _ => {
+            let format = game.number_format(source, stage)?
+            let change = if format is .None { "clear" } else { "set" }
+            game.scores.objectives[at].format = format
+            protocol.Text.translated("$key.objectiveFormat.$change", [name])
+        }
+    }
+    game.refresh_objective(at)
+    game.report(source, answer)
+}
+
+/// How to write numbers, as typed after `numberformat`. `.None` if there is nothing.
+priv fn Game.number_format(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+) -> Option<protocol.NumberFormat> fails { Refusal } {
+    if stage.said("blank") { return .Some(.Blank) }
+    if stage.said("fixed") { return .Some(.Fixed(game.resolved_text(source, stage, "contents")?)) }
+    if stage.find("style") is .Some(value) && value is .Markup(style) { return .Some(.Styled(style.clone())) }
+    .None
+}
+
+pub fn Game.command_scores(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let what = stage.words[2].clone()
+    let key = "commands.scoreboard.players.$what"
+    match what {
+        "list" => game.list_scores(source, stage)?,
+        "get" => {
+            let holder = game.one_holder(source, stage, "target")?
+            let at = game.objective(stage, "objective")?
+            let value = game.scores.objectives[at].score(holder.name) ?? {
+                fail Refusal.new("$key.null", [
+                    protocol.Text.literal(game.scores.objectives[at].name), game.holder_or_count([holder]),
+                ])
+            }
+            game.answer(source, protocol.Text.translated("$key.success", [
+                game.holder_or_count([holder]), protocol.Text.literal("$value"),
+                objective_text(game.scores.objectives[at]),
+            ]))
+        }
+        "set" | "add" | "remove" => {
+            let who = game.holders(source, stage, "targets")?
+            let at = game.open_objective(stage, "objective")?
+            let given = stage.whole("score") ?? 0
+            let value = given
+            for holder in who {
+                let before = game.scores.objectives[at].score(holder.name) ?? 0
+                if what == "add" { value = before.wrapping_add(given) }
+                if what == "remove" { value = before.wrapping_sub(given) }
+                game.set_score(at, holder.name, value)
+            }
+            let title = objective_text(game.scores.objectives[at])
+            let amount = protocol.Text.literal("$given")
+            if what == "set" {
+                // Vanilla only counts those with a score other than 0 here.
+                let counted: Vec<Holder> = if given == 0 { [] } else { who }
+                game.report(source, protocol.Text.translated(single_or_multiple("$key.success", counted.len()), [
+                    title, game.holder_or_count(counted), amount,
+                ]))
+                return
+            }
+            let args: Vec<protocol.Text> = [amount, title, game.holder_or_count(who)]
+            if who.len() == 1 { args.push(protocol.Text.literal("$value")) }
+            game.report(source, protocol.Text.translated(single_or_multiple("$key.success", who.len()), args))
+        }
+        "reset" => {
+            let who = game.holders(source, stage, "targets")?
+            let at: Option<u64> = .None
+            if stage.has("objective") { at = .Some(game.objective(stage, "objective")?) }
+            for holder in who { game.reset_score(at, holder.name) }
+            let args: Vec<protocol.Text> = []
+            let which = "all"
+            if at is .Some(one) {
+                which = "specific"
+                args.push(objective_text(game.scores.objectives[one]))
+            }
+            args.push(game.holder_or_count(who))
+            game.report(source, protocol.Text.translated(single_or_multiple("$key.$which", who.len()), args))
+        }
+        "enable" => game.enable_trigger(source, stage)?,
+        "display" => game.change_score_look(source, stage)?,
+        "operation" => game.combine_scores(source, stage)?,
+        _ => (),
+    }
+}
+
+priv fn Game.list_scores(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let key = "commands.scoreboard.players.list"
+    if !stage.has("target") {
+        let names = [protocol.Text.literal(name) for name in game.scores.holders()]
+        game.answer(source, if names.is_empty() { protocol.Text.translated("$key.empty") } else {
+            protocol.Text.translated("$key.success", [protocol.Text.literal("${names.len()}"), with_commas(names)])
+        })
+        return
+    }
+    let holder = game.one_holder(source, stage, "target")?
+    let entries: Vec<protocol.Text> = []
+    for objective in game.scores.objectives {
+        if objective.score(holder.name) is .Some(value) {
+            entries.push(protocol.Text.translated("$key.entity.entry", [
+                objective_text(objective), protocol.Text.literal("$value"),
+            ]))
+        }
+    }
+    let name = game.holder_or_count([holder])
+    if entries.is_empty() {
+        game.answer(source, protocol.Text.translated("$key.entity.empty", [name]))
+        return
+    }
+    let count = protocol.Text.literal("${entries.len()}")
+    game.answer(source, protocol.Text.translated("$key.entity.success", [name, count]))
+    for entry in entries { game.answer(source, entry) }
+}
+
+priv fn Game.enable_trigger(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.holders(source, stage, "targets")?
+    let at = game.objective(stage, "objective")?
+    if game.scores.objectives[at].criterion != "trigger" {
+        fail Refusal.new("commands.scoreboard.players.enable.invalid")
+    }
+    let enabled: Vec<Holder> = []
+    for holder in move who {
+        let score = game.scores.objectives[at].scores.get_cloned(holder.name)
+        if score is .Some(known) && !known.locked { continue }
+        game.put_score(at, holder.name, scores.Score { locked: false, ..score ?? scores.Score {} })
+        enabled.push(holder)
+    }
+    if enabled.is_empty() { fail Refusal.new("commands.scoreboard.players.enable.failed") }
+    game.report(source, protocol.Text.translated(
+        single_or_multiple("commands.scoreboard.players.enable.success", enabled.len()),
+        [objective_text(game.scores.objectives[at]), game.holder_or_count(enabled)],
+    ))
+}
+
+/// Changes how clients show single scores.
+priv fn Game.change_score_look(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.holders(source, stage, "targets")?
+    let at = game.objective(stage, "objective")?
+    let is_name = stage.said("name")
+    let shown: Option<nbt.Tag> = .None
+    let format: Option<protocol.NumberFormat> = .None
+    if stage.has("name") { shown = .Some(game.resolved_text(source, stage, "name")?) }
+    if !is_name { format = game.number_format(source, stage)? }
+    for holder in who {
+        let score = game.scores.objectives[at].scores.get_cloned(holder.name) ?? scores.Score {}
+        if is_name { score.shown = shown.clone() } else { score.format = format.clone() }
+        game.put_score(at, holder.name, score)
+    }
+    let args: Vec<protocol.Text> = []
+    if shown is .Some(text) { args.push(protocol.Text.saved(text)) }
+    args.push(game.holder_or_count(who))
+    args.push(objective_text(game.scores.objectives[at]))
+    let change = if shown is .None && format is .None { "clear" } else { "set" }
+    let which = if is_name { "name" } else { "numberFormat" }
+    game.report(source, protocol.Text.translated(
+        single_or_multiple("commands.scoreboard.players.display.$which.$change.success", who.len()), args,
+    ))
+}
+
+/// Calculates with scores. Each source counts in turn, for every target.
+priv fn Game.combine_scores(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let targets = game.holders(source, stage, "targets")?
+    let to = game.open_objective(stage, "targetObjective")?
+    let operation = scores.Operation.from_name(typed_text(stage, "operation")) ?? {
+        fail Refusal.new("arguments.operation.invalid")
+    }
+    let others = game.holders(source, stage, "source")?
+    let from_ = game.objective(stage, "sourceObjective")?
+    if operation is .Swap && game.scores.objectives[from_].is_read_only() {
+        fail Refusal.new("arguments.objective.readonly", [protocol.Text.literal(game.scores.objectives[from_].name)])
+    }
+    let last: i32 = 0
+    for target in targets {
+        for other in others {
+            // Vanilla gives both a score if they have none.
+            if game.scores.objectives[from_].score(other.name) is .None { game.set_score(from_, other.name, 0) }
+            let a = game.scores.objectives[to].score(target.name) ?? 0
+            let b = game.scores.objectives[from_].score(other.name) ?? 0
+            let (new, swapped) = operation.apply(a, b) ?? { fail Refusal.new("arguments.operation.div0") }
+            if operation is .Swap { game.set_score(from_, other.name, swapped) }
+            game.set_score(to, target.name, new)
+        }
+        last = game.scores.objectives[to].score(target.name) ?? 0
+    }
+    let args: Vec<protocol.Text> = [objective_text(game.scores.objectives[to]), game.holder_or_count(targets)]
+    if targets.len() == 1 { args.push(protocol.Text.literal("$last")) }
+    game.report(source, protocol.Text.translated(
+        single_or_multiple("commands.scoreboard.players.operation.success", targets.len()), args,
+    ))
+}
+
+/// Changes one's own score, if an operator enabled that. It works once each time.
+pub fn Game.command_trigger(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let .Some(.Player(who)) = source.who else { fail Refusal.new("permissions.requires.player") }
+    let at = game.objective(stage, "objective")?
+    if game.scores.objectives[at].criterion != "trigger" { fail Refusal.new("commands.trigger.failed.invalid") }
+    let name = game.players[who].profile.name.clone()
+    let score = game.scores.objectives[at].scores.get_cloned(name) ?? scores.Score {}
+    if score.locked { fail Refusal.new("commands.trigger.failed.unprimed") }
+    score.locked = true
+    game.scores.objectives[at].scores.insert(name.clone(), score.clone())
+    let title = objective_text(game.scores.objectives[at])
+    let given = stage.whole("value") ?? 1
+    let is_set = stage.said("set")
+    game.set_score(at, name, if is_set { given } else { score.value.wrapping_add(given) })
+    let amount = protocol.Text.literal("$given")
+    game.report(source, if is_set {
+        protocol.Text.translated("commands.trigger.set.success", [title, amount])
+    } else if stage.said("add") {
+        protocol.Text.translated("commands.trigger.add.success", [title, amount])
+    } else {
+        protocol.Text.translated("commands.trigger.simple.success", [title])
+    })
+}
+
+/// Whether the scores are as `/execute if score` asks. Without a score, nothing holds.
+pub fn Game.compares(mut game: Game, source: Source, stage: command.Stage) -> bool fails { Refusal } {
+    let target = game.one_holder(source, stage, "target")?
+    let at = game.objective(stage, "targetObjective")?
+    let left = game.scores.objectives[at].score(target.name)
+    if stage.find("range") is .Some(value) && value is .Range(range) {
+        return left is .Some(score) && range.contains(score.to_f64())
+    }
+    let other = game.one_holder(source, stage, "source")?
+    let from_ = game.objective(stage, "sourceObjective")?
+    let .Some(a) = left else { return false }
+    let .Some(b) = game.scores.objectives[from_].score(other.name) else { return false }
+    match stage.words[3].clone() {
+        "<" => a < b,
+        "<=" => a <= b,
+        ">=" => a >= b,
+        ">" => a > b,
+        _ => a == b,
+    }
+}

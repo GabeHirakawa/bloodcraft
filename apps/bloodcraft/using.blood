@@ -26,10 +26,11 @@ pub fn Game.use_item(mut game: Game, who: u64, hand: protocol.Hand) {
         game.start_using(who, Use { hand, item, ticks_left: SHAKING_TICKS })
         return
     }
-    let .Some(food) = item.food() else { return }
     let .Some(ticks) = item.consume_ticks() else { return }
-    let may_eat = game.players[who].mode is .Creative || game.players[who].vitals.hunger.can_eat(food)
-    if !may_eat { return }
+    if item.food() is .Some(food) {
+        let may_eat = game.players[who].mode is .Creative || game.players[who].vitals.hunger.can_eat(food)
+        if !may_eat { return }
+    }
     game.start_using(who, Use { hand, item, ticks_left: ticks.to_u32() })
 }
 
@@ -87,18 +88,113 @@ pub fn Game.keep_using(mut game: Game, who: u64) {
     let left = use_.ticks_left - 1
     if left > 0 {
         game.players[who].vitals.using = .Some(Use { ticks_left: left, ..use_ })
-        if left % BITE_EVERY == 0 { game.eating_sound(who, gamedata.sound.ENTITY_GENERIC_EAT) }
+        let whole = (use_.item.consume_ticks() ?? 0).to_f32()
+        // The first bite takes a moment.
+        let is_chewing = whole - left.to_f32() > (whole * 0.21875).floor()
+        if left % BITE_EVERY == 0 && is_chewing && use_.item.consume_sound() is .Some(sound) {
+            game.eating_sound(who, sound)
+        }
         return
     }
-    if use_.item.food() is .Some(food) { game.players[who].vitals.hunger.eat(food) }
+    let meal = game.players[who].item_in(use_.hand).to_owned()
+    if use_.item.consume_sound() is .Some(sound) { game.eating_sound(who, sound) }
+    if use_.item.food() is .Some(food) {
+        game.players[who].vitals.hunger.eat(food)
+        game.eating_sound(who, gamedata.sound.ENTITY_PLAYER_BURP)
+    }
     game.players[who].out.entity_event(game.players[who].entity, .FinishedUsing)
-    game.eating_sound(who, gamedata.sound.ENTITY_PLAYER_BURP)
     game.stop_using(who)
+    if move meal is .Some(stack) { game.feel_meal(who, stack) }
     if game.players[who].mode is .Creative { return }
     game.take_held(who, use_.hand)
     if use_.item.remainder() is .Some(left_over) {
         game.leave_over(who, use_.hand, items.ItemStack.new(left_over, 1))
     }
+}
+
+/// Lets a meal or a drink do what it does besides filling the stomach.
+priv fn Game.feel_meal(mut game: Game, who: u64, meal: items.ItemStack) {
+    let body = Patient.Player(who)
+    for dose in doses_in(meal) { let _ = game.treat(body, dose) }
+    for after in meal.item.aftermath() {
+        match after {
+            .Doses { dose, chance } => {
+                if game.entities.random.unit_f32() >= chance { continue }
+                let gamedata.Dose { effect: id, ticks, amplifier } = dose
+                let _ = game.treat(body, items.Effect { id, amplifier, ticks: ticks.to_i32() })
+            }
+            .Removes { effect } => {
+                let _ = game.end_effect(body, effect)
+            }
+            .Clears => {
+                let _ = game.end_all_effects(body)
+            }
+            .Teleports { diameter } => game.teleport_about(who, diameter.to_f64()),
+            .Sounds { sound } => game.play_sound(protocol.Sound {
+                sound, source: .Players, at: game.players[who].position
+            }),
+        }
+    }
+}
+
+/// What the components of a potion, a tipped arrow, a stew or an ominous bottle do to a body.
+pub fn doses_in(stack: items.ItemStack) -> Vec<items.Effect> {
+    let doses: Vec<items.Effect> = []
+    if stack.components.get_view(gamedata.component.POTION_CONTENTS) is .Some(.Potion(contents)) {
+        doses = contents.doses(stack.item.potion_scale())
+    }
+    if stack.components.get_view(gamedata.component.SUSPICIOUS_STEW_EFFECTS) is .Some(.StewEffects(effects)) {
+        for each in effects { doses.push(items.Effect { id: each.id, amplifier: 0, ticks: each.ticks.to_i32() }) }
+    }
+    if stack.item == gamedata.item.OMINOUS_BOTTLE {
+        let amplifier: u8 = 0
+        if stack.components.get_view(gamedata.component.OMINOUS_BOTTLE_AMPLIFIER) is .Some(.OminousBottle(strength)) {
+            amplifier = strength
+        }
+        doses.push(items.Effect { id: gamedata.effect.BAD_OMEN, amplifier, ticks: 120_000, particles: false })
+    }
+    doses
+}
+
+/// Takes a player to a random place with firm ground within a cube of this `diameter`, if there is one.
+priv fn Game.teleport_about(mut game: Game, who: u64, diameter: f64) {
+    let was = game.players[who].position
+    let reach = diameter / 2.0
+    let lowest = game.here.height().min_y().to_f64()
+    let highest = game.here.highest_exit().to_f64()
+    for _ in 0..TELEPORT_TRIES {
+        let x = was.x + game.entities.random.range_f64(-reach, reach)
+        let y = std.f64.clamp(was.y + game.entities.random.range_f64(-reach, reach), lowest, highest)
+        let z = was.z + game.entities.random.range_f64(-reach, reach)
+        let .Some(to) = game.ground_below(world.Vec3 { x, y, z }) else { continue }
+        let packets = game.packets()
+        packets.entity_event(game.players[who].entity, .Teleported)
+        game.players[who].teleport_to(to)
+        game.players[who].vitals.life.fallen = 0.0
+        game.update_view(who)
+        game.show_to_all(who, packets)
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ITEM_CHORUS_FRUIT_TELEPORT, source: .Players, at: to })
+        return
+    }
+}
+
+priv const TELEPORT_TRIES: u32 = 16
+
+/// The first place to stand on the way down from `from_`, if a player fits there and stays dry.
+priv fn Game.ground_below(game: Game, from_: world.Vec3) -> Option<world.Vec3> {
+    let to = from_
+    loop {
+        let pos = world.Vec3 { y: to.y - 1.0, ..to }.block()
+        if pos.y < game.here.height().min_y() { return .None }
+        let state = game.chunks.block(pos)?
+        if gamedata.block_tag.ENTITIES_CAN_TELEPORT_TO.contains(gamedata.block_of(state).id) { break }
+        to.y -= 1.0
+    }
+    let kind = gamedata.entity.PLAYER
+    let body = physics.Body.at(to, kind.width().to_f64(), kind.height().to_f64())
+    let depth = body.depth(game.chunks, EYE_HEIGHT)
+    if depth.water > 0.0 || depth.lava > 0.0 || !physics.is_free(game.chunks, body.bounds()) { return .None }
+    .Some(to)
 }
 
 /// Gives back the bowl or bottle of a meal: into the hand if that was the last one.
