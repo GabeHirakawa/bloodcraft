@@ -1,0 +1,282 @@
+/// Strongholds: which rooms connect to which, down to the one with the portal to the End.
+namespace terrain
+
+@derive(Copy)
+pub struct StrongholdPart { facing: world.Face, door: StrongholdDoor, room: StrongholdRoom }
+
+@derive(Copy)
+pub enum StrongholdDoor { Opening, Wood, Grates, Iron }
+
+@derive(Copy)
+pub enum StrongholdRoom {
+    /// `left` and `right` are openings to other rooms.
+    Straight { left: bool, right: bool }
+    Prison
+    /// Vanilla mixes up left and right for half of the directions.
+    LeftTurn
+    RightTurn
+    Crossing { look: i32 }
+    StraightStairs
+    Stairs
+    FiveWays { left_low: bool, left_high: bool, right_low: bool, right_high: bool }
+    ChestCorridor
+    Library { is_tall: bool }
+    Portal
+    /// Fills the gap to a room that is in the way.
+    Gap { length: i32 }
+}
+
+@derive(Copy, Eq)
+priv enum RoomKind { Straight, Prison, LeftTurn, RightTurn, Crossing, StraightStairs, Stairs, FiveWays, ChestCorridor, Library, Portal }
+
+/// A kind of room that can still be drawn. `left` is how many more there can be, unless there is no limit.
+@derive(Copy)
+priv struct RoomChoice { kind: RoomKind, weight: i32, left: Option<i32> }
+
+const ROOM_CHOICES: [RoomChoice; 11] = [
+    RoomChoice { kind: .Straight, weight: 40, left: .None }, RoomChoice { kind: .Prison, weight: 5, left: .Some(5) }
+    RoomChoice { kind: .LeftTurn, weight: 20, left: .None }, RoomChoice { kind: .RightTurn, weight: 20, left: .None }
+    RoomChoice { kind: .Crossing, weight: 10, left: .Some(6) }, RoomChoice { kind: .StraightStairs, weight: 5, left: .Some(5) }
+    RoomChoice { kind: .Stairs, weight: 5, left: .Some(5) }, RoomChoice { kind: .FiveWays, weight: 5, left: .Some(4) }
+    RoomChoice { kind: .ChestCorridor, weight: 5, left: .Some(4) }, RoomChoice { kind: .Library, weight: 10, left: .Some(2) }
+    RoomChoice { kind: .Portal, weight: 20, left: .Some(1) }
+]
+
+/// How many rooms away from the first one a stronghold can go, and how many blocks.
+const STRONGHOLD_DEPTH: i32 = 50
+const STRONGHOLD_REACH: i32 = 112
+/// The height at which vanilla plans the first room, before the whole stronghold moves.
+const STRONGHOLD_Y: i32 = 64
+const STRONGHOLD_LOWEST: i32 = 10
+
+priv struct StrongholdPlan {
+    pieces: Vec<StructurePiece>
+    choices: Vec<RoomChoice>
+    /// Rooms that others are still to be connected to, with their distance from the first.
+    waiting: Vec<(StrongholdPart, Bounds, i32)>
+    /// What was drawn last. It does not come up twice in a row.
+    last: Option<RoomKind>
+    /// What comes next, whatever is drawn.
+    next: Option<RoomKind>
+}
+
+/// Plans strongholds until one has a portal, which nearly all do.
+priv fn plan_stronghold(t: WorldGenerator, corner: world.BlockPos, mut r: Random) -> Vec<StructurePiece> {
+    let tries: i64 = 0
+    loop {
+        r.set_large_feature_seed(wrapping_add(t.seed, tries), corner.x >> 4, corner.z >> 4)
+        tries += 1
+        let plan = StrongholdPlan { pieces: [], choices: [], waiting: [], last: .None, next: .Some(.FiveWays) }
+        for choice in ROOM_CHOICES { plan.choices.push(choice) }
+        let facing = world.HORIZONTAL_FACES[r.next_below(4).to_u64()]
+        let low = world.BlockPos { x: corner.x + 2, y: STRONGHOLD_Y, z: corner.z + 2 }
+        add_room(mut plan, StrongholdPart { facing, door: .Opening, room: .Stairs }, Bounds { min: low, max: moved(low, 4, 10, 4) }, 0)
+        // The first room looks for the second before anything else does.
+        let has_portal = false
+        while !plan.waiting.is_empty() {
+            let index = if plan.pieces.len() == 1 { 0 } else { r.next_below(plan.waiting.len().to_i32()).to_u64() }
+            let (part, bounds, depth) = plan.waiting[index]
+            let _ = plan.waiting.try_remove(index)
+            if part.room is .Portal { has_portal = true }
+            connect_room(mut plan, part, bounds, depth, mut r)
+        }
+        sink_below_sea(mut plan.pieces, t, mut r)
+        if has_portal { return std.mem.take(mut plan.pieces) }
+    }
+}
+
+@overflow(wrap)
+priv fn wrapping_add(a: i64, b: i64) -> i64 { a + b }
+
+/// Moves a planned structure down to a drawn height, at least 10 blocks below the sea if it fits there.
+priv fn sink_below_sea(mut pieces: Vec<StructurePiece>, t: WorldGenerator, mut r: Random) {
+    let all = pieces[0].bounds
+    for piece in pieces { all = all.joined(piece.bounds) }
+    let top = all.max.y - all.min.y + 1 + t.height.min_y() + 1
+    let highest = t.seas.sea_level - 10
+    if top < highest { top += r.next_below(highest - top) }
+    shift_pieces(mut pieces, top - all.max.y)
+}
+
+priv fn shift_pieces(mut pieces: Vec<StructurePiece>, up: i32) {
+    for i in 0..pieces.len() {
+        pieces[i].bounds = pieces[i].bounds.shifted(0, up, 0)
+        pieces[i].at = pieces[i].bounds.min
+        for k in 0..pieces[i].openings.len() { pieces[i].openings[k] = pieces[i].openings[k].shifted(0, up, 0) }
+    }
+}
+
+priv fn add_room(mut plan: StrongholdPlan, part: StrongholdPart, bounds: Bounds, depth: i32) {
+    plan.pieces.push(StructurePiece { element: NOTHING, at: bounds.min, turn: .None, bounds, how: .Stronghold { part }, ground: 0 })
+    plan.waiting.push((part, bounds, depth))
+}
+
+/// Looks for rooms behind each opening of a room.
+priv fn connect_room(mut plan: StrongholdPlan, part: StrongholdPart, b: Bounds, depth: i32, mut r: Random) {
+    let facing = part.facing
+    let sides = sides_of(facing)
+    let is_swapped = facing is .South | .West
+    // Each way with how far up and along the wall it is.
+    let ways: Vec<(world.Face, i32, i32)> = []
+    match part.room {
+        .Straight { left, right } => {
+            ways.push((facing, 1, 1))
+            if left { ways.push((sides[0], 1, 2)) }
+            if right { ways.push((sides[1], 1, 2)) }
+        }
+        .Prison | .StraightStairs | .Stairs | .ChestCorridor => ways.push((facing, 1, 1))
+        .LeftTurn => ways.push((if is_swapped { sides[1] } else { sides[0] }, 1, 1))
+        .RightTurn => ways.push((if is_swapped { sides[0] } else { sides[1] }, 1, 1))
+        .Crossing { .. } => {
+            ways.push((facing, 1, 4))
+            for side in sides { ways.push((side, 1, 4)) }
+        }
+        .FiveWays { left_low, left_high, right_low, right_high } => {
+            let (low, high): (i32, i32) = if facing is .West | .North { (5, 3) } else { (3, 5) }
+            ways.push((facing, 1, 5))
+            if left_low { ways.push((sides[0], low, 1)) }
+            if left_high { ways.push((sides[0], high, 7)) }
+            if right_low { ways.push((sides[1], low, 1)) }
+            if right_high { ways.push((sides[1], high, 7)) }
+        }
+        .Library { .. } | .Portal | .Gap { .. } => {}
+    }
+    for (way, up, along) in ways { open_way(mut plan, beside(b, way, along, b.min.y + up), way, depth, mut r) }
+}
+
+/// Adds a drawn room behind the opening at `foot`, if one fits.
+priv fn open_way(mut plan: StrongholdPlan, foot: world.BlockPos, facing: world.Face, depth: i32, mut r: Random) {
+    let start = plan.pieces[0].bounds.min
+    if depth > STRONGHOLD_DEPTH || distance_1d(foot.x, start.x) > STRONGHOLD_REACH || distance_1d(foot.z, start.z) > STRONGHOLD_REACH { return }
+    let next = depth + 1
+    // Once all rooms of which there is a limited number are there, the stronghold is done.
+    if !plan.choices.any({ choice => choice.left is .Some(_) }) { return }
+    let total: i32 = 0
+    for choice in plan.choices { total += choice.weight }
+    if plan.next is .Some(kind) {
+        plan.next = .None
+        if room_of(plan.pieces, kind, foot, facing, mut r) is .Some((part, bounds)) {
+            add_room(mut plan, part, bounds, next)
+            return
+        }
+    }
+    for _ in 0..5 {
+        let left = r.next_below(total)
+        for i in 0..plan.choices.len() {
+            let choice = plan.choices[i]
+            left -= choice.weight
+            if left >= 0 { continue }
+            let is_too_near = choice.kind == .Library && next <= 4 || choice.kind == .Portal && next <= 5
+            if is_too_near || plan.last is .Some(last) && last == choice.kind { break }
+            // If there is no room for it, the one after it in the list gets a try.
+            let .Some((part, bounds)) = room_of(plan.pieces, choice.kind, foot, facing, mut r) else { continue }
+            plan.last = .Some(choice.kind)
+            if choice.left is .Some(count) {
+                if count == 1 { let _ = plan.choices.try_remove(i) } else { plan.choices[i].left = .Some(count - 1) }
+            }
+            add_room(mut plan, part, bounds, next)
+            return
+        }
+    }
+    if gap_ahead(plan.pieces, foot, facing) is .Some((length, bounds)) {
+        add_room(mut plan, StrongholdPart { facing, door: .Opening, room: .Gap { length } }, bounds, next)
+    }
+}
+
+/// The box of a room behind `foot`, by how far it goes to the left of it and below, and its size.
+priv fn room_box(foot: world.BlockPos, facing: world.Face, left: i32, down: i32, size: (i32, i32, i32)) -> Bounds {
+    box_ahead(foot, facing, size.2, -left, size.0 - 1 - left, -down, size.1 - 1 - down)
+}
+
+/// A room of this kind with its looks drawn, if there is room for it.
+priv fn room_of(pieces: Vec<StructurePiece>, kind: RoomKind, foot: world.BlockPos, facing: world.Face, mut r: Random) -> Option<(StrongholdPart, Bounds)> {
+    let bounds = match kind {
+        .Straight | .ChestCorridor => room_box(foot, facing, 1, 1, (5, 5, 7))
+        .Prison => room_box(foot, facing, 1, 1, (9, 5, 11))
+        .LeftTurn | .RightTurn => room_box(foot, facing, 1, 1, (5, 5, 5))
+        .Crossing => room_box(foot, facing, 4, 1, (11, 7, 11))
+        .StraightStairs => room_box(foot, facing, 1, 7, (5, 11, 8))
+        .Stairs => room_box(foot, facing, 1, 7, (5, 11, 5))
+        .FiveWays => room_box(foot, facing, 4, 3, (10, 9, 11))
+        .Library => room_box(foot, facing, 4, 1, (14, 11, 15))
+        .Portal => room_box(foot, facing, 4, 1, (11, 8, 16))
+    }
+    let is_tall = true
+    if !fits_stronghold(pieces, bounds) {
+        if kind != .Library { return .None }
+        is_tall = false
+        bounds = room_box(foot, facing, 4, 1, (14, 6, 15))
+        if !fits_stronghold(pieces, bounds) { return .None }
+    }
+    let door: StrongholdDoor = if kind == .Portal { .Grates } else {
+        match r.next_below(5) { 2 => .Wood, 3 => .Grates, 4 => .Iron, _ => .Opening }
+    }
+    let room: StrongholdRoom = match kind {
+        .Straight => {
+            let left = r.next_below(2) == 0
+            .Straight { left, right: r.next_below(2) == 0 }
+        }
+        .Prison => .Prison
+        .LeftTurn => .LeftTurn
+        .RightTurn => .RightTurn
+        .Crossing => .Crossing { look: r.next_below(5) }
+        .StraightStairs => .StraightStairs
+        .Stairs => .Stairs
+        .FiveWays => {
+            let (left_low, left_high, right_low) = (r.next_bool(), r.next_bool(), r.next_bool())
+            .FiveWays { left_low, left_high, right_low, right_high: r.next_below(3) > 0 }
+        }
+        .ChestCorridor => .ChestCorridor
+        .Library => .Library { is_tall }
+        .Portal => .Portal
+    }
+    .Some((StrongholdPart { facing, door, room }, bounds))
+}
+
+priv fn fits_stronghold(pieces: Vec<StructurePiece>, bounds: Bounds) -> bool { bounds.min.y > STRONGHOLD_LOWEST && !is_taken(pieces, bounds) }
+
+/// The way to a room of the same height at most three blocks ahead.
+priv fn gap_ahead(pieces: Vec<StructurePiece>, foot: world.BlockPos, facing: world.Face) -> Option<(i32, Bounds)> {
+    let far = room_box(foot, facing, 1, 1, (5, 5, 4))
+    for piece in pieces {
+        if !piece.bounds.touches(far) { continue }
+        if piece.bounds.min.y != far.min.y || far.min.y <= 1 { return .None }
+        for length in [2i32, 1] {
+            if !piece.bounds.touches(room_box(foot, facing, 1, 1, (5, 5, length))) {
+                return .Some((length + 1, room_box(foot, facing, 1, 1, (5, 5, length + 1))))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// How far a stronghold can be from the middle of the chunk that its place in the ring asks for, in blocks.
+const RING_DRIFT: f64 = 176.0
+
+/// The chunk in which the stronghold nearest to `from` starts, for eyes of ender. Their portal can be up
+/// to about a hundred blocks away from there. This looks at thousands of biomes for each stronghold that
+/// is about as near, which takes some milliseconds.
+pub fn WorldGenerator.nearest_stronghold(t: WorldGenerator, mut s: ChunkScratch, from: world.BlockPos) -> Option<world.ChunkPos> {
+    let nearest: Option<(f64, world.ChunkPos)> = .None
+    for set in t.structures.sets {
+        let .Rings { chunks, near } = set.places else { continue }
+        let order = chunks.clone()
+        order.sort_by_key { place => chunk_distance(place.chunk, from) }
+        for place in order {
+            if nearest is .Some((best, _)) { if chunk_distance(place.chunk, from) - RING_DRIFT > best { break } }
+            let chunk = settle_ring(t, mut s.densities, place, near)
+            let distance = chunk_distance(chunk, from)
+            if nearest is .Some((best, _)) { if distance >= best { continue } }
+            let .Some(start) = start_of_set(t, mut s.densities, set, chunk) else { continue }
+            if t.structures.kinds[start.kind.to_u64()].plan is .Stronghold { nearest = .Some((distance, chunk)) }
+        }
+    }
+    if nearest is .Some((_, chunk)) { .Some(chunk) } else { .None }
+}
+
+/// How far the middle of a chunk is from a block, on the map.
+priv fn chunk_distance(chunk: world.ChunkPos, from: world.BlockPos) -> f64 {
+    let (x, z) = ((chunk.x * 16 + 8 - from.x).to_f64(), (chunk.z * 16 + 8 - from.z).to_f64())
+    std.f64.sqrt(x * x + z * z)
+}

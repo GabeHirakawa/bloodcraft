@@ -7,6 +7,7 @@ import asyncio
 import sys
 import time
 
+from .caretaker import Caretaker
 from .client import wait_until_ready
 from .scenarios import BACKGROUND, MODES, Scenario, Target, run_one
 
@@ -26,7 +27,7 @@ async def run(names: list[str], scenarios: dict[str, Scenario], target: Target, 
     async def report(name: str) -> None:
         nonlocal failures
         started = time.monotonic()
-        error = await run_one(scenarios[name], target)
+        error = await run_one(name, scenarios[name], target, caretaker)
         took = f"{time.monotonic() - started:.1f} s"
         if error is None:
             print(f"PASS {name} ({took})", flush=True)
@@ -34,11 +35,12 @@ async def run(names: list[str], scenarios: dict[str, Scenario], target: Target, 
             failures += 1
             print(f"FAIL {name} ({took}): {type(error).__name__}: {error}", flush=True)
 
-    background = [asyncio.create_task(report(name)) for name in names if name in BACKGROUND]
-    for name in names:
-        if name not in BACKGROUND:
-            await report(name)
-    await asyncio.gather(*background)
+    async with Caretaker(target.host, target.port) as caretaker:
+        background = [asyncio.create_task(report(name)) for name in names if name in BACKGROUND]
+        for name in names:
+            if name not in BACKGROUND:
+                await report(name)
+        await asyncio.gather(*background)
     print(f"{len(names) - failures} of {len(names)} scenarios passed")
     return 1 if failures else 0
 

@@ -1,0 +1,323 @@
+/// The maps that players carry: who draws on them, who hears of it, and their way to the disk and back.
+namespace bloodcraft
+
+/// All maps of the world. Only those that somebody carries are in memory.
+pub struct Atlas {
+    sheets: Map<u32, Sheet>
+    /// How many there are. The numbers of maps count up from 0.
+    pub count: u32
+    /// Crafters that wait for the disk task to read a map in their cells.
+    waiting: Vec<world.BlockPos>
+}
+
+priv struct Sheet {
+    /// `.None` until the disk task has read it, and for good if it cannot.
+    chart: Option<maps.Chart>
+    readers: Map<std.Uuid, maps.Reader>
+    unsaved: bool
+    /// Whether the disk task still has to answer.
+    asked: bool = false
+}
+
+/// A player with a map.
+@derive(Copy)
+priv struct Carrier { who: u64, map: u32, in_hand: bool }
+
+pub fn Atlas.new(count: u32) -> Atlas { Atlas { sheets: [], count, waiting: [] } }
+
+/// Adds a map and answers its number.
+priv fn Atlas.add(mut atlas: Atlas, move chart: maps.Chart) -> u32 {
+    let number = atlas.count
+    atlas.count += 1
+    atlas.sheets.insert(number, Sheet { chart: .Some(chart), readers: [], unsaved: true })
+    number
+}
+
+/// Takes in what the disk task read.
+pub fn Atlas.install(mut atlas: Atlas, number: u32, saved: Option<nbt.Compound>) {
+    let _ = atlas.sheets.modify(number) { mut sheet =>
+        sheet.asked = false
+        let .Some(tag) = saved else { return }
+        if sheet.chart is .None { sheet.chart = maps.Chart.from_nbt(tag) }
+    }
+}
+
+/// Takes in a map from the disk task, and works out again what windows with it make.
+pub fn Game.install_map(mut game: Game, number: u32, saved: Option<nbt.Compound>) {
+    game.atlas.install(number, saved)
+    for who in 0..game.players.len() {
+        if !game.players[who].window.menu.slots.any({ slot => slot is .Some(stack) && map_number(stack) == .Some(number) }) { continue }
+        let known = game.maps_in_reach(who)
+        game.players[who].window.menu.learn_maps(known)
+    }
+}
+
+/// The number of the map that a stack shows.
+priv fn map_number(stack: items.ItemStack) -> Option<u32> {
+    if stack.item != gamedata.item.FILLED_MAP { return .None }
+    match stack.components.get_view(gamedata.component.MAP_ID) {
+        .Some(.MapId(number)) => .Some(number),
+        _ => .None,
+    }
+}
+
+/// Adds what windows have to know about the maps in `slots` to `known`.
+pub fn Atlas.name_maps(atlas: Atlas, slots: [Option<items.ItemStack>], mut known: Vec<menus.KnownMap>) {
+    for slot in slots {
+        let .Some(stack) = slot else { continue }
+        let .Some(number) = map_number(stack) else { continue }
+        let .Some(sheet) = atlas.sheets.get_view(number) else { continue }
+        let .Some(chart) = sheet.chart else { continue }
+        known.push(menus.KnownMap { map: number, is_largest: chart.scale == maps.LARGEST, is_locked: chart.locked })
+    }
+}
+
+/// Tells a player's window about the maps in reach, before a click.
+pub fn Game.show_maps(mut game: Game, who: u64) {
+    let known = game.maps_in_reach(who)
+    game.players[who].window.menu.know_maps(known)
+}
+
+priv fn Game.maps_in_reach(game: Game, who: u64) -> Vec<menus.KnownMap> {
+    let known: Vec<menus.KnownMap> = []
+    game.atlas.name_maps(game.players[who].inventory.view_of(), mut known)
+    game.atlas.name_maps(game.players[who].window.menu.slots.view_of(), mut known)
+    game.atlas.name_maps([game.players[who].window.menu.carried.clone()], mut known)
+    known
+}
+
+/// Does the work on maps that a player has just taken from a window.
+pub fn Game.finish_maps(mut game: Game, who: u64, mut fallen: Vec<items.ItemStack>) {
+    for i in 0..game.players[who].inventory.len() {
+        let .Some(stack) = game.players[who].inventory[i].clone() else { continue }
+        if game.finish_map(mut stack) { game.players[who].inventory[i] = .Some(stack) }
+    }
+    if game.players[who].window.menu.carried.clone() is .Some(stack) {
+        if game.finish_map(mut stack) { game.players[who].window.menu.carried = .Some(stack) }
+    }
+    for stack in mut fallen { let _ = game.finish_map(mut stack) }
+}
+
+/// Makes the new map if the stack is one that was enlarged or locked.
+pub fn Game.finish_map(mut game: Game, mut stack: items.ItemStack) -> bool {
+    let .Some(.MapWork(work)) = stack.components.get_view(gamedata.component.MAP_POST_PROCESSING) else { return false }
+    let is_lock = work is .Lock
+    stack.components.reset(gamedata.component.MAP_POST_PROCESSING)
+    let .Some(number) = map_number(stack) else { return true }
+    let made: Option<maps.Chart> = .None
+    if game.atlas.sheets.get_view(number) is .Some(sheet) && sheet.chart is .Some(chart) {
+        made = .Some(if is_lock { chart.locked_copy() } else { chart.enlarged() })
+    }
+    if made is .Some(chart) { stack.components.set(.MapId(game.atlas.add(chart))) }
+    true
+}
+
+/// Begins a map of the land where a player stands, with an empty one from their hand.
+pub fn Game.start_map(mut game: Game, who: u64, hand: protocol.Hand) {
+    let at = game.players[who].position.block()
+    let number = game.atlas.add(maps.Chart.around(at.x, at.z, 0, OVERWORLD))
+    let map = items.ItemStack.new(gamedata.item.FILLED_MAP)
+    map.components.set(.MapId(number))
+    game.take_held(who, hand)
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.UI_CARTOGRAPHY_TABLE_TAKE_RESULT
+        source: .Players, at: game.players[who].position, volume: 1.0, pitch: 1.0
+    })
+    let slot = hand_slot(game.players[who], hand)
+    if game.players[who].inventory[slot] is .None {
+        game.players[who].inventory[slot] = .Some(map)
+    } else {
+        game.give_or_drop(who, map)
+    }
+}
+
+/// Puts the banner at `pos` on the map in a player's hand, or takes it off. False if that is not what
+/// the click was about.
+pub fn Game.mark_banner(mut game: Game, who: u64, stack: items.ItemStack, pos: world.BlockPos) -> bool {
+    let .Some(number) = map_number(stack) else { return false }
+    let .Some(dye) = game.banner_at(pos) else { return false }
+    let _ = game.atlas.sheets.modify(number) { mut sheet =>
+        if sheet.chart is .Some(chart) {
+            let marked = chart.clone()
+            if marked.toggle_banner(maps.Banner { pos, dye }) {
+                sheet.chart = .Some(marked)
+                sheet.unsaved = true
+            }
+        }
+    }
+    true
+}
+
+/// The color of the banner at `pos`.
+priv fn Game.banner_at(game: Game, pos: world.BlockPos) -> Option<items.Dye> {
+    let .Some(state) = game.chunks.block(pos) else { return .None }
+    let block = gamedata.block_of(state)
+    if !gamedata.block_tag.BANNERS.contains(block.id) { return .None }
+    let name = block.name()
+    for end in ["_wall_banner", "_banner"] {
+        if name.ends_with(end) { return items.Dye.from_name(name["minecraft:".len()..name.len() - end.len()]) }
+    }
+    .None
+}
+
+impl maps.Land for ChunkStore {
+    fn survey(land: ChunkStore, x: i32, z: i32, side: i32, mut out: Vec<maps.Surface>) -> bool {
+        let .Some(there) = land.map.get_view(world.ChunkPos { x: x >> 4, z: z >> 4 }) else { return false }
+        for at_x in x..x + side {
+            for at_z in z..z + side {
+                out.push(maps.surface_of(there.chunk, there.heightmaps.at(.WorldSurface, at_x, at_z), at_x, at_z))
+            }
+        }
+        true
+    }
+}
+
+/// Draws on the maps that players hold, and tells everyone with a map what is new on it.
+pub fn Game.tick_maps(mut game: Game) {
+    let carriers: Vec<Carrier> = []
+    for who in 0..game.players.len() {
+        if game.players[who].is_present() { game.players[who].list_maps(who, mut carriers) }
+    }
+    // Also those in windows, since a player can put one there before it is read.
+    for number in game.maps_in_use().items() { game.need_map(number) }
+    for pos in std.mem.replace(mut game.atlas.waiting, []) {
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        if gamedata.block_of(state) == gamedata.block.CRAFTER { game.fire_crafter(pos, state) }
+    }
+    for number in [number for number in game.atlas.sheets.keys()] {
+        let .Some(sheet) = game.atlas.sheets.remove(number) else { continue }
+        if sheet.chart.take() is .Some(chart) {
+            let mine = [carrier for carrier in carriers if carrier.map == number]
+            game.update_sheet(mut sheet, mut chart, number, mine)
+            sheet.chart = .Some(chart)
+        }
+        game.atlas.sheets.insert(number, sheet)
+    }
+}
+
+/// Has a map read if it is not in memory.
+priv fn Game.need_map(mut game: Game, number: u32) {
+    // Creative players can make up numbers.
+    if number >= game.atlas.count || game.atlas.sheets.get_view(number) is .Some(_) { return }
+    game.atlas.sheets.insert(number, Sheet { chart: .None, readers: [], unsaved: false, asked: true })
+    game.disk.push(.LoadMap { number })
+}
+
+/// Whether the crafter at `pos` can go on with the maps in its cells. If not, it is told to once they are
+/// read.
+pub fn Game.has_read_maps(mut game: Game, pos: world.BlockPos, cells: [Option<items.ItemStack>]) -> bool {
+    let is_ready = true
+    for cell in cells {
+        let .Some(stack) = cell else { continue }
+        let .Some(number) = map_number(stack) else { continue }
+        game.need_map(number)
+        if game.atlas.sheets.get_view(number) is .Some(sheet) && sheet.asked { is_ready = false }
+    }
+    if !is_ready { game.atlas.waiting.push(pos) }
+    is_ready
+}
+
+/// Adds the maps that a player carries to `out`, each once.
+priv fn Player.list_maps(player: Player, who: u64, mut out: Vec<Carrier>) {
+    let first = out.len()
+    for slot in 1..player.inventory.len() {
+        let .Some(stack) = player.inventory[slot] else { continue }
+        let .Some(map) = map_number(stack) else { continue }
+        let in_hand = slot == hand_slot(player, .Main) || slot == hand_slot(player, .Off)
+        let known = out.find_index({ each => each.who == who && each.map == map })
+        if known is .Some(at) && at >= first {
+            if in_hand { out[at].in_hand = true }
+        } else {
+            out.push(Carrier { who, map, in_hand })
+        }
+    }
+}
+
+priv fn Game.update_sheet(
+    mut game: Game, mut sheet: Sheet, mut chart: maps.Chart, number: u32, carriers: Vec<Carrier>,
+) {
+    let ids = [game.players[carrier.who].profile.id for carrier in carriers]
+    let gone = [id for id in sheet.readers.keys() if !ids.contains(id)]
+    for id in gone { let _ = sheet.readers.remove(id) }
+    let is_here = chart.dimension == OVERWORLD
+    for i in 0..carriers.len() {
+        let id = ids[i]
+        if !sheet.readers.contains(id) { sheet.readers.insert(id, maps.Reader {}) }
+        if !carriers[i].in_hand || chart.locked || !is_here { continue }
+        let turn: i32 = 0
+        let _ = sheet.readers.modify(id) { mut reader =>
+            reader.turn += 1
+            turn = reader.turn
+        }
+        let at = game.players[carriers[i].who].position
+        if turn % BANNERS_EVERY == 0 && game.check_banners(mut chart) { sheet.unsaved = true }
+        let .Some(area) = chart.draw(game.chunks, at.x, at.z, turn) else { continue }
+        sheet.unsaved = true
+        for each in ids { let _ = sheet.readers.modify(each) { mut reader => reader.mark_stale(area) } }
+    }
+
+    let banners = chart.banner_marks()
+    for i in 0..carriers.len() {
+        let marks = banners.clone()
+        for other in carriers {
+            if !is_here || other.who != carriers[i].who && game.players[other.who].hides_from_maps() { continue }
+            let at = game.players[other.who].position
+            let mark = chart.player_mark(at.x, at.z, game.players[other.who].rotation.yaw)
+            if mark is .Some(shown) { marks.push(shown.clone()) }
+        }
+        let news: Option<maps.News> = .None
+        let _ = sheet.readers.modify(ids[i]) { mut reader => news = reader.news(marks.clone()) }
+        if news is .Some(told) { game.players[carriers[i].who].out.map(number, chart, told) }
+    }
+}
+
+/// Ticks between two looks at whether the banners on a map still stand.
+priv const BANNERS_EVERY: i32 = 16
+
+/// Takes banners off a map that are gone. True if there were any.
+priv fn Game.check_banners(game: Game, mut chart: maps.Chart) -> bool {
+    let before = chart.banners.len()
+    chart.banners = [
+        banner.clone() for banner in chart.banners
+        if game.chunks.block(banner.pos) is .None || game.banner_at(banner.pos) == .Some(banner.dye)
+    ]
+    chart.banners.len() != before
+}
+
+/// Whether what the player wears keeps them off the maps of others.
+priv fn Player.hides_from_maps(player: Player) -> bool {
+    for slot in 5..9u64 {
+        if player.inventory[slot] is .Some(worn) && gamedata.item_tag.MAP_INVISIBILITY_EQUIPMENT.contains(worn.item.id) {
+            return true
+        }
+    }
+    false
+}
+
+/// The maps that players carry or see in a window. One in a cartography table is still needed for what
+/// becomes of it, and one that cannot be read must not be asked for again and again.
+priv fn Game.maps_in_use(game: Game) -> Set<u32> {
+    let found: Set<u32> = []
+    for player in game.players {
+        for slot in player.inventory { if slot is .Some(stack) && map_number(stack) is .Some(map) { found.insert(map) } }
+        for slot in player.window.menu.slots { if slot is .Some(stack) && map_number(stack) is .Some(map) { found.insert(map) } }
+        if player.window.menu.carried is .Some(stack) && map_number(stack) is .Some(map) { found.insert(map) }
+    }
+    found
+}
+
+/// Queues saves for the maps that changed, and forgets those that are not in use. Save the level first,
+/// or a crash could leave the count of maps behind.
+pub fn Game.save_maps(mut game: Game) {
+    let used = game.maps_in_use()
+    let numbers = [number for number in game.atlas.sheets.keys()]
+    for number in numbers {
+        let .Some(sheet) = game.atlas.sheets.remove(number) else { continue }
+        if sheet.unsaved && sheet.chart is .Some(chart) {
+            // Before anything asks for it again, because the disk task keeps the order.
+            game.disk.push(.SaveMap { number, saved: chart.to_nbt() })
+        }
+        sheet.unsaved = false
+        if used.contains(number) { game.atlas.sheets.insert(number, sheet) }
+    }
+}

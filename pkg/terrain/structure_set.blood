@@ -6,8 +6,26 @@ priv struct StructureSet {
     name: str
     members: Vec<(i32, u32)>
     total: i32
-    spread: Spread
+    places: SetPlaces
 }
+
+priv enum SetPlaces {
+    Spread { spread: Spread }
+    /// Around the middle of the world, as strongholds are. Each moves to a biome among `near` if there is
+    /// one close enough. Finding it takes a while, so that waits until a player comes near.
+    Rings { chunks: Vec<RingPlace>, near: Vec<bool> }
+}
+
+@derive(Copy)
+priv struct RingPlace {
+    /// The chunk that it is to be close to. It stands for the place until that is known.
+    chunk: world.ChunkPos
+    seed: i64
+}
+
+/// How far a place in a ring can move, in blocks and in chunks.
+const RING_SEARCH: i32 = 112
+const RING_SEARCH_CHUNKS: i32 = 7
 
 /// Divides the world into square cells of `spacing` chunks with one chunk to start in for each.
 priv struct Spread {
@@ -64,10 +82,20 @@ priv fn Spread.is_used(s: Spread, seed: i64, at: world.ChunkPos) -> bool {
     }
 }
 
-/// The chunks within `reach` of `middle` in which a set starts a structure, if one fits there.
+/// The chunks within `reach` of `middle` in which a set starts a structure, if one fits there. Those of
+/// rings are the ones that they are to be close to, which can be farther away.
 priv fn chosen_chunks(sets: Vec<StructureSet>, index: u32, seed: i64, middle: world.ChunkPos, reach: i32) -> Vec<world.ChunkPos> {
-    let s = sets[index.to_u64()].spread
     let found: Vec<world.ChunkPos> = []
+    let s = match sets[index.to_u64()].places {
+        .Spread { spread } => spread
+        .Rings { chunks, .. } => {
+            let far = if reach == 0 { 0 } else { reach + RING_SEARCH_CHUNKS }
+            for place in chunks {
+                if distance_1d(place.chunk.x, middle.x) <= far && distance_1d(place.chunk.z, middle.z) <= far { found.push(place.chunk) }
+            }
+            return found
+        }
+    }
     for cell_x in floor_div(middle.x - reach, s.spacing)..floor_div(middle.x + reach, s.spacing) + 1 {
         for cell_z in floor_div(middle.z - reach, s.spacing)..floor_div(middle.z + reach, s.spacing) + 1 {
             let at = s.chosen(seed, cell_x, cell_z)
@@ -80,10 +108,67 @@ priv fn chosen_chunks(sets: Vec<StructureSet>, index: u32, seed: i64, middle: wo
     found
 }
 
-priv fn read_structure_set(json: std.json.Cursor, name: str, mut ids: Names, mut sets: Names) -> Option<StructureSet> fails { std.json.Bad, DataError } {
+priv fn read_structure_set(json: std.json.Cursor, name: str, seed: i64, mut ids: Names, mut sets: Names) -> Option<StructureSet> fails { std.json.Bad, DataError } {
     let placement = json.field("placement")?
-    // Strongholds go in rings around the middle of the world.
-    if local_name(placement.field("type")?.as_str()?) != "random_spread" { return .None }
+    let places: SetPlaces = match local_name(placement.field("type")?.as_str()?) {
+        "random_spread" => .Spread { spread: read_spread(placement, mut sets)? }
+        "concentric_rings" => read_rings(placement, seed)?
+        _ => return .None
+    }
+    let members: Vec<(i32, u32)> = []
+    let total: i32 = 0
+    let items = json.field("structures")?
+    while items.next_elem()? is .Some(item) { members.push((read_weight(item, mut total)?, ids.id(item.field("structure")?.as_str()?))) }
+    if !members.is_empty() { some_weight(total)? }
+    .Some(StructureSet { name: name.clone(), members, total, places })
+}
+
+/// Draws the rings, each with more places than the one before.
+priv fn read_rings(placement: std.json.Cursor, seed: i64) -> SetPlaces fails { std.json.Bad, DataError } {
+    let distance = read_ranged(placement.field("distance")?, 0, 1023)?
+    let in_ring = read_ranged(placement.field("spread")?, 1, 1023)?
+    let count = read_ranged(placement.field("count")?, 1, 4095)?
+    let near = read_biome_set(placement.field("preferred_biomes")?)?
+    let chunks: Vec<RingPlace> = []
+    let r = Random.legacy(seed)
+    let whole_turn = std.f64.PI * 2.0
+    let angle = r.next_f64() * std.f64.PI * 2.0
+    let (ring, done): (i32, i32) = (0, 0)
+    for i in 0..count {
+        let far = (4 * distance + distance * ring * 6).to_f64() + (r.next_f64() - 0.5) * (distance.to_f64() * 2.5)
+        let (sin, cos) = exact_sin_cos(angle)
+        let chunk = world.ChunkPos { x: floor_i32(cos * far + 0.5), z: floor_i32(sin * far + 0.5) }
+        chunks.push(RingPlace { chunk, seed: r.next_i64() })
+        angle += whole_turn / in_ring.to_f64()
+        done += 1
+        if done < in_ring { continue }
+        ring += 1
+        done = 0
+        in_ring = std.num.min(in_ring + 2 * in_ring / (ring + 1), count - i)
+        angle += r.next_f64() * std.f64.PI * 2.0
+    }
+    .Rings { chunks, near }
+}
+
+/// The chunk of a ring's place: a drawn one of those near it with the right biome.
+priv fn settle_ring(t: WorldGenerator, mut s: Scratch, place: RingPlace, near: Vec<bool>) -> world.ChunkPos {
+    let r = Random.legacy(place.seed)
+    let (x, z) = (place.chunk.x * 16 + 8, place.chunk.z * 16 + 8)
+    let chosen = place.chunk
+    let found: i32 = 0
+    let reach = RING_SEARCH / 4
+    for dz in -reach..reach + 1 {
+        for dx in -reach..reach + 1 {
+            let at = (x + dx * 4, z + dz * 4)
+            if !near[biome_at(t, mut s, at.0, 0, at.1).id.to_u64()] { continue }
+            if found == 0 || r.next_below(found + 1) == 0 { chosen = world.ChunkPos { x: at.0 >> 4, z: at.1 >> 4 } }
+            found += 1
+        }
+    }
+    chosen
+}
+
+priv fn read_spread(placement: std.json.Cursor, mut sets: Names) -> Spread fails { std.json.Bad, DataError } {
     let spacing = read_ranged(placement.field("spacing")?, 1, 4096)?
     let room = spacing - read_ranged(placement.field("separation")?, 0, 4096)?
     if room <= 0 { fail unsupported("the spacing is not larger than the separation") }
@@ -100,16 +185,10 @@ priv fn read_structure_set(json: std.json.Cursor, name: str, mut ids: Names, mut
     if placement.opt_field("exclusion_zone")? is .Some(zone) {
         apart_from = .Some((sets.id(zone.field("other_set")?.as_str()?), read_ranged(zone.field("chunk_count")?, 1, 16)?))
     }
-    let spread = Spread {
+    Spread {
         spacing, room, triangular: placement.str_or("spread_type", "linear")? == "triangular", salt: json_i32(placement.field("salt")?)?
         share, draw, apart_from
     }
-    let members: Vec<(i32, u32)> = []
-    let total: i32 = 0
-    let items = json.field("structures")?
-    while items.next_elem()? is .Some(item) { members.push((read_weight(item, mut total)?, ids.id(item.field("structure")?.as_str()?))) }
-    if !members.is_empty() { some_weight(total)? }
-    .Some(StructureSet { name: name.clone(), members, total, spread })
 }
 
 /// Numbers for names, in the order in which they come up.

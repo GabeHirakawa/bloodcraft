@@ -175,7 +175,6 @@ public final class Extract {
         o.addProperty("friction", block.getFriction());
         o.addProperty("speed_factor", block.getSpeedFactor());
         o.addProperty("jump_factor", block.getJumpFactor());
-        o.addProperty("map_color", block.defaultMapColor().id);
         o.addProperty("loot_table", block.getLootTable().map(k -> k.identifier().toString()).orElse(null));
         o.addProperty("sounds", normal.getSounds().map(k -> k.identifier().toString()).orElse(null));
         JsonArray rows = new JsonArray();
@@ -253,6 +252,7 @@ public final class Extract {
         o.addProperty("fluid_level", fluid.getAmount());
         o.addProperty("collision", shape(state.getCollisionShape(VOID, ORIGIN)));
         o.addProperty("outline", shape(state.getShape(VOID, ORIGIN)));
+        o.addProperty("map_color", state.getMapColor(VOID, ORIGIN).id);
         return o;
     }
 
