@@ -1,0 +1,186 @@
+/// Filling in a volume from samples that lie further apart.
+namespace terrain
+
+/// How one axis is filled in between samples `cell` blocks apart.
+@derive(Copy, Eq, std.Hash)
+priv struct Upscaling { linear: bool, cell: i32 }
+
+/// How one axis of an output volume maps to the samples to take along it.
+@derive(Copy)
+priv struct AxisPlan {
+    linear: bool
+    sample_count: u64
+    sample_min: i32
+    sample_step: i32
+    /// How many outputs lie before the first one, inside its cell.
+    offset: u64
+    /// Outputs in one cell.
+    cell: u64
+}
+
+/// None if the outputs do not line up with the cells. `size` outputs start at block `min`.
+priv fn Upscaling.plan(u: Upscaling, min: i32, size: u64, output_step: i32) -> Option<AxisPlan> {
+    let step = if size == 1 { u.cell } else { output_step }
+    let max = min + (size.to_i32() - 1) * step
+    if step % u.cell == 0 && min % u.cell == 0 {
+        return .Some(AxisPlan { linear: false, sample_count: size, sample_min: min, sample_step: step, offset: 0, cell: 1 })
+    }
+    if u.cell % step != 0 { return .None }
+    let min_cell = floor_div(min, u.cell)
+    let max_cell = floor_div(max, u.cell)
+    let before = min - min_cell * u.cell
+    // A single output can lie anywhere in its cell; several must fall on whole steps from its start.
+    let unit = if size == 1 { 1 } else { step }
+    if before % unit != 0 { return .None }
+    let after = if u.linear && max % u.cell != 0 { 1 } else { 0 }
+    .Some(AxisPlan {
+        linear: u.linear
+        sample_count: (max_cell - min_cell + 1 + after).to_u64()
+        sample_min: min_cell * u.cell
+        sample_step: u.cell
+        offset: (before / unit).to_u64()
+        cell: (u.cell / unit).to_u64()
+    })
+}
+
+/// How many samples along this axis an output can depend on.
+priv fn Upscaling.reach(u: Upscaling) -> u64 { if u.linear { 2 } else { 1 } }
+
+/// The two samples around an output, and how far it is from the first to the second.
+@derive(Copy)
+priv struct Between { low: u64, high: u64, part: u64, alpha: f32 }
+
+@inline(always)
+priv fn AxisPlan.between(p: AxisPlan, output: u64) -> Between {
+    let at = output + p.offset
+    let low = at / p.cell
+    let part = at % p.cell
+    let high = if low + 1 < p.sample_count { low + 1 } else { low }
+    Between { low, high, part, alpha: part.to_f32() / p.cell.to_f32() }
+}
+
+/// Weighs both samples, rather than adding a part of their difference: the last bit can differ.
+@inline(always)
+priv fn Between.weigh(b: Between, low: f32, high: f32) -> f32 { (1.0 - b.alpha) * low + b.alpha * high }
+
+pub fn DensityGraph.upscale_volume(
+    g: DensityGraph, mut scratch: Scratch, input: Density, by: (Upscaling, Upscaling, Upscaling), mut out: [f32], volume: Volume,
+) {
+    let plan_x = by.0.plan(volume.min_x, volume.size_x, volume.step_x)
+    let plan_y = by.1.plan(volume.min_y, volume.size_y, volume.step_y)
+    let plan_z = by.2.plan(volume.min_z, volume.size_z, volume.step_z)
+    if plan_x is .Some(x) && plan_y is .Some(y) && plan_z is .Some(z) {
+        let samples = Volume {
+            size_x: x.sample_count, size_y: y.sample_count, size_z: z.sample_count
+            min_x: x.sample_min, min_y: y.sample_min, min_z: z.sample_min
+            step_x: x.sample_step, step_y: y.sample_step, step_z: z.sample_step
+        }
+        if x.cell == 1 && y.cell == 1 && z.cell == 1 {
+            g.sample_volume(mut scratch, input, mut out, volume)
+            return
+        }
+        let buffer = scratch.take(samples.len())
+        g.sample_volume(mut scratch, input, mut buffer, samples)
+        interpolate(mut scratch, buffer, samples, x, y, z, mut out, volume)
+        scratch.give(move buffer)
+        return
+    }
+    // The outputs fall between whole parts of a cell: fill in every block, then pick.
+    let blocks = Volume {
+        size_x: (volume.size_x - 1) * volume.step_x.to_u64() + 1
+        size_y: (volume.size_y - 1) * volume.step_y.to_u64() + 1
+        size_z: (volume.size_z - 1) * volume.step_z.to_u64() + 1
+        step_x: 1, step_y: 1, step_z: 1
+        ..volume
+    }
+    let every = scratch.take(blocks.len())
+    g.upscale_volume(mut scratch, input, by, mut every, blocks)
+    let index: u64 = 0
+    for x in 0..volume.size_x {
+        for z in 0..volume.size_z {
+            let column = blocks.index(x * volume.step_x.to_u64(), 0, z * volume.step_z.to_u64())
+            for y in 0..volume.size_y {
+                out[index] = every[column + y * volume.step_y.to_u64()]
+                index += 1
+            }
+        }
+    }
+    scratch.give(move every)
+}
+
+/// Interpolates along x, then z, then y, like vanilla: the order shows in the last bit.
+priv fn interpolate(
+    mut scratch: Scratch, from: [f32], samples: Volume, x: AxisPlan, y: AxisPlan, z: AxisPlan, mut out: [f32], volume: Volume,
+) {
+    let slab_len = samples.size_z * samples.size_y
+    let slab = scratch.take(slab_len)
+    let column = scratch.take(samples.size_y)
+    let inverse_y = 1.0 / y.cell.to_f32()
+    let inverse_z = 1.0 / z.cell.to_f32()
+    let index: u64 = 0
+    for ix in 0..volume.size_x {
+        let bx = x.between(ix)
+        for i in 0..slab_len {
+            let low = from[bx.low * slab_len + i]
+            slab[i] = if x.linear { bx.weigh(low, from[bx.high * slab_len + i]) } else { low }
+        }
+        for iz in 0..volume.size_z {
+            let bz = z.between(iz)
+            for i in 0..samples.size_y {
+                let low = slab[bz.low * samples.size_y + i]
+                let high = slab[bz.high * samples.size_y + i]
+                column[i] = if !z.linear { low } else if y.linear { bz.weigh(low, high) } else {
+                    low + (high - low) * inverse_z * bz.part.to_f32()
+                }
+            }
+            for iy in 0..volume.size_y {
+                let by = y.between(iy)
+                let low = column[by.low]
+                out[index] = if y.linear { low + (column[by.high] - low) * inverse_y * by.part.to_f32() } else { low }
+                index += 1
+            }
+        }
+    }
+    scratch.give(move slab)
+    scratch.give(move column)
+}
+
+pub fn DensityGraph.upscale_point(
+    g: DensityGraph, mut scratch: Scratch, input: Density, by: (Upscaling, Upscaling, Upscaling), x: i32, y: i32, z: i32,
+) -> f32 {
+    let part_x = floor_mod(x, by.0.cell)
+    let part_y = floor_mod(y, by.1.cell)
+    let part_z = floor_mod(z, by.2.cell)
+    if part_x == 0 && part_y == 0 && part_z == 0 { return g.sample(mut scratch, input, x, y, z) }
+    let samples = Volume {
+        size_x: by.0.reach(), size_y: by.1.reach(), size_z: by.2.reach()
+        min_x: x - part_x, min_y: y - part_y, min_z: z - part_z
+        step_x: by.0.cell, step_y: by.1.cell, step_z: by.2.cell
+    }
+    let corners: [f32; 8] = [0.0; 8]
+    let used = samples.len()
+    g.sample_volume(mut scratch, input, mut corners[0..used], samples)
+    // Each axis halves what is left, from the slowest index to the fastest.
+    let left = used
+    left = halve(mut corners, left, by.0, part_x)
+    left = halve(mut corners, left, by.2, part_z)
+    let _ = halve(mut corners, left, by.1, part_y)
+    corners[0]
+}
+
+priv fn halve(mut corners: [f32; 8], used: u64, by: Upscaling, part: i32) -> u64 {
+    if !by.linear { return used }
+    let alpha = part.to_f32() / by.cell.to_f32()
+    let half = used / 2
+    for i in 0..half { corners[i] = (1.0 - alpha) * corners[i] + alpha * corners[half + i] }
+    half
+}
+
+@inline(always)
+priv fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+@inline(always)
+priv fn floor_mod(a: i32, b: i32) -> i32 { a - floor_div(a, b) * b }

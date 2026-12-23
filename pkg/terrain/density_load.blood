@@ -1,0 +1,389 @@
+/// Reading density functions and noises from data packs.
+namespace terrain
+
+/// Loads functions into a graph for one world generator.
+pub struct DensityLoader {
+    pub graph: DensityGraph
+    /// Functions and noises loaded so far, by file. None marks one that is being loaded.
+    priv functions: Map<str, Option<Density>>
+    priv noises: Map<str, u32>
+    priv seed: i64
+    /// Whether the dimension still uses the random numbers from before Minecraft 1.18.
+    priv legacy: bool
+    priv random: PositionalRandom
+    priv heights: HeightRange
+}
+
+/// What the heights in a data pack can be relative to.
+@derive(Copy)
+pub struct HeightRange { pub min_y: i32, pub height: i32, pub sea_level: i32 }
+
+pub fn DensityLoader.new(seed: i64, legacy: bool, heights: HeightRange) -> DensityLoader {
+    let random = if legacy { Random.legacy(seed) } else { Random.xoroshiro(seed) }
+    DensityLoader {
+        graph: DensityGraph.new()
+        functions: Map.new()
+        noises: Map.new()
+        seed
+        legacy
+        random: random.fork_positional()
+        heights
+    }
+}
+
+/// Loads the density function called `name`, with everything that it refers to.
+pub fn DensityLoader.load(mut l: DensityLoader, data: WorldgenData, name: str) -> Density fails { DataError } {
+    let file = "density_function/${local_name(name)}"
+    if l.functions.lookup(file) is .Some(known) {
+        if known is .Some(d) { return d }
+        fail .Invalid { file, reason: "it refers to itself" }
+    }
+    l.functions.insert(file.clone(), .None)
+    let root = data.open(file)?
+    let d = l.read_in(data, file, root)?
+    l.functions.insert(move file, .Some(d))
+    d
+}
+
+/// Reads a function that is part of `file`, and reports problems as being there.
+pub fn DensityLoader.read_in(
+    mut l: DensityLoader, data: WorldgenData, file: str, json: std.json.Cursor,
+) -> Density fails { DataError } {
+    try { l.read(data, json)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        DataError.Missing { file: absent } => fail DataError.Missing { file: absent }
+        DataError.Invalid { file: inner, reason } => fail DataError.Invalid { file: if inner.is_empty() { file.clone() } else { inner }, reason }
+    }
+}
+
+/// Loads a noise under the name that its random numbers are drawn from.
+priv fn DensityLoader.noise(mut l: DensityLoader, data: WorldgenData, name: str) -> u32 fails { DataError } {
+    let local = local_name(name)
+    if l.noises.lookup(local) is .Some(index) { return index }
+    let file = "noise/$local"
+    let root = data.open(file)?
+    let settings = try { read_noise_settings(root)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        DataError.Missing { file: absent } => fail DataError.Missing { file: absent }
+        DataError.Invalid { reason, .. } => fail DataError.Invalid { file, reason }
+    }
+    let made = if local == "nether/temperature" || local == "nether/vegetation" {
+        // Both keep the seeds that the Nether's biomes have had since they were added.
+        let random = Random.legacy(if local == "nether/temperature" { l.seed } else { wrapping_next(l.seed) })
+        settings.create_legacy_nether(mut random)
+    } else {
+        let random = l.random.named("minecraft:$local")
+        settings.create(mut random)
+    }
+    let index = l.graph.add_noise(move made)
+    l.noises.insert(move local, index)
+    index
+}
+
+@overflow(wrap) priv fn wrapping_next(x: i64) -> i64 { x + 1 }
+
+pub fn DensityGraph.add_noise(mut g: DensityGraph, move noise: OctaveNoise) -> u32 {
+    g.noises.push(move noise)
+    (g.noises.len() - 1).to_u32()
+}
+
+priv fn read_noise_settings(json: std.json.Cursor) -> NoiseSettings fails { std.json.Bad, DataError } {
+    let modifiers: Vec<f64> = []
+    if json.opt_field("amplitude_modifiers")? is .Some(list) {
+        while list.next_elem()? is .Some(item) { modifiers.push(item.as_f64()?) }
+    }
+    let base_octave = json_i32(json.field("base_octave")?)?
+    let octave_count = json.u64_or("octave_count", 1)?
+    if base_octave < -32 || base_octave > 32 || octave_count < 1 || octave_count > 32 { fail unsupported("octaves out of range") }
+    if !modifiers.is_empty() && modifiers.len() != octave_count { fail unsupported("amplitude_modifiers has the wrong length") }
+    NoiseSettings {
+        base_amplitude: json.f64_or("base_amplitude", 1.0)?
+        base_octave
+        octave_count
+        normalization: match json.str_or("normalize", "enabled")? {
+            "enabled" => .Enabled
+            "disabled" => .Disabled
+            "legacy" => .Legacy
+            _ => fail unsupported("unknown normalize")
+        }
+        amplitude_modifiers: modifiers
+    }
+}
+
+/// Reads a function: a number, the name of another file, or an object with a type.
+priv fn DensityLoader.read(
+    mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor,
+) -> Density fails { std.json.Bad, DataError } {
+    match json.kind()? {
+        .Number => return l.graph.constant(json_f32(json)?)
+        .Str => return l.load(data, json.as_str()?)?
+        _ => {}
+    }
+    let kind = local_name(json.field("type")?.as_str()?)
+    if unary_op(kind) is .Some(op) {
+        let input = l.input(data, json, "input")?
+        return l.graph.add(.Unary { op, input })
+    }
+    if binary_op(kind) is .Some(op) {
+        let left = l.input(data, json, "left")?
+        let right = l.input(data, json, "right")?
+        return l.graph.add(.Binary { op, left, right })
+    }
+    let node: Node = match kind {
+        "constant" => .Constant { value: json_f32(json.field("value")?)? }
+        // Blending with chunks from older versions, and room for structures, are both off.
+        "blend_alpha" => .Constant { value: 1.0 }
+        "blend_offset" | "beardifier" => .Constant { value: 0.0 }
+        "blend_density" => return l.input(data, json, "input")?
+        "noise" => {
+            let noise = l.noise(data, json.field("noise")?.as_str()?)?
+            let xz_scale = json.field("xz_scale")?.as_f64()?
+            let y_scale = json.field("y_scale")?.as_f64()?
+            let x = l.shift(data, json, "shift_x")?
+            let y = l.shift(data, json, "shift_y")?
+            let z = l.shift(data, json, "shift_z")?
+            let zero = l.graph.constant(0.0)
+            if x == zero && y == zero && z == zero { .Noise { noise, xz_scale, y_scale } } else {
+                .ShiftedNoise { noise, xz_scale, y_scale, x, y, z }
+            }
+        }
+        "shift" | "shift_a" => {
+            let noise = l.noise(data, json.field("noise")?.as_str()?)?
+            let left = l.graph.add(.Noise { noise, xz_scale: 0.25, y_scale: if kind == "shift" { 0.25 } else { 0.0 } })
+            let right = l.graph.constant(4.0)
+            .Binary { op: .Mul, left, right }
+        }
+        "shift_b" => .ShiftB { noise: l.noise(data, json.field("noise")?.as_str()?)? }
+        "old_blended_noise" => return l.blended_noise(json)?
+        "end_outer_islands" => {
+            if l.graph.islands.is_none() {
+                let random = Random.legacy(l.seed)
+                random.skip(17292)
+                l.graph.islands = .Some(Simplex.unshifted(mut random))
+            }
+            .EndIslands
+        }
+        "distance_to_point" => {
+            let point = json.field("point")?
+            let metric: Metric = match json.field("metric")?.as_str()? {
+                "euclidean" => .Euclidean
+                "euclidean_squared" => .EuclideanSquared
+                "manhattan" => .Manhattan
+                "chebyshev" => .Chebyshev
+                _ => fail unsupported("unknown metric")
+            }
+            .Distance { x: json_i32(point.index(0)?)?, y: json_i32(point.index(1)?)?, z: json_i32(point.index(2)?)?, metric }
+        }
+        "gradient" => l.gradient(json)?
+        "clamp" => {
+            let min = json_f32(json.field("min")?)?
+            let max = json_f32(json.field("max")?)?
+            if max < min { fail unsupported("clamp has min above max") }
+            .Clamp { input: l.input(data, json, "input")?, min, max }
+        }
+        "lerp" => {
+            let alpha = l.input(data, json, "alpha")?
+            let first = l.input(data, json, "first")?
+            let second = l.input(data, json, "second")?
+            .Lerp { alpha, first, second }
+        }
+        "range_choice" => {
+            let input = l.input(data, json, "input")?
+            let inside = l.input(data, json, "when_in_range")?
+            let outside = l.input(data, json, "when_out_of_range")?
+            let min = json_f32(json.field("min_inclusive")?)?
+            let max = json_f32(json.field("max_exclusive")?)?
+            .RangeChoice { input, min, max, inside, outside }
+        }
+        "interval_select" => {
+            let input = l.input(data, json, "input")?
+            let functions: Vec<Density> = []
+            let items = json.field("functions")?
+            while items.next_elem()? is .Some(item) { functions.push(l.read(data, item)?) }
+            let thresholds: Vec<f32> = []
+            let limits = json.field("thresholds")?
+            while limits.next_elem()? is .Some(item) { thresholds.push(json_f32(item)?) }
+            if functions.len() != thresholds.len() + 1 { fail unsupported("interval_select has the wrong number of thresholds") }
+            let list = l.graph.add_list(move functions)
+            l.graph.thresholds.push(move thresholds)
+            .IntervalSelect { input, thresholds: (l.graph.thresholds.len() - 1).to_u32(), list }
+        }
+        "spline" => {
+            let coordinates: Vec<Density> = []
+            match l.spline(data, json.field("spline")?, mut coordinates)? {
+                .Constant { value } => .Constant { value }
+                .Nested { spline } => {
+                    let list = l.graph.add_list(move coordinates)
+                    l.graph.splines.push(move spline)
+                    .Spline { spline: (l.graph.splines.len() - 1).to_u32(), list }
+                }
+            }
+        }
+        // `optimize` hands out the cells.
+        "cache" => .Cache { cell: 0, input: l.input(data, json, "input")? }
+        "upscale" => {
+            let input = l.input(data, json, "input")?
+            .Upscale { input, x: read_upscaling(json.field("x")?)?, y: read_upscaling(json.field("y")?)?, z: read_upscaling(json.field("z")?)? }
+        }
+        "slice" => .Slice {
+            axis: read_axis(json)?
+            coordinate: json_i32(json.field("coordinate")?)?
+            input: l.input(data, json, "input")?
+        }
+        "find_top_surface" => {
+            let density = l.input(data, json, "density")?
+            let upper = l.input(data, json, "upper_bound")?
+            let cell = json_i32(json.field("cell_height")?)?
+            if cell < 1 { fail unsupported("cell_height must be positive") }
+            .FindTopSurface { density, upper, lower: json_i32(json.field("lower_bound")?)?, cell }
+        }
+        _ => fail unsupported("unknown density function $kind")
+    }
+    l.graph.add(node)
+}
+
+priv fn DensityLoader.input(
+    mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor, key: str,
+) -> Density fails { std.json.Bad, DataError } {
+    l.read(data, json.field(key)?)?
+}
+
+priv fn DensityLoader.shift(
+    mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor, key: str,
+) -> Density fails { std.json.Bad, DataError } {
+    if json.opt_field(key)? is .Some(shift) { l.read(data, shift)? } else { l.graph.constant(0.0) }
+}
+
+/// The oldest layer of terrain noise picks between two noises by a third.
+priv fn DensityLoader.blended_noise(mut l: DensityLoader, json: std.json.Cursor) -> Density fails { std.json.Bad } {
+    let xz_scale = 684.412 * json.field("xz_scale")?.as_f64()?
+    let y_scale = 684.412 * json.field("y_scale")?.as_f64()?
+    let xz_factor = json.field("xz_factor")?.as_f64()?
+    let y_factor = json.field("y_factor")?.as_f64()?
+    let random = if l.legacy { Random.legacy(l.seed) } else { l.random.named("minecraft:terrain") }
+    let made = BlendedNoise.new(mut random, y_scale, y_factor, json.field("smear_scale_multiplier")?.as_f64()?)
+    let BlendedNoise { min_limit, max_limit, main } = move made
+    let main_noise = l.graph.add_noise(move main)
+    let min_noise = l.graph.add_noise(move min_limit)
+    let max_noise = l.graph.add_noise(move max_limit)
+    let selector = l.graph.add(.Noise { noise: main_noise, xz_scale: xz_scale / xz_factor, y_scale: y_scale / y_factor })
+    let half = l.graph.constant(0.5)
+    let raised = l.graph.add(.Binary { op: .Add, left: selector, right: half })
+    let alpha = l.graph.add(.Clamp { input: raised, min: 0.0, max: 1.0 })
+    let first = l.graph.add(.Noise { noise: min_noise, xz_scale, y_scale })
+    let second = l.graph.add(.Noise { noise: max_noise, xz_scale, y_scale })
+    l.graph.add(.Lerp { alpha, first, second })
+}
+
+priv fn DensityLoader.gradient(l: DensityLoader, json: std.json.Cursor) -> Node fails { std.json.Bad, DataError } {
+    let from = l.coordinate(json.field("from_coordinate")?)?
+    let to = l.coordinate(json.field("to_coordinate")?)?
+    let tiling: Tiling = match json.str_or("tiling", "clamp_to_edge")? {
+        "clamp_to_edge" => .Clamp
+        "repeat" => .Repeat
+        "mirrored_repeat" => .Mirror
+        _ => fail unsupported("unknown tiling")
+    }
+    .Gradient {
+        axis: read_axis(json)?
+        tiling
+        from
+        to: if to == from { from + 1 } else { to }
+        from_value: json_f32(json.field("from_value")?)?
+        to_value: json_f32(json.field("to_value")?)?
+    }
+}
+
+/// A block coordinate, or a height relative to the world's.
+pub fn DensityLoader.coordinate(l: DensityLoader, json: std.json.Cursor) -> i32 fails { std.json.Bad, DataError } {
+    if json.kind()? == .Number { json_i32(json)? } else { l.heights.resolve(json)? }
+}
+
+/// Reads a vertical anchor, such as `{"above_bottom": 5}`.
+priv fn HeightRange.resolve(h: HeightRange, json: std.json.Cursor) -> i32 fails { std.json.Bad, DataError } {
+    let fields = json
+    let .Some(field) = fields.next_field()? else { fail unsupported("an empty vertical anchor") }
+    let offset = json_i32(field.value)?
+    if offset < -4096 || offset > 4096 { fail unsupported("a vertical anchor out of range") }
+    match field.key_str()? {
+        "absolute" => offset
+        "above_bottom" => h.min_y + offset
+        "below_top" => h.min_y + h.height - 1 - offset
+        "relative_to_sea_level" => h.sea_level + offset
+        _ => fail unsupported("unknown vertical anchor")
+    }
+}
+
+priv fn DensityLoader.spline(
+    mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor, mut coordinates: Vec<Density>,
+) -> SplineValue fails { std.json.Bad, DataError } {
+    if json.kind()? == .Number { return .Constant { value: json_f32(json)? } }
+    let input = l.input(data, json, "coordinate")?
+    let coordinate = coordinates.find_index({ d => d == input }) ?? {
+        coordinates.push(input)
+        coordinates.len() - 1
+    }
+    let points: Vec<SplinePoint> = []
+    let items = json.field("points")?
+    while items.next_elem()? is .Some(item) {
+        let location = json_f32(item.field("location")?)?
+        if !points.is_empty() && location <= points[points.len() - 1].location { fail unsupported("spline points out of order") }
+        points.push(SplinePoint {
+            location
+            derivative: json_f32(item.field("derivative")?)?
+            value: l.spline(data, item.field("value")?, mut coordinates)?
+        })
+    }
+    if points.is_empty() { fail unsupported("a spline without points") }
+    .Nested { spline: Spline { coordinate, points } }
+}
+
+priv fn read_axis(json: std.json.Cursor) -> Axis fails { std.json.Bad, DataError } {
+    match json.field("axis")?.as_str()? {
+        "x" => .X
+        "y" => .Y
+        "z" => .Z
+        _ => fail unsupported("unknown axis")
+    }
+}
+
+/// Vanilla also knows smoother modes, but its own terrain does not use them.
+priv fn read_upscaling(json: std.json.Cursor) -> Upscaling fails { std.json.Bad, DataError } {
+    let cell = json_i32(json.field("cell_size")?)?
+    if cell < 1 || cell > 64 { fail unsupported("cell_size out of range") }
+    let linear = match json.field("mode")?.as_str()? {
+        "nearest_neighbor" => false
+        "interpolate_linear" => true
+        _ => fail unsupported("unsupported upscale mode")
+    }
+    Upscaling { linear, cell }
+}
+
+priv fn unary_op(name: str) -> Option<UnaryOp> {
+    match name {
+        "abs" => .Some(.Abs)
+        "square" => .Some(.Square)
+        "cube" => .Some(.Cube)
+        "sqrt" => .Some(.Sqrt)
+        "half_negative" => .Some(.HalfNegative)
+        "quarter_negative" => .Some(.QuarterNegative)
+        "reciprocal" => .Some(.Reciprocal)
+        "negate" => .Some(.Negate)
+        "squeeze" => .Some(.Squeeze)
+        "log" => .Some(.Log)
+        "sign" => .Some(.Sign)
+        _ => .None
+    }
+}
+
+priv fn binary_op(name: str) -> Option<BinaryOp> {
+    match name {
+        "add" => .Some(.Add)
+        "sub" => .Some(.Sub)
+        "mul" => .Some(.Mul)
+        "div" => .Some(.Div)
+        "min" => .Some(.Min)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}
