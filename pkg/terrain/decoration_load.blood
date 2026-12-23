@@ -1,0 +1,123 @@
+/// Reading what decorates a dimension from data packs.
+namespace terrain
+
+/// A bound on how many places one modifier can make, the same as vanilla's.
+const MOST_PLACES: i32 = 256
+
+/// Reads the features of `biomes`, which are in the order in which the dimension names them.
+priv fn load_decorations(data: WorldgenData, heights: HeightRange, biomes: [world.Biome]) -> Decorations fails { DataError } {
+    let names: Vec<str> = []
+    let numbers: Map<str, u32> = Map.new()
+    let lists: Vec<Vec<Vec<u32>>> = []
+    for biome in biomes {
+        let steps: Vec<Vec<u32>> = []
+        for step in biome_features(data, biome)? {
+            let list: Vec<u32> = []
+            for name in step {
+                let number = numbers.lookup(name) ?? names.len().to_u32()
+                if number.to_u64() == names.len() {
+                    names.push(name.clone())
+                    numbers.insert(name.clone(), number)
+                }
+                list.push(number)
+            }
+            steps.push(move list)
+        }
+        lists.push(move steps)
+    }
+    let decorations = Decorations {}
+    let order = order_features(lists)?
+    for step in 0..order.len() {
+        for index in 0..order[step].len() {
+            let number = order[step][index]
+            let .Some((feature, placement)) = load_placed(data, heights, names[number.to_u64()])? else { continue }
+            let starts_in = Vec.filled(gamedata.registry.BIOME.len().to_u64(), false)
+            let grows_in = starts_in.clone()
+            for i in 0..biomes.len {
+                let id = biomes[i].id.to_u64()
+                for other in 0..lists[i].len() {
+                    if !lists[i][other].contains(number) { continue }
+                    grows_in[id] = true
+                    if other == step { starts_in[id] = true }
+                }
+            }
+            let turn = FeatureTurn { step: step.to_u32(), index: index.to_u32() }
+            decorations.features.push(PlacedFeature { turn, feature, placement, starts_in, grows_in })
+        }
+    }
+    decorations
+}
+
+/// The names of the features in a biome, by step.
+priv fn biome_features(data: WorldgenData, biome: world.Biome) -> Vec<Vec<str>> fails { DataError } {
+    let file = "biome/${local_name(gamedata.registry.BIOME.entry_name(biome.id))}"
+    try { read_biome_features(data.open(file)?)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+priv fn read_biome_features(json: std.json.Cursor) -> Vec<Vec<str>> fails { std.json.Bad, DataError } {
+    let steps: Vec<Vec<str>> = []
+    let lists = json.field("features")?
+    while lists.next_elem()? is .Some(list) { steps.push(read_name_list(list, "features")?) }
+    steps
+}
+
+/// Reads a feature and where to place it, or nothing if this server cannot make its kind yet.
+priv fn load_placed(data: WorldgenData, heights: HeightRange, name: str) -> Option<(Feature, Vec<Modifier>)> fails { DataError } {
+    let file = "placed_feature/$name"
+    let json = data.open(file)?
+    let named = try { json.field("feature")?.as_str()? } catch { std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected) }
+    let .Some(feature) = load_feature(data, local_name(named))? else { return .None }
+    let placement = try { read_placement(json.field("placement")?, heights)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    .Some((feature, placement))
+}
+
+priv fn load_feature(data: WorldgenData, name: str) -> Option<Feature> fails { DataError } {
+    let file = "feature/$name"
+    let json = data.open(file)?
+    try { read_feature(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+priv fn read_feature(json: std.json.Cursor) -> Option<Feature> fails { std.json.Bad, DataError } {
+    match local_name(json.field("type")?.as_str()?) {
+        "ore" => .Some(.Ore { ore: read_ore(json)? })
+        "scattered_ore" => .Some(.ScatteredOre { ore: read_ore(json)? })
+        _ => .None
+    }
+}
+
+priv fn read_placement(json: std.json.Cursor, heights: HeightRange) -> Vec<Modifier> fails { std.json.Bad, DataError } {
+    let list: Vec<Modifier> = []
+    let items = json
+    while items.next_elem()? is .Some(item) { list.push(read_modifier(item, heights)?) }
+    list
+}
+
+priv fn read_modifier(json: std.json.Cursor, heights: HeightRange) -> Modifier fails { std.json.Bad, DataError } {
+    let kind = local_name(json.field("type")?.as_str()?)
+    match kind {
+        "count" => {
+            let count = read_int_provider(json.field("count")?)?
+            count.min = clamp_i32(count.min, 0, MOST_PLACES)
+            count.max = clamp_i32(count.max, 0, MOST_PLACES)
+            .Count { count }
+        }
+        "in_square" => .InSquare
+        "height_range" => .Height { height: read_height_provider(json.field("height")?, heights)? }
+        "biome" => .InBiome
+        "rarity_filter" => {
+            let chance = small_i32(json.field("chance")?)?
+            if chance < 1 { fail unsupported("a chance below 1") }
+            .Chance { chance: 1.0 / chance.to_f32() }
+        }
+        _ => fail unsupported("unknown placement modifier $kind")
+    }
+}

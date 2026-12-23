@@ -1,0 +1,451 @@
+/// The rules of clicking, which clients also follow so that they need not wait for the server.
+namespace menus
+
+/// A window and its player's slots side by side, for the length of a click.
+priv struct Table {
+    kind: MenuKind
+    owner: Owner
+    /// The window's own slots, then all of the player's.
+    all: Vec<Option<items.ItemStack>>
+    /// How many are the window's own.
+    own: u64
+    carried: Option<items.ItemStack>
+    dropped: Vec<items.ItemStack>
+}
+
+priv fn lay_table(mut menu: Menu, mut inventory: Vec<Option<items.ItemStack>>, owner: Owner) -> Table {
+    let all: Vec<Option<items.ItemStack>> = []
+    std.mem.swap(mut all, mut menu.slots)
+    let own = all.len()
+    for i in 0..inventory.len() { all.push(inventory[i].take()) }
+    Table { kind: menu.kind, owner, all, own, carried: menu.carried.take(), dropped: [] }
+}
+
+/// Puts everything back where it belongs. Gives back what fell on the ground.
+priv fn clear_table(
+    move table: Table,
+    mut menu: Menu,
+    mut inventory: Vec<Option<items.ItemStack>>,
+) -> Vec<items.ItemStack> {
+    let Table { all, own, carried, dropped, .. } = move table
+    for i in 0..inventory.len() { inventory[i] = all[own + i].take() }
+    all.truncate(own)
+    menu.slots = all
+    menu.carried = carried
+    dropped
+}
+
+/// Where the window's slot is in `all`.
+priv fn Table.at(table: Table, slot: u64) -> u64 {
+    if table.kind is .Inventory || slot < table.own { slot } else { slot + MAIN_START }
+}
+
+priv fn Table.slot_count(table: Table) -> u64 {
+    if table.kind is .Inventory { INVENTORY_SLOTS } else { table.own + SHARED_SLOTS }
+}
+
+/// Whether the slot shows what crafting would make.
+priv fn Table.is_result(table: Table, slot: u64) -> bool {
+    table.kind is .Inventory | .Crafting && slot == RESULT_SLOT
+}
+
+/// The cells of the crafting grid as a range of `all`, and its width.
+priv fn Table.grid(table: Table) -> (u64, u64, u64) {
+    match table.kind {
+        .Inventory => (GRID_START, GRID_END, 2),
+        .Crafting => (1, 10, 3),
+    }
+}
+
+/// What an armor slot takes, or `.None` for any other slot.
+priv fn Table.armor_of(table: Table, slot: u64) -> Option<gamedata.EquipmentSlot> {
+    if !(table.kind is .Inventory) { return .None }
+    match slot {
+        5 => .Some(.Head),
+        6 => .Some(.Chest),
+        7 => .Some(.Legs),
+        8 => .Some(.Feet),
+        _ => .None,
+    }
+}
+
+priv fn Table.may_place(table: Table, slot: u64, stack: items.ItemStack) -> bool {
+    if table.is_result(slot) { return false }
+    if table.armor_of(slot) is .Some(part) { return stack.item.equipment_slot() == .Some(part) }
+    true
+}
+
+priv fn Table.may_take(table: Table, slot: u64) -> bool {
+    if table.owner.creative || table.armor_of(slot) is .None { return true }
+    let .Some(stack) = table.all[table.at(slot)] else { return true }
+    stack.enchantment_level(gamedata.enchantment.BINDING_CURSE) == 0
+}
+
+/// How many of these the slot holds at most.
+priv fn Table.limit(table: Table, slot: u64, stack: items.ItemStack) -> u8 {
+    if table.armor_of(slot) is .Some(_) { 1 } else { stack.max_stack() }
+}
+
+priv fn Table.count(table: Table, slot: u64) -> u8 {
+    if table.all[table.at(slot)] is .Some(stack) { stack.count } else { 0 }
+}
+
+/// Whether the slot holds the same items as `stack`.
+priv fn Table.holds(table: Table, slot: u64, stack: items.ItemStack) -> bool {
+    if table.all[table.at(slot)] is .Some(there) { items.can_stack(there, stack) } else { false }
+}
+
+/// Works out what the grid makes now.
+priv fn Table.refresh(mut table: Table) {
+    let (from_, to, width) = table.grid()
+    table.all[RESULT_SLOT] = made_by(table.all.view_of()[from_..to], width)
+}
+
+/// What follows when a player takes from a slot: a crafted item uses up its ingredients.
+priv fn Table.taken_from(mut table: Table, slot: u64) {
+    let (from_, to, width) = table.grid()
+    if table.is_result(slot) {
+        if craft(table.all.view_of()[from_..to], width) is .Some(crafted) {
+            let recipe = crafted.recipe
+            let over = use_ingredients(mut table.all[from_..to], recipe)
+            for stack in move over { table.store(stack) }
+        }
+    }
+    table.refresh()
+}
+
+/// Puts a stack among the player's things, or on the ground.
+priv fn Table.store(mut table: Table, move stack: items.ItemStack) {
+    let own = table.own
+    let end = own + INVENTORY_SLOTS
+    let left = add(mut table.all[own..end], stack, table.owner.selected)
+    if left is .Some(rest) && !table.owner.creative { table.dropped.push(rest) }
+}
+
+/// Takes up to `count` items out of a slot, if the player may have them and there is room for
+/// `room` more.
+priv fn Table.take(mut table: Table, slot: u64, count: u8, room: u8) -> Option<items.ItemStack> {
+    let at = table.at(slot)
+    if !table.may_take(slot) || table.count(slot) == 0 { return .None }
+    // Results come whole or not at all.
+    if table.is_result(slot) {
+        if room < table.count(slot) { return .None }
+        let whole = table.all[at].take()
+        table.taken_from(slot)
+        return whole
+    }
+    let taken = items.take_from(mut table.all[at], std.num.min(count, room))
+    table.taken_from(slot)
+    taken
+}
+
+/// Puts up to `count` of the cursor's items in a slot that is empty or holds the same.
+priv fn Table.put(mut table: Table, slot: u64, count: u8) {
+    let .Some(stack) = table.carried.take() else { return }
+    let there = table.count(slot)
+    let limit = table.limit(slot, stack)
+    if !table.may_place(slot, stack) || there >= limit {
+        table.carried = .Some(stack)
+        return
+    }
+    let moved = std.num.min(std.num.min(count, stack.count), limit - there)
+    let at = table.at(slot)
+    table.all[at] = .Some(items.ItemStack { count: there + moved, ..stack.clone() })
+    if moved < stack.count {
+        stack.count -= moved
+        table.carried = .Some(stack)
+    }
+    table.refresh()
+}
+
+priv fn single_click(mut table: Table, click: Click) {
+    if click.slot == OUTSIDE {
+        if click.kind is .Pickup | .QuickMove && click.button is 0 | 1 { table.throw_carried(click.button == 1) }
+        return
+    }
+    if click.slot < 0 { return }
+    let slot = click.slot.to_u64()
+    match click.kind {
+        .Pickup => {
+            if click.button is 0 | 1 { table.pick_up(slot, click.button == 1) }
+        }
+        .QuickMove => {
+            if click.button is 0 | 1 { table.quick_move(slot) }
+        }
+        .Swap => table.swap(slot, click.button),
+        .Clone => {
+            if !table.owner.creative || table.carried is .Some(_) { return }
+            if table.all[table.at(slot)] is .Some(stack) {
+                table.carried = .Some(items.ItemStack { count: stack.max_stack(), ..stack.clone() })
+            }
+        }
+        .Throw => {
+            if table.carried is .None { table.throw_from(slot, click.button != 0) }
+        }
+        .PickupAll => table.gather(slot, click.button != 0),
+        .QuickCraft => (),
+    }
+}
+
+priv fn Table.throw_carried(mut table: Table, one: bool) {
+    let count = if one { 1 } else { items.MAX_COUNT }
+    if items.take_from(mut table.carried, count) is .Some(stack) { table.dropped.push(stack) }
+}
+
+priv fn Table.pick_up(mut table: Table, slot: u64, secondary: bool) {
+    let at = table.at(slot)
+    let .Some(clicked) = table.all[at].clone() else {
+        table.put(slot, if secondary { 1 } else { items.MAX_COUNT })
+        return
+    }
+    if !table.may_take(slot) { return }
+    let .Some(carried) = table.carried.clone() else {
+        // The right button takes half, rounded up.
+        let count = if secondary { (clicked.count + 1) / 2 } else { clicked.count }
+        table.carried = table.take(slot, count, items.MAX_COUNT)
+        return
+    }
+    let same = items.can_stack(clicked, carried)
+    if table.may_place(slot, carried) {
+        if same {
+            table.put(slot, if secondary { 1 } else { items.MAX_COUNT })
+        } else if carried.count <= table.limit(slot, carried) {
+            table.all[at] = table.carried.take()
+            table.carried = .Some(clicked)
+            table.refresh()
+        }
+    } else if same {
+        // Adds what was crafted to what the cursor holds.
+        let limit = carried.max_stack()
+        let room = if carried.count < limit { limit - carried.count } else { 0 }
+        if table.take(slot, clicked.count, room) is .Some(more) {
+            table.carried = .Some(items.ItemStack { count: carried.count + more.count, ..carried })
+        }
+    }
+}
+
+/// Moves what the slot holds to the other part of the window, for as long as the slot holds the
+/// same item: crafting goes on until the ingredients or the room run out.
+priv fn Table.quick_move(mut table: Table, slot: u64) {
+    if !table.may_take(slot) { return }
+    let at = table.at(slot)
+    let .Some(first) = table.all[at] else { return }
+    let item = first.item
+    loop {
+        let .Some(stack) = table.all[at].take() else { return }
+        if stack.item != item {
+            table.all[at] = .Some(stack)
+            return
+        }
+        let before = stack.count
+        let left = table.move_from(slot, stack.clone())
+        let after = if left is .Some(rest) { rest.count } else { 0 }
+        if after == before {
+            table.all[at] = .Some(stack)
+            return
+        }
+        if table.is_result(slot) {
+            // Part of a result that does not fit falls on the ground.
+            if left is .Some(rest) { table.dropped.push(rest.clone()) }
+        } else {
+            table.all[at] = left
+        }
+        table.taken_from(slot)
+    }
+}
+
+/// Moves a stack out of `slot` to where shift and click sends it. Gives back what does not fit.
+priv fn Table.move_from(mut table: Table, slot: u64, move stack: items.ItemStack) -> Option<items.ItemStack> {
+    match table.kind {
+        .Inventory => {
+            if slot == RESULT_SLOT { return table.spread(stack, MAIN_START, HOTBAR_END, true) }
+            if slot < MAIN_START { return table.spread(stack, MAIN_START, HOTBAR_END, false) }
+            if equipment_index(stack.item.equipment_slot() ?? .Mainhand, 0) is .Some(worn)
+                && worn != HOTBAR_START && table.all[worn] is .None
+            {
+                return table.spread(stack, worn, worn + 1, false)
+            }
+            if slot < HOTBAR_START { return table.spread(stack, HOTBAR_START, HOTBAR_END, false) }
+            if slot < HOTBAR_END { return table.spread(stack, MAIN_START, HOTBAR_START, false) }
+            table.spread(stack, MAIN_START, HOTBAR_END, false)
+        }
+        .Crafting => {
+            if slot == RESULT_SLOT { return table.spread(stack, 10, 46, true) }
+            if slot < 10 { return table.spread(stack, 10, 46, false) }
+            let count = stack.count
+            let left = table.spread(stack, 1, 10, false)
+            let .Some(rest) = left else { return .None }
+            if rest.count != count { return .Some(rest.clone()) }
+            if slot < 37 {
+                table.spread(rest.clone(), 37, 46, false)
+            } else {
+                table.spread(rest.clone(), 10, 37, false)
+            }
+        }
+    }
+}
+
+/// Puts a stack in the slots from `from_` up to `to`: first on stacks of the same, then in the first
+/// empty slot that takes it. Gives back what is left.
+priv fn Table.spread(
+    mut table: Table,
+    move stack: items.ItemStack,
+    from_: u64,
+    to: u64,
+    backwards: bool,
+) -> Option<items.ItemStack> {
+    let stackable = stack.max_stack() > 1 && stack.damage() == 0
+    for step in 0..to - from_ {
+        if !stackable { break }
+        let slot = if backwards { to - 1 - step } else { from_ + step }
+        if !table.holds(slot, stack) { continue }
+        let there = table.count(slot)
+        let limit = table.limit(slot, stack)
+        if there >= limit { continue }
+        let moved = std.num.min(stack.count, limit - there)
+        let at = table.at(slot)
+        table.all[at] = .Some(items.ItemStack { count: there + moved, ..stack.clone() })
+        if moved == stack.count { return .None }
+        stack.count -= moved
+    }
+    for step in 0..to - from_ {
+        let slot = if backwards { to - 1 - step } else { from_ + step }
+        if table.count(slot) != 0 || !table.may_place(slot, stack) { continue }
+        let moved = std.num.min(stack.count, table.limit(slot, stack))
+        let at = table.at(slot)
+        table.all[at] = .Some(items.ItemStack { count: moved, ..stack.clone() })
+        if moved == stack.count { return .None }
+        stack.count -= moved
+        break
+    }
+    .Some(stack)
+}
+
+/// Swaps a slot with one of the hotbar or the other hand.
+priv fn Table.swap(mut table: Table, slot: u64, button: i8) {
+    let key = if button >= 0 && button < 9 {
+        table.own + HOTBAR_START + button.to_u64()
+    } else if button == OFFHAND_BUTTON {
+        table.own + OFFHAND_SLOT
+    } else {
+        return
+    }
+    let at = table.at(slot)
+    if at == key { return }
+    let clicked = table.all[at].clone()
+    if clicked is .Some(_) && !table.may_take(slot) { return }
+    let .Some(source) = table.all[key].clone() else {
+        if clicked is .None { return }
+        table.all[key] = table.all[at].take()
+        table.taken_from(slot)
+        return
+    }
+    if !table.may_place(slot, source) { return }
+    let limit = table.limit(slot, source)
+    if source.count > limit {
+        table.all[at] = items.take_from(mut table.all[key], limit)
+        if clicked is .Some(old) { table.store(old.clone()) }
+    } else {
+        table.all[at] = .Some(source)
+        table.all[key] = clicked
+    }
+    table.refresh()
+}
+
+/// Throws one item or all of them from a slot. For a crafting result, all means again and again.
+priv fn Table.throw_from(mut table: Table, slot: u64, all: bool) {
+    let .Some(first) = table.all[table.at(slot)] else { return }
+    let item = first.item
+    loop {
+        let count = if all { items.MAX_COUNT } else { 1 }
+        let .Some(stack) = table.take(slot, count, items.MAX_COUNT) else { return }
+        table.dropped.push(stack)
+        let .Some(next) = table.all[table.at(slot)] else { return }
+        if !all || next.item != item { return }
+    }
+}
+
+/// Fills up the cursor's stack from the whole window: first from stacks that are not full.
+priv fn Table.gather(mut table: Table, slot: u64, backwards: bool) {
+    let .Some(carried) = table.carried.clone() else { return }
+    if table.count(slot) != 0 && table.may_take(slot) { return }
+    let count = table.slot_count()
+    let limit = carried.max_stack()
+    for pass in 0..2 {
+        for step in 0..count {
+            if carried.count >= limit { break }
+            let from_ = if backwards { count - 1 - step } else { step }
+            if table.is_result(from_) || !table.holds(from_, carried) || !table.may_take(from_) { continue }
+            if pass == 0 && table.count(from_) == limit { continue }
+            if table.take(from_, items.MAX_COUNT, limit - carried.count) is .Some(more) {
+                carried.count += more.count
+            }
+        }
+    }
+    table.carried = .Some(carried)
+}
+
+/// One step of a drag. The button's low two bits say which, the next two the style.
+priv fn drag_over(mut table: Table, click: Click, mut drag: Drag) {
+    let step = click.button & 3
+    let style = (click.button >> 2 & 3).to_u8()
+    let started = drag.stage is .Dragging
+    let .Some(carried) = table.carried.clone() else {
+        stop_drag(mut drag)
+        return
+    }
+    if step == 0 && !started {
+        if style < 2 || style == 2 && table.owner.creative {
+            drag.stage = .Dragging
+            drag.style = style
+            drag.slots.clear()
+        }
+    } else if step == 1 && started {
+        if click.slot < 0 { return }
+        let slot = click.slot.to_u64()
+        let enough = drag.style == 2 || carried.count.to_u64() > drag.slots.len()
+        if enough && table.can_drag_to(slot, carried) && !drag.slots.contains(slot) { drag.slots.push(slot) }
+    } else if step == 2 && started {
+        let slots = drag.slots.clone()
+        stop_drag(mut drag)
+        if slots.len() == 1 {
+            // It was a plain click after all.
+            single_click(mut table, Click { slot: slots[0].to_i16(), button: drag.style.to_i8(), kind: .Pickup })
+        } else if slots.len() > 1 {
+            table.share_out(carried, slots, drag.style)
+        }
+    } else {
+        stop_drag(mut drag)
+    }
+}
+
+priv fn Table.can_drag_to(table: Table, slot: u64, stack: items.ItemStack) -> bool {
+    let fits = table.count(slot) == 0
+        || table.holds(slot, stack) && table.count(slot) <= stack.max_stack()
+    fits && table.may_place(slot, stack)
+}
+
+priv fn Table.share_out(mut table: Table, carried: items.ItemStack, slots: Vec<u64>, style: u8) {
+    let share = match style {
+        0 => (carried.count.to_u64() / slots.len()).to_u8(),
+        1 => 1,
+        _ => carried.max_stack(),
+    }
+    let left = carried.count.to_i32()
+    for slot in slots {
+        if !table.can_drag_to(slot, carried) { continue }
+        let there = table.count(slot)
+        let wanted = there.to_u32() + share.to_u32()
+        let count = std.num.min(wanted, table.limit(slot, carried).to_u32()).to_u8()
+        if count == 0 { continue }
+        let at = table.at(slot)
+        table.all[at] = .Some(items.ItemStack { count, ..carried.clone() })
+        left -= count.to_i32() - there.to_i32()
+    }
+    table.carried = if left > 0 {
+        .Some(items.ItemStack { count: left.to_u8(), ..carried.clone() })
+    } else {
+        .None
+    }
+    table.refresh()
+}
