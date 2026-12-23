@@ -1,0 +1,537 @@
+/// What the Ender Dragon is up to: it circles the portal, shoots at players, lands, breathes and dies.
+namespace bloodcraft
+
+/// In the order of the numbers that clients and saves have for them.
+@derive(Copy, Eq, Show)
+pub enum DragonPhase {
+    HoldingPattern
+    /// Flies at a player until it can shoot.
+    Strafing
+    /// On the way to the portal, and the last bit down to it.
+    Approaching
+    Landing
+    Takeoff
+    /// The three things that it does on the portal: breathe, look around and roar.
+    Breathing
+    Scanning
+    Roaring
+    Charging
+    Dying
+    /// Stays where it is, as those do that a command made.
+    Hovering
+}
+
+priv const PHASES: [DragonPhase; 11] = [
+    .HoldingPattern, .Strafing, .Approaching, .Landing, .Takeoff, .Breathing, .Scanning, .Roaring, .Charging, .Dying
+    .Hovering
+]
+
+/// A way through the waypoints.
+priv struct FlightPath { stops: Vec<world.BlockPos>, next: u64 }
+
+/// How many waypoints there are in the outer, the middle and the inner ring.
+priv const OUTER_RING: u64 = 12
+priv const MIDDLE_RING: u64 = 8
+priv const INNER_RING: u64 = 4
+priv const WAYPOINTS: u64 = 24
+/// For each waypoint a bit for every other one that the dragon can fly to from there.
+priv const LINKS: [u32; 24] = [
+    6146, 8197, 8202, 16404, 32808, 32848, 65696, 131392, 131712, 263424, 526848, 525313, 1581057, 3166214, 2138120
+    6373424, 4358208, 12910976, 9044480, 9706496, 15216640, 13688832, 11763712, 8257536
+]
+/// The squares of the distances at which it is close to where it flies, and at which it has lost its way.
+priv const ARRIVED: f64 = 100.0
+priv const LOST: f64 = 22500.0
+/// How far it shoots.
+priv const SHOOTS_SQUARED: f64 = 4096.0
+/// Looks at its prey before it shoots.
+priv const AIMS: u32 = 5
+/// Ticks for which it breathes, and how often it does before it takes off.
+priv const BREATH_LASTS: u32 = 200
+priv const BREATHS: u32 = 4
+priv const BREATH_RADIUS: f32 = 5.0
+priv const BREATH_STARTS: u32 = 10
+priv const ROARS: u32 = 40
+priv const SCAN_RANGE: f64 = 20.0
+priv const CHARGE_RANGE: f64 = 150.0
+priv const DRAGON_SHOOTS: i32 = 1017
+/// Potions in its breath last this much of their time.
+priv const BREATH_SCALE: f32 = 0.25
+
+pub fn DragonPhase.number(phase: DragonPhase) -> u32 { (PHASES.find_index({ each => each == phase }) ?? 0).to_u32() }
+
+pub fn DragonPhase.numbered(number: i64) -> Option<DragonPhase> {
+    if number < 0 || number >= PHASES.len.to_i64() { .None } else { .Some(PHASES[number.to_u64()]) }
+}
+
+/// Whether it sits on the portal.
+pub fn DragonPhase.is_perched(phase: DragonPhase) -> bool { phase is .Breathing | .Scanning | .Roaring }
+
+/// Whether it does not fly anywhere, so that a last blow kills it on the spot.
+pub fn DragonPhase.is_sitting(phase: DragonPhase) -> bool { phase.is_perched() || phase is .Hovering }
+
+/// How steeply it climbs and dives.
+pub fn DragonPhase.climb(phase: DragonPhase) -> f64 {
+    match phase { .Landing => 1.5, .Charging | .Dying => 3.0, .Hovering => 1.0, _ => 0.6 }
+}
+
+/// How fast it turns while it flies at `speed`.
+pub fn DragonPhase.agility(phase: DragonPhase, speed: f64) -> f64 {
+    let slowness = speed + 1.0
+    let least = std.f64.min(slowness, 40.0)
+    if phase is .Landing { least / slowness } else { 0.7 / least / slowness }
+}
+
+pub fn Dragon.begin(mut dragon: Dragon, phase: DragonPhase) {
+    dragon.phase = phase
+    dragon.target = .None
+    dragon.route = .None
+    dragon.prey = .None
+    dragon.count = 0
+    if phase is .Breathing { dragon.breaths += 1 }
+}
+
+pub fn Game.start_phase(mut game: Game, nth: u64, phase: DragonPhase) {
+    let dragon = game.entities.dragons[nth]
+    if dragon.phase == phase { return }
+    if dragon.breath is .Some(cloud) {
+        game.remove_entity(cloud)
+        game.entities.dragons[nth].breath = .None
+    }
+    game.entities.dragons[nth].begin(phase)
+    if game.entities.find(game.entities.dragons[nth].id) is .Some(at) { game.entities.list[at].changed = true }
+}
+
+pub fn Game.run_phase(mut game: Game, me: Me, nth: u64) {
+    match game.entities.dragons[nth].phase {
+        .HoldingPattern => if game.needs_target(me, nth) { game.circle(me, nth) },
+        .Strafing => game.hunt(me, nth),
+        .Approaching => if game.needs_target(me, nth) { game.approach(me, nth) },
+        .Landing => game.land_dragon(me, nth),
+        .Takeoff => game.take_off(me, nth),
+        .Breathing => game.breathe(me, nth),
+        .Scanning => game.scan(me, nth),
+        .Roaring => {
+            game.entities.dragons[nth].count += 1
+            if game.entities.dragons[nth].count > ROARS { game.start_phase(nth, .Breathing) }
+        }
+        .Charging => game.charge(me, nth),
+        .Dying => game.go_down(me, nth),
+        .Hovering => if game.entities.dragons[nth].target is .None {
+            game.entities.dragons[nth].target = .Some(game.entities.list[me.at].body.position)
+        },
+    }
+}
+
+/// Whether it is where it wanted to go, or so far off that it has to choose again.
+priv fn Game.needs_target(game: Game, me: Me, nth: u64) -> bool {
+    let .Some(to) = game.entities.dragons[nth].target else { return true }
+    let gap = physics.distance_squared(to, game.entities.list[me.at].body.position)
+    gap < ARRIVED || gap > LOST
+}
+
+/// The top of the exit portal, where the egg would be.
+pub fn Game.dragon_perch(game: Game, kind: world.HeightmapKind = .MotionBlockingNoLeaves) -> world.BlockPos {
+    world.BlockPos { x: 0, y: game.chunks.surface(0, 0, kind) ?? game.here.height().min_y(), z: 0 }
+}
+
+priv fn bottom_center(pos: world.BlockPos) -> world.Vec3 {
+    physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+}
+
+/// The nearest player to a place that a dragon may attack, whether it sees them or not.
+pub fn Game.nearest_prey(game: Game, to: world.Vec3) -> Option<u64> {
+    let nearest = std.f64.INFINITY
+    let found: Option<u64> = .None
+    for who in 0..game.players.len() {
+        if !game.players[who].is_here || !game.is_fair_game(game.players[who].entity) { continue }
+        let gap = physics.distance_squared(game.players[who].position, to)
+        if gap < nearest {
+            nearest = gap
+            found = .Some(who)
+        }
+    }
+    found
+}
+
+/// The nearest player that a dragon on the portal notices, at most `height` above or below it.
+priv fn Game.noticed_from(game: Game, me: Me, range: f64, height: f64) -> Option<u64> {
+    let at = game.entities.list[me.at].body.position
+    let nearest = std.f64.INFINITY
+    let found: Option<u64> = .None
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_here || !game.is_fair_game(player.entity) || (player.position.y - at.y).abs() > height { continue }
+        let gap = physics.distance_squared(player.position, at)
+        let noticed = std.f64.max(range * player.visibility(), 2.0)
+        if gap >= nearest || gap > noticed * noticed { continue }
+        let .Some(being) = game.being(player.entity) else { continue }
+        if !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(who)
+    }
+    found
+}
+
+/// The place of a waypoint in its ring, `radius` blocks from the middle.
+priv fn ring_point(radius: f64, place: u64, count: u64) -> (i32, i32) {
+    let angle = 2.0 * (-std.f64.PI + 2.0 * std.f64.PI / (2 * count).to_f64() * place.to_f64())
+    ((radius * angle.cos()).floor().to_i32(), (radius * angle.sin()).floor().to_i32())
+}
+
+/// Looks for its way once, since the land hardly changes.
+priv fn Game.find_waypoints(mut game: Game, nth: u64) {
+    if !game.entities.dragons[nth].waypoints.is_empty() { return }
+    let points: Vec<world.BlockPos> = []
+    for i in 0..WAYPOINTS {
+        let (over, (x, z)): (i32, (i32, i32)) = if i < OUTER_RING {
+            (5, ring_point(60.0, i, OUTER_RING))
+        } else if i < OUTER_RING + MIDDLE_RING {
+            (15, ring_point(40.0, i - OUTER_RING, MIDDLE_RING))
+        } else {
+            (5, ring_point(20.0, i - OUTER_RING - MIDDLE_RING, INNER_RING))
+        }
+        let ground = game.chunks.surface(x, z, .MotionBlockingNoLeaves) ?? 0
+        points.push(world.BlockPos { x, y: std.num.max(73, ground + over), z })
+    }
+    game.entities.dragons[nth].waypoints = points
+}
+
+/// The first waypoint that counts. Without crystals the outer ring does not.
+priv fn Game.first_waypoint(game: Game, me: Me) -> u64 { if game.crystals_for(me) == 0 { OUTER_RING } else { 0 } }
+
+priv fn Game.closest_waypoint(mut game: Game, me: Me, nth: u64, to: world.Vec3) -> u64 {
+    game.find_waypoints(nth)
+    let points = game.entities.dragons[nth].waypoints
+    let from_ = physics.corner(to.block())
+    let nearest: f64 = 10000.0
+    let found: u64 = 0
+    for i in game.first_waypoint(me)..WAYPOINTS {
+        let gap = physics.distance_squared(physics.corner(points[i]), from_)
+        if gap < nearest {
+            nearest = gap
+            found = i
+        }
+    }
+    found
+}
+
+priv fn Game.own_waypoint(mut game: Game, me: Me, nth: u64) -> u64 {
+    game.closest_waypoint(me, nth, game.entities.list[me.at].body.position)
+}
+
+/// The shortest way between two waypoints, and then to `end`. If there is none, it goes as close as it can.
+/// `.None` if that is where it starts.
+priv fn Game.find_route(game: Game, me: Me, nth: u64, from_: u64, to: u64, end: Option<world.BlockPos>) -> Option<FlightPath> {
+    let points = [physics.corner(point) for point in game.entities.dragons[nth].waypoints]
+    let first = game.first_waypoint(me)
+    let costs = [std.f64.INFINITY for _ in 0..WAYPOINTS]
+    let before: Vec<Option<u64>> = [.None for _ in 0..WAYPOINTS]
+    let is_done = [false for _ in 0..WAYPOINTS]
+    costs[from_] = 0.0
+    let closest = from_
+    for _ in 0..WAYPOINTS {
+        let best: Option<u64> = .None
+        for i in 0..WAYPOINTS {
+            if is_done[i] || !costs[i].is_finite() { continue }
+            if best is .Some(other) && costs[other] + span(points[other], points[to]) <= costs[i] + span(points[i], points[to]) { continue }
+            best = .Some(i)
+        }
+        let .Some(here) = best else { break }
+        if span(points[here], points[to]) < span(points[closest], points[to]) { closest = here }
+        if here == to { break }
+        is_done[here] = true
+        for next in first..WAYPOINTS {
+            let cost = costs[here] + span(points[here], points[next])
+            if LINKS[here] & 1u32 << next.to_u32() == 0 || is_done[next] || cost >= costs[next] { continue }
+            costs[next] = cost
+            before[next] = .Some(here)
+        }
+    }
+    if closest == from_ && from_ != to { return .None }
+    let stops: Vec<world.BlockPos> = []
+    let step: Option<u64> = .Some(closest)
+    while step is .Some(i) {
+        stops.push(game.entities.dragons[nth].waypoints[i])
+        step = before[i]
+    }
+    stops.reverse()
+    if end is .Some(last) { stops.push(last) }
+    // It is at the first one already.
+    .Some(FlightPath { stops, next: 1 })
+}
+
+priv fn span(a: world.Vec3, b: world.Vec3) -> f64 { physics.distance_squared(a, b).sqrt() }
+
+priv fn Dragon.has_way(dragon: Dragon) -> bool { dragon.route is .Some(route) && route.next < route.stops.len() }
+
+/// Heads for the next stop, at some height above it.
+priv fn Game.fly_on(mut game: Game, nth: u64) {
+    if !game.entities.dragons[nth].has_way() { return }
+    let .Some(route) = game.entities.dragons[nth].route.take() else { return }
+    let stop = physics.corner(route.stops[route.next])
+    route.next += 1
+    game.entities.dragons[nth].route = .Some(route)
+    let over = (game.entities.random.unit_f32() * 20.0).to_f64()
+    game.entities.dragons[nth].target = .Some(world.Vec3 { y: stop.y + over, ..stop })
+}
+
+/// The next waypoint of a circle around the portal. Now and then it turns around.
+priv fn Game.next_in_circle(mut game: Game, from_: u64, mut goes_right: bool, is_outer: bool) -> u64 {
+    let next = from_.to_i64()
+    if game.entities.random.below(8) == 0 {
+        goes_right = !goes_right
+        next += 6
+    }
+    next += if goes_right { 1 } else { -1 }
+    in_ring(next, is_outer)
+}
+
+/// A number turned into the place of a waypoint in the outer or the middle ring.
+priv fn in_ring(place: i64, is_outer: bool) -> u64 {
+    if is_outer { ((place + 12) % 12).to_u64() } else { (((place - 12) & 7) + 12).to_u64() }
+}
+
+priv fn Game.circle(mut game: Game, me: Me, nth: u64) {
+    let has_route = game.entities.dragons[nth].route is .Some(_)
+    let has_way = game.entities.dragons[nth].has_way()
+    if has_route && !has_way {
+        let crystals = game.crystals_for(me)
+        if game.entities.random.below(crystals + 3) == 0 {
+            game.start_phase(nth, .Approaching)
+            return
+        }
+        let egg = game.dragon_perch()
+        if game.nearest_prey(physics.corner(egg)) is .Some(who) {
+            let middle = physics.add(physics.corner(egg), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+            let odds = (physics.distance_squared(game.players[who].position, middle) / 512.0 + 2.0).to_u64()
+            if game.entities.random.below(odds) == 0 || game.entities.random.below(crystals + 2) == 0 {
+                game.strafe(me, nth, game.players[who].entity)
+                return
+            }
+        }
+    }
+    if !has_way {
+        let from_ = game.own_waypoint(me, nth)
+        let goes_right = game.entities.dragons[nth].circles_right
+        // Even without crystals, vanilla has it aim for the outer ring here.
+        let to = game.next_in_circle(from_, mut goes_right, game.has_fight(me))
+        game.entities.dragons[nth].circles_right = goes_right
+        game.entities.dragons[nth].route = game.find_route(me, nth, from_, to, .None)
+    }
+    game.fly_on(nth)
+}
+
+/// Goes for a player.
+pub fn Game.strafe(mut game: Game, me: Me, nth: u64, prey: u32) {
+    let .Some(being) = game.being(prey) else { return }
+    game.start_phase(nth, .Strafing)
+    game.entities.dragons[nth].prey = .Some(prey)
+    let from_ = game.own_waypoint(me, nth)
+    let to = game.closest_waypoint(me, nth, being.position)
+    let over = game.above(me, being.position)
+    game.entities.dragons[nth].route = game.find_route(me, nth, from_, to, .Some(over.block()))
+    game.fly_on(nth)
+}
+
+/// Somewhat above a place, the more the farther away it is.
+priv fn Game.above(game: Game, me: Me, place: world.Vec3) -> world.Vec3 {
+    let way = physics.subtract(place, game.entities.list[me.at].body.position)
+    let flat = (way.x * way.x + way.z * way.z).sqrt()
+    world.Vec3 { y: place.y + std.f64.min(0.4 + flat / 80.0 - 1.0, 10.0), ..place }
+}
+
+/// How many degrees a place is away from straight ahead, and a half.
+priv fn Game.off_course(game: Game, me: Me, place: world.Vec3) -> f64 {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let way = physics.normalize(world.Vec3 { y: 0.0, ..physics.subtract(place, body.position) })
+    std.f64.acos(dot(ahead_of(rotation.yaw), way).clamp(-1.0, 1.0)) * 180.0 / std.f64.PI + 0.5
+}
+
+/// Flies at its prey until that is right in front of it, and shoots.
+priv fn Game.hunt(mut game: Game, me: Me, nth: u64) {
+    let dragon = game.entities.dragons[nth]
+    let prey: Option<Being> = if dragon.prey is .Some(id) { game.being(id) } else { .None }
+    let .Some(being) = prey else {
+        game.start_phase(nth, .HoldingPattern)
+        return
+    }
+    if dragon.route is .Some(_) && !dragon.has_way() {
+        game.entities.dragons[nth].target = .Some(game.above(me, being.position))
+    }
+    if game.needs_target(me, nth) {
+        if !game.entities.dragons[nth].has_way() {
+            let from_ = game.own_waypoint(me, nth)
+            let goes_right = game.entities.dragons[nth].strafes_right
+            let to = game.next_in_circle(from_, mut goes_right, game.crystals_for(me) > 0)
+            game.entities.dragons[nth].strafes_right = goes_right
+            game.entities.dragons[nth].route = game.find_route(me, nth, from_, to, .None)
+        }
+        game.fly_on(nth)
+    }
+    let near = physics.distance_squared(being.position, game.entities.list[me.at].body.position) < SHOOTS_SQUARED
+    if !near || !game.sees_being(me, being) {
+        if game.entities.dragons[nth].count > 0 { game.entities.dragons[nth].count -= 1 }
+        return
+    }
+    game.entities.dragons[nth].count += 1
+    if game.entities.dragons[nth].count < AIMS || game.off_course(me, being.position) >= 10.0 { return }
+    game.spit_fireball(me, nth, being)
+    game.start_phase(nth, .HoldingPattern)
+}
+
+priv fn Game.spit_fireball(mut game: Game, me: Me, nth: u64, prey: Being) {
+    let Entity { id, body, rotation, .. } = game.entities.list[me.at]
+    let head = game.entities.dragons[nth].parts[HEAD]
+    let look = look_along(rotation)
+    let from_ = world.Vec3 { x: head.x - look.x, y: head.y + 1.0, z: head.z - look.z }
+    let middle = (prey.box.min.y + prey.box.max.y) / 2.0
+    let way = physics.normalize(physics.subtract(world.Vec3 { y: middle, ..prey.position }, from_))
+    game.show_level_event(DRAGON_SHOOTS, body.position.block(), 0)
+    let shooter = Shooter { id: .Some(id), is_past: false }
+    let _ = game.launch(
+        gamedata.entity.DRAGON_FIREBALL, from_, physics.scale(way, FIREBALL_POWER), .Fireball(Fireball { shooter }),
+    )
+}
+
+/// Flies to the portal, coming from the side where no player is.
+priv fn Game.approach(mut game: Game, me: Me, nth: u64) {
+    if !game.entities.dragons[nth].has_way() {
+        let from_ = game.own_waypoint(me, nth)
+        let egg = game.dragon_perch()
+        let side = world.Vec3 { x: 40.0, y: egg.y.to_f64(), z: 0.0 }
+        if game.nearest_prey(physics.corner(egg)) is .Some(who) {
+            let toward = physics.normalize(world.Vec3 { y: 0.0, ..game.players[who].position })
+            side = world.Vec3 { x: -toward.x * 40.0, y: 105.0, z: -toward.z * 40.0 }
+        }
+        let to = game.closest_waypoint(me, nth, side)
+        game.entities.dragons[nth].route = game.find_route(me, nth, from_, to, .Some(egg))
+    }
+    game.fly_on(nth)
+    if game.entities.dragons[nth].route is .Some(_) && !game.entities.dragons[nth].has_way() {
+        game.start_phase(nth, .Landing)
+    }
+}
+
+priv fn Game.land_dragon(mut game: Game, me: Me, nth: u64) {
+    let to = game.entities.dragons[nth].target ?? bottom_center(game.dragon_perch())
+    game.entities.dragons[nth].target = .Some(to)
+    if physics.distance_squared(to, game.entities.list[me.at].body.position) < 1.0 {
+        game.entities.dragons[nth].breaths = 0
+        game.start_phase(nth, .Scanning)
+    }
+}
+
+/// Leaves the portal the way that it looks.
+priv fn Game.take_off(mut game: Game, me: Me, nth: u64) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let middle = physics.add(physics.corner(game.dragon_perch()), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let gap = physics.distance_squared(middle, body.position)
+    // In vanilla the first tick only looks for a way.
+    if game.entities.dragons[nth].count > 0 && game.entities.dragons[nth].route is .Some(_) {
+        if gap >= 100.0 { game.start_phase(nth, .HoldingPattern) }
+        return
+    }
+    game.entities.dragons[nth].count = 1
+    let from_ = game.own_waypoint(me, nth)
+    let dip = 6.0 / std.f64.max(gap.sqrt() / 4.0, 1.0)
+    let look = look_along(world.Rotation { yaw: rotation.yaw, pitch: (-dip * 7.5).to_f32() })
+    let ahead = game.closest_waypoint(me, nth, world.Vec3 { x: -look.x * 40.0, y: 105.0, z: -look.z * 40.0 })
+    let to = in_ring(ahead.to_i64(), game.crystals_for(me) > 0)
+    game.entities.dragons[nth].route = game.find_route(me, nth, from_, to, .None)
+    game.fly_on(nth)
+}
+
+/// Fills the ground in front of it with its breath.
+priv fn Game.breathe(mut game: Game, me: Me, nth: u64) {
+    game.entities.dragons[nth].count += 1
+    let dragon = game.entities.dragons[nth]
+    if dragon.count >= BREATH_LASTS {
+        game.start_phase(nth, if dragon.breaths >= BREATHS { .Takeoff } else { .Scanning })
+        return
+    }
+    if dragon.count != BREATH_STARTS { return }
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let head = dragon.parts[HEAD]
+    let way = physics.normalize(world.Vec3 { y: 0.0, ..physics.subtract(head, body.position) })
+    let at = physics.add(head, physics.scale(way, BREATH_RADIUS.to_f64() / 2.0))
+    let top = head.y + 0.5
+    let y = top
+    while (game.chunks.block(world.Vec3 { y, ..at }.block()) ?? world.AIR).is_air() {
+        y -= 1.0
+        if y < 0.0 {
+            y = top
+            break
+        }
+    }
+    let cloud = Cloud {
+        lifetime: BREATH_LASTS, radius: BREATH_RADIUS, shrinks: 0.0, ..dragon_cloud(id, 0)
+    }
+    let place = world.Vec3 { y: y.floor() + 1.0, ..at }
+    game.entities.dragons[nth].breath =
+        .Some(game.add_entity(gamedata.entity.AREA_EFFECT_CLOUD, place, physics.ZERO, .Cloud(cloud)))
+}
+
+/// The breath of a dragon, which hurts whoever stands in it.
+pub fn dragon_cloud(owner: u32, strength: u8) -> Cloud {
+    let harm = items.Effect { id: gamedata.effect.INSTANT_DAMAGE, amplifier: strength, ticks: 1 }
+    Cloud {
+        owner: .Some(owner)
+        contents: items.PotionContents { potion: .None, effects: [harm] }
+        scale: BREATH_SCALE
+        shrinks_on_use: 0.0
+        forms_for: 20
+        is_breath: true
+    }
+}
+
+/// Looks for players from the portal. It roars at those who are near, and flies at those who are not.
+priv fn Game.scan(mut game: Game, me: Me, nth: u64) {
+    game.entities.dragons[nth].count += 1
+    let count = game.entities.dragons[nth].count
+    if game.noticed_from(me, SCAN_RANGE, 10.0) is .Some(who) {
+        if count > 25 { game.start_phase(nth, .Roaring) } else { game.turn_toward(me, nth, game.players[who].position) }
+        return
+    }
+    if count < 100 { return }
+    if game.noticed_from(me, CHARGE_RANGE, std.f64.INFINITY) is .Some(who) {
+        game.start_phase(nth, .Charging)
+        game.entities.dragons[nth].target = .Some(game.players[who].position)
+    } else {
+        game.start_phase(nth, .Takeoff)
+    }
+}
+
+/// Turns toward a player who stands near the portal.
+priv fn Game.turn_toward(mut game: Game, me: Me, nth: u64, place: world.Vec3) {
+    if game.off_course(me, place) <= 10.0 { return }
+    let head = game.entities.dragons[nth].parts[HEAD]
+    let yaw = game.entities.list[me.at].rotation.yaw
+    let (x, z) = (place.x - head.x, place.z - head.z)
+    let turn = wrap_degrees(180.0 - std.f64.atan2(x, z) * 180.0 / std.f64.PI - yaw.to_f64()).clamp(-100.0, 100.0)
+    let slowness = (x * x + z * z).sqrt() + 1.0
+    let share = 0.7 / std.f64.min(slowness, 40.0) / slowness
+    let turning = game.entities.dragons[nth].turning * 0.8 + (turn * share).to_f32()
+    game.entities.dragons[nth].turning = turning
+    game.entities.list[me.at].rotation.yaw = yaw + turning
+    game.entities.list[me.at].head_yaw = yaw + turning
+}
+
+/// Flies at a place where a player was, and a little farther.
+priv fn Game.charge(mut game: Game, me: Me, nth: u64) {
+    let count = game.entities.dragons[nth].count
+    if game.entities.dragons[nth].target is .None || count >= 10 {
+        game.start_phase(nth, .HoldingPattern)
+        return
+    }
+    if count > 0 { game.entities.dragons[nth].count += 1 }
+    if game.needs_target(me, nth) { game.entities.dragons[nth].count += 1 }
+}
+
+/// Flies to the portal with its last strength.
+priv fn Game.go_down(mut game: Game, me: Me, nth: u64) {
+    if game.entities.dragons[nth].target is .None {
+        game.entities.dragons[nth].target = .Some(bottom_center(game.dragon_perch(.MotionBlocking)))
+    }
+    game.entities.mobs[me.slot].life.health = if game.needs_target(me, nth) { 0.0 } else { 1.0 }
+}
