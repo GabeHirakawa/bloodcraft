@@ -1,0 +1,240 @@
+/// Entities in Minecraft's save format, and which chunk they are saved with.
+namespace bloodcraft
+
+/// What `Entities` remembers about the save.
+pub struct EntityArchive {
+    /// Saved entities of kinds that this server does not know, such as minecarts. They go back into the
+    /// save as they were.
+    priv strangers: Map<world.ChunkPos, Vec<nbt.Compound>>
+    /// Chunks whose list of entities on the disk is not empty, so that they are saved without entities too.
+    priv recorded: Set<world.ChunkPos>
+    /// Entities of chunks that are not loaded any more and that the disk refused.
+    priv refused: Map<world.ChunkPos, Vec<nbt.Compound>>
+    /// Loaded chunks that lost their last entity.
+    priv emptied: Vec<world.ChunkPos>
+}
+
+pub fn EntityArchive.new() -> EntityArchive {
+    EntityArchive { strangers: [], recorded: [], refused: [], emptied: [] }
+}
+
+pub fn EntityArchive.note_empty(mut archive: EntityArchive, chunk: world.ChunkPos) {
+    if archive.recorded.contains(chunk) { archive.emptied.push(chunk) }
+}
+
+/// Ticks between saves of chunks in which only entities changed, as in vanilla.
+priv const SAVE_ENTITIES_EVERY: u64 = 300 * TICKS_PER_SECOND
+/// Vanilla drops a faster movement.
+priv const FASTEST: f64 = 10.0
+
+/// Puts the entities of newly loaded chunks in the world.
+pub fn Game.wake_entities(mut game: Game) {
+    for (chunk, saved) in move game.chunks.take_arrivals() {
+        game.entities.archive.recorded.insert(chunk)
+        let _ = game.entities.archive.strangers.remove(chunk)
+        for tag in move saved {
+            if !game.wake_entity(tag) { game.entities.archive.strangers.push_entry(chunk, tag) }
+        }
+    }
+}
+
+/// Makes sure that the chunks whose entities changed are saved, when `all` or when their turn comes.
+pub fn Game.mark_entities_unsaved(mut game: Game, all: bool) {
+    for chunk in move std.mem.replace(mut game.entities.archive.emptied, []) { game.chunks.mark_unsaved(chunk) }
+    let is_time = all || game.time() % SAVE_ENTITIES_EVERY.to_i64() == 0
+    for chunk in game.entities.chunks() {
+        if is_time || !game.chunks.is_needed(chunk) { game.chunks.mark_unsaved(chunk) }
+    }
+    for chunk in game.entities.archive.strangers.keys() {
+        if !game.chunks.is_needed(chunk) { game.chunks.mark_unsaved(chunk) }
+    }
+}
+
+/// What to save with the chunk, or `.None` if it has no entities and never had any. Entities leave the
+/// world with their chunk, so if that `is_leaving` they are gone after this.
+pub fn Entities.to_save(mut entities: Entities, chunk: world.ChunkPos, is_leaving: bool) -> Option<Vec<nbt.Compound>> {
+    if is_leaving && entities.archive.refused.remove(chunk) is .Some(waiting) { return .Some(waiting) }
+    let saved: Vec<nbt.Compound> = []
+    for id in entities.in_chunk(chunk) {
+        let .Some(at) = entities.find(id) else { continue }
+        saved.push(entities.saved(at))
+        if is_leaving { entities.list[at].gone = true }
+    }
+    if entities.archive.strangers.get_cloned(chunk) is .Some(strangers) {
+        for stranger in move strangers { saved.push(stranger) }
+    }
+    let was_recorded = entities.archive.recorded.contains(chunk)
+    // Once there it stays, since the disk may still refuse an empty list.
+    if !saved.is_empty() { entities.archive.recorded.insert(chunk) }
+    if is_leaving {
+        let _ = entities.archive.strangers.remove(chunk)
+        let _ = entities.archive.recorded.remove(chunk)
+    }
+    if saved.is_empty() && !was_recorded { .None } else { .Some(saved) }
+}
+
+/// The disk refused these, and their chunk is not loaded any more. `to_save` gives them out again.
+pub fn Entities.keep_refused(mut entities: Entities, chunk: world.ChunkPos, move saved: Vec<nbt.Compound>) {
+    entities.archive.refused.insert(chunk, saved)
+}
+
+priv fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
+    let entity = entities.list[at]
+    let out = entity.rest.clone()
+    let body = entity.body
+    out.insert("id", .String(entity.kind.name()))
+    out.insert("UUID", anvil.uuid_tag(entity.uuid))
+    out.insert("Pos", doubles(body.position))
+    out.insert("Motion", doubles(body.velocity))
+    out.insert("Rotation", .List([.Float(entity.rotation.yaw), .Float(entity.rotation.pitch)]))
+    out.insert("OnGround", nbt.Tag.from_bool(body.on_ground))
+    if entity.name is .Some(name) { out.insert("CustomName", .String(name.clone())) }
+    if !entity.tags.is_empty() { out.insert("Tags", .List([.String(tag.clone()) for tag in entity.tags.items()])) }
+    match entity.what {
+        .Item(item) => {
+            out.insert("Health", short(entity.health.to_i64()))
+            out.insert("Age", short(item.age.to_i64()))
+            out.insert("PickupDelay", short(item.pickup_delay.to_i64()))
+            out.insert("Item", .Compound(item.stack.to_nbt()))
+            if item.owner is .Some(owner) { out.insert("Owner", anvil.uuid_tag(owner)) }
+        }
+        .Experience(orb) => {
+            out.insert("Health", short(entity.health.to_i64()))
+            out.insert("Age", short(orb.age.to_i64()))
+            out.insert("Value", short(orb.value.to_i64()))
+            out.insert("Count", .Int(orb.count.to_i32()))
+        }
+        .Mob { slot } => entities.mobs[slot].add_fields(entity.kind, mut out),
+    }
+    out
+}
+
+priv fn Mob.add_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    add_life_fields(mob.life, mut out)
+    out.insert("PersistenceRequired", nbt.Tag.from_bool(mob.persistent))
+    if is_zombie(kind) {
+        out.insert("IsBaby", nbt.Tag.from_bool(mob.youth > 0))
+    } else if kind.category() is .Creature {
+        out.insert("Age", .Int(mob.parent_rest.to_i32() - mob.youth.to_i32()))
+    }
+    if kind == gamedata.entity.SHEEP { out.insert("Color", .Byte(mob.color.to_i8())) }
+}
+
+/// Adds health, breath, fire and fall, which players and mobs save alike.
+pub fn add_life_fields(life: combat.Life, mut out: nbt.Compound) {
+    out.insert("Health", .Float(life.health))
+    out.insert("AbsorptionAmount", .Float(life.absorption))
+    out.insert("DeathTime", short(life.dead_for.to_i64()))
+    out.insert("Air", short(life.air.to_i64()))
+    out.insert("Fire", short(life.burning.to_i64()))
+    out.insert("fall_distance", .Double(life.fallen))
+}
+
+/// Reads what `add_life_fields` wrote. Leaves alone what is missing or makes no sense.
+pub fn restore_life(mut life: combat.Life, saved: nbt.Compound) {
+    if saved_number(saved, "Health", 0.0, life.most_health.to_f64()) is .Some(health) { life.health = health.to_f32() }
+    if saved_number(saved, "AbsorptionAmount", 0.0, 2048.0) is .Some(extra) { life.absorption = extra.to_f32() }
+    if saved_number(saved, "DeathTime", 0.0, DYING_TIME.to_f64()) is .Some(ticks) { life.dead_for = ticks.to_u32() }
+    if saved_number(saved, "Air", -20.0, combat.FULL_AIR.to_f64()) is .Some(air) { life.air = air.to_i32() }
+    if saved_number(saved, "Fire", -32768.0, 32767.0) is .Some(ticks) { life.burning = ticks.to_i32() }
+    if saved_number(saved, "fall_distance", 0.0, 1.0e6) is .Some(blocks) { life.fallen = blocks }
+}
+
+/// A saved number, moved into the range if it lies outside, or `.None` if it is none at all.
+pub fn saved_number(saved: nbt.Compound, name: str, least: f64, most: f64) -> Option<f64> {
+    let .Some(value) = saved.get_f64(name) else { return .None }
+    if value.is_nan() { return .None }
+    .Some(value.clamp(least, most))
+}
+
+priv fn short(value: i64) -> nbt.Tag { .Short(std.num.clamp(value, -0x8000, 0x7FFF).to_i16()) }
+
+priv fn doubles(v: world.Vec3) -> nbt.Tag { .List([.Double(v.x), .Double(v.y), .Double(v.z)]) }
+
+/// Puts a saved entity in the world. Answers whether this server knows its kind and the save makes sense.
+pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool {
+    let .Some(kind) = gamedata.EntityType.from_name(saved.get_str_view("id") ?? "") else { return false }
+    let .Some(position) = vector(saved, "Pos") else { return false }
+    let far = 3.0e7
+    if position.x.abs() > far || position.z.abs() > far || position.y.abs() > far { return false }
+    let id = if kind == gamedata.entity.ITEM {
+        let .Some(stack) = items.ItemStack.from_nbt(saved.get_compound_view("Item") ?? nbt.Compound.new()) else {
+            return false
+        }
+        game.add_entity(kind, position, physics.ZERO, .Item(DroppedItem {
+            stack
+            pickup_delay: (saved_number(saved, "PickupDelay", 0.0, 32767.0) ?? 0.0).to_u32()
+            age: (saved_number(saved, "Age", -32768.0, 32767.0) ?? 0.0).to_i32()
+            owner: saved_uuid(saved, "Owner")
+        }))
+    } else if kind == gamedata.entity.EXPERIENCE_ORB {
+        game.add_entity(kind, position, physics.ZERO, .Experience(Orb {
+            value: (saved_number(saved, "Value", 0.0, 32767.0) ?? 0.0).to_u32()
+            count: (saved_number(saved, "Count", 1.0, 1.0e6) ?? 1.0).to_u32()
+            age: (saved_number(saved, "Age", 0.0, 32767.0) ?? 0.0).to_u32()
+        }))
+    } else {
+        let age = saved_number(saved, "Age", -1.0e6, 0.0) ?? 0.0
+        let is_baby = age < 0.0 || (saved.get_bool("IsBaby") ?? false)
+        let .Some(id) = game.spawn_mob(kind, position, is_baby) else { return false }
+        id
+    }
+    let .Some(at) = game.entities.find(id) else { return false }
+    game.entities.list[at].restore(saved)
+    if game.entities.list[at].what is .Mob { slot } { game.entities.mobs[slot].restore(saved) }
+    true
+}
+
+priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
+    if vector(saved, "Motion") is .Some(motion) {
+        entity.body.velocity = world.Vec3 {
+            x: if motion.x.abs() > FASTEST { 0.0 } else { motion.x }
+            y: if motion.y.abs() > FASTEST { 0.0 } else { motion.y }
+            z: if motion.z.abs() > FASTEST { 0.0 } else { motion.z }
+        }
+    }
+    if saved.get_list_view("Rotation") is .Some(turn) && turn.len == 2 {
+        let yaw = turn[0].as_f64() ?? 0.0
+        let pitch = turn[1].as_f64() ?? 0.0
+        if yaw.is_finite() && pitch.is_finite() {
+            entity.rotation = world.Rotation { yaw: yaw.to_f32(), pitch: pitch.clamp(-90.0, 90.0).to_f32() }
+            entity.head_yaw = entity.rotation.yaw
+        }
+    }
+    if saved_uuid(saved, "UUID") is .Some(uuid) { entity.uuid = uuid }
+    entity.body.on_ground = saved.get_bool("OnGround") ?? false
+    if !(entity.what is .Mob { .. }) && saved_number(saved, "Health", 0.0, 5.0) is .Some(health) { entity.health = health.to_f32() }
+    if saved.get_str_view("CustomName") is .Some(name) { entity.name = .Some(name.to_owned()) }
+    for tag in saved.get_list_view("Tags") ?? [] {
+        if tag is .String(word) { entity.tags.insert(word.clone()) }
+    }
+    entity.rest = saved.clone()
+}
+
+priv fn Mob.restore(mut mob: Mob, saved: nbt.Compound) {
+    restore_life(mut mob.life, saved)
+    mob.persistent = saved.get_bool("PersistenceRequired") ?? false
+    if saved_number(saved, "Age", -1.0e6, 1.0e6) is .Some(age) {
+        if age < 0.0 && mob.youth > 0 { mob.youth = (-age).to_u32() }
+        if age > 0.0 && mob.youth == 0 { mob.parent_rest = age.to_u32() }
+    }
+    // Without a color it is white, not one that this server drew.
+    mob.color = (saved_number(saved, "Color", 0.0, 15.0) ?? 0.0).to_u8()
+}
+
+priv fn saved_uuid(saved: nbt.Compound, name: str) -> Option<std.Uuid> {
+    let .Some(parts) = saved.get_ints_view(name) else { return .None }
+    if parts.len != 4 { return .None }
+    .Some(std.Uuid { hi: join_ints(parts[0], parts[1]), lo: join_ints(parts[2], parts[3]) })
+}
+
+priv fn join_ints(high: i32, low: i32) -> u64 { high.to_u32().to_u64() << 32 | low.to_u32().to_u64() }
+
+priv fn vector(saved: nbt.Compound, name: str) -> Option<world.Vec3> {
+    let .Some(tags) = saved.get_list_view(name) else { return .None }
+    if tags.len != 3 { return .None }
+    let x = tags[0].as_f64() ?? std.f64.NAN
+    let y = tags[1].as_f64() ?? std.f64.NAN
+    let z = tags[2].as_f64() ?? std.f64.NAN
+    if x.is_finite() && y.is_finite() && z.is_finite() { .Some(world.Vec3 { x, y, z }) } else { .None }
+}
