@@ -1,7 +1,7 @@
 #!/bin/sh
 # Plays the scenarios of pkg/blocks on the official server and records what happens, as the
 # expected behavior for pkg/blocks' tests.
-# Needs: a Java 25 JDK ($JAVA_HOME or `java` on PATH), python3, and your acceptance of
+# Needs: a Java 25 JDK ($JAVA_HOME or `java` on PATH), curl, and your acceptance of
 # https://aka.ms/MinecraftEULA. The work directory keeps Mojang's jar between runs. Never commit it.
 # Usage: tools/trace/run.sh --accept-eula [WORK_DIR]
 set -eu
@@ -17,8 +17,7 @@ java=${JAVA_HOME:+$JAVA_HOME/bin/}java
 
 mkdir -p "$work/run"
 work=$(cd "$work" && pwd)
-cd "$root"
-python3 -c 'import sys, pathlib; from tests.players.reference import download; download(pathlib.Path(sys.argv[1]))' "$work"
+"$root/tools/official/download.sh" "$work"
 
 cd "$work/run"
 # Unpacks the server and its libraries.

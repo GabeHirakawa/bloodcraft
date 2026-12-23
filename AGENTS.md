@@ -11,13 +11,20 @@ blood pkg fetch                                 # once, and after package.lock c
 blood test                                      # inner loop; -k NAME or a path narrows it
 blood check && blood lint                       # before you push
 blood build bloodcraft.main -o /tmp/bloodcraft  # what CI builds
+blood build players.main -o /tmp/players        # clients that play on it
+apps/players/run.sh --short /tmp/players /tmp/bloodcraft /tmp/play
 ```
 
 - Branch from `main` and keep pull requests small. Squash-merge once CI is green, Cursor Bugbot has
   finished, and every review comment is fixed or answered and its thread resolved.
+- On a pull request, CI runs `blood test` and a short player check. It plays every scenario only on `main`,
+  after the merge. So run the scenarios that your change touches yourself (`/tmp/players ADDRESS --only NAME`,
+  see [apps/players](apps/players/README.md)), and name them in the pull request.
+- Watch `main` after your merge, and if you turned it red, fix that before anything else.
 - Right before merging, merge the latest `main` locally and run `blood check`: two changes can each be
   green and still not build together. If it passes and GitHub shows no conflict, merge on the checks
-  you have. Do not push that update only to run them again.
+  you have. If you had to resolve a conflict, also run `blood lint`, `blood test` and the scenarios that you
+  touched. Do not push an update from `main` only to run CI again.
 - Commit as the project's owner, `Gabriel <7664963+GabeHirakawa@users.noreply.github.com>`, with no co-author or tool lines.
 - Squash-merge through GitHub, with the pull request's title and an empty body. GitHub then signs the
   commit on `main` as verified, with the owner as its author.
