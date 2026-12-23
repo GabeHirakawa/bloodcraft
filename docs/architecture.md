@@ -133,6 +133,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
   and `ChunkSource.find_spawn` in the app looks from there on.
+- `locate.blood` finds the nearest structure or biome, for `/locate`, maps and eyes of ender, in chunks that
+  were never made. It needs only a `ChunkScratch`, and can take seconds, so call it on a worker thread.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
