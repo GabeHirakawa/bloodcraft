@@ -62,6 +62,20 @@ do not allocate.
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
 and rerun it.
 
+## Terrain
+
+`pkg/terrain` makes the same chunks as vanilla for a seed. The numbers that shape them live in
+Mojang's data pack, which we may not ship, so the app reads the files under
+`data/minecraft/worldgen/` and hands them over: they are in the server's own jar, nested in the
+`server.jar` that the operator downloads, at `META-INF/versions/<version>/server-<version>.jar`.
+
+- Fill a `WorldgenData` with `add("noise/offset", json)`, then make one `WorldGenerator` for each
+  dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
+  biomes of nearby chunks, so a worker is fastest on chunks next to each other.
+- Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
+  show in the terrain, such as single-precision rounding or the order of ties, we keep them.
+
 ## Saves
 
 `pkg/anvil` reads and writes the directory layout of Minecraft 26.4, so a world can move between this

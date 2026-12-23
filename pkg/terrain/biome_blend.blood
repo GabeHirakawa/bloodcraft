@@ -1,0 +1,131 @@
+/// Biomes for every block, from biomes that are chosen once for each 4x4x4 blocks.
+namespace terrain
+
+/// Biome cells across a chunk, with one more on either side.
+const BLEND_WIDTH: u64 = 6
+
+/// The biomes of a chunk's 4x4x4 cells and of the cells around it.
+pub struct BiomeCells {
+    pub chunk: world.ChunkPos
+    pub height: world.Height
+    /// By x, then z, then y, each from one cell before the chunk to one after it.
+    pub ids: Vec<u16>
+}
+
+pub fn BiomeCells.size_y(cells: BiomeCells) -> u64 { cells.height.sections.to_u64() * 4 + 2 }
+
+priv fn BiomeCells.index(cells: BiomeCells, x: u64, y: u64, z: u64) -> u64 { (x * BLEND_WIDTH + z) * cells.size_y() + y }
+
+/// The seed that biome borders are roughened with. Clients get it too, instead of the world's seed.
+pub fn biome_zoom_seed(seed: i64) -> i64 {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(seed.to_u64())
+    std.bytes.load_i64_le(std.crypto.sha256(bytes), 0)
+}
+
+/// Gives each block the biome of the cell whose middle is nearest, after moving every middle a bit.
+/// The answer has one cube for each section, from the bottom up.
+pub fn BiomeCells.blend(cells: BiomeCells, zoom_seed: i64) -> Vec<world.Cells> {
+    let sections: Vec<world.Cells> = []
+    let count = cells.height.sections.to_u64()
+    sections.reserve(count)
+    let middles: Vec<[f64; 3]> = []
+    for section in 0..count {
+        let first = cells.ids[cells.index(1, section * 4 + 1, 1)]
+        if cells.is_uniform(0, section * 4, 0, 6) {
+            sections.push(world.Cells.filled(world.SECTION_CELLS, first))
+            continue
+        }
+        if middles.is_empty() { middles = cells.moved_middles(zoom_seed) }
+        let ids = Vec.filled(world.SECTION_CELLS, first)
+        for x in 0..5 {
+            for z in 0..5 {
+                for y in 0..5 { cells.blend_cube(middles, section, (x, y, z), mut ids) }
+            }
+        }
+        sections.push(world.Cells.from_ids(move ids))
+    }
+    sections
+}
+
+/// Whether the cube of `size` cells from `x`, `y`, `z` holds one biome.
+priv fn BiomeCells.is_uniform(cells: BiomeCells, x: u64, y: u64, z: u64, size: u64) -> bool {
+    let first = cells.ids[cells.index(x, y, z)]
+    for i in x..x + size {
+        for k in z..z + size {
+            for j in y..y + size { if cells.ids[cells.index(i, j, k)] != first { return false } }
+        }
+    }
+    true
+}
+
+/// Fills the blocks between the middles of the cell `at`, counted within a section, and the next
+/// ones. Cells start one before the section, and their middles are two blocks further.
+priv fn BiomeCells.blend_cube(cells: BiomeCells, middles: [[f64; 3]], section: u64, at: (u64, u64, u64), mut ids: [u16]) {
+    let (x, local_y, z) = at
+    let y = section * 4 + local_y
+    let uniform = cells.is_uniform(x, y, z, 2)
+    let known = cells.ids[cells.index(x, y, z)]
+    for block_y in cube_start(local_y)..cube_end(local_y) {
+        for block_z in cube_start(z)..cube_end(z) {
+            for block_x in cube_start(x)..cube_end(x) {
+                let id = known
+                if !uniform {
+                    let nearest = std.f64.INFINITY
+                    for corner in 0..8 {
+                        let (dx, dy, dz) = (corner >> 2, corner >> 1 & 1, corner & 1)
+                        let cell = cells.index(x + dx, y + dy, z + dz)
+                        let away_x = from_middle(block_x, dx) + middles[cell][0]
+                        let away_y = from_middle(block_y, dy) + middles[cell][1]
+                        let away_z = from_middle(block_z, dz) + middles[cell][2]
+                        let distance = away_x * away_x + away_y * away_y + away_z * away_z
+                        if distance < nearest {
+                            nearest = distance
+                            id = cells.ids[cell]
+                        }
+                    }
+                }
+                ids[block_y << 8 | block_z << 4 | block_x] = id
+            }
+        }
+    }
+}
+
+priv fn cube_start(cell: u64) -> u64 { if cell == 0 { 0 } else { cell * 4 - 2 } }
+
+priv fn cube_end(cell: u64) -> u64 { std.num.min(cell * 4 + 2, 16) }
+
+/// How far `block` is from the middle of the cell before it, or of the one after, in cells.
+priv fn from_middle(block: u64, next: u64) -> f64 { ((block + 2) % 4).to_f64() / 4.0 - next.to_f64() }
+
+/// How far each middle moves, in cells.
+priv fn BiomeCells.moved_middles(cells: BiomeCells, zoom_seed: i64) -> Vec<[f64; 3]> {
+    let moves: Vec<[f64; 3]> = []
+    moves.reserve(cells.ids.len())
+    let seed = zoom_seed.to_u64()
+    for x in 0..BLEND_WIDTH {
+        for z in 0..BLEND_WIDTH {
+            for y in 0..cells.size_y() {
+                let at = [
+                    (cells.chunk.x * 4 - 1 + x.to_i32()).to_i64().to_u64(),
+                    (cells.height.min_section * 4 - 1 + y.to_i32()).to_i64().to_u64(),
+                    (cells.chunk.z * 4 - 1 + z.to_i32()).to_i64().to_u64(),
+                ]
+                let state = seed
+                for _ in 0..2 { for part in at { state = next_congruential(state, part) } }
+                let moved: [f64; 3] = [0.0, 0.0, 0.0]
+                for part in mut moved {
+                    part = ((state.to_i64() >> 24 & 1023).to_f64() / 1024.0 - 0.5) * 0.9
+                    state = next_congruential(state, seed)
+                }
+                moves.push(moved)
+            }
+        }
+    }
+    moves
+}
+
+@overflow(wrap)
+priv fn next_congruential(state: u64, add: u64) -> u64 {
+    state * (state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) + add
+}
