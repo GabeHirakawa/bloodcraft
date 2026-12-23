@@ -1,0 +1,223 @@
+/// Nether fortresses: which bridges and rooms connect to which.
+namespace terrain
+
+@derive(Copy)
+pub struct FortressPart { facing: world.Face, room: FortressRoom }
+
+@derive(Copy)
+pub enum FortressRoom {
+    Bridge
+    BridgeCrossing
+    BridgeEnd { seed: i32 }
+    RoomCrossing
+    StairsRoom
+    /// Where blazes come from.
+    Throne
+    /// From a bridge into the corridors, with a well of lava.
+    Entrance
+    Corridor
+    CorridorCrossing
+    RightTurn { has_chest: bool }
+    LeftTurn { has_chest: bool }
+    CorridorStairs
+    Balcony
+    WartGarden
+}
+
+@derive(Copy, Eq)
+priv enum FortressKind {
+    Bridge, BridgeCrossing, RoomCrossing, StairsRoom, Throne, Entrance
+    Corridor, CorridorCrossing, RightTurn, LeftTurn, CorridorStairs, Balcony, WartGarden
+}
+
+/// A kind of room that can still be drawn. `left` is how many more there can be, unless there is no limit.
+@derive(Copy)
+priv struct FortressChoice { kind: FortressKind, weight: i32, left: Option<i32>, repeats: bool }
+
+/// What comes after a bridge.
+const BRIDGE_CHOICES: [FortressChoice; 6] = [
+    FortressChoice { kind: .Bridge, weight: 30, left: .None, repeats: true }
+    FortressChoice { kind: .BridgeCrossing, weight: 10, left: .Some(4), repeats: false }
+    FortressChoice { kind: .RoomCrossing, weight: 10, left: .Some(4), repeats: false }
+    FortressChoice { kind: .StairsRoom, weight: 10, left: .Some(3), repeats: false }
+    FortressChoice { kind: .Throne, weight: 5, left: .Some(2), repeats: false }
+    FortressChoice { kind: .Entrance, weight: 5, left: .Some(1), repeats: false }
+]
+
+/// What comes after a corridor.
+const CASTLE_CHOICES: [FortressChoice; 7] = [
+    FortressChoice { kind: .Corridor, weight: 25, left: .None, repeats: true }
+    FortressChoice { kind: .CorridorCrossing, weight: 15, left: .Some(5), repeats: false }
+    FortressChoice { kind: .RightTurn, weight: 5, left: .Some(10), repeats: false }
+    FortressChoice { kind: .LeftTurn, weight: 5, left: .Some(10), repeats: false }
+    FortressChoice { kind: .CorridorStairs, weight: 10, left: .Some(3), repeats: true }
+    FortressChoice { kind: .Balcony, weight: 7, left: .Some(2), repeats: false }
+    FortressChoice { kind: .WartGarden, weight: 5, left: .Some(2), repeats: false }
+]
+
+/// How many rooms away from the first crossing a fortress can go, and how many blocks.
+const FORTRESS_DEPTH: i32 = 30
+const FORTRESS_REACH: i32 = 112
+/// The height at which vanilla plans, and those between which the fortress then moves.
+const FORTRESS_Y: i32 = 64
+const FORTRESS_HEIGHTS: (i32, i32) = (48, 70)
+
+priv struct FortressPlan {
+    pieces: Vec<StructurePiece>
+    bridges: Vec<FortressChoice>
+    castle: Vec<FortressChoice>
+    /// Rooms that others are still to be connected to, with their distance from the first.
+    waiting: Vec<(FortressPart, Bounds, i32)>
+    last: Option<FortressKind>
+}
+
+priv fn plan_fortress(corner: world.BlockPos, mut r: Random) -> Vec<StructurePiece> {
+    let plan = FortressPlan { pieces: [], bridges: [], castle: [], waiting: [], last: .None }
+    for choice in BRIDGE_CHOICES { plan.bridges.push(choice) }
+    for choice in CASTLE_CHOICES { plan.castle.push(choice) }
+    let facing = world.HORIZONTAL_FACES[r.next_below(4).to_u64()]
+    let low = world.BlockPos { x: corner.x + 2, y: FORTRESS_Y, z: corner.z + 2 }
+    add_fortress_room(mut plan, FortressPart { facing, room: .BridgeCrossing }, Bounds { min: low, max: moved(low, 18, 9, 18) }, 0)
+    let index: u64 = 0
+    while !plan.waiting.is_empty() {
+        let (part, bounds, depth) = plan.waiting[index]
+        let _ = plan.waiting.try_remove(index)
+        connect_fortress(mut plan, part, bounds, depth, mut r)
+        if !plan.waiting.is_empty() { index = r.next_below(plan.waiting.len().to_i32()).to_u64() }
+    }
+    move_inside(mut plan.pieces, FORTRESS_HEIGHTS, mut r)
+    std.mem.take(mut plan.pieces)
+}
+
+/// Moves a planned structure up or down, so that it starts between two heights and ends below the second
+/// if it can.
+priv fn move_inside(mut pieces: Vec<StructurePiece>, heights: (i32, i32), mut r: Random) {
+    let all = pieces[0].bounds
+    for piece in pieces { all = all.joined(piece.bounds) }
+    let room = heights.1 - heights.0 + 1 - (all.max.y - all.min.y + 1)
+    let bottom = if room > 1 { heights.0 + r.next_below(room) } else { heights.0 }
+    shift_pieces(mut pieces, bottom - all.min.y)
+}
+
+priv fn add_fortress_room(mut plan: FortressPlan, part: FortressPart, bounds: Bounds, depth: i32) {
+    plan.pieces.push(StructurePiece { element: NOTHING, at: bounds.min, turn: .None, bounds, how: .Fortress { part }, ground: 0 })
+    plan.waiting.push((part, bounds, depth))
+}
+
+/// A way out of a room: how far up it is, how far along the wall, and whether corridors come after it.
+priv struct FortressWay { facing: world.Face, up: i32, along: i32, is_castle: bool }
+
+/// Looks for rooms behind each opening of a room.
+priv fn connect_fortress(mut plan: FortressPlan, part: FortressPart, b: Bounds, depth: i32, mut r: Random) {
+    let facing = part.facing
+    let sides = sides_of(facing)
+    let ways: Vec<FortressWay> = []
+    match part.room {
+        .Bridge => ways.push(FortressWay { facing, up: 3, along: 1, is_castle: false })
+        .BridgeCrossing => {
+            ways.push(FortressWay { facing, up: 3, along: 8, is_castle: false })
+            for side in sides { ways.push(FortressWay { facing: side, up: 3, along: 8, is_castle: false }) }
+        }
+        .RoomCrossing => {
+            ways.push(FortressWay { facing, up: 0, along: 2, is_castle: false })
+            for side in sides { ways.push(FortressWay { facing: side, up: 0, along: 2, is_castle: false }) }
+        }
+        .StairsRoom => ways.push(FortressWay { facing: sides[1], up: 6, along: 2, is_castle: false })
+        .Entrance => ways.push(FortressWay { facing, up: 3, along: 5, is_castle: true })
+        .WartGarden => for up in [3i32, 11] { ways.push(FortressWay { facing, up, along: 5, is_castle: true }) }
+        .Corridor | .CorridorStairs => ways.push(FortressWay { facing, up: 0, along: 1, is_castle: true })
+        .CorridorCrossing => {
+            ways.push(FortressWay { facing, up: 0, along: 1, is_castle: true })
+            for side in sides { ways.push(FortressWay { facing: side, up: 0, along: 1, is_castle: true }) }
+        }
+        .LeftTurn { .. } => ways.push(FortressWay { facing: sides[0], up: 0, along: 1, is_castle: true })
+        .RightTurn { .. } => ways.push(FortressWay { facing: sides[1], up: 0, along: 1, is_castle: true })
+        .Balcony => {
+            let along: i32 = if facing is .West | .North { 5 } else { 1 }
+            // Whether it goes on with corridors is drawn for each side in turn.
+            for side in sides {
+                let is_castle = r.next_below(8) > 0
+                open_fortress_way(mut plan, beside(b, side, along, b.min.y), side, is_castle, depth, mut r)
+            }
+        }
+        .BridgeEnd { .. } | .Throne => {}
+    }
+    for way in ways { open_fortress_way(mut plan, beside(b, way.facing, way.along, b.min.y + way.up), way.facing, way.is_castle, depth, mut r) }
+}
+
+/// Adds a drawn room behind the opening at `foot`, or else the broken end of a bridge.
+priv fn open_fortress_way(mut plan: FortressPlan, foot: world.BlockPos, facing: world.Face, is_castle: bool, depth: i32, mut r: Random) {
+    let start = plan.pieces[0].bounds.min
+    if distance_1d(foot.x, start.x) > FORTRESS_REACH || distance_1d(foot.z, start.z) > FORTRESS_REACH {
+        // Vanilla draws the looks of an end there, and leaves it out.
+        let _ = bridge_end(plan.pieces, foot, facing, mut r)
+        return
+    }
+    let choices = if is_castle { plan.castle.clone() } else { plan.bridges.clone() }
+    let has_limited = choices.any({ choice => choice.left is .Some(_) })
+    let total: i32 = 0
+    for choice in choices { total += choice.weight }
+    let tries: i32 = if has_limited && depth + 1 <= FORTRESS_DEPTH { 5 } else { 0 }
+    for _ in 0..tries {
+        let left = r.next_below(total)
+        for i in 0..choices.len() {
+            let choice = choices[i]
+            left -= choice.weight
+            if left >= 0 { continue }
+            if !choice.repeats && plan.last is .Some(last) && last == choice.kind { break }
+            // If there is no room for it, the one after it in the list gets a try.
+            let bounds = fortress_box(choice.kind, foot, facing)
+            if !fits_fortress(plan.pieces, bounds) { continue }
+            plan.last = .Some(choice.kind)
+            if choice.left is .Some(count) {
+                if count == 1 { let _ = choices.try_remove(i) } else { choices[i].left = .Some(count - 1) }
+                if is_castle { plan.castle = choices } else { plan.bridges = choices }
+            }
+            add_fortress_room(mut plan, FortressPart { facing, room: fortress_room(choice.kind, mut r) }, bounds, depth + 1)
+            return
+        }
+    }
+    if bridge_end(plan.pieces, foot, facing, mut r) is .Some((part, bounds)) { add_fortress_room(mut plan, part, bounds, depth + 1) }
+}
+
+priv fn bridge_end(pieces: Vec<StructurePiece>, foot: world.BlockPos, facing: world.Face, mut r: Random) -> Option<(FortressPart, Bounds)> {
+    let bounds = room_box(foot, facing, 1, 3, (5, 10, 8))
+    if !fits_fortress(pieces, bounds) { return .None }
+    .Some((FortressPart { facing, room: .BridgeEnd { seed: r.next_i32() } }, bounds))
+}
+
+/// Fortresses stay as far from the bottom of the world as strongholds do.
+priv fn fits_fortress(pieces: Vec<StructurePiece>, bounds: Bounds) -> bool { fits_stronghold(pieces, bounds) }
+
+priv fn fortress_box(kind: FortressKind, foot: world.BlockPos, facing: world.Face) -> Bounds {
+    let (left, down, size): (i32, i32, (i32, i32, i32)) = match kind {
+        .Bridge => (1, 3, (5, 10, 19))
+        .BridgeCrossing => (8, 3, (19, 10, 19))
+        .RoomCrossing => (2, 0, (7, 9, 7))
+        .StairsRoom => (2, 0, (7, 11, 7))
+        .Throne => (2, 0, (7, 8, 9))
+        .Entrance | .WartGarden => (5, 3, (13, 14, 13))
+        .Corridor | .CorridorCrossing | .RightTurn | .LeftTurn => (1, 0, (5, 7, 5))
+        .CorridorStairs => (1, 7, (5, 14, 10))
+        .Balcony => (3, 0, (9, 7, 9))
+    }
+    room_box(foot, facing, left, down, size)
+}
+
+priv fn fortress_room(kind: FortressKind, mut r: Random) -> FortressRoom {
+    match kind {
+        .Bridge => .Bridge
+        .BridgeCrossing => .BridgeCrossing
+        .RoomCrossing => .RoomCrossing
+        .StairsRoom => .StairsRoom
+        .Throne => .Throne
+        .Entrance => .Entrance
+        .Corridor => .Corridor
+        .CorridorCrossing => .CorridorCrossing
+        .RightTurn => .RightTurn { has_chest: r.next_below(3) == 0 }
+        .LeftTurn => .LeftTurn { has_chest: r.next_below(3) == 0 }
+        .CorridorStairs => .CorridorStairs
+        .Balcony => .Balcony
+        .WartGarden => .WartGarden
+    }
+}
