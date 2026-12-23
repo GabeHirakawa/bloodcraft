@@ -1,0 +1,789 @@
+/// Placing blocks: which way they turn, and where they fit.
+namespace blocks
+
+/// A click on a block, as the client reports it. Check that the player can reach it first.
+@derive(Copy)
+pub struct Click {
+    pub pos: world.BlockPos
+    pub face: world.Face
+    /// Where on the block, from 0 to 1 along each axis.
+    pub cursor: world.Vec3
+    /// Where the player looks.
+    pub rotation: world.Rotation
+    pub sneaking: bool = false
+}
+
+/// Where a block is about to go, and all that decides how it turns out.
+@derive(Copy)
+priv struct Spot {
+    pos: world.BlockPos
+    /// The side of the block that was clicked.
+    face: world.Face
+    /// The height of the click above `pos`.
+    hit_y: f64
+    hit_x: f64
+    hit_z: f64
+    /// The clicked block itself gives way.
+    replaces: bool
+    block: gamedata.Block
+    /// What is there now.
+    old: world.BlockState
+    /// All faces, the one that the player looks at most first.
+    looks: [world.Face; 6]
+    /// The same, but it begins with the clicked block.
+    tries: [world.Face; 6]
+    /// The compass direction in which the player looks.
+    ahead: world.Face
+    yaw: f32
+    sneaking: bool
+}
+
+/// Faces by how much someone with this rotation looks at them.
+priv fn faces_by_look(rotation: world.Rotation) -> [world.Face; 6] {
+    let to_radians = std.f64.PI / 180.0
+    let pitch = rotation.pitch.to_f64() * to_radians
+    let yaw = -rotation.yaw.to_f64() * to_radians
+    let x = pitch.cos() * yaw.sin()
+    let y = -pitch.sin()
+    let z = pitch.cos() * yaw.cos()
+    let to_x = if x > 0.0 { world.Face.East } else { world.Face.West }
+    let to_y = if y > 0.0 { world.Face.Up } else { world.Face.Down }
+    let to_z = if z > 0.0 { world.Face.South } else { world.Face.North }
+    let (first, second, third) = if x.abs() > z.abs() {
+        if y.abs() > x.abs() {
+            (to_y, to_x, to_z)
+        } else if z.abs() > y.abs() {
+            (to_x, to_z, to_y)
+        } else {
+            (to_x, to_y, to_z)
+        }
+    } else if y.abs() > z.abs() {
+        (to_y, to_z, to_x)
+    } else if x.abs() > y.abs() {
+        (to_z, to_x, to_y)
+    } else {
+        (to_z, to_y, to_x)
+    }
+    [first, second, third, third.opposite(), second.opposite(), first.opposite()]
+}
+
+/// Places the item's block. Returns where it went, or `.None` if it does not fit there.
+pub fn Rules.place<L: Level>(
+    mut rules: Rules, mut level: L, click: Click, item: gamedata.Item,
+) -> Option<world.BlockPos> {
+    let block = item.block() ?? return .None
+    let spot = find_spot(level, click, block) ?? return .None
+    if spot.pos.y < rules.options.min_y || spot.pos.y > rules.options.max_y { return .None }
+    let state = choose_state(mut rules, level, spot) ?? return .None
+    if !(kind_of(state) is .Scaffolding) && !survives(level, spot.pos, state) { return .None }
+    if is_obstructed(level, spot.pos, state) { return .None }
+    if is_double_high(state) {
+        let above = spot.pos.neighbor(.Up)
+        let cleared = if holds_water(level.get_block(above)) { gamedata.state.WATER } else { world.AIR }
+        let _ = rules.set_block(mut level, above, cleared, CHANGE.with(SHAPES_KNOWN))
+    }
+    if !rules.set_block(mut level, spot.pos, state, CHANGE) { return .None }
+    let placed = level.get_block(spot.pos)
+    if same_block(placed, state) { after_placing(mut rules, mut level, spot.pos, placed) }
+    .Some(spot.pos)
+}
+
+/// Whether someone stands where the block would be solid.
+pub fn is_obstructed<L: Level>(level: L, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let shape = gamedata.facts(state).collision
+    for i in 0..shape.len() {
+        if level.entities_in(moved(shape.box_at(i), pos), .Solid) > 0 { return true }
+    }
+    false
+}
+
+priv fn is_double_high(state: world.BlockState) -> bool {
+    kind_of(state) is .Door | .CopperDoor | .DoublePlant | .TallFlower | .SmallDripleaf
+}
+
+/// Finds the block that gives way to the new one.
+priv fn find_spot<L: Level>(level: L, click: Click, block: gamedata.Block) -> Option<Spot> {
+    let looks = faces_by_look(click.rotation)
+    let spot = Spot {
+        pos: click.pos
+        face: click.face
+        hit_x: click.cursor.x
+        hit_y: click.cursor.y
+        hit_z: click.cursor.z
+        replaces: true
+        block
+        old: level.get_block(click.pos)
+        looks
+        tries: looks
+        ahead: world.Face.from_yaw(click.rotation.yaw)
+        yaw: click.rotation.yaw
+        sneaking: click.sneaking
+    }
+    if !gives_way_to(spot.old, spot) {
+        spot.pos = click.pos.neighbor(click.face)
+        spot.old = level.get_block(spot.pos)
+        spot.hit_x -= click.face.dx().to_f64()
+        spot.hit_y -= click.face.dy().to_f64()
+        spot.hit_z -= click.face.dz().to_f64()
+        spot.replaces = false
+        let toward = click.face.opposite()
+        spot.tries = [toward; 6]
+        let next: u64 = 1
+        for face in looks {
+            if face != toward {
+                spot.tries[next] = face
+                next += 1
+            }
+        }
+        if !gives_way_to(spot.old, spot) { return .None }
+    }
+    if kind_of(block.default_state()) is .Scaffolding { return extend_scaffolding(level, spot) }
+    .Some(spot)
+}
+
+/// More scaffolding goes to the end of what is there.
+priv fn extend_scaffolding<L: Level>(level: L, first: Spot) -> Option<Spot> {
+    let spot = first
+    if !(kind_of(spot.old) is .Scaffolding) {
+        return if scaffolding_distance(level, spot.pos) == SCAFFOLDING_REACH { .None } else { .Some(spot) }
+    }
+    let way = if spot.sneaking {
+        spot.face
+    } else if spot.face is .Up {
+        spot.ahead
+    } else {
+        world.Face.Up
+    }
+    let across: i32 = 0
+    // Upwards, air ends the search at the top of the world.
+    while across < SCAFFOLDING_REACH {
+        spot.pos = spot.pos.neighbor(way)
+        spot.old = level.get_block(spot.pos)
+        if !(kind_of(spot.old) is .Scaffolding) {
+            spot.face = way
+            return if gives_way_to(spot.old, spot) { .Some(spot) } else { .None }
+        }
+        if way.is_horizontal() { across += 1 }
+    }
+    .None
+}
+
+/// Whether the block that is there makes room for the new one, or takes it in like a second slab.
+priv fn gives_way_to(old: world.BlockState, spot: Spot) -> bool {
+    let same = gamedata.block_of(old) == spot.block
+    let replaceable = gamedata.facts(old).has(.Replaceable) && !same
+    let adds = same && !spot.sneaking
+    match kind_of(old) {
+        .Candle => (adds && number_of(old, .Candles) < 4) || replaceable,
+        .SeaPickle => (adds && number_of(old, .Pickles) < 4) || replaceable,
+        .TurtleEgg => (adds && number_of(old, .Eggs) < 4) || replaceable,
+        .FlowerBed => (adds && number_of(old, .FlowerAmount) < 4) || replaceable,
+        .LeafLitter => (adds && number_of(old, .SegmentAmount) < 4) || replaceable,
+        .Slab | .CopperSlab => {
+            let kind = index_of(old, .Type)
+            if kind == SLAB_DOUBLE || !same { return false }
+            if !spot.replaces { return true }
+            let high = spot.hit_y > 0.5
+            if kind == SLAB_BOTTOM {
+                spot.face is .Up || (high && spot.face.is_horizontal())
+            } else {
+                spot.face is .Down || (!high && spot.face.is_horizontal())
+            }
+        }
+        .SnowLayer => {
+            let layers = number_of(old, .Layers)
+            if !same || layers >= 8 { layers == 1 } else { !spot.replaces || spot.face is .Up }
+        }
+        .Multiface | .GlowLichen | .SculkVein => {
+            if !same { return true }
+            for face in world.FACES {
+                if has_prop(old, side_prop(face)) && !is_on(old, side_prop(face)) { return true }
+            }
+            false
+        }
+        .Vine => {
+            if !same { return replaceable }
+            for face in world.FACES {
+                if !(face is .Down) && !is_on(old, side_prop(face)) { return true }
+            }
+            false
+        }
+        .Scaffolding => same,
+        .PitcherCrop => false,
+        .WeepingVinesPlant | .TwistingVinesPlant | .CaveVinesPlant | .KelpPlant => {
+            replaceable && partner_of(old) != .Some(spot.block)
+        }
+        _ => replaceable,
+    }
+}
+
+priv const SLAB_TOP: u16 = 0
+priv const SLAB_BOTTOM: u16 = 1
+
+/// The standing or wall form of a torch, sign, banner or head, whichever holds.
+priv fn choose_state<L: Level>(mut rules: Rules, level: L, spot: Spot) -> Option<world.BlockState> {
+    let standing = spot.block.default_state()
+    let has_wall_form = kind_of(standing) is .Torch | .RedstoneTorch | .StandingSign | .CeilingHangingSign
+        | .Banner | .Skull | .WitherSkull | .PlayerHead | .CoralFan | .BaseCoralFan
+    if !has_wall_form { return placed_state(mut rules, level, spot) }
+    let wall = partner_of(standing) ?? return placed_state(mut rules, level, spot)
+    let holder = if kind_of(standing) is .CeilingHangingSign { world.Face.Up } else { world.Face.Down }
+    for face in spot.tries {
+        if face == holder.opposite() { continue }
+        let made = if face == holder {
+            placed_state(mut rules, level, spot)
+        } else {
+            placed_state(mut rules, level, Spot { block: wall, ..spot })
+        }
+        let .Some(state) = made else { continue }
+        if kind_of(state) is .WallHangingSign && !holds_wall_sign(level, spot.pos, state) { continue }
+        if survives(level, spot.pos, state) { return made }
+    }
+    .None
+}
+
+/// A hanging sign on a wall needs something on at least one end.
+priv fn holds_wall_sign<L: Level>(level: L, pos: world.BlockPos, sign: world.BlockState) -> bool {
+    let right = facing_of(sign).clockwise()
+    for end in [right, right.opposite()] {
+        let holder = level.get_block(pos.neighbor(end))
+        let holds = if has_tag(holder, gamedata.block_tag.WALL_HANGING_SIGNS) {
+            facing_of(holder).axis() == facing_of(sign).axis()
+        } else {
+            is_sturdy(holder, end.opposite())
+        }
+        if holds { return true }
+    }
+    false
+}
+
+/// The first way to face a wall that holds the block.
+priv fn against_wall<L: Level>(level: L, spot: Spot, state: world.BlockState) -> Option<world.BlockState> {
+    // Cocoa looks at its log, and the rest away from their wall.
+    let looks_in = kind_of(state) is .Cocoa
+    for face in spot.tries {
+        if !face.is_horizontal() { continue }
+        let turned = with_facing(state, if looks_in { face } else { face.opposite() })
+        if survives(level, spot.pos, turned) { return .Some(turned) }
+    }
+    .None
+}
+
+/// Sixteenths of a turn.
+priv fn rotation_segment(yaw: f32) -> u16 {
+    (((yaw.to_f64() * 16.0 / 360.0 + 0.5).floor().to_i64() % 16 + 16) % 16).to_u16()
+}
+
+/// The state that the block gets here, or `.None` if it cannot go here.
+priv fn placed_state<L: Level>(mut rules: Rules, level: L, spot: Spot) -> Option<world.BlockState> {
+    let pos = spot.pos
+    let old = spot.old
+    let ahead = spot.ahead
+    let below = level.get_block(pos.neighbor(.Down))
+    let above_pos = pos.neighbor(.Up)
+    let above = level.get_block(above_pos)
+    let is_same = gamedata.block_of(old) == spot.block
+    let base = spot.block.default_state()
+    let state = with_on(base, .Waterlogged, is_water_source(old))
+    let in_water = fluid_of(old) is .Some(inside) && inside.fluid is .Water && inside.amount == 8
+    .Some(match kind_of(base) {
+        .Furnace | .BlastFurnace | .Smoker | .Beehive | .CarvedPumpkin | .ChiseledBookShelf
+        | .CopperGolemStatue | .Comparator | .DriedGhast | .EndPortalFrame | .EnderChest
+        | .GlazedTerracotta | .Lectern | .Loom | .Stonecutter | .Vault => {
+            with_facing(state, ahead.opposite())
+        }
+        .Repeater => {
+            let turned = with_facing(state, ahead.opposite())
+            with_on(turned, .Locked, rules.is_locked(level, pos, turned))
+        }
+        .Shelf => {
+            with_on(with_facing(state, ahead.opposite()), .Powered, rules.is_powered(level, pos))
+        }
+        .FlowerBed | .LeafLitter => {
+            let count = if kind_of(base) is .FlowerBed { Prop.FlowerAmount } else { Prop.SegmentAmount }
+            if is_same { with_number(old, count, number_of(old, count) + 1) } else {
+                with_facing(state, ahead.opposite())
+            }
+        }
+        .SmallDripleaf => {
+            if !has_room_above(rules, spot, above) { return .None }
+            with_on(with_facing(state, ahead.opposite()), .Waterlogged, holds_water(old))
+        }
+        .DecoratedPot | .CalibratedSculkSensor => with_facing(state, ahead),
+        .Campfire => {
+            let smoky = with_on(with_facing(state, ahead), .SignalFire, is_block(below, gamedata.block.HAY_BLOCK))
+            with_on(smoky, .Lit, !is_waterlogged(state))
+        }
+        .FenceGate => {
+            let side = ahead.clockwise()
+            let in_wall = is_wall(level.get_block(pos.neighbor(side)))
+                || is_wall(level.get_block(pos.neighbor(side.opposite())))
+            let powered = rules.is_powered(level, pos)
+            with_on(with_on(with_on(with_facing(state, ahead), .InWall, in_wall), .Open, powered), .Powered, powered)
+        }
+        .Anvil => with_facing(state, ahead.clockwise()),
+        .Barrel | .Dispenser | .Dropper | .Command | .PistonBase => with_facing(state, spot.looks[0].opposite()),
+        .Observer => with_facing(state, spot.looks[0]),
+        .Crafter => {
+            let front = spot.looks[0].opposite()
+            let top = match front {
+                .Down => ahead.opposite(),
+                .Up => ahead,
+                _ => world.Face.Up,
+            }
+            with_on(with_orientation(state, front, top), .Triggered, rules.is_powered(level, pos))
+        }
+        .Jigsaw => {
+            let top = if spot.face.is_horizontal() { world.Face.Up } else { ahead.opposite() }
+            with_orientation(state, spot.face, top)
+        }
+        .AmethystCluster | .IceCrystal | .LightningRod | .ShulkerBox => with_facing(state, spot.face),
+        .EndRod => {
+            let behind = level.get_block(pos.neighbor(spot.face.opposite()))
+            let turns = same_block(behind, state) && facing_of(behind) == spot.face
+            with_facing(state, if turns { spot.face.opposite() } else { spot.face })
+        }
+        .RotatedPillar | .Chain | .CopperChain | .Hay | .InfestedRotatedPillar | .CreakingHeart => {
+            let turned = with_index(state, .Axis, match spot.face.axis() {
+                .X => 0,
+                .Y => 1,
+                .Z => 2,
+            })
+            if kind_of(base) is .CreakingHeart { heart_state(level, pos, turned) } else { turned }
+        }
+        .Hopper => with_facing(state, if spot.face.is_horizontal() { spot.face.opposite() } else { .Down }),
+        .RedstoneLamp => with_on(state, .Lit, rules.is_powered(level, pos)),
+        .Banner | .StandingSign => with_index(state, .Rotation, rotation_segment(spot.yaw + 180.0)),
+        .Skull | .WitherSkull | .PlayerHead => {
+            with_on(with_index(state, .Rotation, rotation_segment(spot.yaw)), .Powered, rules.is_powered(level, pos))
+        }
+        .WallSkull | .WitherWallSkull | .PlayerWallHead | .PiglinWallSkull => {
+            let powered = with_on(state, .Powered, rules.is_powered(level, pos))
+            for face in spot.tries {
+                if face.is_horizontal() && !gives_way_to(level.get_block(pos.neighbor(face)), spot) {
+                    return .Some(with_facing(powered, face.opposite()))
+                }
+            }
+            return .None
+        }
+        .CeilingHangingSign => hanging_sign(level, spot, state, above),
+        .WallHangingSign => {
+            for face in spot.tries {
+                if !face.is_horizontal() || face.axis() == spot.face.axis() { continue }
+                let turned = with_facing(state, face.opposite())
+                if holds_wall_sign(level, pos, turned) { return .Some(turned) }
+            }
+            return .None
+        }
+        .WallTorch | .RedstoneWallTorch | .WallSign | .WallBanner | .TripWireHook | .Cocoa
+        | .ShelfMushroom | .Ladder => {
+            if kind_of(base) is .Ladder && !spot.replaces {
+                // No ladder on the back of another.
+                let behind = level.get_block(pos.neighbor(spot.face.opposite()))
+                if same_block(behind, state) && facing_of(behind) == spot.face { return .None }
+            }
+            return against_wall(level, spot, state)
+        }
+        .CoralWallFan | .BaseCoralWallFan => {
+            return against_wall(level, spot, with_on(state, .Waterlogged, in_water))
+        }
+        .CoralPlant | .BaseCoralPlant | .CoralFan | .BaseCoralFan | .Conduit => {
+            with_on(state, .Waterlogged, in_water)
+        }
+        .Button | .Lever | .Grindstone => {
+            for face in spot.tries {
+                let turned = if face.is_horizontal() {
+                    with_facing(with_index(state, .Face, FACE_WALL), face.opposite())
+                } else {
+                    let on = if face is .Up { FACE_CEILING } else { FACE_FLOOR }
+                    with_facing(with_index(state, .Face, on), ahead)
+                }
+                if survives(level, pos, turned) || kind_of(base) is .Grindstone { return .Some(turned) }
+            }
+            return .None
+        }
+        .Lantern => {
+            for face in spot.tries {
+                if face.is_horizontal() { continue }
+                let hung = with_on(state, .Hanging, face is .Up)
+                if survives(level, pos, hung) { return .Some(hung) }
+            }
+            return .None
+        }
+        .Bell => return placed_bell(level, spot, state),
+        .Bed | .StrawBed => {
+            if !gives_way_to(level.get_block(pos.neighbor(ahead)), spot) { return .None }
+            with_index(with_facing(state, ahead), .Part, BED_FOOT)
+        }
+        .Door | .CopperDoor => {
+            if !has_room_above(rules, spot, above) { return .None }
+            let powered = rules.is_powered(level, pos) || rules.is_powered(level, above_pos)
+            let door = with_index(with_facing(state, ahead), .Hinge, door_hinge(level, spot))
+            with_index(with_on(with_on(door, .Powered, powered), .Open, powered), .Half, LOWER)
+        }
+        .DoublePlant | .TallFlower => {
+            if !has_room_above(rules, spot, above) { return .None }
+            state
+        }
+        .TallSeagrass => {
+            if !has_room_above(rules, spot, above) || !is_water_source(above) { return .None }
+            state
+        }
+        .Seagrass => {
+            if !in_water { return .None }
+            state
+        }
+        .Kelp | .CaveVines | .WeepingVines | .TwistingVines => {
+            if kind_of(base) is .Kelp && !in_water { return .None }
+            let next = level.get_block(pos.neighbor(growth_of(state)))
+            if same_vine(state, next) { (turns_into(state) ?? return .Some(state)).default_state() } else {
+                with_number(state, .Age, rules.random.below(MAX_VINE_AGE.to_u64()).to_i32())
+            }
+        }
+        .TrapDoor | .CopperTrapDoor => {
+            let on_side = !spot.replaces && spot.face.is_horizontal()
+            let top = if on_side { spot.hit_y > 0.5 } else { !(spot.face is .Up) }
+            let turned = with_facing(state, if on_side { spot.face } else { ahead.opposite() })
+            let powered = rules.is_powered(level, pos)
+            with_on(with_on(with_index(turned, .Half, if top { UPPER } else { LOWER }), .Open, powered), .Powered, powered)
+        }
+        .Stair | .CopperStair => {
+            let half = if is_high(spot) { UPPER } else { LOWER }
+            let turned = with_index(with_facing(state, ahead), .Half, half)
+            with_index(turned, .Shape, stair_shape(level, pos, turned))
+        }
+        .Slab | .CopperSlab => {
+            if is_same { with_on(with_index(old, .Type, SLAB_DOUBLE), .Waterlogged, false) } else {
+                with_index(state, .Type, if is_high(spot) { SLAB_TOP } else { SLAB_BOTTOM })
+            }
+        }
+        .Candle => if is_same { with_number(old, .Candles, number_of(old, .Candles) + 1) } else { state },
+        .SeaPickle => if is_same { with_number(old, .Pickles, number_of(old, .Pickles) + 1) } else { state },
+        .TurtleEgg => if is_same { with_number(old, .Eggs, number_of(old, .Eggs) + 1) } else { state },
+        .SnowLayer => if is_same { with_number(old, .Layers, number_of(old, .Layers) + 1) } else { state },
+        .Rail | .PoweredRail | .DetectorRail => {
+            with_index(state, .Shape, if ahead.axis() is .X { EAST_WEST } else { NORTH_SOUTH })
+        }
+        .Fence => {
+            let joined = state
+            for face in world.HORIZONTAL_FACES {
+                joined = with_on(joined, side_prop(face), fence_joins(state, level.get_block(pos.neighbor(face)), face))
+            }
+            joined
+        }
+        .IronBars | .CopperBars | .StainedGlassPane => {
+            let joined = state
+            for face in world.HORIZONTAL_FACES {
+                joined = with_on(joined, side_prop(face), bars_join(level.get_block(pos.neighbor(face)), face))
+            }
+            joined
+        }
+        .Wall => {
+            let sides: [bool; 4] = [false; 4]
+            for face in world.HORIZONTAL_FACES {
+                sides[side_number(face)] = wall_joins(level.get_block(pos.neighbor(face)), face)
+            }
+            wall_shape(state, sides, above)
+        }
+        .TripWire => {
+            let joined = state
+            for face in world.HORIZONTAL_FACES {
+                joined = with_on(joined, side_prop(face), tripwire_joins(level.get_block(pos.neighbor(face)), face))
+            }
+            joined
+        }
+        .HugeMushroom => {
+            let joined = state
+            for face in world.FACES {
+                joined = with_on(joined, side_prop(face), !same_block(level.get_block(pos.neighbor(face)), state))
+            }
+            joined
+        }
+        .ChorusPlant => {
+            let joined = state
+            for face in world.FACES {
+                joined = with_on(joined, side_prop(face), chorus_joins(state, level.get_block(pos.neighbor(face)), face))
+            }
+            joined
+        }
+        .RedstoneWire => wire_shape(level, pos, plain_wire(0, true)),
+        .Chest | .TrappedChest | .CopperChest => placed_chest(level, spot, state),
+        .Leaves | .MangroveLeaves | .TintedParticleLeaves | .UntintedParticleLeaves => {
+            leaves_state(level, pos, with_on(state, .Persistent, true))
+        }
+        .Note => with_instrument(level, pos, state),
+        .Grass | .Mycelium | .Snowy => with_on(state, .Snowy, has_tag(above, gamedata.block_tag.SNOW)),
+        .Farmland | .Path => if survives(level, pos, state) { state } else { gamedata.state.DIRT },
+        .ConcretePowder => {
+            let set = holds_water(old) || touches_water(level, pos)
+            if set { (turns_into(state) ?? return .Some(state)).default_state() } else { state }
+        }
+        .Scaffolding => {
+            let distance = scaffolding_distance(level, pos)
+            let floats = distance > 0 && !(kind_of(below) is .Scaffolding)
+            with_on(with_number(state, .Distance, distance), .Bottom, floats)
+        }
+        .BigDripleaf => {
+            let on_leaf = kind_of(below) is .BigDripleaf | .BigDripleafStem
+            with_facing(state, if on_leaf { facing_of(below) } else { ahead.opposite() })
+        }
+        .BambooStalk => {
+            if fluid_of(old) is .Some(_) || !has_tag(below, gamedata.block_tag.SUPPORTS_BAMBOO) { return .None }
+            match kind_of(below) {
+                .BambooSapling => with_number(state, .Age, 0),
+                .BambooStalk => with_number(state, .Age, if number_of(below, .Age) > 0 { 1 } else { 0 }),
+                _ => if kind_of(above) is .BambooStalk {
+                    with_number(state, .Age, number_of(above, .Age))
+                } else {
+                    gamedata.state.BAMBOO_SAPLING
+                },
+            }
+        }
+        .MangrovePropagule => with_number(state, .Age, 4),
+        .MossyCarpet => moss_shape(level, pos, state, true),
+        .Multiface | .GlowLichen | .SculkVein => {
+            let grown = if is_same { old } else { state }
+            for face in spot.tries {
+                let side = side_prop(face)
+                if !has_prop(grown, side) || (is_same && is_on(grown, side)) { continue }
+                if covers_side(level.get_block(pos.neighbor(face)), face.opposite()) {
+                    return .Some(with_on(grown, side, true))
+                }
+            }
+            return .None
+        }
+        .Vine => {
+            let grown = if is_same { old } else { state }
+            for face in spot.tries {
+                if face is .Down || (is_same && is_on(grown, side_prop(face))) { continue }
+                if vine_holds(level, pos, grown, face) { return .Some(with_on(grown, side_prop(face), true)) }
+            }
+            return if is_same { .Some(grown) } else { .None }
+        }
+        .PointedDripstone | .SulfurSpike | .Icicle => {
+            let tip = if looks_up(spot) { world.Face.Down } else { world.Face.Up }
+            if !spike_survives(level, pos, state, tip) { tip = tip.opposite() }
+            if !spike_survives(level, pos, state, tip) { return .None }
+            let turned = with_face(state, .VerticalDirection, tip)
+            let thickness = spike_thickness(level, pos, turned, tip, !spot.sneaking)
+            let behind = level.get_block(pos.neighbor(tip.opposite()))
+            with_on(with_index(turned, .Thickness, thickness), .Attached, !same_block(behind, state))
+        }
+        .PotentSulfur => sulfur_state(level, pos, state),
+        _ => state,
+    })
+}
+
+/// Of the two vertical faces, whether the player looks more at the one above.
+priv fn looks_up(spot: Spot) -> bool {
+    for face in spot.looks {
+        if face is .Up { return true }
+        if face is .Down { return false }
+    }
+    false
+}
+
+/// Whether the click asks for the upper half of the space.
+priv fn is_high(spot: Spot) -> bool {
+    spot.face is .Down || (!(spot.face is .Up) && spot.hit_y > 0.5)
+}
+
+priv fn has_room_above(rules: Rules, spot: Spot, above: world.BlockState) -> bool {
+    spot.pos.y < rules.options.max_y && gives_way_to(above, spot)
+}
+
+/// Crafters and jigsaws name two sides at once.
+priv fn with_orientation(state: world.BlockState, front: world.Face, top: world.Face) -> world.BlockState {
+    // down_east, down_north, down_south, down_west, then the same with up, then the four walls.
+    let by_top: u16 = match top {
+        .East => 0,
+        .North => 1,
+        .South => 2,
+        .West => 3,
+        .Down | .Up => 0,
+    }
+    with_index(state, .Orientation, match front {
+        .Down => by_top,
+        .Up => 4 + by_top,
+        .West => 8,
+        .East => 9,
+        .North => 10,
+        .South => 11,
+    })
+}
+
+/// A creaking heart wakes between two pale oak logs that run along it.
+priv fn heart_state<L: Level>(level: L, pos: world.BlockPos, heart: world.BlockState) -> world.BlockState {
+    let axis = index_of(heart, .Axis)
+    let face = match axis {
+        0 => world.Face.East,
+        1 => world.Face.Up,
+        _ => world.Face.South,
+    }
+    for end in [face, face.opposite()] {
+        let log = level.get_block(pos.neighbor(end))
+        if !has_tag(log, gamedata.block_tag.PALE_OAK_LOGS) || index_of(log, .Axis) != axis { return heart }
+    }
+    with_index(heart, .CreakingHeartState, HEART_DORMANT)
+}
+
+priv const HEART_DORMANT: u16 = 1
+
+priv fn hanging_sign<L: Level>(
+    level: L, spot: Spot, sign: world.BlockState, above: world.BlockState,
+) -> world.BlockState {
+    let facing = spot.ahead
+    let in_middle = !side_cover(gamedata.facts(above).collision, .Down).is_full() || spot.sneaking
+    if has_tag(above, gamedata.block_tag.ALL_HANGING_SIGNS) && !spot.sneaking {
+        // Below another sign in the same line, it hangs from both chains.
+        if has_prop(above, .Facing) {
+            if facing_of(above).axis() == facing.axis() { in_middle = false }
+        } else {
+            let turn = index_of(above, .Rotation)
+            let along_z = turn % 8 == 0
+            if turn % 4 == 0 && along_z == (facing.axis() is .Z) { in_middle = false }
+        }
+    }
+    let turn = if in_middle {
+        rotation_segment(spot.yaw + 180.0)
+    } else {
+        match facing.opposite() {
+            .West => 4,
+            .North => 8,
+            .East => 12,
+            _ => 0,
+        }
+    }
+    with_index(with_on(sign, .Attached, in_middle), .Rotation, turn)
+}
+
+priv fn placed_bell<L: Level>(level: L, spot: Spot, bell: world.BlockState) -> Option<world.BlockState> {
+    let pos = spot.pos
+    if !spot.face.is_horizontal() {
+        let hold = if spot.face is .Down { BELL_CEILING } else { BELL_FLOOR }
+        let state = with_facing(with_index(bell, .Attachment, hold), spot.ahead)
+        return if survives(level, pos, state) { .Some(state) } else { .None }
+    }
+    let both = true
+    for end in [spot.face, spot.face.opposite()] {
+        if !is_sturdy(level.get_block(pos.neighbor(end)), end.opposite()) { both = false }
+    }
+    let turned = with_facing(bell, spot.face.opposite())
+    let floor = is_sturdy(level.get_block(pos.neighbor(.Down)), .Up)
+    for hold in [if both { BELL_TWO_WALLS } else { BELL_ONE_WALL }, if floor { BELL_FLOOR } else { BELL_CEILING }] {
+        let state = with_index(turned, .Attachment, hold)
+        if survives(level, pos, state) { return .Some(state) }
+    }
+    .None
+}
+
+priv const HINGE_LEFT: u16 = 0
+priv const HINGE_RIGHT: u16 = 1
+
+/// Doors turn their hinge to a wall, pair up with a door beside them, or go by the click.
+priv fn door_hinge<L: Level>(level: L, spot: Spot) -> u16 {
+    let way = spot.ahead
+    let left_pos = spot.pos.neighbor(way.counter_clockwise())
+    let right_pos = spot.pos.neighbor(way.clockwise())
+    let left = level.get_block(left_pos)
+    let right = level.get_block(right_pos)
+    let balance: i32 = 0
+    for state in [left, level.get_block(left_pos.neighbor(.Up))] {
+        if gamedata.facts(state).has(.FullCube) { balance -= 1 }
+    }
+    for state in [right, level.get_block(right_pos.neighbor(.Up))] {
+        if gamedata.facts(state).has(.FullCube) { balance += 1 }
+    }
+    let door_left = kind_of(left) is .Door | .CopperDoor && !is_upper(left)
+    let door_right = kind_of(right) is .Door | .CopperDoor && !is_upper(right)
+    if (door_left && !door_right) || balance > 0 { return HINGE_RIGHT }
+    if (door_right && !door_left) || balance < 0 { return HINGE_LEFT }
+    let on_right = match way {
+        .West => spot.hit_z < 0.5,
+        .East => spot.hit_z > 0.5,
+        .North => spot.hit_x > 0.5,
+        _ => spot.hit_x < 0.5,
+    }
+    if on_right { HINGE_RIGHT } else { HINGE_LEFT }
+}
+
+/// The way that a single chest beside this one faces, if the two can join.
+priv fn free_chest<L: Level>(
+    level: L, spot: Spot, chest: world.BlockState, side: world.Face,
+) -> Option<world.Face> {
+    let beside = level.get_block(spot.pos.neighbor(side))
+    let free = is_chest(beside) && chests_match(chest, beside) && index_of(beside, .Type) == CHEST_SINGLE
+    if free { .Some(facing_of(beside)) } else { .None }
+}
+
+priv fn placed_chest<L: Level>(level: L, spot: Spot, chest: world.BlockState) -> world.BlockState {
+    let facing = spot.ahead.opposite()
+    let kind = CHEST_SINGLE
+    if spot.sneaking {
+        // Sneaking joins it to the clicked chest only.
+        let side = spot.face.opposite()
+        if spot.face.is_horizontal() && free_chest(level, spot, chest, side) is .Some(other) {
+            if other.axis() != spot.face.axis() {
+                facing = other
+                kind = if other.counter_clockwise() == side { CHEST_RIGHT } else { CHEST_LEFT }
+            }
+        }
+    } else if free_chest(level, spot, chest, facing.clockwise()) == .Some(facing) {
+        kind = CHEST_LEFT
+    } else if free_chest(level, spot, chest, facing.counter_clockwise()) == .Some(facing) {
+        kind = CHEST_RIGHT
+    }
+    let state = with_index(with_facing(chest, facing), .Type, kind)
+    if !(kind_of(chest) is .CopperChest) || kind == CHEST_SINGLE { return state }
+    // Both halves become as clean as the cleaner one.
+    let other = level.get_block(spot.pos.neighbor(chest_partner(state)))
+    let cleaner = (rust_stage(other) ?? 0) < (rust_stage(state) ?? 0)
+    if cleaner { as_block(state, gamedata.block_of(other)) } else { state }
+}
+
+/// What a block does once a player put it down: other halves, first looks at power.
+priv fn after_placing<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    let above = pos.neighbor(.Up)
+    match kind_of(state) {
+        .Bed | .StrawBed => {
+            let head = with_index(state, .Part, BED_HEAD)
+            let _ = rules.set_block(mut level, pos.neighbor(facing_of(state)), head, CHANGE)
+        }
+        .Door | .CopperDoor => {
+            let _ = rules.set_block(mut level, above, with_index(state, .Half, UPPER), CHANGE)
+        }
+        .DoublePlant | .TallFlower | .SmallDripleaf | .TallSeagrass => {
+            let top = with_on(with_index(state, .Half, UPPER), .Waterlogged, holds_water(level.get_block(above)))
+            let _ = rules.set_block(mut level, above, top, CHANGE)
+        }
+        .PistonBase => rules.check_piston(level, pos, state),
+        .Repeater | .Comparator => if rules.should_turn_on(level, pos, state) { rules.schedule(pos, state, 1) }
+        .Crafter => if is_on(state, .Triggered) { rules.schedule(pos, state, 4) }
+        .TripWireHook => check_hook(mut rules, mut level, pos, state, .Placed),
+        .MossyCarpet => {
+            let top = moss_topper(mut rules, level, above)
+            if !top.is_air() { let _ = rules.set_block(mut level, above, top, CHANGE) }
+        }
+        .Coral => watch_coral(mut rules, level, pos, state),
+        .WitherSkull | .WitherWallSkull => rules.effects.push(.BuildGolem { pos }),
+        _ => (),
+    }
+}
+
+/// Pale moss climbs the walls around a new carpet, on some sides by chance.
+priv fn moss_topper<L: Level>(mut rules: Rules, level: L, pos: world.BlockPos) -> world.BlockState {
+    let old = level.get_block(pos)
+    let is_moss = kind_of(old) is .MossyCarpet
+    let free = if is_moss { !is_on(old, .Bottom) } else { gamedata.facts(old).has(.Replaceable) }
+    if !free { return world.AIR }
+    let state = moss_shape(level, pos, with_on(gamedata.state.PALE_MOSS_CARPET, .Bottom, false), true)
+    for face in world.HORIZONTAL_FACES {
+        let side = side_prop(face)
+        if index_of(state, side) != MOSS_NONE && rules.random.below(2) == 0 {
+            state = with_index(state, side, MOSS_NONE)
+        }
+    }
+    if has_moss_side(state) && state != old { state } else { world.AIR }
+}

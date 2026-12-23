@@ -1,0 +1,732 @@
+/// What each kind of block does when it appears, goes away, wakes up, or something beside it
+/// changes.
+namespace blocks
+
+/// The block at `pos` is new, or its state changed.
+priv fn on_place<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    old: world.BlockState,
+    by_piston: bool,
+) {
+    let is_new = !same_block(state, old)
+    match kind_of(state) {
+        // These react to every change.
+        .Liquid => rules.stir_fluid(mut level, pos, state),
+        .Sand | .ColoredFalling | .ConcretePowder | .Anvil | .Brushable => rules.schedule(pos, state, 2),
+        .DragonEgg => rules.schedule(pos, state, 5),
+        .Scaffolding | .TurtleEgg => {
+            if kind_of(state) is .Scaffolding { rules.schedule(pos, state, 1) }
+        }
+        .CoralPlant | .CoralFan | .CoralWallFan => watch_coral(mut rules, level, pos, state),
+        .Repeater | .Comparator => update_in_front(mut rules, mut level, pos, state),
+        .RedstoneTorch | .RedstoneWallTorch => {
+            update_two_around(mut rules, mut level, pos, gamedata.block_of(state))
+        }
+        .Composter => if number_of(state, .Level) == 7 { rules.schedule(pos, state, 20) }
+        .FrostedIce => rules.schedule(pos, state, rules.between(60, 120)),
+        .Frogspawn => rules.schedule(pos, state, rules.between(3600, 11_999)),
+        .SnifferEgg => {
+            let boosted = has_tag(level.get_block(pos.neighbor(.Down)), gamedata.block_tag.SNIFFER_EGG_HATCH_BOOST)
+            if boosted { rules.effects.push(.Show { event: .EggWarms, pos, data: 0 }) }
+            rules.schedule(pos, state, if boosted { 4000 } else { 8000 } + rules.random.below(300))
+        }
+        .Shelf => {
+            if is_on(state, .Powered) {
+                rules.join_shelves(mut level, pos, state, old)
+            } else {
+                rules.part_shelves(mut level, pos, state)
+            }
+        }
+        .WetSponge => if rules.options.ultra_warm {
+            let _ = rules.set_block(mut level, pos, gamedata.state.SPONGE, CHANGE)
+            rules.effects.push(.Show { event: .SpongeDries, pos, data: 0 })
+        }
+        .Fire | .SoulFire => {
+            if is_new {
+                if light_portal(mut rules, mut level, pos) { return }
+                if !survives(level, pos, state) {
+                    let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+                }
+            }
+            if kind_of(state) is .Fire { rules.schedule(pos, state, 30 + rules.random.below(10)) }
+        }
+        _ => if is_new { rules.on_new(mut level, pos, state) }
+    }
+}
+
+/// `on_place` for kinds that only care when the block was another before.
+priv fn Rules.on_new<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    let source = gamedata.block_of(state)
+    match kind_of(state) {
+        .RedstoneWire => wire_placed(mut rules, mut level, pos, state),
+        .PistonBase => if !rules.moving.contains(pos) { rules.check_piston(level, pos, state) }
+        .Observer => {
+            if is_on(state, .Powered) && !rules.is_scheduled(pos, state) {
+                let off = with_on(state, .Powered, false)
+                let _ = rules.set_block(mut level, pos, off, CALM)
+                update_in_front(mut rules, mut level, pos, off)
+            }
+        }
+        .Target | .SculkSensor | .CalibratedSculkSensor => {
+            if number_of(state, .Power) > 0 && !rules.is_scheduled(pos, state) {
+                let _ = rules.set_block(mut level, pos, with_number(state, .Power, 0), CALM)
+            }
+        }
+        .LightningRod => {
+            if is_on(state, .Powered) && !rules.is_scheduled(pos, state) { rules.schedule(pos, state, 8) }
+        }
+        .Tnt => rules.check_tnt(mut level, pos),
+        .CopperBulb => rules.check_bulb(mut level, pos, state),
+        .Hopper => rules.check_hopper(mut level, pos, state),
+        .Rail | .PoweredRail | .DetectorRail => {
+            let laid = lay_rail(mut rules, mut level, pos, state, true)
+            if is_straight_rail(laid) { rules.update_state(mut level, pos, laid, source) }
+            if kind_of(state) is .DetectorRail { check_detector(mut rules, mut level, pos, laid) }
+        }
+        .TripWire => update_hooks(mut rules, mut level, pos, state),
+        .Sponge => rules.soak(mut level, pos),
+        .CarvedPumpkin => rules.effects.push(.BuildGolem { pos }),
+        .DaylightDetector => rules.watch_daylight(pos),
+        _ => (),
+    }
+}
+
+/// Changes a block without a word to those around.
+priv const CALM: Change = Change { bits: 0b1_0010 }
+
+/// `old` is gone from `pos`; something else is there already.
+priv fn after_removal<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, old: world.BlockState, by_piston: bool,
+) {
+    let source = gamedata.block_of(old)
+    match kind_of(old) {
+        .RedstoneWire => if !by_piston { wire_removed(mut rules, mut level, pos, old) }
+        .RedstoneTorch | .RedstoneWallTorch => {
+            if !by_piston { update_two_around(mut rules, mut level, pos, source) }
+        }
+        .Repeater | .Comparator => {
+            rules.set_comparator_output(pos, 0)
+            if !by_piston { update_in_front(mut rules, mut level, pos, old) }
+        }
+        .Button | .Lever => if !by_piston && is_on(old, .Powered) {
+            update_behind(mut rules, mut level, pos, old, attached_to(old))
+        }
+        .PressurePlate | .WeightedPressurePlate => {
+            if !by_piston && own_power(rules, level, pos, old) > 0 {
+                update_behind(mut rules, mut level, pos, old, .Down)
+            }
+        }
+        .Observer => if is_on(old, .Powered) && rules.is_scheduled(pos, old) {
+            update_in_front(mut rules, mut level, pos, with_on(old, .Powered, false))
+        }
+        .LightningRod => if is_on(old, .Powered) {
+            rules.update_neighbors(mut level, pos.neighbor(facing_of(old).opposite()), source)
+        }
+        .SculkSensor | .CalibratedSculkSensor => {
+            if index_of(old, .SculkSensorPhase) == SCULK_ACTIVE {
+                update_behind(mut rules, mut level, pos, old, .Down)
+            }
+        }
+        .Rail | .PoweredRail | .DetectorRail => if !by_piston {
+            if is_slope(index_of(old, .Shape)) { rules.update_neighbors(mut level, pos.neighbor(.Up), source) }
+            if is_straight_rail(old) { update_behind(mut rules, mut level, pos, old, .Down) }
+        }
+        .TripWire => if !by_piston { update_hooks(mut rules, mut level, pos, with_on(old, .Powered, true)) }
+        .TripWireHook => if !by_piston { hook_removed(mut rules, mut level, pos, old) }
+        .PistonHead => {
+            let base = pos.neighbor(facing_of(old).opposite())
+            if is_base_of(level.get_block(base), old) {
+                let _ = rules.destroy(mut level, base, true, MAX_SHAPE_DEPTH)
+            }
+        }
+        .Lectern => {
+            rules.update_comparators(mut level, pos)
+            if is_on(old, .Powered) { rules.update_neighbors(mut level, pos.neighbor(.Down), source) }
+        }
+        .Shelf => {
+            rules.update_comparators(mut level, pos)
+            rules.part_shelves(mut level, pos, old)
+        }
+        .Barrel | .BrewingStand | .Jukebox | .Crafter | .Chest | .TrappedChest | .CopperChest
+        | .DecoratedPot | .Dispenser | .Dropper | .ChiseledBookShelf | .ShulkerBox | .Furnace
+        | .BlastFurnace | .Smoker | .CopperGolemStatue | .CreakingHeart | .Hopper => {
+            rules.update_comparators(mut level, pos)
+        }
+        _ => (),
+    }
+}
+
+priv const SCULK_INACTIVE: u16 = 0
+priv const SCULK_ACTIVE: u16 = 1
+priv const SCULK_COOLDOWN: u16 = 2
+
+/// Tells what is around the block, and around the one that it sits on.
+priv fn update_behind<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, holder: world.Face,
+) {
+    let source = gamedata.block_of(state)
+    rules.update_neighbors(mut level, pos, source)
+    rules.update_neighbors(mut level, pos.neighbor(holder), source)
+}
+
+/// Whether the block waits for a later tick.
+pub fn Rules.is_scheduled(rules: Rules, pos: world.BlockPos, state: world.BlockState) -> bool {
+    rules.block_ticks.is_waiting(pos, gamedata.block_of(state).id)
+}
+
+/// Whether the block is still to be woken in this very tick.
+priv fn runs_now(rules: Rules, pos: world.BlockPos, state: world.BlockState) -> bool {
+    rules.block_ticks.runs_now(pos, gamedata.block_of(state).id)
+}
+
+/// A random number from `low` to `high`, both included.
+priv fn Rules.between(mut rules: Rules, low: u64, high: u64) -> u64
+    requires low <= high
+{
+    low + rules.random.below(high - low + 1)
+}
+
+/// Something beside `pos` changed, which was `source` before.
+priv fn on_neighbor_changed<L: Level>(
+    mut rules: Rules,
+    mut level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    source: gamedata.Block,
+) {
+    match kind_of(state) {
+        .RedstoneWire => {
+            if survives(level, pos, state) {
+                update_wire_power(mut rules, mut level, pos, state)
+            } else {
+                break_off(mut rules, mut level, pos, state)
+            }
+        }
+        .RedstoneTorch | .RedstoneWallTorch => {
+            if is_on(state, .Lit) == is_torch_forced_off(rules, level, pos, state)
+                && !runs_now(rules, pos, state)
+            {
+                rules.schedule(pos, state, 2)
+            }
+        }
+        .Repeater | .Comparator => {
+            if survives(level, pos, state) {
+                check_diode(mut rules, level, pos, state)
+            } else {
+                break_off(mut rules, mut level, pos, state)
+                update_two_around(mut rules, mut level, pos, gamedata.block_of(state))
+            }
+        }
+        .PistonBase => rules.check_piston(level, pos, state),
+        .PistonHead => if survives(level, pos, state) {
+            rules.update_one(mut level, pos.neighbor(facing_of(state).opposite()), source)
+        }
+        .Rail | .PoweredRail | .DetectorRail => rail_changed(mut rules, mut level, pos, state, source),
+        .Liquid => rules.stir_fluid(mut level, pos, state),
+        .Door | .CopperDoor => {
+            let other = if is_upper(state) { world.Face.Down } else { world.Face.Up }
+            let powered = rules.is_powered(level, pos) || rules.is_powered(level, pos.neighbor(other))
+            if source != gamedata.block_of(state) { rules.swing(mut level, pos, state, powered) }
+        }
+        .TrapDoor | .CopperTrapDoor | .FenceGate => {
+            let powered = rules.is_powered(level, pos)
+            rules.swing(mut level, pos, state, powered)
+        }
+        .RedstoneLamp => {
+            let lit = is_on(state, .Lit)
+            if lit == rules.is_powered(level, pos) { return }
+            if lit {
+                rules.schedule(pos, state, 4)
+            } else {
+                let _ = rules.set_block(mut level, pos, with_on(state, .Lit, true), QUIET)
+            }
+        }
+        .CopperBulb => rules.check_bulb(mut level, pos, state),
+        .Tnt => rules.check_tnt(mut level, pos),
+        .Dispenser | .Dropper | .Crafter => {
+            let powered = rules.is_powered(level, pos)
+            let above = !(kind_of(state) is .Crafter) && !powered
+            if above { powered = rules.is_powered(level, pos.neighbor(.Up)) }
+            if powered == is_on(state, .Triggered) { return }
+            if powered { rules.schedule(pos, state, 4) }
+            let new = with_on(state, .Triggered, powered)
+            if !powered { new = with_on(new, .Crafting, false) }
+            let _ = rules.set_block(mut level, pos, new, QUIET)
+        }
+        .Hopper => rules.check_hopper(mut level, pos, state),
+        .Note => {
+            let powered = rules.is_powered(level, pos)
+            if powered == is_on(state, .Powered) { return }
+            if powered { rules.play_note(level, pos, state) }
+            let _ = rules.set_block(mut level, pos, with_on(state, .Powered, powered), CHANGE)
+        }
+        .Bell => {
+            let powered = rules.is_powered(level, pos)
+            if powered == is_on(state, .Powered) { return }
+            if powered { rules.effects.push(.Ring { pos, face: facing_of(state) }) }
+            let _ = rules.set_block(mut level, pos, with_on(state, .Powered, powered), CHANGE)
+        }
+        .Skull | .WallSkull | .WitherSkull | .WitherWallSkull | .PlayerHead | .PlayerWallHead
+        | .PiglinWallSkull => {
+            let powered = rules.is_powered(level, pos)
+            if powered == is_on(state, .Powered) { return }
+            let _ = rules.set_block(mut level, pos, with_on(state, .Powered, powered), QUIET)
+        }
+        .Shelf => {
+            let powered = rules.is_powered(level, pos)
+            if powered == is_on(state, .Powered) { return }
+            let new = with_on(state, .Powered, powered)
+            if !powered { new = with_index(new, .SideChain, CHAIN_ALONE) }
+            let _ = rules.set_block(mut level, pos, new, CHANGE)
+        }
+        .BigDripleaf => if rules.is_powered(level, pos) { rules.tilt(mut level, pos, state, TILT_NONE) }
+        .Sponge => rules.soak(mut level, pos),
+        .FrostedIce => if source == gamedata.block_of(state) {
+            let others: u32 = 0
+            for face in world.FACES {
+                if same_block(level.get_block(pos.neighbor(face)), state) { others += 1 }
+            }
+            if others < 2 { melt(mut rules, mut level, pos, state) }
+        }
+        _ => (),
+    }
+}
+
+/// Removes a block that lost its hold, and drops it.
+priv fn break_off<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    rules.effects.push(.Drop { pos, state })
+    let _ = rules.set_block(mut level, pos, fluid_block(fluid_of(state)), CHANGE)
+}
+
+/// Opens or closes a door, trapdoor or gate when its power changed.
+priv fn Rules.swing<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, powered: bool,
+) {
+    if powered == is_on(state, .Powered) { return }
+    if powered != is_on(state, .Open) { rules.effects.push(.Swing { pos, state, open: powered }) }
+    let new = with_on(with_on(state, .Powered, powered), .Open, powered)
+    let _ = rules.set_block(mut level, pos, new, QUIET)
+    if is_waterlogged(new) { rules.schedule_fluid(pos, new) }
+}
+
+priv fn Rules.check_tnt<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    if rules.options.tnt_explodes && rules.is_powered(level, pos) {
+        rules.effects.push(.Prime { pos })
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+    }
+}
+
+priv fn Rules.check_bulb<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, bulb: world.BlockState,
+) {
+    let powered = rules.is_powered(level, pos)
+    if powered == is_on(bulb, .Powered) { return }
+    let new = bulb
+    if powered { new = with_on(new, .Lit, !is_on(bulb, .Lit)) }
+    let _ = rules.set_block(mut level, pos, with_on(new, .Powered, powered), CHANGE)
+}
+
+priv fn Rules.check_hopper<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, hopper: world.BlockState,
+) {
+    let enabled = !rules.is_powered(level, pos)
+    if enabled != is_on(hopper, .Enabled) {
+        let _ = rules.set_block(mut level, pos, with_on(hopper, .Enabled, enabled), QUIET)
+    }
+}
+
+/// Plays a note block, unless something on top muffles it.
+pub fn Rules.play_note<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, note: world.BlockState,
+) {
+    if index_of(note, .Instrument) >= FIRST_HEAD_INSTRUMENT || level.get_block(pos.neighbor(.Up)).is_air() {
+        add_event(mut rules, BlockEvent { pos, block: gamedata.block_of(note).id, action: 0, data: 0 })
+    }
+}
+
+/// The time has come that the block at `pos` asked for.
+priv fn on_tick<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    match kind_of(state) {
+        .Repeater => tick_repeater(mut rules, mut level, pos, state),
+        .Comparator => refresh_comparator(mut rules, mut level, pos, state),
+        .RedstoneTorch | .RedstoneWallTorch => tick_torch(mut rules, mut level, pos, state),
+        .Observer => tick_observer(mut rules, mut level, pos, state),
+        .RedstoneLamp => if is_on(state, .Lit) && !rules.is_powered(level, pos) {
+            let _ = rules.set_block(mut level, pos, with_on(state, .Lit, false), QUIET)
+        }
+        .Button => if is_on(state, .Powered) { check_button(mut rules, mut level, pos, state) }
+        .PressurePlate | .WeightedPressurePlate => {
+            if own_power(rules, level, pos, state) > 0 { check_plate(mut rules, mut level, pos, state) }
+        }
+        .DetectorRail => if is_on(state, .Powered) { check_detector(mut rules, mut level, pos, state) }
+        .TripWire => if is_on(state, .Powered) { check_wire(mut rules, mut level, pos, state) }
+        .TripWireHook => check_hook(mut rules, mut level, pos, state, .Tick),
+        .Target => if number_of(state, .Power) != 0 {
+            let _ = rules.set_block(mut level, pos, with_number(state, .Power, 0), CHANGE)
+        }
+        .LightningRod => {
+            let _ = rules.set_block(mut level, pos, with_on(state, .Powered, false), CHANGE)
+            rules.update_neighbors(
+                mut level, pos.neighbor(facing_of(state).opposite()), gamedata.block_of(state)
+            )
+        }
+        .Lectern => set_lectern(mut rules, mut level, pos, state, false),
+        .Dispenser | .Dropper | .Crafter => rules.effects.push(.Dispense { pos }),
+        .SculkSensor | .CalibratedSculkSensor => rules.tick_sculk(mut level, pos, state),
+        .Sand | .ColoredFalling | .ConcretePowder | .Anvil | .DragonEgg | .Brushable => {
+            if falls_through(level.get_block(pos.neighbor(.Down))) && pos.y >= rules.options.min_y {
+                rules.let_fall(mut level, pos, state)
+            }
+        }
+        .Scaffolding => rules.tick_scaffolding(mut level, pos, state),
+        .Fire => tick_fire(mut rules, mut level, pos, state),
+        .Leaves | .MangroveLeaves | .TintedParticleLeaves | .UntintedParticleLeaves => {
+            let new = leaves_state(level, pos, state)
+            if new != state { let _ = rules.set_block(mut level, pos, new, CHANGE) }
+        }
+        .Coral | .CoralPlant | .CoralFan | .CoralWallFan => {
+            if is_coral_wet(level, pos, state) { return }
+            let dead = as_block(state, turns_into(state) ?? return)
+            let _ = rules.set_block(mut level, pos, with_on(dead, .Waterlogged, false), QUIET)
+        }
+        .Farmland | .Path => {
+            if !survives(level, pos, state) { turn_to_dirt(mut rules, mut level, pos) }
+        }
+        .SugarCane | .Cactus | .BambooStalk | .ChorusPlant | .ChorusFlower | .BigDripleafStem
+        | .WeepingVines | .WeepingVinesPlant | .TwistingVines | .TwistingVinesPlant | .CaveVines
+        | .CaveVinesPlant | .Kelp | .KelpPlant | .HangingMoss => {
+            if !survives(level, pos, state) { let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH) }
+        }
+        .Liquid | .BubbleColumn => update_bubbles(mut rules, mut level, pos),
+        .BigDripleaf => rules.tick_dripleaf(mut level, pos, state),
+        .FrostedIce | .BrittleIce => rules.tick_ice(mut level, pos, state),
+        .PointedDripstone | .SulfurSpike | .Icicle => {
+            if face_in(state, .VerticalDirection) is .Up {
+                if !survives(level, pos, state) { let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH) }
+            } else {
+                drop_stalactite(mut rules, mut level, pos)
+            }
+        }
+        .Composter => if number_of(state, .Level) == 7 {
+            let _ = rules.set_block(mut level, pos, with_number(state, .Level, 8), CHANGE)
+        }
+        .SnifferEgg => {
+            let hatch = number_of(state, .Hatch)
+            if hatch < 2 {
+                let _ = rules.set_block(mut level, pos, with_number(state, .Hatch, hatch + 1), QUIET)
+            } else {
+                let _ = rules.destroy(mut level, pos, false, MAX_SHAPE_DEPTH)
+                rules.effects.push(.Hatch { pos, state })
+            }
+        }
+        .Frogspawn => {
+            let hatches = survives(level, pos, state)
+            let _ = rules.destroy(mut level, pos, false, MAX_SHAPE_DEPTH)
+            if hatches { rules.effects.push(.Hatch { pos, state }) }
+        }
+        _ => (),
+    }
+}
+
+/// Whether a loose block falls into this one.
+priv fn falls_through(below: world.BlockState) -> bool {
+    let facts = gamedata.facts(below)
+    below.is_air() || has_tag(below, gamedata.block_tag.FIRE) || facts.has(.Liquid) || facts.has(.Replaceable)
+}
+
+/// The block starts to fall as an entity.
+priv fn Rules.let_fall<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    let _ = rules.set_block(mut level, pos, fluid_block(fluid_of(state)), CHANGE)
+    rules.effects.push(.Fall { pos, state: with_on(state, .Waterlogged, false) })
+}
+
+priv fn Rules.tick_scaffolding<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    let distance = scaffolding_distance(level, pos)
+    let floats = distance > 0 && !(kind_of(level.get_block(pos.neighbor(.Down))) is .Scaffolding)
+    let new = with_on(with_number(state, .Distance, distance), .Bottom, floats)
+    if distance == SCAFFOLDING_REACH {
+        if number_of(state, .Distance) == SCAFFOLDING_REACH {
+            rules.let_fall(mut level, pos, new)
+        } else {
+            let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH)
+        }
+    } else if new != state {
+        let _ = rules.set_block(mut level, pos, new, CHANGE)
+    }
+}
+
+/// Has every piece of a hanging spike fall, from this one down to the tip.
+priv fn drop_stalactite<L: Level>(mut rules: Rules, mut level: L, start: world.BlockPos) {
+    let pos = start
+    loop {
+        let state = level.get_block(pos)
+        if !is_spike(state, .Down) { return }
+        rules.let_fall(mut level, pos, state)
+        let thickness = index_of(state, .Thickness)
+        if thickness == SPIKE_TIP || thickness == SPIKE_MERGED { return }
+        pos = pos.neighbor(.Down)
+    }
+}
+
+priv fn turn_to_dirt<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let _ = rules.set_block(mut level, pos, gamedata.state.DIRT, CHANGE)
+}
+
+priv const TILT_NONE: u16 = 0
+priv const TILT_UNSTABLE: u16 = 1
+priv const TILT_PARTIAL: u16 = 2
+priv const TILT_FULL: u16 = 3
+
+/// Tips a big dripleaf, and plans when it moves on.
+pub fn Rules.tilt<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, leaf: world.BlockState, tilt: u16,
+) {
+    let _ = rules.set_block(mut level, pos, with_index(leaf, .Tilt, tilt), QUIET)
+    let delay: u64 = match tilt {
+        TILT_UNSTABLE => 10,
+        TILT_PARTIAL => 10,
+        TILT_FULL => 100,
+        _ => return,
+    }
+    rules.schedule(pos, leaf, delay)
+}
+
+priv fn Rules.tick_dripleaf<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, leaf: world.BlockState,
+) {
+    let next = if rules.is_powered(level, pos) {
+        TILT_NONE
+    } else {
+        match index_of(leaf, .Tilt) {
+            TILT_UNSTABLE => TILT_PARTIAL,
+            TILT_PARTIAL => TILT_FULL,
+            TILT_FULL => TILT_NONE,
+            _ => return,
+        }
+    }
+    rules.tilt(mut level, pos, leaf, next)
+}
+
+priv fn Rules.tick_sculk<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, sensor: world.BlockState,
+) {
+    match index_of(sensor, .SculkSensorPhase) {
+        SCULK_ACTIVE => {
+            let new = with_number(with_index(sensor, .SculkSensorPhase, SCULK_COOLDOWN), .Power, 0)
+            let _ = rules.set_block(mut level, pos, new, CHANGE)
+            rules.schedule(pos, sensor, 10)
+            update_behind(mut rules, mut level, pos, sensor, .Down)
+        }
+        SCULK_COOLDOWN => {
+            let new = with_index(sensor, .SculkSensorPhase, SCULK_INACTIVE)
+            let _ = rules.set_block(mut level, pos, new, CHANGE)
+        }
+        _ => (),
+    }
+}
+
+/// Water from this far is soaked up, and this many blocks of it at most, the sponge included.
+priv const SPONGE_REACH: u32 = 6
+priv const SPONGE_BLOCKS: u32 = 65
+
+/// A sponge takes in the water around it.
+priv fn Rules.soak<L: Level>(mut rules: Rules, mut level: L, sponge: world.BlockPos) {
+    let queue: Vec<(world.BlockPos, u32)> = [(sponge, 0)]
+    let seen: Set<world.BlockPos> = []
+    let next: u64 = 0
+    let taken: u32 = 0
+    while next < queue.len() {
+        let turn = queue[next]
+        let pos = turn.0
+        next += 1
+        if !seen.insert(pos) { continue }
+        if pos != sponge && !rules.dry(mut level, pos) { continue }
+        taken += 1
+        if taken >= SPONGE_BLOCKS { break }
+        if turn.1 < SPONGE_REACH {
+            for face in world.FACES { queue.push((pos.neighbor(face), turn.1 + 1)) }
+        }
+    }
+    if taken > 1 {
+        let _ = rules.set_block(mut level, sponge, gamedata.state.WET_SPONGE, QUIET)
+        rules.effects.push(.BreakShown { pos: sponge, state: gamedata.state.WATER })
+    }
+}
+
+/// Takes the water out of a block. False if it holds none that comes out.
+priv fn Rules.dry<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) -> bool {
+    let state = level.get_block(pos)
+    if !holds_water(state) { return false }
+    match kind_of(state) {
+        .Liquid | .BubbleColumn => {
+            let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+        }
+        .Kelp | .KelpPlant | .Seagrass | .TallSeagrass => {
+            rules.effects.push(.Drop { pos, state })
+            let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+        }
+        _ => {
+            if !is_waterlogged(state) { return false }
+            let dried = with_on(state, .Waterlogged, false)
+            let _ = rules.set_block(mut level, pos, dried, CHANGE)
+            if !survives(level, pos, dried) { let _ = rules.destroy(mut level, pos, true, MAX_SHAPE_DEPTH) }
+        }
+    }
+    true
+}
+
+priv fn Rules.tick_ice<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, ice: world.BlockState,
+) {
+    if kind_of(ice) is .FrostedIce {
+        let others: u32 = 0
+        for face in world.FACES {
+            if same_block(level.get_block(pos.neighbor(face)), ice) { others += 1 }
+        }
+        let bright = level.light(pos, .Now).to_i32() > 11 - number_of(ice, .Age)
+        let cracks = (rules.random.below(3) == 0 || others < 4) && bright
+        if !cracks || !rules.crack(mut level, pos, ice) {
+            rules.schedule(pos, ice, rules.between(20, 40))
+            return
+        }
+    } else {
+        return
+    }
+    for face in world.FACES {
+        let beside = pos.neighbor(face)
+        let state = level.get_block(beside)
+        if same_block(state, ice) && !rules.crack(mut level, beside, state) {
+            rules.schedule(beside, state, rules.between(20, 40))
+        }
+    }
+}
+
+/// Another crack in thin ice. True if that melted it.
+priv fn Rules.crack<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, ice: world.BlockState,
+) -> bool {
+    let age = number_of(ice, .Age)
+    if age < 3 {
+        let _ = rules.set_block(mut level, pos, with_number(ice, .Age, age + 1), QUIET)
+        return false
+    }
+    melt(mut rules, mut level, pos, ice)
+    true
+}
+
+priv fn melt<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, ice: world.BlockState,
+) {
+    if kind_of(ice) is .BrittleIce {
+        let _ = rules.destroy(mut level, pos, false, MAX_SHAPE_DEPTH)
+    } else if rules.options.ultra_warm {
+        let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
+    } else {
+        let _ = rules.set_block(mut level, pos, gamedata.state.WATER, CHANGE)
+        rules.update_one(mut level, pos, gamedata.block.WATER)
+    }
+}
+
+priv const CHAIN_ALONE: u16 = 0
+priv const CHAIN_RIGHT: u16 = 1
+priv const CHAIN_CENTER: u16 = 2
+priv const CHAIN_LEFT: u16 = 3
+priv const MAX_CHAIN_LENGTH: u64 = 3
+
+/// A powered shelf that faces the same way, or `.None`.
+priv fn chain_shelf<L: Level>(
+    level: L, pos: world.BlockPos, facing: world.Face,
+) -> Option<world.BlockState> {
+    let state = level.get_block(pos)
+    let joins = kind_of(state) is .Shelf && has_tag(state, gamedata.block_tag.WOODEN_SHELVES) && is_on(state, .Powered)
+    if joins && facing_of(state) == facing { .Some(state) } else { .None }
+}
+
+/// The shelves that act as one with the one at `pos`, from left to right.
+pub fn shelf_chain<L: Level>(level: L, pos: world.BlockPos) -> Vec<world.BlockPos> {
+    let facing = facing_of(level.get_block(pos))
+    if chain_shelf(level, pos, facing) is .None { return [] }
+    let chain: Vec<world.BlockPos> = []
+    for left in [true, false] {
+        let way = if left { facing.clockwise() } else { facing.counter_clockwise() }
+        let end = if left { CHAIN_LEFT } else { CHAIN_RIGHT }
+        let there = pos
+        for _ in 1..MAX_CHAIN_LENGTH {
+            there = there.neighbor(way)
+            let .Some(shelf) = chain_shelf(level, there, facing) else { break }
+            let part = index_of(shelf, .SideChain)
+            if part == CHAIN_CENTER || part == end {
+                chain.push(there)
+            }
+            if part != CHAIN_CENTER { break }
+        }
+        if left {
+            chain.reverse()
+            chain.push(pos)
+        }
+    }
+    chain
+}
+
+priv fn Rules.set_chain<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, joins_left: Option<bool>, joins_right: Option<bool>,
+) {
+    let shelf = level.get_block(pos)
+    let part = index_of(shelf, .SideChain)
+    let left = joins_left ?? (part == CHAIN_CENTER || part == CHAIN_RIGHT)
+    let right = joins_right ?? (part == CHAIN_CENTER || part == CHAIN_LEFT)
+    let new = if left && right {
+        CHAIN_CENTER
+    } else if left {
+        CHAIN_RIGHT
+    } else if right {
+        CHAIN_LEFT
+    } else {
+        CHAIN_ALONE
+    }
+    if new != part { let _ = rules.set_block(mut level, pos, with_index(shelf, .SideChain, new), CHANGE) }
+}
+
+priv fn Rules.join_shelves<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, shelf: world.BlockState, old: world.BlockState,
+) {
+    let was_joined = kind_of(old) is .Shelf && is_on(old, .Powered) && index_of(old, .SideChain) != CHAIN_ALONE
+    if index_of(shelf, .SideChain) != CHAIN_ALONE || was_joined { return }
+    let facing = facing_of(shelf)
+    let left = pos.neighbor(facing.clockwise())
+    let right = pos.neighbor(facing.counter_clockwise())
+    let at_left = if chain_shelf(level, left, facing) is .Some(_) { shelf_chain(level, left).len() } else { 0 }
+    let at_right = if chain_shelf(level, right, facing) is .Some(_) { shelf_chain(level, right).len() } else { 0 }
+    let length: u64 = 1
+    let joins_left = at_left > 0 && length + at_left <= MAX_CHAIN_LENGTH
+    if joins_left {
+        rules.set_chain(mut level, left, .None, .Some(true))
+        length += at_left
+    }
+    let joins_right = at_right > 0 && length + at_right <= MAX_CHAIN_LENGTH
+    if joins_right { rules.set_chain(mut level, right, .Some(true), .None) }
+    rules.set_chain(mut level, pos, .Some(joins_left), .Some(joins_right))
+}
+
+priv fn Rules.part_shelves<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, shelf: world.BlockState,
+) {
+    let facing = facing_of(shelf)
+    let left = pos.neighbor(facing.clockwise())
+    let right = pos.neighbor(facing.counter_clockwise())
+    if chain_shelf(level, left, facing) is .Some(_) { rules.set_chain(mut level, left, .None, .Some(false)) }
+    if chain_shelf(level, right, facing) is .Some(_) { rules.set_chain(mut level, right, .Some(false), .None) }
+}
