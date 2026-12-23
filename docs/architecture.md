@@ -12,6 +12,7 @@ A package may depend only on packages above it in this table.
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
+| `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
@@ -81,12 +82,13 @@ loaded chunks.
 ## Terrain
 
 `pkg/terrain` makes the same chunks as vanilla for a seed. The numbers that shape them live in
-Mojang's data pack, which we may not ship, so the app reads the files under
-`data/minecraft/worldgen/` and hands them over: they are in the server's own jar, nested in the
-`server.jar` that the operator downloads, at `META-INF/versions/<version>/server-<version>.jar`.
+Mojang's data pack, which we may not ship, so the app takes them from the `server.jar` that the
+operator downloads. `--server-jar` names it; without one the world is flat.
 
-- Fill a `WorldgenData` with `add("noise/offset", json)`, then make one `WorldGenerator` for each
-  dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- `WorldgenData.from_server_jar` finds the files in the jar's bytes. Then make one `WorldGenerator`
+  for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
+  `main.blood` is the one place that decides the seed.
 - Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
   biomes of nearby chunks, so a worker is fastest on chunks next to each other.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that

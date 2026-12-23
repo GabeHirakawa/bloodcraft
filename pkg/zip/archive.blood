@@ -1,0 +1,102 @@
+/// Zip archives in memory. Archives over 4 GiB, split ones and encrypted ones are refused.
+namespace zip
+
+const END_SIGNATURE: u32 = 0x0605_4b50
+const END_SIZE: u64 = 22
+const ENTRY_SIGNATURE: u32 = 0x0201_4b50
+const ENTRY_SIZE: u64 = 46
+const LOCAL_SIGNATURE: u32 = 0x0403_4b50
+const LOCAL_SIZE: u64 = 30
+/// The longest comment that can follow the end record.
+const MOST_COMMENT: u64 = 65535
+
+const STORED: u16 = 0
+const DEFLATED: u16 = 8
+const ENCRYPTED: u16 = 1
+
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// There is no zip archive in these bytes, or it is cut short.
+    NotAnArchive
+    /// An entry points outside the archive, or its data does not unpack to its stated size.
+    Damaged
+    /// Encryption, or a compression method other than deflate.
+    Unsupported
+    TooLarge
+}
+
+/// The files in an archive, found but not unpacked.
+pub struct Archive { priv entries: Vec<Entry> }
+
+pub struct Entry {
+    /// The path in the archive, with `/` between its parts.
+    pub name: str
+    /// How many bytes it unpacks to, as the archive says.
+    pub size: u64
+    priv packed_size: u64
+    priv method: u16
+    priv flags: u16
+    priv local_at: u64
+}
+
+pub fn Archive.entries(a: Archive) -> [Entry] from { a } { a.entries }
+
+/// Lists the files in `bytes`. Entries whose names are not UTF-8 are left out.
+pub fn Archive.open(bytes: [u8]) -> Archive fails { Error } {
+    let end = find_end(bytes)?
+    let count = std.bytes.load_u16_le(bytes, end + 10).to_u64()
+    let at = std.bytes.load_u32_le(bytes, end + 16).to_u64()
+    let entries: Vec<Entry> = []
+    for _ in 0..count {
+        if at + ENTRY_SIZE > bytes.len() || std.bytes.load_u32_le(bytes, at) != ENTRY_SIGNATURE { fail .Damaged }
+        let name_len = std.bytes.load_u16_le(bytes, at + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, at + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, at + 32).to_u64()
+        let name_at = at + ENTRY_SIZE
+        if name_at + name_len > bytes.len() { fail .Damaged }
+        let readable: Option<str> = try std.text.from_utf8_slice(bytes[name_at..name_at + name_len])
+        if readable is .Some(name) {
+            entries.push(Entry {
+                name: name.clone()
+                size: std.bytes.load_u32_le(bytes, at + 24).to_u64()
+                packed_size: std.bytes.load_u32_le(bytes, at + 20).to_u64()
+                method: std.bytes.load_u16_le(bytes, at + 10)
+                flags: std.bytes.load_u16_le(bytes, at + 8)
+                local_at: std.bytes.load_u32_le(bytes, at + 42).to_u64()
+            })
+        }
+        at = name_at + name_len + extra_len + comment_len
+    }
+    Archive { entries }
+}
+
+/// Where the record that ends the archive starts. A comment of any content can follow it.
+priv fn find_end(bytes: [u8]) -> u64 fails { Error } {
+    if bytes.len() < END_SIZE { fail .NotAnArchive }
+    let last = bytes.len() - END_SIZE
+    for back in 0..std.num.min(last, MOST_COMMENT) + 1 {
+        let at = last - back
+        if std.bytes.load_u32_le(bytes, at) == END_SIGNATURE && std.bytes.load_u16_le(bytes, at + 20).to_u64() == back { return at }
+    }
+    fail .NotAnArchive
+}
+
+/// Unpacks a file, if it is no larger than `limit` bytes. `bytes` is the archive that `e` is from.
+pub fn Entry.read(e: Entry, bytes: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if e.size > limit { fail .TooLarge }
+    if e.flags & ENCRYPTED != 0 { fail .Unsupported }
+    if e.local_at + LOCAL_SIZE > bytes.len() || std.bytes.load_u32_le(bytes, e.local_at) != LOCAL_SIGNATURE { fail .Damaged }
+    // The lengths here can differ from those in the list of entries.
+    let name_len = std.bytes.load_u16_le(bytes, e.local_at + 26).to_u64()
+    let extra_len = std.bytes.load_u16_le(bytes, e.local_at + 28).to_u64()
+    let start = e.local_at + LOCAL_SIZE + name_len + extra_len
+    if start + e.packed_size > bytes.len() { fail .Damaged }
+    let packed = bytes[start..start + e.packed_size]
+    let out = match e.method {
+        STORED => std.slice.to_vec(packed)
+        DEFLATED => std.compress.deflate.inflate_raw(packed, e.size) catch { _ => fail .Damaged }
+        _ => fail .Unsupported
+    }
+    if out.len() != e.size { fail .Damaged }
+    out
+}

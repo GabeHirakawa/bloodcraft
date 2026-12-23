@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import struct
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .protocol import AIR_STATES, BLOCK_STATE_COUNT
 from .wire import Reader, WireError
@@ -13,37 +17,68 @@ OVERWORLD_SECTIONS = 24
 GLOBAL_BLOCK_BITS = (BLOCK_STATE_COUNT - 1).bit_length()
 
 
-def unpack_entries(longs: list[int], bits: int, count: int) -> list[int]:
-    """Entries never straddle two longs; the spare high bits stay unused."""
+@dataclass(frozen=True)
+class Container:
+    """A paletted container, left packed: a view of chunks holds millions of entries, and a scenario
+    looks at a few. Containers never change, so equal ones are shared."""
+
+    bits: int
+    #: The value behind each entry, or None if the entries are the values.
+    palette: tuple[int, ...] | None
+    #: As unsigned numbers. Entries never straddle two of them; the spare high bits stay unused.
+    longs: tuple[int, ...]
+    #: How often each value occurs.
+    counts: dict[int, int]
+
+    def __getitem__(self, index: int) -> int:
+        if self.palette is not None and len(self.palette) == 1:
+            return self.palette[0]
+        at, slot = divmod(index, 64 // self.bits)
+        entry = self.longs[at] >> slot * self.bits & (1 << self.bits) - 1
+        return entry if self.palette is None else self.palette[entry]
+
+
+def count_entries(longs: tuple[int, ...], bits: int, count: int) -> Counter[int]:
+    """How often each entry occurs. Decoding a chunk spends most of its time here."""
     per_long, mask = 64 // bits, (1 << bits) - 1
-    out: list[int] = []
-    for value in longs:
-        value &= 0xFFFFFFFFFFFFFFFF
-        for _ in range(min(per_long, count - len(out))):
-            out.append(value & mask)
-            value >>= bits
-    return out
+    counts: Counter[int] = Counter()
+    for slot in range(per_long):
+        # The last long may be partly used.
+        used = longs[: (count - slot + per_long - 1) // per_long]
+        shift = slot * bits
+        counts.update([value >> shift & mask for value in used])
+    return counts
 
 
-def read_container(r: Reader, min_bits: int, global_bits: int, count: int = 4096) -> list[int]:
-    """A paletted container. The array has no length prefix: bits imply it."""
+# Players near each other get the same chunks, and much of a world is plain stone or ocean.
+@lru_cache(maxsize=1 << 14)
+def _container(bits: int, palette: tuple[int, ...] | None, data: bytes, count: int) -> Container:
+    longs = struct.unpack(f">{len(data) // 8}Q", data)
+    entries = count_entries(longs, bits, count)
+    if palette is None:
+        return Container(bits, None, longs, dict(entries))
+    if max(entries) >= len(palette):
+        raise WireError(f"palette index {max(entries)} in a palette of {len(palette)}")
+    counts: Counter[int] = Counter()
+    for index, times in entries.items():
+        counts[palette[index]] += times
+    return Container(bits, palette, longs, dict(counts))
+
+
+def read_container(r: Reader, min_bits: int, global_bits: int, count: int = 4096) -> Container:
+    """Reads a container. Its array has no length prefix: the bits imply it."""
     bits = r.u8()
     if bits == 0:
-        return [r.varint()] * count
+        value = r.varint()
+        return Container(0, (value,), (), {value: count})
     palette = None
     if bits <= 8:
         bits = max(bits, min_bits)
-        palette = r.many(r.varint, 1 << bits)
+        palette = tuple(r.many(r.varint, 1 << bits))
     else:
         bits = global_bits
     per_long = 64 // bits
-    longs = [r.i64() for _ in range((count + per_long - 1) // per_long)]
-    entries = unpack_entries(longs, bits, count)
-    if palette is None:
-        return entries
-    if max(entries) >= len(palette):
-        raise WireError(f"palette index {max(entries)} in a palette of {len(palette)}")
-    return [palette[index] for index in entries]
+    return _container(bits, palette, r.raw((count + per_long - 1) // per_long * 8), count)
 
 
 @dataclass
@@ -51,21 +86,25 @@ class Chunk:
     x: int
     z: int
     min_y: int
-    sections: list[list[int]]
-    biomes: list[list[int]]
+    sections: list[Container]
+    biomes: list[Container]
     heightmaps: dict[int, list[int]] = field(default_factory=dict)
+    #: Blocks that changed since the chunk arrived, by section and index in it.
+    changes: dict[tuple[int, int], int] = field(default_factory=dict)
 
     def block(self, x: int, y: int, z: int) -> int:
         """The block state at world coordinates; air outside the build range."""
         section, inner_y = divmod(y - self.min_y, 16)
         if not 0 <= section < len(self.sections):
             return 0
-        return self.sections[section][inner_y << 8 | (z & 15) << 4 | x & 15]
+        index = inner_y << 8 | (z & 15) << 4 | x & 15
+        changed = self.changes.get((section, index))
+        return self.sections[section][index] if changed is None else changed
 
     def set_block(self, x: int, y: int, z: int, state: int) -> None:
         section, inner_y = divmod(y - self.min_y, 16)
         if 0 <= section < len(self.sections):
-            self.sections[section][inner_y << 8 | (z & 15) << 4 | x & 15] = state
+            self.changes[section, inner_y << 8 | (z & 15) << 4 | x & 15] = state
 
     def top(self, x: int, z: int) -> int | None:
         """The height of the highest block in a column that is not air."""
@@ -75,7 +114,7 @@ class Chunk:
         return None
 
 
-def check_ids(what: str, ids: list[int], count: int) -> None:
+def check_ids(what: str, ids: Iterable[int], count: int) -> None:
     for number in (min(ids), max(ids)):
         if not 0 <= number < count:
             raise WireError(f"{what} {number} is outside 0..{count - 1}")
@@ -101,8 +140,8 @@ def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chu
     while data.remaining:
         non_air, _fluids = data.i16(), data.i16()
         blocks = read_container(data, 4, GLOBAL_BLOCK_BITS)
-        check_ids("block state", blocks, BLOCK_STATE_COUNT)
-        actual = sum(state not in AIR_STATES for state in blocks)
+        check_ids("block state", blocks.counts, BLOCK_STATE_COUNT)
+        actual = sum(times for state, times in blocks.counts.items() if state not in AIR_STATES)
         # A client skips sections that claim to be empty, so players would
         # see holes where the count is wrong.
         if non_air != actual:
@@ -110,7 +149,7 @@ def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chu
         sections.append(blocks)
         # One biome per block since 26.4; older versions had one per 4x4x4.
         section_biomes = read_container(data, 1, (biome_count - 1).bit_length())
-        check_ids("biome", section_biomes, biome_count)
+        check_ids("biome", section_biomes.counts, biome_count)
         biomes.append(section_biomes)
     for _ in range(r.count(1 << 16)):  # Block entities.
         r.u8(), r.i16(), r.varint(), r.nbt()
