@@ -2360,6 +2360,8 @@ async def shaped_entities(target: Target) -> None:
         player.select(0)
 
         async def use(item: str, name: str, kind: int) -> Entity:
+            # The server does not repeat what this player set, so forget the item before this one.
+            player.windows[0][36] = None
             chief.command(f"give {player.name} {item}")
             await player.wait_for(lambda: (held := player.windows[0][36]) and held.item == protocol.ITEMS[name], item)
             player.touch((x, ground, z), 1, 0.5, 1.0, 0.5)
