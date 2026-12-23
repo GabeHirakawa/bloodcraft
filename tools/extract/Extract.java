@@ -50,7 +50,9 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
+import net.minecraft.world.entity.ai.attributes.RangedAttribute;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.StandingAndWallBlockItem;
@@ -106,6 +108,7 @@ public final class Extract {
         write(out, "tags.json", tags(registries));
         write(out, "spawns.json", spawns(registries));
         write(out, "effects.json", effects());
+        write(out, "attributes.json", attributes());
         write(out, "potions.json", potions());
         System.exit(0); // The loader's worker threads are not daemons.
     }
@@ -411,6 +414,21 @@ public final class Extract {
                 modifiers.add(m);
             });
             o.add("modifiers", modifiers);
+            all.add(o);
+        }
+        return all;
+    }
+
+    /** How far each attribute can go, and whether clients hear of it. */
+    private static JsonArray attributes() {
+        JsonArray all = new JsonArray();
+        for (Attribute attribute : BuiltInRegistries.ATTRIBUTE) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", BuiltInRegistries.ATTRIBUTE.getKey(attribute).toString());
+            var range = (RangedAttribute) attribute;
+            o.addProperty("low", range.getMinValue());
+            o.addProperty("high", range.getMaxValue());
+            o.addProperty("told", attribute.isClientSyncable());
             all.add(o);
         }
         return all;

@@ -1,0 +1,474 @@
+/// Armor stands: how they are dressed, and what breaks them.
+namespace bloodcraft
+
+pub struct Stand {
+    pub life: combat.Life
+    /// In the order of `WORN`.
+    pub worn: Vec<Option<items.ItemStack>>
+    pub pose: StandPose = StandPose {}
+    pub small: bool = false
+    pub arms: bool = false
+    pub no_plate: bool = false
+    /// Without a body, so that nothing can touch it.
+    pub marker: bool = false
+    pub invisible: bool = false
+    /// Hangs in the air.
+    pub floats: bool = false
+    /// One bit for each slot that nobody may use, and further up for those that keep or refuse items.
+    pub locked: u32 = 0
+    /// The last tick in which it wobbled.
+    pub hit_at: Option<u64> = Option.None
+}
+
+/// Degrees around x, y and z for each part.
+@derive(Copy, Eq)
+pub struct StandPose {
+    pub head: Angles = Angles { x: 0.0, y: 0.0, z: 0.0 }
+    pub body: Angles = Angles { x: 0.0, y: 0.0, z: 0.0 }
+    pub left_arm: Angles = Angles { x: -10.0, y: 0.0, z: -10.0 }
+    pub right_arm: Angles = Angles { x: -15.0, y: 0.0, z: 10.0 }
+    pub left_leg: Angles = Angles { x: -1.0, y: 0.0, z: -1.0 }
+    pub right_leg: Angles = Angles { x: 1.0, y: 0.0, z: 1.0 }
+}
+
+@derive(Copy, Eq)
+pub struct Angles { pub x: f32, pub y: f32, pub z: f32 }
+
+/// A second hit within so many ticks breaks it.
+priv const WOBBLES: u64 = 5
+priv const STAND_HEALTH: f32 = 20.0
+priv const STAND_GRAVITY: f64 = 0.08
+/// Falls longer than this are heard. They do no harm.
+priv const SAFE_FALL: f64 = 3.0
+/// `Stand.locked` has the slots that keep their items from this bit on, and those that take none.
+priv const KEEPS: u32 = 8
+priv const REFUSES: u32 = 16
+/// How saves call the slots in `WORN`.
+priv const WORN_NAMES: [str; 6] = ["mainhand", "offhand", "head", "chest", "legs", "feet"]
+
+pub fn Stand.new() -> Stand { Stand { life: combat.Life.new(STAND_HEALTH), worn: Vec.filled(WORN.len, .None) } }
+
+priv fn place_in_worn(slot: gamedata.EquipmentSlot) -> u64 { WORN.find_index({ each => each == slot }) ?? 0 }
+
+/// The slot's bit in the three parts of `Stand.locked`.
+priv fn lock_bit(slot: gamedata.EquipmentSlot) -> u32 {
+    match slot {
+        .Mainhand => 0,
+        .Feet => 1,
+        .Legs => 2,
+        .Chest => 3,
+        .Head => 4,
+        .Offhand => 5,
+        .Body | .Saddle => 6,
+    }
+}
+
+priv fn Stand.has_lock(stand: Stand, slot: gamedata.EquipmentSlot, kind: u32) -> bool {
+    stand.locked >> (lock_bit(slot) + kind) & 1 == 1
+}
+
+priv fn Stand.is_closed(stand: Stand, slot: gamedata.EquipmentSlot) -> bool {
+    stand.has_lock(slot, 0) || slot is .Mainhand | .Offhand && !stand.arms
+}
+
+priv fn Stand.has(stand: Stand, slot: gamedata.EquipmentSlot) -> bool { stand.worn[place_in_worn(slot)] is .Some(_) }
+
+/// Where an item goes. What has no place of its own goes in the hand.
+priv fn Stand.slot_for(stand: Stand, item: gamedata.Item) -> gamedata.EquipmentSlot {
+    let .Some(slot) = item.equipment_slot() else { return .Mainhand }
+    if slot is .Body | .Saddle || stand.is_closed(slot) { .Mainhand } else { slot }
+}
+
+/// The slot that a click at some height means.
+priv fn Stand.slot_at(stand: Stand, height: f64) -> gamedata.EquipmentSlot {
+    let small = stand.small
+    let y = if small { height * 2.0 } else { height }
+    if y >= 0.1 && y < 0.1 + (if small { 0.8 } else { 0.45 }) && stand.has(.Feet) { return .Feet }
+    let chest = if small { 1.2 } else { 0.9 }
+    if y >= chest && y < 0.9 + (if small { 1.0 } else { 0.7 }) && stand.has(.Chest) { return .Chest }
+    if y >= 0.4 && y < 0.4 + (if small { 1.0 } else { 0.8 }) && stand.has(.Legs) { return .Legs }
+    if y >= 1.6 && stand.has(.Head) { return .Head }
+    if !stand.has(.Mainhand) && stand.has(.Offhand) { .Offhand } else { .Mainhand }
+}
+
+pub fn Stand.data(stand: Stand) -> Vec<protocol.EntityData> {
+    let flags = 0u8
+    if stand.life.burning > 0 { flags |= protocol.BURNING }
+    if stand.invisible { flags |= protocol.INVISIBLE }
+    let looks = 0u8
+    if stand.small { looks |= 1 }
+    if stand.arms { looks |= 4 }
+    if stand.no_plate { looks |= 8 }
+    if stand.marker { looks |= 16 }
+    let out: Vec<protocol.EntityData> = [
+        protocol.EntityData { index: protocol.FLAGS, value: .Byte(flags) }
+        protocol.EntityData { index: protocol.HEALTH, value: .Float(stand.life.health) }
+        protocol.EntityData { index: protocol.STAND_LOOKS, value: .Byte(looks) }
+    ]
+    let StandPose { head, body, left_arm, right_arm, left_leg, right_leg } = stand.pose
+    let index = protocol.STAND_POSE
+    for angles in [head, body, left_arm, right_arm, left_leg, right_leg] {
+        out.push(protocol.EntityData { index, value: .Angles { x: angles.x, y: angles.y, z: angles.z } })
+        index += 1
+    }
+    out
+}
+
+/// Puts a stand in the world and returns its id.
+pub fn Game.add_stand(mut game: Game, at: world.Vec3, yaw: f32, move stand: Stand) -> u32 {
+    let scale = if stand.marker { 0.0 } else if stand.small { 0.5 } else { 1.0 }
+    let id = game.add_entity(gamedata.entity.ARMOR_STAND, at, physics.ZERO, .Stand(stand))
+    if game.entities.find(id) is .Some(place) {
+        game.entities.list[place].body.width *= scale
+        game.entities.list[place].body.height *= scale
+        game.entities.list[place].rotation = world.Rotation { yaw, pitch: 0.0 }
+        game.entities.list[place].head_yaw = yaw
+        game.entities.list[place].seen = game.entities.list[place].now_seen()
+    }
+    id
+}
+
+/// Gives an entity the name of the item that it was.
+pub fn Entities.name_after(mut entities: Entities, id: u32, stack: items.ItemStack) {
+    let .Some(at) = entities.find(id) else { return }
+    if stack.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(.CustomName(.String(name))) {
+        entities.list[at].name = .Some(name.clone())
+    }
+}
+
+/// Uses an armor stand on a block. `.None` if the item is something else, or whether one stands there
+/// now.
+pub fn Game.set_up_stand(mut game: Game, who: u64, use_: protocol.BlockUse, stack: items.ItemStack) -> Option<bool> {
+    if stack.item != gamedata.item.ARMOR_STAND { return .None }
+    if use_.face is .Down { return .Some(false) }
+    let clicked = game.chunks.block(use_.pos) ?? world.AIR
+    let pos = if gamedata.facts(clicked).has(.Replaceable) { use_.pos } else { use_.pos.neighbor(use_.face) }
+    if !game.border.holds(pos) || game.chunks.block(pos) is .None { return .Some(false) }
+    let feet = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+    let kind = gamedata.entity.ARMOR_STAND
+    let room = physics.box_at(feet, kind.width().to_f64(), kind.height().to_f64())
+    if !physics.is_free(game.chunks, room) || !game.entities_touching(room).is_empty() { return .Some(false) }
+    // It stands on what is below, up to a block lower.
+    let above = world.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let down = world.Vec3 { x: 0.0, y: -2.0, z: 0.0 }
+    let drop = physics.reach(game.chunks, physics.shifted(room, above), down, 0.0, false)
+    let turn = ((wrapped(game.players[who].rotation.yaw - 180.0) + 22.5) / 45.0).floor() * 45.0
+    let id = game.add_stand(world.Vec3 { y: feet.y + 1.0 + drop.y, ..feet }, turn, Stand.new())
+    game.entities.name_after(id, stack)
+    if game.entities.find(id) is .Some(at) {
+        game.play_sound(protocol.Sound {
+            sound: gamedata.sound.ENTITY_ARMOR_STAND_PLACE
+            source: .Blocks, at: game.entities.list[at].body.position, volume: 0.75, pitch: 0.8
+        })
+    }
+    .Some(true)
+}
+
+/// Has a player dress or undress a stand. `height` is where they click it. Answers whether that changed
+/// something.
+pub fn Game.dress_stand(mut game: Game, who: u64, at: u64, hand: protocol.Hand, height: f64) -> bool {
+    let .Stand(stand) = game.entities.list[at].what else { return false }
+    if stand.marker || game.players[who].mode is .Spectator { return false }
+    let held = game.players[who].item_in(hand).to_owned()
+    let slot: gamedata.EquipmentSlot = .Mainhand
+    if held is .Some(stack) {
+        if stack.item == gamedata.item.NAME_TAG { return false }
+        slot = stand.slot_for(stack.item)
+        if stand.is_closed(slot) { return false }
+    } else {
+        let clicked = stand.slot_at(height)
+        if !stand.is_closed(clicked) { slot = clicked }
+        if !stand.has(slot) { return false }
+    }
+    let worn = stand.worn[place_in_worn(slot)].clone()
+    if stand.has_lock(slot, if worn is .Some(_) { KEEPS } else { REFUSES }) { return false }
+
+    let count = if held is .Some(stack) { stack.count } else { 0 }
+    let one: Option<items.ItemStack> = .None
+    if held is .Some(stack) { one = .Some(items.ItemStack { count: 1, ..stack.clone() }) }
+    let gives = !(game.players[who].mode is .Creative) || worn is .Some(_) || count == 0
+    if !gives {
+        game.put_on_stand(at, slot, one)
+    } else if count <= 1 {
+        game.put_on_stand(at, slot, one)
+        let place = hand_slot(game.players[who], hand)
+        game.players[who].inventory[place] = worn
+    } else {
+        // There is no room in the hand for what the stand has.
+        if worn is .Some(_) { return false }
+        game.put_on_stand(at, slot, one)
+        game.take_held(who, hand)
+    }
+    true
+}
+
+/// Has a dispenser put something on a stand in front of it. Answers whether that worked.
+pub fn Game.dress_stand_in(mut game: Game, space: gamedata.Box, part: gamedata.EquipmentSlot, stack: items.ItemStack) -> bool {
+    for at in game.entities.touching(space) {
+        let .Stand(stand) = game.entities.list[at].what else { continue }
+        if stand.is_closed(part) || stand.has(part) { continue }
+        game.put_on_stand(at, part, .Some(items.ItemStack { count: 1, ..stack.clone() }))
+        return true
+    }
+    false
+}
+
+priv fn Game.put_on_stand(mut game: Game, at: u64, slot: gamedata.EquipmentSlot, move stack: Option<items.ItemStack>) {
+    let id = game.entities.list[at].id
+    let packets = game.packets()
+    packets.equipment(id, slot, stack)
+    let .Some(stand) = game.entities.stand_at(at) else { return }
+    stand.worn[place_in_worn(slot)] = stack
+    game.entities.list[at].what = .Stand(stand)
+    game.send_to_watchers(id, packets)
+}
+
+/// All that a stand wears, for someone who sees it for the first time.
+pub fn Stand.write_equipment(stand: Stand, id: u32, mut out: protocol.Packets) {
+    for i in 0..WORN.len { if stand.worn[i] is .Some(_) { out.equipment(id, WORN[i], stand.worn[i]) } }
+}
+
+/// Hurts a stand. Answers whether an attacker feels that they hit something.
+pub fn Game.hurt_stand(mut game: Game, at: u64, damage: Damage) -> bool {
+    let .Some(stand) = game.entities.stand_at(at) else { return false }
+    if game.entities.list[at].gone { return false }
+    let by_mob = damage.cause is .Some(id) && game.is_mob(id)
+    if by_mob && !game.rules.on(.MobGriefing) { return false }
+    let kind = damage.kind
+    if gamedata.damage_tag.BYPASSES_INVULNERABILITY.contains(kind) {
+        game.entities.list[at].gone = true
+        return false
+    }
+    let by_player: Option<u64> = if damage.cause is .Some(id) { game.find_player(id) } else { .None }
+    let by_creative = game.is_creative(damage.cause)
+    let is_protected = (game.entities.list[at].rest.get_bool("Invulnerable") ?? false) && !by_creative
+    if is_protected || stand.invisible || stand.marker { return false }
+    if gamedata.damage_tag.IS_EXPLOSION.contains(kind) {
+        game.break_stand(at)
+        return false
+    }
+    if gamedata.damage_tag.IGNITES_ARMOR_STANDS.contains(kind) {
+        if stand.life.burning > 0 { game.wear_stand(at, 0.15) } else {
+            game.light_stand(at, 100)
+        }
+        return false
+    }
+    if gamedata.damage_tag.BURNS_ARMOR_STANDS.contains(kind) && stand.life.health > 0.5 {
+        game.wear_stand(at, 4.0)
+        return false
+    }
+    let kills = gamedata.damage_tag.ALWAYS_KILLS_ARMOR_STANDS.contains(kind)
+    if !kills && !gamedata.damage_tag.CAN_BREAK_ARMOR_STAND.contains(kind) { return false }
+    if by_player is .Some(who) && !(game.players[who].mode is .Survival | .Creative) { return false }
+    if by_creative {
+        // What it wears is gone too, as in vanilla.
+        game.stand_sound(at, gamedata.sound.ENTITY_ARMOR_STAND_BREAK)
+        game.show_splinters(at)
+        game.entities.list[at].gone = true
+        return true
+    }
+    let is_first = stand.hit_at is .None || stand.hit_at is .Some(hit) && game.age - hit > WOBBLES
+    if is_first && !kills {
+        stand.hit_at = .Some(game.age)
+        game.entities.list[at].what = .Stand(stand)
+        let id = game.entities.list[at].id
+        let packets = game.packets()
+        packets.entity_event(id, .StandHit)
+        game.send_to_watchers(id, packets)
+        return true
+    }
+    let name = game.entities.list[at].name.clone()
+    game.show_splinters(at)
+    if game.rules.on(.BlockDrops) {
+        let itself = items.ItemStack.new(gamedata.item.ARMOR_STAND)
+        if name is .Some(given) { itself.components.set(.CustomName(.String(given))) }
+        game.drop_from_block(game.entities.list[at].body.position.block(), itself)
+    }
+    game.break_stand(at)
+    true
+}
+
+/// Sets a stand on fire for at least so many ticks.
+pub fn Game.light_stand(mut game: Game, at: u64, ticks: i32) {
+    let .Some(stand) = game.entities.stand_at(at) else { return }
+    stand.life.ignite(ticks)
+    game.entities.list[at].what = .Stand(stand)
+    game.entities.list[at].changed = true
+}
+
+/// Takes health from a stand, which breaks before the last of it is gone.
+priv fn Game.wear_stand(mut game: Game, at: u64, amount: f32) {
+    let .Some(stand) = game.entities.stand_at(at) else { return }
+    stand.life.health -= amount
+    if stand.life.health <= 0.5 {
+        game.break_stand(at)
+        return
+    }
+    game.entities.list[at].what = .Stand(stand)
+    game.entities.list[at].changed = true
+}
+
+/// Breaks a stand. What it wears falls, but not the stand itself.
+priv fn Game.break_stand(mut game: Game, at: u64) {
+    let .Some(stand) = game.entities.stand_at(at) else { return }
+    game.stand_sound(at, gamedata.sound.ENTITY_ARMOR_STAND_BREAK)
+    let above = game.entities.list[at].body.position.block().neighbor(.Up)
+    for i in 0..stand.worn.len() {
+        let .Some(stack) = stand.worn[i].take() else { continue }
+        if !game.rules.on(.BlockDrops) || stack.enchantment_level(gamedata.enchantment.VANISHING_CURSE) > 0 { continue }
+        game.drop_from_block(above, stack)
+    }
+    game.entities.list[at].what = .Stand(stand)
+    game.entities.list[at].gone = true
+}
+
+priv fn Game.stand_sound(mut game: Game, at: u64, sound: u16) {
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[at].body.position })
+}
+
+priv fn Game.show_splinters(mut game: Game, at: u64) {
+    let body = game.entities.list[at].body
+    let side = body.width / 4.0
+    game.show_particles(protocol.ParticleCloud {
+        particle: protocol.Particle {
+            kind: gamedata.particle.BLOCK, options: .Block { state: gamedata.state.OAK_PLANKS }
+        }
+        at: world.Vec3 { y: body.position.y + body.height * 2.0 / 3.0, ..body.position }
+        spread: world.Vec3 { x: side, y: body.height / 4.0, z: side }
+        speed: 0.05
+        count: 10
+        force: false
+    })
+}
+
+pub fn Game.tick_stand(mut game: Game, at: u64) {
+    let .Stand(stand) = game.entities.list[at].what else { return }
+    if stand.marker { return }
+    let floats = stand.floats
+    let burnt = stand.life.burning > 0
+    let depth = game.entities.list[at].body.depth(game.chunks, game.entities.list[at].eye_height())
+    game.scorch_stand(at, depth)
+    if game.entities.list[at].gone { return }
+    if game.entities.list[at].what is .Stand(now) && now.life.burning > 0 != burnt { game.entities.list[at].changed = true }
+    if !floats { game.move_stand(at, depth) }
+}
+
+/// Fire around a stand, and on it.
+priv fn Game.scorch_stand(mut game: Game, at: u64, depth: physics.Depth) {
+    let body = game.entities.list[at].body
+    let touched = game.touched_blocks(body)
+    let was_burning = game.entities.list[at].what is .Stand(now) && now.life.burning > 0
+    let is_untouched = depth.lava == 0.0 && !touched.in_flames && touched.harms.is_empty()
+    if is_untouched && !was_burning { return }
+    let .Some(stand) = game.entities.stand_at(at) else { return }
+    let harms = touched.harms
+    if depth.lava > 0.0 {
+        stand.life.ignite(LAVA_BURNS)
+        harms.push(Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+    } else if stand.life.burn() {
+        harms.push(Damage { kind: gamedata.damage.ON_FIRE, amount: 1.0 })
+    }
+    if touched.in_flames { stand.life.touch_fire(FLAMES_BURN) }
+    if depth.water > 0.0 || game.is_rained_on(body) { stand.life.cool(0) }
+    game.entities.list[at].what = .Stand(stand)
+    for harm in harms { let _ = game.hurt_stand(at, harm) }
+}
+
+/// A stand falls, floats a little in water, and slides when it was pushed.
+priv fn Game.move_stand(mut game: Game, at: u64, depth: physics.Depth) {
+    let body = game.entities.list[at].body
+    let feet = body.position
+    let floor = game.chunks.block(world.Vec3 { y: feet.y - 0.500001, ..feet }.block()) ?? world.AIR
+    let slide = 0.91 * (if body.on_ground { gamedata.block_of(floor).friction().to_f64() } else { 1.0 })
+    // Vanilla lets things come to rest.
+    let v = body.velocity
+    body.velocity = world.Vec3 { x: settled(v.x), y: settled(v.y), z: settled(v.z) }
+    body.advance(game.chunks)
+    v = body.velocity
+    body.velocity = if depth.water > 0.0 {
+        world.Vec3 { x: v.x * 0.8, y: v.y * 0.8 - STAND_GRAVITY / 16.0, z: v.z * 0.8 }
+    } else if depth.lava > 0.0 {
+        world.Vec3 { x: v.x * 0.5, y: v.y * 0.5 - STAND_GRAVITY / 4.0, z: v.z * 0.5 }
+    } else {
+        world.Vec3 { x: v.x * slide, y: (v.y - STAND_GRAVITY) * 0.98, z: v.z * slide }
+    }
+    game.entities.list[at].body = body
+
+    let .Stand(stand) = game.entities.list[at].what else { return }
+    let fallen = if depth.water > 0.0 { 0.0 } else { stand.life.fallen + std.f64.max(feet.y - body.position.y, 0.0) }
+    if fallen == stand.life.fallen && !body.on_ground { return }
+    if fallen == 0.0 && stand.life.fallen == 0.0 { return }
+    if body.on_ground && fallen > SAFE_FALL { game.stand_sound(at, gamedata.sound.ENTITY_ARMOR_STAND_FALL) }
+    let .Some(now) = game.entities.stand_at(at) else { return }
+    now.life.fallen = if body.on_ground { 0.0 } else { fallen }
+    game.entities.list[at].what = .Stand(now)
+}
+
+/// A copy of the stand there, for changes.
+priv fn Entities.stand_at(entities: Entities, at: u64) -> Option<Stand> {
+    if entities.list[at].what is .Stand(stand) { .Some(stand.clone()) } else { .None }
+}
+
+pub fn Stand.add_fields(stand: Stand, mut out: nbt.Compound) {
+    add_life_fields(stand.life, mut out)
+    let worn = nbt.Compound.new()
+    for i in 0..WORN.len {
+        if stand.worn[i] is .Some(stack) { worn.insert(WORN_NAMES[i].clone(), .Compound(stack.to_nbt())) }
+    }
+    let _ = out.remove("equipment")
+    if !worn.is_empty() { out.insert("equipment", .Compound(worn)) }
+    out.insert("Invisible", nbt.Tag.from_bool(stand.invisible))
+    out.insert("Small", nbt.Tag.from_bool(stand.small))
+    out.insert("ShowArms", nbt.Tag.from_bool(stand.arms))
+    out.insert("DisabledSlots", .Int(stand.locked.to_i32()))
+    out.insert("NoBasePlate", nbt.Tag.from_bool(stand.no_plate))
+    if stand.marker { out.insert("Marker", nbt.Tag.from_bool(true)) }
+    let StandPose { head, body, left_arm, right_arm, left_leg, right_leg } = stand.pose
+    let pose = nbt.Compound.new()
+    for (name, part) in [
+        ("Head", head), ("Body", body), ("LeftArm", left_arm), ("RightArm", right_arm), ("LeftLeg", left_leg),
+        ("RightLeg", right_leg),
+    ] {
+        pose.insert(name.clone(), .List([.Float(part.x), .Float(part.y), .Float(part.z)]))
+    }
+    out.insert("Pose", .Compound(pose))
+}
+
+pub fn Stand.from_nbt(saved: nbt.Compound) -> Stand {
+    let stand = Stand.new()
+    restore_life(mut stand.life, saved)
+    if saved.get_compound_view("equipment") is .Some(worn) {
+        for i in 0..WORN.len {
+            if worn.get_compound_view(WORN_NAMES[i]) is .Some(tag) { stand.worn[i] = items.ItemStack.from_nbt(tag) }
+        }
+    }
+    stand.invisible = saved.get_bool("Invisible") ?? false
+    stand.small = saved.get_bool("Small") ?? false
+    stand.arms = saved.get_bool("ShowArms") ?? false
+    stand.no_plate = saved.get_bool("NoBasePlate") ?? false
+    stand.marker = saved.get_bool("Marker") ?? false
+    stand.floats = saved.get_bool("NoGravity") ?? false
+    stand.locked = (saved.get_i64("DisabledSlots") ?? 0).to_i32().to_u32()
+    if saved.get_compound_view("Pose") is .Some(pose) {
+        let usual = StandPose {}
+        stand.pose = StandPose {
+            head: angles(pose, "Head", usual.head)
+            body: angles(pose, "Body", usual.body)
+            left_arm: angles(pose, "LeftArm", usual.left_arm)
+            right_arm: angles(pose, "RightArm", usual.right_arm)
+            left_leg: angles(pose, "LeftLeg", usual.left_leg)
+            right_leg: angles(pose, "RightLeg", usual.right_leg)
+        }
+    }
+    stand
+}
+
+priv fn angles(pose: nbt.Compound, name: str, usual: Angles) -> Angles {
+    let .Some(tags) = pose.get_list_view(name) else { return usual }
+    if tags.len != 3 { return usual }
+    let x = tags[0].as_f64() ?? std.f64.NAN
+    let y = tags[1].as_f64() ?? std.f64.NAN
+    let z = tags[2].as_f64() ?? std.f64.NAN
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() { return usual }
+    Angles { x: (x % 360.0).to_f32(), y: (y % 360.0).to_f32(), z: (z % 360.0).to_f32() }
+}
