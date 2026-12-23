@@ -38,7 +38,8 @@ missing. It understands the names and values of the original. `ops.json`, `white
 `banned-players.json` and `banned-ips.json` have the original's format too, so you can copy them over.
 
 Type commands in the server's terminal, without the slash. `op NAME` makes a player an operator, who
-can then use commands in the game.
+can then use commands in the game. `stop` saves the world and ends the server. To copy a world in use,
+type `save-off` and `save-all` first and `save-on` afterwards.
 
 Without `--seed`, the server picks one and prints it. A world keeps the seed it began with, and a flat
 world stays flat.
