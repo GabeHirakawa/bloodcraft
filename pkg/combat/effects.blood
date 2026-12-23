@@ -1,0 +1,280 @@
+/// Status effects: how they start, stack, act and wear off. What they do to a body is up to the game.
+namespace combat
+
+/// How often clients hear of an effect that goes on, in ticks.
+priv const REMIND_EVERY: i32 = 600
+priv const FOREVER: i32 = -1
+
+/// One effect on a body.
+pub struct Active {
+    pub now: items.Effect
+    /// Weaker doses that outlast it and take over when it ends, strongest first.
+    pub waiting: Vec<items.Effect>
+}
+
+/// All effects on a body, at most one of each kind.
+pub struct Effects {
+    pub active: Vec<Active>
+    /// Set by every change. Whoever shows effects to clients clears it.
+    pub changed: bool
+}
+
+/// What a tick did to the effects.
+pub struct Passed {
+    /// The ids of those that wore off.
+    pub ended: Vec<u16>
+    /// Those that clients should hear of.
+    pub news: Vec<items.Effect>
+}
+
+pub fn Effects.new() -> Effects { Effects { active: [], changed: false } }
+
+priv fn Effects.place_of(effects: Effects, id: u16) -> Option<u64> {
+    effects.active.find_index { active => active.now.id == id }
+}
+
+pub fn Effects.has(effects: Effects, id: u16) -> bool { effects.place_of(id) is .Some(_) }
+
+/// Whether the body floats down, so that no fall hurts it.
+pub fn Effects.softens_falls(effects: Effects) -> bool {
+    effects.has(gamedata.effect.SLOW_FALLING) || effects.has(gamedata.effect.LEVITATION)
+}
+
+/// How strong an effect is, as players count: 1 for the weakest, and 0 without it.
+pub fn Effects.level(effects: Effects, id: u16) -> u32 {
+    match effects.place_of(id) {
+        .Some(at) => effects.active[at].now.amplifier.to_u32() + 1,
+        .None => 0,
+    }
+}
+
+/// The effect of this kind as it is now.
+pub fn Effects.find(effects: Effects, id: u16) -> Option<items.Effect> {
+    match effects.place_of(id) {
+        .Some(at) => .Some(effects.active[at].now),
+        .None => .None,
+    }
+}
+
+/// Adds a dose. A stronger one takes over, a weaker one that lasts longer waits. Answers whether the
+/// body feels any difference.
+pub fn Effects.add(mut effects: Effects, dose: items.Effect) -> bool {
+    let .Some(at) = effects.place_of(dose.id) else {
+        effects.active.push(Active { now: dose, waiting: [] })
+        effects.changed = true
+        return true
+    }
+    let doses: Vec<items.Effect> = [effects.active[at].now]
+    for each in effects.active[at].waiting { doses.push(each) }
+    let is_felt = take_dose(mut doses, dose)
+    effects.active[at].now = doses[0]
+    // One that only waits for now has to be there when the first one ends.
+    effects.active[at].waiting = doses.view_of()[1..doses.len()].to_vec()
+    if is_felt { effects.changed = true }
+    is_felt
+}
+
+/// Works a dose into those that a body has, strongest first. Answers whether the first one changed.
+priv fn take_dose(mut doses: Vec<items.Effect>, dose: items.Effect) -> bool {
+    let is_first_changed = false
+    for at in 0..doses.len() {
+        let now = doses[at]
+        let changed = false
+        let goes_on = false
+        if dose.amplifier > now.amplifier {
+            if is_shorter(dose, now) {
+                let behind = doses.view_of()[at + 1..doses.len()].to_vec()
+                doses.truncate(at + 1)
+                doses.push(now)
+                for each in behind { doses.push(each) }
+            }
+            now.amplifier = dose.amplifier
+            now.ticks = dose.ticks
+            changed = true
+        } else if is_shorter(now, dose) {
+            if dose.amplifier == now.amplifier {
+                now.ticks = dose.ticks
+                changed = true
+            } else {
+                goes_on = true
+            }
+        }
+        if changed || now.ambient && !dose.ambient {
+            now.ambient = dose.ambient
+            changed = true
+        }
+        if now.particles != dose.particles || now.icon != dose.icon {
+            now.particles = dose.particles
+            now.icon = dose.icon
+            changed = true
+        }
+        doses[at] = now
+        if at == 0 { is_first_changed = changed }
+        if !goes_on { return is_first_changed }
+    }
+    doses.push(dose)
+    is_first_changed || doses.len() == 1
+}
+
+priv fn is_shorter(one: items.Effect, other: items.Effect) -> bool {
+    one.ticks != FOREVER && (one.ticks < other.ticks || other.ticks == FOREVER)
+}
+
+/// Ends an effect, with all that waits behind it. Answers whether there was one.
+pub fn Effects.remove(mut effects: Effects, id: u16) -> bool {
+    let .Some(at) = effects.place_of(id) else { return false }
+    let _ = effects.active.try_remove(at)
+    effects.changed = true
+    true
+}
+
+/// Ends all effects and answers which there were.
+pub fn Effects.clear(mut effects: Effects) -> Vec<u16> {
+    let ended = [active.now.id for active in effects.active]
+    if !ended.is_empty() { effects.changed = true }
+    effects.active = []
+    ended
+}
+
+/// The effects that do something in this tick, in the life of a body that is `age` ticks old.
+pub fn Effects.acting(effects: Effects, age: u64) -> Vec<items.Effect> {
+    let acting: Vec<items.Effect> = []
+    for active in effects.active {
+        let clock = if active.now.ticks == FOREVER { age } else { active.now.ticks.to_u64() }
+        if acts(active.now, clock) { acting.push(active.now) }
+    }
+    acting
+}
+
+/// Stronger poison and the like act more often.
+priv fn acts(effect: items.Effect, clock: u64) -> bool {
+    let every: u64 = match effect.id {
+        gamedata.effect.POISON => 25,
+        gamedata.effect.REGENERATION => 50,
+        gamedata.effect.WITHER => 40,
+        gamedata.effect.HUNGER => return true,
+        id => return gamedata.is_instant(id),
+    }
+    // Shifting by 64 or more would trap, and nothing is left long before that.
+    let pause = every >> std.num.min(effect.amplifier.to_u64(), 63)
+    pause == 0 || clock % pause == 0
+}
+
+/// Lets a tick pass.
+pub fn Effects.pass(mut effects: Effects) -> Passed {
+    let passed = Passed { ended: [], news: [] }
+    if effects.active.is_empty() { return passed }
+    for active in mut effects.active {
+        for waiting in mut active.waiting { count_down(mut waiting) }
+        count_down(mut active.now)
+        if active.now.ticks == 0 {
+            if active.waiting.try_remove(0) is .Some(next) {
+                active.now = next
+                effects.changed = true
+                passed.news.push(next)
+            } else {
+                passed.ended.push(active.now.id)
+            }
+        } else if active.now.ticks % REMIND_EVERY == 0 {
+            passed.news.push(active.now)
+        }
+    }
+    if !passed.ended.is_empty() {
+        effects.active.retain { active => active.now.ticks != 0 }
+        effects.changed = true
+    }
+    passed
+}
+
+priv fn count_down(mut effect: items.Effect) { if effect.ticks > 0 { effect.ticks -= 1 } }
+
+/// Whether bodies of this kind never get an effect.
+pub fn is_immune(kind: gamedata.EntityType, effect: u16) -> bool {
+    let immune = match effect {
+        gamedata.effect.INFESTED => gamedata.entity_tag.IMMUNE_TO_INFESTED,
+        gamedata.effect.FREEZING => gamedata.entity_tag.IMMUNE_TO_FREEZING,
+        gamedata.effect.OOZING => gamedata.entity_tag.IMMUNE_TO_OOZING,
+        gamedata.effect.REGENERATION => gamedata.entity_tag.IMMUNE_TO_REGENERATION,
+        gamedata.effect.POISON => gamedata.entity_tag.IMMUNE_TO_POISON,
+        gamedata.effect.WITHER => gamedata.entity_tag.IMMUNE_TO_WITHER,
+        gamedata.effect.WEAKNESS => gamedata.entity_tag.IMMUNE_TO_WEAKNESS,
+        _ => return false,
+    }
+    immune.contains(kind.id)
+}
+
+/// What a dose of instant health or harming does.
+@derive(Copy, Eq, Show)
+pub enum Remedy { Heals(f32), Hurts(f32) }
+
+/// `share` is how much of the dose arrived. The undead take these the other way round.
+pub fn remedy(effect: items.Effect, kind: gamedata.EntityType, share: f64) -> Remedy {
+    let is_inverted = gamedata.entity_tag.INVERTED_HEALING_AND_HARM.contains(kind.id)
+    let strength = std.num.min(effect.amplifier.to_u32(), 24)
+    if (effect.id == gamedata.effect.INSTANT_HEALTH) != is_inverted {
+        .Heals((share * (4u32 << strength).to_f64() + 0.5).floor().to_f32())
+    } else {
+        .Hurts((share * (6u32 << strength).to_f64() + 0.5).floor().to_f32())
+    }
+}
+
+/// What the lungs do under water with these effects.
+@derive(Copy, Eq, Show)
+pub enum Breath { Runs, Rests, Returns }
+
+pub fn Effects.breath(effects: Effects) -> Breath {
+    if effects.has(gamedata.effect.WATER_BREATHING) || effects.has(gamedata.effect.CONDUIT_POWER) { return .Returns }
+    if effects.has(gamedata.effect.BREATH_OF_THE_NAUTILUS) { .Rests } else { .Runs }
+}
+
+/// How much faster or slower the body mines, as a factor.
+pub fn Effects.mining_factor(effects: Effects) -> f32 {
+    let haste = std.num.max(effects.level(gamedata.effect.HASTE), effects.level(gamedata.effect.CONDUIT_POWER))
+    let factor = 1.0 + haste.to_f32() * 0.2
+    for _ in 0..effects.level(gamedata.effect.MINING_FATIGUE) { factor *= 0.3 }
+    factor
+}
+
+/// What is left of a hit for a body with the resistance effect.
+pub fn Effects.after_resistance(effects: Effects, damage: u16, amount: f32) -> f32 {
+    let level = effects.level(gamedata.effect.RESISTANCE)
+    let goes_through = gamedata.damage_tag.BYPASSES_EFFECTS.contains(damage)
+        || gamedata.damage_tag.BYPASSES_RESISTANCE.contains(damage)
+    if level == 0 || goes_through { return amount }
+    if level >= 5 { 0.0 } else { amount * (25 - level * 5).to_f32() / 25.0 }
+}
+
+/// An attribute on its way through the three kinds of modifiers.
+@derive(Copy)
+pub struct Attribute { added: f64, more: f64, times: f64 }
+
+/// `base` is what a bare body has.
+pub fn Attribute.of(base: f64) -> Attribute { Attribute { added: base, more: 0.0, times: 1.0 } }
+
+pub fn Attribute.modify(mut value: Attribute, operation: gamedata.ModifierOperation, amount: f64) {
+    match operation {
+        .AddValue => value.added += amount,
+        .AddMultipliedBase => value.more += amount,
+        .AddMultipliedTotal => value.times *= 1.0 + amount,
+    }
+}
+
+pub fn Attribute.total(value: Attribute) -> f64 { value.added * (1.0 + value.more) * value.times }
+
+/// One of the attributes in `gamedata.attribute` of a body with nothing but these effects.
+pub fn Effects.attribute(effects: Effects, attribute: u16, base: f64) -> f64 {
+    if effects.active.is_empty() { return base }
+    let value = Attribute.of(base)
+    effects.modify(attribute, mut value)
+    value.total()
+}
+
+/// Applies what the effects do to one of the attributes in `gamedata.attribute`.
+pub fn Effects.modify(effects: Effects, attribute: u16, mut value: Attribute) {
+    for active in effects.active {
+        for change in gamedata.effect_modifiers(active.now.id) {
+            if change.attribute != attribute { continue }
+            value.modify(change.operation, change.amount * (active.now.amplifier.to_f64() + 1.0))
+        }
+    }
+}

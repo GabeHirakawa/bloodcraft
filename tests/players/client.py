@@ -279,6 +279,8 @@ class Player:
         #: The messages on the player's own death screens.
         self.deaths: list[str] = []
         self.levels = 0
+        #: Our own status effects: the amplifier and the ticks that each had left when we heard of it.
+        self.effects: dict[int, tuple[int, int]] = {}
         self._changed = asyncio.Condition()
         self._failure: BaseException | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -619,6 +621,17 @@ class Player:
     def _play_set_health(self, r: Reader) -> None:
         self.vitals.append((r.f32(), r.varint(), r.f32()))
 
+    def _play_update_mob_effect(self, r: Reader) -> None:
+        entity, effect, amplifier, ticks = r.varint(), r.varint(), r.varint(), r.varint()
+        r.u8()  # How to show it.
+        if entity == self.entity_id:
+            self.effects[effect] = (amplifier, ticks)
+
+    def _play_remove_mob_effect(self, r: Reader) -> None:
+        entity, effect = r.varint(), r.varint()
+        if entity == self.entity_id:
+            self.effects.pop(effect, None)
+
     def _play_set_experience(self, r: Reader) -> None:
         r.f32()  # How full the bar is.
         self.levels = r.varint()
@@ -826,6 +839,11 @@ class Player:
             elif component == known["banner_patterns"]:
                 # Patterns count from 1, because 0 would be one that is described in full.
                 stack = replace(stack, layers=tuple(r.many(lambda: (r.varint() - 1, r.varint()))))
+            elif component == known["potion_contents"]:
+                r.optional(r.varint), r.optional(r.i32)
+                if r.varint():
+                    raise WireError("test players cannot read potions with effects of their own")
+                r.optional(r.string)
             elif component == known["bundle_contents"]:
                 stack = replace(stack, contents=tuple(r.many(lambda: self._stack(r, r.varint(), r.varint()))))
             else:
@@ -993,6 +1011,15 @@ class Player:
     def hold(self, item: int) -> None:
         """Put one creative item in the first hotbar slot and select it."""
         self.set_creative(36, item, 1)
+        self.select(0)
+
+    def hold_potion(self, item: int, potion: int) -> None:
+        """Like `hold`, for a bottle with one of the registered potions in it."""
+        # The potion, then no color, no effects and no name of its own.
+        contents = Writer().boolean(True).varint(potion).boolean(False).varint(0).boolean(False)
+        body = Writer().i16(36).varint(1).varint(item).varint(1).varint(0)
+        body.varint(protocol.COMPONENTS["potion_contents"]).varint(len(contents.bytes())).raw(contents.bytes())
+        self.connection.send("set_creative_mode_slot", body)
         self.select(0)
 
     def throw(self, item: int, count: int) -> None:

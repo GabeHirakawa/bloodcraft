@@ -656,6 +656,46 @@ async def _workshop(player: Player) -> Position:
 
 
 @scenario
+async def golden_apple(target: Target) -> None:
+    """A golden apple gives its effects, and milk takes them away."""
+    async with target.player("eater") as eater:
+        effects = protocol.EFFECTS
+        eater.hold(protocol.ITEMS["golden_apple"])
+        await eater.settle(0.2)
+        eater.use(0, 0)
+        await eater.wait_for(lambda: len(eater.effects) == 2, "the effects of the apple")
+        wanted = {effects["regeneration"]: (1, 100), effects["absorption"]: (0, 2400)}
+        expect(eater.effects == wanted, f"the apple gave {eater.effects}")
+        eater.hold(protocol.ITEMS["milk_bucket"])
+        await eater.settle(0.2)
+        eater.use(0, 0)
+        await eater.wait_for(lambda: not eater.effects, "the milk to end the effects")
+
+
+@scenario
+async def splash_potions(target: Target) -> None:
+    """A splash potion works where it breaks, and a lingering one leaves a cloud."""
+    async with target.player("brewer") as brewer:
+        x, ground, z = await _workshop(brewer)
+        speed = protocol.EFFECTS["speed"]
+        await brewer.walk_to(x + 0.5, ground + 1, z + 0.5, lands=True)
+        brewer.hold_potion(protocol.ITEMS["splash_potion"], protocol.POTIONS["swiftness"])
+        await brewer.settle(0.2)
+        brewer.use(0, 90)
+        await brewer.wait_for(lambda: speed in brewer.effects, "the potion to work")
+        level, ticks = brewer.effects[speed]
+        expect(level == 0 and 2700 < ticks <= 3600, f"the potion gave level {level} for {ticks} ticks")
+
+        brewer.effects.clear()
+        brewer.hold_potion(protocol.ITEMS["lingering_potion"], protocol.POTIONS["harming"])
+        await brewer.settle(0.2)
+        brewer.use(0, 90)
+        find = lambda: next((e for e in brewer.entities.values() if e.kind == protocol.CLOUD_ENTITY), None)
+        cloud = await brewer.wait_for(find, "the cloud")
+        expect(abs(cloud.position[1] - ground - 1) < 0.5, f"the cloud is at {cloud.position}")
+
+
+@scenario
 async def falling_sand(target: Target) -> None:
     """Sand that loses its support falls as an entity and lies down as a block."""
     async with target.player("digger") as digger:
