@@ -345,7 +345,7 @@ async def stays_connected(target: Target) -> None:
 async def _face_off(attacker: Player, victim: Player) -> None:
     """Puts one player a block and a half in front of the other, on open ground."""
     await attacker.settle(1)
-    x, ground, z = _clearing(attacker)
+    x, ground, z = await _clearing(attacker)
     await asyncio.gather(
         attacker.walk_to(x + 0.5, ground + 1, z - 0.5, lands=True), victim.walk_to(x + 0.5, ground + 1, z + 1, lands=True)
     )
