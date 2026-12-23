@@ -827,6 +827,28 @@ async def _face_off(attacker: Player, victim: Player) -> None:
         await victim.settle(1)
 
 
+@scenario
+async def operator_shield(target: Target) -> None:
+    """A shield stops a punch from the front, but not one from behind."""
+    async with target.operator() as fighter, target.player("guard") as guard:
+        assert fighter.entity_id is not None and guard.entity_id is not None
+        await _face_off(fighter, guard)
+        guard.hold(protocol.ITEMS["shield"])
+        await guard.settle(0.3)
+        fighter.command(f"gamemode survival {guard.name}")
+        await guard.wait_for(lambda: guard.game_mode == 0, "survival mode")
+        guard.use(180, 0)
+        await guard.settle(0.5)
+        fighter.attack(guard.entity_id)
+        await guard.settle(0.7)
+        expect(not guard.hits, f"the shield let {guard.hits} through")
+        guard.look(0, 0)
+        await guard.settle(0.2)
+        fighter.attack(guard.entity_id)
+        hit = (guard.entity_id, "player_attack", fighter.entity_id)
+        await guard.wait_for(lambda: hit in guard.hits, "the punch in the back")
+
+
 @survival_scenario
 async def fist_fight(target: Target) -> None:
     """A punch costs half a heart and pushes its victim; one right after it does nothing."""
