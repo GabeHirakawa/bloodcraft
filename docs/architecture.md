@@ -90,7 +90,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `WorldgenData.from_server_jar` finds the files in the jar's bytes. Then make one `WorldGenerator`
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
-  `main.blood` is the one place that decides the seed.
+  `main.blood` is the one place that decides the seed. A world remembers its seed and whether it is
+  flat, so the server refuses to mix the two.
 - Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
   biomes of nearby chunks, so a worker is fastest on chunks next to each other.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
@@ -179,7 +180,9 @@ second and never waits for a socket or a disk.
 sockets <-> network task <-> channels <-> game task <-> channels <-> workers
             framing,                      ticks,                     terrain, disk,
             compression,                  rules                      chunk encoding
-            encryption
+            encryption                      ^
+                                            |
+                                         channels <-> disk task: saves
 ```
 
 - The network task turns bytes into typed packets and hands them over in order. It drops a connection
@@ -188,9 +191,16 @@ sockets <-> network task <-> channels <-> game task <-> channels <-> workers
   seconds. The session waits in between and the network task goes on.
 - Workers get owned values and give back owned values. The game task installs a loaded chunk at the
   start of a tick.
+- One disk task does every write in the order that the game asked, and reads players' saves, so whoever
+  leaves and comes straight back gets what was just written. Workers read chunks themselves; the
+  `ChunkMap` never asks for one that is still being saved.
+- Chunks with changes are saved in turn within 30 seconds and when nobody needs them any more. Players
+  are saved every 30 seconds and when they leave.
+- SIGINT, SIGTERM or `game.stopping = true` end the server: it sends everyone away and waits until the
+  world is saved.
 
 The code is in `apps/bloodcraft`: `network.blood` and `session.blood` for connections,
-`workers.blood` for jobs, `game.blood` for the tick, and `messages.blood` for all that passes between
+`workers.blood` and `disk.blood` for jobs, `game.blood` for the tick, and `messages.blood` for all that passes between
 tasks. `Game` does no I/O: tests hand it messages and read its outbox.
 
 ### Adding game rules
@@ -222,4 +232,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 - Build a packet once with `game.packets()` and append it to everyone who needs it. For what happens
   to an entity, `send_to_watchers` does that.
 - New packets go in `pkg/protocol`: clientbound ones as methods of `Packets`, in a file per subject.
+- What has to survive a restart goes in the save. A field of a chunk goes through `ChunkSystems` in
+  `chunks.blood`, one of a player through `Player.restore` and `Player.to_saved`, and one of the world
+  through `WorldState`.
 - Nothing in a tick may wait. Hand slow work to the workers as a `ChunkJob`.

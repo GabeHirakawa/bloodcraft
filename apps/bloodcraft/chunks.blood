@@ -1,130 +1,181 @@
-/// The loaded part of the world.
+/// The loaded part of the world, and the packets that show it to players.
 namespace bloodcraft
 
-/// Chunks that are loaded, and the traffic with the workers who load and encode them.
+/// Chunks that workers may have in hand at once. The rest wait in the `ChunkMap`, which forgets those
+/// that nobody needs any more, so a player who flies past does not leave a long queue behind.
+priv const MAX_LOADING: u64 = 128
+/// Every chunk with changes is saved within this many ticks.
+priv const AUTOSAVE_TICKS: u64 = 30 * TICKS_PER_SECOND
+
 pub struct ChunkStore {
-    priv loaded: Map<world.ChunkPos, LoadedChunk>
-    /// Asked for and not here yet.
-    priv requested: Set<world.ChunkPos>
-    /// Blocks that changed since the last `take_changes`.
-    priv changes: Vec<world.BlockPos>
+    priv map: chunks.ChunkMap
+    /// The last packet of each chunk that someone asked for.
+    priv packets: Map<world.ChunkPos, ChunkPacket>
+    /// Chunks whose packet a worker is building.
+    priv encoding: Set<world.ChunkPos>
+    priv loading: u64
+    priv systems: ChunkSystems
     /// Jobs for the workers. The game loop sends them on.
     pub jobs: Vec<ChunkJob>
     priv threshold: u32
 }
 
-priv struct LoadedChunk {
-    chunk: world.Chunk
-    /// The chunk's packet, unless a block changed since.
-    packet: Option<Vec<u8>>
-    /// Counts block changes, to tell whether a finished packet is still true.
-    version: u64
-    /// A worker is building the packet.
-    encoding: bool
-    /// Differs from what loading it again would give.
-    edited: bool
+priv struct ChunkPacket {
+    /// The chunk's version that it shows.
+    version: u32
+    wire: Vec<u8>
+}
+
+/// What the systems of the game keep about chunks in a form of their own, such as containers or
+/// scheduled ticks. Give each a field here, and say below how it is saved.
+@derive(Copy)
+pub struct ChunkSystems {}
+
+impl chunks.LiveData for ChunkSystems {
+    fn add_fields(data: ChunkSystems, pos: world.ChunkPos, mut fields: nbt.Compound) {}
+    fn unloaded(mut data: ChunkSystems, pos: world.ChunkPos) {}
 }
 
 pub fn ChunkStore.new(threshold: u32) -> ChunkStore {
-    ChunkStore { loaded: [], requested: [], changes: [], jobs: [], threshold }
+    ChunkStore {
+        map: chunks.ChunkMap.new(world.OVERWORLD_HEIGHT)
+        packets: []
+        encoding: []
+        loading: 0
+        systems: ChunkSystems {}
+        jobs: []
+        threshold
+    }
 }
 
 /// The block at `pos`, or `.None` while its chunk is not loaded.
 pub fn ChunkStore.block(store: ChunkStore, pos: world.BlockPos) -> Option<world.BlockState> {
-    match store.loaded.get_view(pos.chunk()) {
-        .Some(entry) => .Some(entry.chunk.block(pos.x, pos.y, pos.z)),
-        .None => .None,
-    }
+    store.map.block_at(pos)
 }
 
 /// Whether the chunk is here, so that things in it can move.
-pub fn ChunkStore.is_loaded(store: ChunkStore, pos: world.ChunkPos) -> bool { store.loaded.contains(pos) }
+pub fn ChunkStore.is_loaded(store: ChunkStore, pos: world.ChunkPos) -> bool { store.map.get_view(pos) is .Some(_) }
 
 /// Stores a block and remembers to tell the players. Answers the block it replaced, or `.None` if
-/// nothing could change: the place is outside the world or its chunk is not loaded.
+/// nothing could change: the place is outside the world or its chunk is not ready.
 pub fn ChunkStore.set_block(
     mut store: ChunkStore,
     pos: world.BlockPos,
     state: world.BlockState,
 ) -> Option<world.BlockState> {
-    if !world.OVERWORLD_HEIGHT.contains(pos.y) { return .None }
-    let replaced: Option<world.BlockState> = .None
-    let _ = store.loaded.modify(pos.chunk()) { mut entry =>
-        let old = entry.chunk.set_block(pos.x, pos.y, pos.z, state)
-        if old != state {
-            entry.packet = .None
-            entry.version += 1
-            entry.edited = true
-        }
-        replaced = .Some(old)
-    }
-    if replaced is .Some(old) && old != state { store.changes.push(pos) }
-    replaced
+    store.map.set_block(pos, state)
 }
 
 /// Every place where a block changed since the last call, each once.
 pub fn ChunkStore.take_changes(mut store: ChunkStore) -> Vec<world.BlockPos> {
-    let changes: Vec<world.BlockPos> = []
-    std.mem.swap(mut changes, mut store.changes)
-    changes.sort()
-    changes.dedup()
-    changes
+    let blocks: Vec<world.BlockPos> = []
+    for change in store.map.take_changes() { blocks.append_copy(change.blocks) }
+    blocks.sort()
+    blocks.dedup()
+    blocks
 }
 
-/// The packet of a chunk if it is ready. If not, gets a worker to make it so.
+/// Keeps a chunk loaded until `release`, which has to follow once for every `want`.
+pub fn ChunkStore.want(mut store: ChunkStore, pos: world.ChunkPos) { store.map.want(pos) }
+
+pub fn ChunkStore.release(mut store: ChunkStore, pos: world.ChunkPos) { store.map.release(pos) }
+
+/// The packet of a wanted chunk if it is ready. If not, gets a worker to make it so.
 pub fn ChunkStore.packet(mut store: ChunkStore, pos: world.ChunkPos) -> Option<Vec<u8>> {
-    let found: Option<Vec<u8>> = .None
-    let job: Option<ChunkJob> = .None
-    let is_loaded = store.loaded.contains(pos)
-    if is_loaded {
-        let _ = store.loaded.modify(pos) { mut entry =>
-            if entry.packet is .Some(packet) {
-                found = .Some(packet.clone())
-            } else if !entry.encoding {
-                entry.encoding = true
-                job = .Some(.Encode { chunk: entry.chunk.clone(), version: entry.version })
-            }
-        }
-    } else if !store.requested.contains(pos) {
-        store.requested.insert(pos)
-        job = .Some(.Load(pos))
+    // The light at the edges is not final before the neighbors are there.
+    if !store.map.is_ready(pos) { return .None }
+    let .Some(entry) = store.map.get_view(pos) else { return .None }
+    if store.packets.get_view(pos) is .Some(packet) && packet.version == entry.version {
+        return .Some(packet.wire.clone())
     }
-    if job.take() is .Some(work) { store.jobs.push(work) }
-    found
+    if !store.encoding.contains(pos) {
+        let snapshot = ChunkSnapshot.of(entry)
+        store.encoding.insert(pos)
+        store.jobs.push(.Encode { snapshot })
+    }
+    .None
 }
 
 /// Takes in what a worker finished.
 pub fn ChunkStore.install(mut store: ChunkStore, move result: ChunkResult) {
     match move result {
-        .Loaded { chunk, packet } => {
-            let pos = chunk.pos
-            store.requested.remove(pos)
-            store.loaded.insert(pos, LoadedChunk {
-                chunk
-                packet: .Some(packet)
-                version: 0
-                encoding: false
-                edited: false
-            })
+        .Loaded(prepared) => {
+            store.loading -= 1
+            store.map.install(move prepared)
         }
-        .Encoded { pos, version, packet } => {
-            let threshold = store.threshold
-            let _ = store.loaded.modify(pos) { mut entry =>
-                entry.encoding = false
-                // In a chunk that never rests, every packet would come back too late. Building one
-                // here costs the game loop some milliseconds, but players do get the chunk.
-                entry.packet = .Some(
-                    if entry.version == version { packet } else { encode_chunk(entry.chunk, threshold) }
-                )
+        .Unread(pos) => {
+            store.loading -= 1
+            store.map.load_failed(pos)
+        }
+        .Encoded { pos, version, wire } => {
+            store.encoding.remove(pos)
+            let .Some(entry) = store.map.get_view(pos) else { return }
+            // In a chunk that never rests, every packet would come back too late. Building one here
+            // costs the game loop some time, but players do get the chunk.
+            let packet = if entry.version == version {
+                ChunkPacket { version, wire }
+            } else {
+                ChunkPacket { version: entry.version, wire: encode_chunk(ChunkSnapshot.of(entry), store.threshold) }
             }
+            store.packets.insert(pos, packet)
         }
     }
 }
 
-/// Drops chunks that `keep` does not want. Edited ones stay, because nothing saves them yet.
-pub fn ChunkStore.unload(mut store: ChunkStore, keep: world.ChunkPos -> bool) {
-    store.loaded.retain { pos, entry => entry.edited || entry.encoding || keep(pos) }
+/// The disk has a chunk now.
+pub fn ChunkStore.saved(mut store: ChunkStore, pos: world.ChunkPos) { store.map.saved(pos) }
+
+/// The disk refused a chunk. `retry` tries again.
+pub fn ChunkStore.save_failed(mut store: ChunkStore, move chunk: anvil.SavedChunk) {
+    store.map.save_failed(move chunk)
+}
+
+/// Tries again what the disk refused.
+pub fn ChunkStore.retry(mut store: ChunkStore) { store.map.retry() }
+
+/// Queues saves for this tick's share of the chunks.
+pub fn ChunkStore.autosave(mut store: ChunkStore) {
+    store.map.save_next(store.map.loaded_count() / AUTOSAVE_TICKS + 1, store.systems)
+}
+
+/// Queues saves for all chunks with changes, before the server stops.
+pub fn ChunkStore.save_all(mut store: ChunkStore) {
+    store.map.save_next(store.map.loaded_count(), store.systems)
+}
+
+/// Saves that the disk has not answered yet.
+pub fn ChunkStore.saves_left(store: ChunkStore) -> u64 { store.map.saves_left() }
+
+/// Chunks that are not on the disk as they are here, once `saves_left` is 0.
+pub fn ChunkStore.unsaved_left(store: ChunkStore) -> u64 { store.map.unsaved_left() }
+
+/// Hands out the work that the chunks need: loads for the workers, and saves into `disk`.
+pub fn ChunkStore.queue_work(mut store: ChunkStore, mut disk: Vec<DiskJob>, game_time: i64) {
+    while store.loading < MAX_LOADING {
+        match store.map.next_job() {
+            .Some(.Load { pos }) => {
+                store.loading += 1
+                store.jobs.push(.Load(pos))
+            }
+            .Some(.Save { chunk }) => disk.push(.SaveChunk { chunk, game_time }),
+            .None => break,
+        }
+    }
+}
+
+/// Hands out all saves and drops the loads, when the server stops.
+pub fn ChunkStore.queue_saves(mut store: ChunkStore, mut disk: Vec<DiskJob>, game_time: i64) {
+    while store.map.next_job() is .Some(job) {
+        if job is .Save { chunk } { disk.push(.SaveChunk { chunk, game_time }) }
+    }
+}
+
+/// Drops chunks that nobody wants. Those with changes are saved first.
+pub fn ChunkStore.unload(mut store: ChunkStore) {
+    store.map.unload_unused(mut store.systems)
+    let map = store.map
+    store.packets.retain { pos, _ => map.get_view(pos) is .Some(_) }
 }
 
 /// How many chunks are loaded.
-pub fn ChunkStore.len(store: ChunkStore) -> u64 { store.loaded.len() }
+pub fn ChunkStore.len(store: ChunkStore) -> u64 { store.map.loaded_count() }

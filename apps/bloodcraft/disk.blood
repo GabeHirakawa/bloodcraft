@@ -1,0 +1,183 @@
+/// The world's files. One task does everything here in the order it was asked, so that a player who
+/// comes straight back gets what was just saved, and region files have one writer. Chunks are read by
+/// the workers instead: `ChunkMap` never asks for a chunk that is still being saved.
+namespace bloodcraft
+
+pub enum DiskJob {
+    SaveChunk { chunk: anvil.SavedChunk, game_time: i64 }
+    LoadPlayer { who: ConnectionId, id: std.Uuid }
+    SavePlayer { id: std.Uuid, player: anvil.SavedPlayer }
+    SaveLevel { state: WorldState }
+}
+
+pub enum DiskResult {
+    ChunkSaved { pos: world.ChunkPos }
+    /// The chunk is not on the disk, so the game has to keep it.
+    ChunkFailed { chunk: anvil.SavedChunk }
+    /// `.None` for someone who never played here.
+    PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer> }
+    /// There is a save, but it cannot be read. Letting the player in would replace it.
+    PlayerDamaged { who: ConnectionId }
+}
+
+/// What the world remembers besides chunks and players.
+pub struct WorldState {
+    /// Not `initialized` in a new world, which takes the rest from the `Config`.
+    pub level: anvil.Level
+    pub clocks: Vec<anvil.Clock>
+    pub weather: anvil.Weather
+    pub rules: world.GameRules
+}
+
+pub fn WorldState.new(name: str) -> WorldState {
+    WorldState {
+        level: anvil.Level {
+            name: name.clone()
+            spawn: anvil.Spawn {
+                dimension: OVERWORLD, pos: .{ x: 0, y: 0, z: 0 }, rotation: .{ yaw: 0.0, pitch: 0.0 },
+            }
+        }
+        clocks: [anvil.Clock { id: OVERWORLD, total_ticks: MORNING }]
+        weather: anvil.Weather {}
+        rules: world.GameRules.new()
+    }
+}
+
+pub struct OpenedWorld {
+    pub state: WorldState
+    pub generation: anvil.Generation
+    /// Where the region files of the overworld are.
+    pub regions: str
+}
+
+/// Reads the world in `dir`, or starts one that is generated as `new` says. Hold `anvil.lock_world` meanwhile.
+pub fn open_world(dir: str, new: anvil.Generation) -> OpenedWorld
+    needs { std.sys.Fs } fails { std.sys.IoError, anvil.Error }
+{
+    let regions = anvil.region_dir(dir, OVERWORLD)?
+    std.sys.Fs.make_dir_all(regions)?
+    let name = std.path.file_name(dir) catch { std.NotFound { .. } => "world" }
+    let state = WorldState.new(name)
+    let .Some(level) = anvil.read_level(dir)? else {
+        // The level comes last: a world without one is new, whatever else is there.
+        anvil.write_generation(dir, new)?
+        return OpenedWorld { state, generation: new, regions }
+    }
+    state.level = level
+    // Every world has these. With a guess, the rest of the terrain would not fit.
+    let .Some(generation) = anvil.read_generation(dir)? else {
+        fail anvil.Error.BadField { name: "world_gen_settings" }
+    }
+    let clocks = anvil.read_clocks(dir)?
+    if !clocks.is_empty() { state.clocks = clocks }
+    if anvil.read_weather(dir)? is .Some(weather) { state.weather = weather }
+    if anvil.read_data(dir, GAME_RULES)? is .Some(saved) { read_rules(saved, mut state.rules) }
+    OpenedWorld { state, generation, regions }
+}
+
+priv const MORNING: i64 = 1000
+priv const GAME_RULES: str = "minecraft:game_rules"
+
+/// Takes over the rules that make sense. Like vanilla, leaves the others at their defaults.
+priv fn read_rules(saved: nbt.Compound, mut rules: world.GameRules) {
+    for entry in saved.entries_view() {
+        let .Some(rule) = world.GameRule.from_name(entry.name) else { continue }
+        let .Some(value) = entry.tag.as_i64() else { continue }
+        match rule.kind() {
+            .Flag => rules.set_flag(rule, value != 0),
+            .Number { min, max } => {
+                if value >= min.to_i64() && value <= max.to_i64() { rules.set_number(rule, value.to_i32()) }
+            }
+        }
+    }
+}
+
+/// Puts the rules in `saved`, which keeps those that only other versions know.
+priv fn write_rules(rules: world.GameRules, mut saved: nbt.Compound) {
+    for i in 0..world.GameRule.count() {
+        let rule = world.GameRule.of(i)
+        let tag: nbt.Tag = if rule.kind() is .Flag {
+            nbt.Tag.from_bool(rules.on(rule))
+        } else {
+            .Int(rules.number(rule))
+        }
+        saved.insert(rule.name(), tag)
+    }
+}
+
+/// Does jobs until the game closes `jobs`, and what was asked before that.
+pub fn run_disk(
+    world_dir: str,
+    regions: str,
+    jobs: std.sync.Channel<DiskJob>,
+    move results: std.sync.Sink<DiskResult>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer std.sync.Sink.release(move results)
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if do_disk_job(world_dir, regions, move job) is .Some(result) { let _ = results.try_send(move result) }
+    }
+}
+
+priv fn do_disk_job(world_dir: str, regions: str, move job: DiskJob) -> Option<DiskResult>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    match move job {
+        .SaveChunk { chunk, game_time } => {
+            let pos = chunk.chunk.pos
+            try {
+                anvil.save_chunk(regions, chunk, game_time, (now_ms / 1000).to_u32())?
+                .Some(.ChunkSaved { pos })
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("bloodcraft: cannot save the chunk at ${pos.x} ${pos.z} to $path: $kind")
+                    .Some(.ChunkFailed { chunk })
+                }
+                e => {
+                    std.sys.Stdio.eprintln("bloodcraft: cannot save the chunk at ${pos.x} ${pos.z}: $e")
+                    .Some(.ChunkFailed { chunk })
+                }
+            }
+        }
+        .LoadPlayer { who, id } => {
+            try {
+                .Some(.PlayerLoaded { who, player: anvil.read_player(world_dir, id)? })
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
+                    .Some(.PlayerDamaged { who })
+                }
+                e => {
+                    std.sys.Stdio.eprintln("bloodcraft: cannot read the player ${id.text()}: $e")
+                    .Some(.PlayerDamaged { who })
+                }
+            }
+        }
+        .SavePlayer { id, player } => {
+            try { anvil.write_player(world_dir, id, player)? } catch {
+                std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
+                e => std.sys.Stdio.eprintln("bloodcraft: cannot save the player ${id.text()}: $e")
+            }
+            .None
+        }
+        .SaveLevel { state } => {
+            try { save_state(world_dir, state, now_ms)? } catch {
+                std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
+                e => std.sys.Stdio.eprintln("bloodcraft: cannot save the world's state: $e")
+            }
+            .None
+        }
+    }
+}
+
+priv fn save_state(dir: str, state: WorldState, now_ms: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError, anvil.Error }
+{
+    let rules = anvil.read_data(dir, GAME_RULES)? ?? nbt.Compound.new()
+    write_rules(state.rules, mut rules)
+    anvil.write_data(dir, GAME_RULES, rules)?
+    anvil.write_clocks(dir, state.clocks)?
+    anvil.write_weather(dir, state.weather)?
+    anvil.write_level(dir, state.level, now_ms)?
+}

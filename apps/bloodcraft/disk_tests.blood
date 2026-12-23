@@ -1,0 +1,132 @@
+namespace bloodcraft
+
+priv const DIR: str = "/worlds/home"
+
+priv fn flat(seed: i64) -> anvil.Generation { anvil.Generation { seed, flat: true } }
+
+priv fn saved_player(x: f64) -> anvil.SavedPlayer {
+    anvil.SavedPlayer {
+        pos: .{ x, y: 70.0, z: -4.5 }, rotation: .{ yaw: 90.0, pitch: 10.0 }
+        dimension: OVERWORLD, game_mode: .Survival
+    }
+}
+
+test "a new world keeps its seed, and is new until its level is saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let opened = open_world(DIR, flat(77))?
+        assert opened.generation == flat(77) && !opened.state.level.initialized
+        assert opened.state.level.name == "home"
+
+        let state = move opened.state
+        state.level.initialized = true
+        state.level.game_time = 500
+        state.clocks[0].total_ticks = 6000
+        assert do_disk_job(DIR, opened.regions, .SaveLevel { state }) is .None
+
+        let again = open_world(DIR, flat(1234))?
+        assert again.generation == flat(77) && again.state.level.initialized
+        assert again.state.level.game_time == 500 && again.state.clocks[0].total_ticks == 6000
+    }
+}
+
+test "players come back, and a damaged one is not taken for a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let regions = open_world(DIR, flat(1))?.regions
+        let who = ConnectionId { raw: 3 }
+        let id = protocol.offline_id("Alice")
+        assert do_disk_job(DIR, regions, .LoadPlayer { who, id }) is .Some(.PlayerLoaded { player: .None, .. })
+        assert do_disk_job(DIR, regions, .SavePlayer { id, player: saved_player(8.0) }) is .None
+        match do_disk_job(DIR, regions, .LoadPlayer { who, id }) {
+            .Some(.PlayerLoaded { player: .Some(player), .. }) => { assert player.pos.x == 8.0 }
+            _ => { assert false }
+        }
+        std.sys.Fs.write("$DIR/players/data/${id.text()}.dat", b"broken")?
+        assert do_disk_job(DIR, regions, .LoadPlayer { who, id }) is .Some(.PlayerDamaged { .. })
+    }
+}
+
+/// Runs a tick and then does the other tasks' jobs, on a disk that remembers.
+priv fn step_on_disk(mut game: Game, regions: str, move messages: Vec<ToGame>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let source: ChunkSource = .Flat
+    game.tick(move messages, game.age * 50)
+    for job in move std.mem.replace(mut game.chunks.jobs, []) {
+        game.chunks.install(do_job(move job, regions, THRESHOLD, source, mut source.maker()))
+    }
+    write_all(mut game, regions)
+}
+
+priv fn write_all(mut game: Game, regions: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for job in move std.mem.replace(mut game.disk, []) {
+        if do_disk_job(DIR, regions, move job) is .Some(result) { game.install(move result) }
+    }
+}
+
+test "blocks, players, rules and time are as they were after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let config = Config { compression_threshold: THRESHOLD }
+        let opened = open_world(DIR, flat(5))?
+        let game = Game.new(config, opened.state)
+        step_on_disk(mut game, opened.regions, [joining(2, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, opened.regions, []) }
+        let ground = world.BlockPos { x: 2, y: -61, z: 2 }
+        let to = world.Vec3 { x: 2.5, y: -60.0, z: 0.5 }
+        let step = protocol.Movement { position: .Some(to), rotation: .None, on_ground: true }
+        step_on_disk(mut game, opened.regions, [
+            says(2, .TeleportAccepted(1)), says(2, .Move(step))
+            says(2, .BlockAction { action: .StartBreaking, pos: ground, face: .Up, sequence: 1 })
+        ])
+        assert game.chunks.block(ground) == .Some(world.AIR)
+        game.rules.set_flag(.KeepInventory, true)
+        game.players[0].mode = .Survival
+        game.players[0].vitals.add_points(100)
+        let level = game.players[0].vitals.level
+        assert level > 0
+        let age = game.time()
+        game.stop()
+        write_all(mut game, opened.regions)
+        assert game.chunks.saves_left() == 0
+
+        let again = open_world(DIR, flat(6))?
+        let game = Game.new(config, again.state)
+        assert game.time() == age
+        assert game.rules.on(.KeepInventory)
+        assert game.spawn == config.spawn
+        step_on_disk(mut game, again.regions, [joining(3, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, again.regions, []) }
+        assert game.players[0].position == to
+        assert game.players[0].mode is .Survival
+        assert game.players[0].vitals.level == level && game.players[0].vitals.total_experience == 100
+        assert game.chunks.block(ground) == .Some(world.AIR)
+    }
+}
+
+test "a player who comes back on another connection keeps what they did last" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let opened = open_world(DIR, flat(5))?
+        let game = Game.new(Config { compression_threshold: THRESHOLD }, opened.state)
+        step_on_disk(mut game, opened.regions, [joining(2, "Alice")])
+        step_on_disk(mut game, opened.regions, [])
+        game.players[0].position = world.Vec3 { x: 9.5, y: -60.0, z: 0.5 }
+        step_on_disk(mut game, opened.regions, [joining(3, "Alice")])
+        step_on_disk(mut game, opened.regions, [])
+        assert game.players[1].position.x == 9.5
+        // The old connection ends only now, and must not put the old state back.
+        game.players[1].position.x = 12.5
+        step_on_disk(mut game, opened.regions, [.Left(ConnectionId { raw: 3 })])
+        step_on_disk(mut game, opened.regions, [.Left(ConnectionId { raw: 2 })])
+        match do_disk_job(DIR, opened.regions, .LoadPlayer { who: ConnectionId { raw: 4 }, id: protocol.offline_id("Alice") }) {
+            .Some(.PlayerLoaded { player: .Some(player), .. }) => { assert player.pos.x == 12.5 }
+            _ => { assert false }
+        }
+    }
+}
+
+test "nobody whose save is damaged gets in" {
+    let game = new_game(Config { compression_threshold: THRESHOLD })
+    game.tick([joining(2, "Alice")], 0)
+    game.install(.PlayerDamaged(ConnectionId { raw: 2 }))
+    assert game.players.is_empty()
+    assert sent_to(mut game, 2) == [number(.Disconnect)]
+}
