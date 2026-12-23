@@ -157,8 +157,9 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   room's entrance, boxes, and fences that connect once everything stands. `mineshaft.blood`,
   `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
   two in `stronghold_rooms.blood` and `fortress_rooms.blood`. `temple.blood` places what is a single
-  building: desert pyramids, jungle temples and swamp huts. Ocean monuments and mansions are missing
-  (`Plan.Unknown`), and so are the villagers and what is in the chests.
+  building: desert pyramids, jungle temples and swamp huts. `monument.blood` lays out the maze in an ocean
+  monument, and `monument_rooms.blood` has its parts. Woodland mansions are missing (`Plan.Unknown`), and
+  so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -410,15 +411,18 @@ others in the same tick.
 
 1. **Messages from players.** `Game.handle` in `actions.blood` only sends each packet to the file
    that knows its rules.
-2. **The world moves on.** Time and weather, then players, scheduled and random block ticks,
-   and entities, all before `send_block_changes`.
-3. **Players hear about it**: changed blocks, entities that moved, chunks, pings.
+2. **The world moves on.** Time and weather, and then one dimension after another in
+   `Game.tick_dimension`: players, scheduled and random block ticks, and entities, all before
+   `send_block_changes`. A dimension without players and loaded chunks costs nothing.
+3. **Players hear about it**, at the end of their dimension's turn: changed blocks, entities that
+   moved, chunks. Then come pings and the time.
 4. `flush` hands every player's packets to the network task.
 
 Each system has a file of its own and touches the shared ones with a line or two:
 
 | System | File | Where it plugs in |
 |---|---|---|
+| Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
@@ -455,3 +459,19 @@ Each system has a file of its own and touches the shared ones with a line or two
   `chunks.blood`, one of a player through `Player.restore` and `Player.to_saved`, and one of the world
   through `WorldState`.
 - Nothing in a tick may wait. Hand slow work to the workers as a `ChunkJob`.
+
+### Dimensions
+
+`game.chunks`, `game.entities` and `game.border` belong to the dimension that the game works on,
+`game.here`. So most rules need not know that there are several.
+
+- `game.enter(dimension)` turns to another one. It swaps a few fields and costs next to nothing.
+  Whoever does it in the middle of something turns back afterwards. Packets of a player are handled in
+  their dimension; the console and new work start in the overworld.
+- `game.players` holds everyone. `player.is_here` says whether they are in the dimension that the game
+  works on, and `is_present`, `is_active` and `has_chunk` include that. A loop over the players that is about
+  a place has to ask one of them.
+- `Game.cross` moves a player over. Positions, packets and windows are up to its caller.
+- Jobs and results of the workers and the disk name their dimension, and `Vec`s with something for each
+  dimension go by `Dimension.index`.
+- Ask `game.here.height()` for the lowest and highest blocks, and `game.is_raining()` for the weather.
