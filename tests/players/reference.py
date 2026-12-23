@@ -1,0 +1,181 @@
+"""Mojang's own server, as the reference the test players are checked against.
+
+    python3 -m tests.players.reference DIR run --accept-eula -- COMMAND...
+    python3 -m tests.players.reference DIR extract
+
+`run` starts the server in DIR, runs COMMAND once it accepts players, and
+stops it. `extract` rewrites protocol.json from the server's own reports.
+The jar is downloaded into DIR from Mojang and must not be committed.
+Needs Java 25, from $JAVA_HOME or the PATH.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from . import client, protocol
+
+JAR_URL = "https://piston-data.mojang.com/v1/objects/{sha1}/server.jar"
+JAR_SHA1 = "20079a472e74225dc17f924ae69eb7710b372f58"  # 26.4.1
+PORT = 25570
+START_TIMEOUT = 180
+
+WORLD = "test-players-world"
+
+PROPERTIES = {
+    "level-name": WORLD,
+    "online-mode": "false",
+    "white-list": "false",
+    "enforce-secure-profile": "false",
+    "server-ip": "127.0.0.1",
+    "server-port": str(PORT),
+    "gamemode": "creative",
+    "difficulty": "peaceful",
+    "spawn-protection": "0",
+    "view-distance": "6",
+    "simulation-distance": "6",
+}
+
+BLOCKS = ("air", "cave_air", "void_air", "stone")
+TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
+#: Full cubes that a scenario may build on, in all their states. Players can
+#: spawn on top of a tree, so that includes leaves.
+GROUND = [
+    *"bedrock stone dirt grass_block sand sandstone gravel deepslate podzol coarse_dirt mycelium".split(),
+    *"rooted_dirt moss_block mud clay red_sand terracotta snow_block andesite diorite granite tuff calcite".split(),
+    *(f"{tree}_{part}" for tree in TREES for part in ("log", "leaves")),
+    *("azalea_leaves", "flowering_azalea_leaves"),
+]
+#: What may lie on that ground and leaves plain air when it is broken.
+COVER = (
+    "short_grass fern leaf_litter snow bush dead_bush short_dry_grass firefly_bush wildflowers pink_petals "
+    "dandelion poppy azure_bluet cornflower oxeye_daisy allium lily_of_the_valley moss_carpet"
+).split()
+
+
+def java() -> str:
+    home = os.environ.get("JAVA_HOME")
+    return str(Path(home, "bin", "java")) if home else "java"
+
+
+def download(directory: Path) -> Path:
+    jar = directory / "server.jar"
+    if not jar.exists() or hashlib.sha1(jar.read_bytes()).hexdigest() != JAR_SHA1:
+        with urllib.request.urlopen(JAR_URL.format(sha1=JAR_SHA1), timeout=60) as response:
+            data = response.read()
+        if hashlib.sha1(data).hexdigest() != JAR_SHA1:
+            raise SystemExit("the downloaded server.jar has the wrong checksum")
+        jar.write_bytes(data)
+    return jar
+
+
+def extract(directory: Path) -> None:
+    jar, out = download(directory), directory / "generated"
+    subprocess.run(
+        [java(), "-DbundlerMainClass=net.minecraft.data.Main", "-jar", jar.name, "--reports", "--output", out.name],
+        cwd=directory, check=True, stdout=subprocess.DEVNULL,
+    )
+    reports = {name: json.loads((out / "reports" / f"{name}.json").read_text()) for name in ("packets", "blocks", "registries")}
+    key = "minecraft:{}".format
+    registry = lambda name, entry: reports["registries"][key(name)]["entries"][key(entry)]["protocol_id"]
+    states = lambda names: sorted(state["id"] for name in names for state in reports["blocks"][key(name)]["states"])
+    data = {
+        "generated": "by python3 -m tests.players.reference DIR extract; do not edit",
+        **{field: protocol.DATA[field] for field in ("minecraft", "protocol", "data_version")},
+        "packets": {
+            state: {
+                direction: {
+                    name.removeprefix("minecraft:"): packet["protocol_id"]
+                    for name, packet in sorted(packets.items(), key=lambda item: item[1]["protocol_id"])
+                }
+                for direction, packets in directions.items()
+            }
+            for state, directions in reports["packets"].items()
+        },
+        "block_state_count": 1 + max(state["id"] for block in reports["blocks"].values() for state in block["states"]),
+        "block_states": {
+            name: next(state["id"] for state in reports["blocks"][key(name)]["states"] if state.get("default"))
+            for name in BLOCKS
+        },
+        "ground_states": states(GROUND),
+        "cover_states": states(COVER),
+        "items": {"stone": registry("item", "stone")},
+        "entity_types": {"player": registry("entity_type", "player")},
+    }
+    Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
+
+
+def wait_until_open(server: subprocess.Popen[bytes], log: Path) -> None:
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise SystemExit(f"the official server stopped with status {server.returncode}:\n{log.read_text()[-3000:]}")
+        try:
+            # The port opens before the server answers, so ask for its status.
+            asyncio.run(client.status("127.0.0.1", PORT))
+            return
+        except (OSError, client.Disconnected, asyncio.TimeoutError):
+            time.sleep(0.25)
+    raise SystemExit(f"the official server did not start in {START_TIMEOUT} s:\n{log.read_text()[-3000:]}")
+
+
+def run(directory: Path, world: str, seed: int, command: list[str]) -> int:
+    jar = download(directory)
+    (directory / "eula.txt").write_text("eula=true\n")
+    properties = {**PROPERTIES, "level-type": f"minecraft\\:{world}", "level-seed": str(seed)}
+    (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in properties.items()))
+    shutil.rmtree(directory / WORLD, ignore_errors=True)  # Every run starts afresh.
+    log = directory / "server.log"
+    with log.open("wb") as output:
+        server = subprocess.Popen(
+            [java(), "-Xmx2G", "-jar", jar.name, "nogui"],
+            cwd=directory, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+        )
+    try:
+        wait_until_open(server, log)
+        return subprocess.run(command).returncode
+    finally:
+        if server.poll() is None:
+            server.terminate()  # The server saves and stops on SIGTERM.
+        try:
+            server.wait(60)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="python3 -m tests.players.reference")
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("action", choices=("run", "extract"))
+    parser.add_argument(
+        "--accept-eula", action="store_true", help="you accept https://aka.ms/MinecraftEULA; required by run"
+    )
+    parser.add_argument(
+        "--world", choices=("flat", "normal"), default="flat",
+        help="normal terrain has the mixed blocks and biomes that a flat world never sends",
+    )
+    parser.add_argument("--seed", type=int, default=1, help="the world seed (default: %(default)s)")
+    parser.add_argument("command", nargs="*", help="for run: the command to run while the server is up")
+    options = parser.parse_args()
+    options.directory.mkdir(parents=True, exist_ok=True)
+    if options.action == "extract":
+        extract(options.directory)
+        return 0
+    if not options.accept_eula:
+        parser.error("run needs --accept-eula")
+    default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}"]
+    return run(options.directory, options.world, options.seed, options.command or default)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

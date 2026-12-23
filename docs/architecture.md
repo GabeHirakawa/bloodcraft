@@ -14,7 +14,7 @@ A package may depend only on packages above it in this table.
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/datagen` | Developer tool that writes `gamedata`'s tables from extracted JSON | files | Generate blocks, items and registries |
-| `apps/probe` | Scripted client that joins a server and checks what it sees | sockets | Test the server with automated players |
+| `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
 appear as they merge.
