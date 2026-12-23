@@ -27,9 +27,11 @@ A package may depend only on packages above it in this table.
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `pkg/admin` | What the owner of a server writes down: `server.properties`, operators, whitelist, bans, and who may join | none | Add commands and server administration |
 | `pkg/scores` | The teams, objectives and scores of a world, with their form in the save | none | Add commands and server administration |
+| `pkg/predicates` | Conditions of data packs, asked of whatever implements `Scene`: items, places, entities, damage | none | Add advancements |
+| `pkg/advancements` | Advancements: the tree, what sets them off, each player's progress and its form in the save | none | Add advancements |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks` and `loot` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
 | `tests/players` | The older form of `apps/players` in Python, which is moving there | sockets | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
@@ -134,6 +136,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
   and `ChunkSource.find_spawn` in the app looks from there on.
+- `locate.blood` finds the nearest structure or biome, for `/locate`, maps and eyes of ender, in chunks that
+  were never made. It needs only a `ChunkScratch`, and can take seconds, so call it on a worker thread.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
@@ -238,9 +242,9 @@ cartography tables keep their items in the window, which gives them back when it
   in `apps/bloodcraft/stations.blood`. It asks `Menu.take_deeds` after each click.
 - `Packets.recipes` tells joining clients what fits these windows. Without it, a client refuses to put
   items in a furnace or smithing table by shift and click, and shows no choices in a stonecutter.
-- `RecipeBook` in `apps/bloodcraft/recipe_book.blood` is what a player knows. `Game.unlock_recipes` looks
-  at the slots at the end of each tick, so nobody has to report new items. What unlocks a recipe is in
-  `gamedata`, and so are the numbers that clients know its entries by.
+- `RecipeBook` in `apps/bloodcraft/recipe_book.blood` is what a player knows. `Game.teach`
+  adds to it. What unlocks a recipe is an advancement; the numbers that clients know its entries by are
+  in `gamedata`.
 - `Menu.place_recipe` fills a grid or furnace after a click in the book.
 
 A map's item holds only its number. `pkg/maps` holds what is on it, and `apps/bloodcraft/maps.blood` does
@@ -340,6 +344,23 @@ parts that are missing do not hold, so fill in all that the event has.
 Each `Drop` is a stack that fits a slot, with `finishes` for the caller to apply in order. Those need
 more than the tables know: choosing enchantments that suit an item, finding a structure for a map, or
 copying components from a block entity.
+
+## Advancements
+
+`pkg/advancements` has vanilla's advancements in a `Catalog`, and a `Progress` for each player. The app
+says what happened:
+
+- `game.trigger(who, .ConsumeItem, [.Item(.Item, stack)])` checks every criterion that waits for this. Call it
+  right after the event, from the system where it happens. Triggers that nobody calls yet are harmless:
+  their advancements can only be granted by command.
+- Working out the facts may take time. If so, ask `game.awaits(who, kind)` first, which is quick.
+- `Game.tick_advancements` looks by itself at items, places and blocks that players touch, and then tells
+  each client once what is new.
+
+`pkg/predicates` answers whether a condition holds for an `Occasion`: who was there, where, with which
+tool. It reads the world through the `Scene` trait, which `scene.blood` implements for the game. Vanilla
+uses the same conditions in loot tables and commands. A condition about a structure never holds yet,
+because loaded chunks do not know their structures.
 
 ## Entities
 
@@ -498,6 +519,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
+| Advancements | `advancements.blood`, `scene.blood`, `command_advancement.blood`, `pkg/advancements`, `pkg/predicates` | Report events with `Game.trigger`; see [Advancements](#advancements) |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
@@ -554,6 +576,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 - `game.players` holds everyone. `player.is_here` says whether they are in the dimension that the game
   works on, and `is_present`, `is_active` and `has_chunk` include that. A loop over the players that is about
   a place has to ask one of them.
+- `Source.dimension` is where a command runs. Selectors look in every dimension, so whatever acts on a target
+  calls `Game.visit` first.
 - `Game.cross` moves a player over. Positions, packets and windows are up to its caller.
 - Jobs and results of the workers and the disk name their dimension, and `Vec`s with something for each
   dimension go by `Dimension.index`.
