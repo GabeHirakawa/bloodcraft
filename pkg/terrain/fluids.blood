@@ -1,0 +1,149 @@
+/// Springs, lakes, and what frost does to the land.
+namespace terrain
+
+/// A source in a wall, which runs out through one hole. Nothing flows yet that is made with the world.
+pub struct Spring { fluid: u16, needs_floor: bool, rocks: u32, holes: u32, walls: StateSet }
+
+priv fn place_spring(s: Spring, mut land: Region, at: world.BlockPos) -> bool {
+    if !s.walls.contains(land.block(at.neighbor(.Up))) { return false }
+    if s.needs_floor && !s.walls.contains(land.block(at.neighbor(.Down))) { return false }
+    if !land.is_air(at) && !s.walls.contains(land.block(at)) { return false }
+    let (rocks, holes): (u32, u32) = (0, 0)
+    for face in world.FACES {
+        if face is .Up { continue }
+        if s.walls.contains(land.block(at.neighbor(face))) { rocks += 1 }
+        if land.is_air(at.neighbor(face)) { holes += 1 }
+    }
+    if rocks != s.rocks || holes != s.holes { return false }
+    land.set(at, s.fluid)
+    true
+}
+
+pub struct Lake { fluid: StateChoice, barrier: StateChoice, allowed: BlockPredicate, hollow: BlockPredicate, walled: BlockPredicate }
+
+const LAKE_WIDTH: i32 = 16
+const LAKE_HEIGHT: i32 = 8
+/// Where the air above the fluid starts.
+const LAKE_TOP: i32 = 4
+
+priv fn place_lake(l: Lake, mut land: Region, mut r: Random, middle: world.BlockPos) -> bool {
+    if middle.y <= land.height.min_y() + 4 { return false }
+    let at = moved(middle, -8, -4, -8)
+    let inside = lake_shape(mut r)
+    let fluid = l.fluid.pick_or_same(land, mut r, at).id
+    for i in 0..inside.len() {
+        if !is_lake_edge(inside, i) { continue }
+        let (place, y) = lake_place(at, i)
+        let there = land.block(place)
+        let facts = gamedata.facts(world.BlockState { id: there })
+        if y >= LAKE_TOP && facts.has(.Liquid) { return false }
+        if y < LAKE_TOP && !facts.has(.Solid) && there != fluid { return false }
+        if !l.allowed.holds(land, place) { return false }
+    }
+    for i in 0..inside.len() {
+        let (place, y) = lake_place(at, i)
+        if inside[i] && l.hollow.holds(land, place) { land.set(place, if y >= LAKE_TOP { gamedata.state.CAVE_AIR.id } else { fluid }) }
+    }
+    let barrier = l.barrier.pick_or_same(land, mut r, at)
+    if !gamedata.facts(barrier).has(.Air) {
+        for i in 0..inside.len() {
+            if !is_lake_edge(inside, i) { continue }
+            let (place, y) = lake_place(at, i)
+            if y >= LAKE_TOP && r.next_below(2) == 0 { continue }
+            let facts = gamedata.facts(world.BlockState { id: land.block(place) })
+            if facts.has(.Solid) && l.walled.holds(land, place) { land.set(place, barrier.id) }
+        }
+    }
+    if holds_water(fluid) {
+        for x in 0..LAKE_WIDTH {
+            for z in 0..LAKE_WIDTH {
+                let place = moved(at, x, LAKE_TOP, z)
+                if land.freezes(place) && l.hollow.holds(land, place) { land.set(place, gamedata.state.ICE.id) }
+            }
+        }
+    }
+    true
+}
+
+/// Some round hollows in a box, by x, then z, then y.
+priv fn lake_shape(mut r: Random) -> Vec<bool> {
+    let inside = Vec.filled((LAKE_WIDTH * LAKE_WIDTH * LAKE_HEIGHT).to_u64(), false)
+    for _ in 0..r.next_below(4) + 4 {
+        let size_x = r.next_f64() * 6.0 + 3.0
+        let size_y = r.next_f64() * 4.0 + 2.0
+        let size_z = r.next_f64() * 6.0 + 3.0
+        let at_x = r.next_f64() * (16.0 - size_x - 2.0) + 1.0 + size_x / 2.0
+        let at_y = r.next_f64() * (8.0 - size_y - 4.0) + 2.0 + size_y / 2.0
+        let at_z = r.next_f64() * (16.0 - size_z - 2.0) + 1.0 + size_z / 2.0
+        for x in 1..LAKE_WIDTH - 1 {
+            let dx = (x.to_f64() - at_x) / (size_x / 2.0)
+            for z in 1..LAKE_WIDTH - 1 {
+                let dz = (z.to_f64() - at_z) / (size_z / 2.0)
+                for y in 1..LAKE_HEIGHT - 1 {
+                    let dy = (y.to_f64() - at_y) / (size_y / 2.0)
+                    if dx * dx + dy * dy + dz * dz < 1.0 { inside[((x * LAKE_WIDTH + z) * LAKE_HEIGHT + y).to_u64()] = true }
+                }
+            }
+        }
+    }
+    inside
+}
+
+/// The block of a cell, and its height in the box.
+priv fn lake_place(at: world.BlockPos, cell: u64) -> (world.BlockPos, i32) {
+    let i = cell.to_i32()
+    let y = i % LAKE_HEIGHT
+    (moved(at, i / LAKE_HEIGHT / LAKE_WIDTH, y, i / LAKE_HEIGHT % LAKE_WIDTH), y)
+}
+
+/// Whether a cell is outside, next to one that is inside.
+priv fn is_lake_edge(inside: [bool], cell: u64) -> bool {
+    if inside[cell] { return false }
+    let (y, z, x) = (cell % 8, cell / 8 % 16, cell / 128)
+    (x < 15 && inside[cell + 128]) || (x > 0 && inside[cell - 128])
+        || (z < 15 && inside[cell + 8]) || (z > 0 && inside[cell - 8])
+        || (y < 7 && inside[cell + 1]) || (y > 0 && inside[cell - 1])
+}
+
+/// Freezes open water of the chunk and lays snow where it is cold enough.
+priv fn freeze_top(mut land: Region, at: world.BlockPos) -> bool {
+    for x in 0..16i32 {
+        for z in 0..16i32 {
+            let top = world.BlockPos { x: at.x + x, y: 0, z: at.z + z }
+            top.y = land.height_of(.Now { map: .MotionBlocking }, top.x, top.z)
+            let below = top.neighbor(.Down)
+            let .Some(cold) = land.cold_at(top) else { continue }
+            // Vanilla takes the biome of the block above also for the water.
+            if land.cold_for(cold, below) && land.is_still_water(below) { land.set(below, gamedata.state.ICE.id) }
+            if !cold.rains || !land.cold_for(cold, top) || !land.height.contains(top.y) { continue }
+            let there = land.block(top)
+            if !land.is_air(top) && !is_same_block(there, gamedata.state.SNOW.id) { continue }
+            if !blocks.survives(land, top, gamedata.state.SNOW) { continue }
+            land.set(top, gamedata.state.SNOW.id)
+            let ground = world.BlockState { id: land.block(below) }
+            land.set(below, blocks.with_on(ground, .Snowy, true).id)
+        }
+    }
+    true
+}
+
+/// How cold the biome at a block is.
+priv fn Region.cold_at(g: Region, at: world.BlockPos) -> Option<BiomeTemperature> {
+    let .Some(biome) = g.biome(at) else { return .None }
+    .Some(g.temperatures[biome.to_u64()])
+}
+
+priv fn Region.cold_for(g: Region, biome: BiomeTemperature, at: world.BlockPos) -> bool {
+    is_freezing(temperature_at(g.patches, biome, at.x, at.y, at.z, g.sea_level))
+}
+
+/// A source of water and nothing else.
+pub fn Region.is_still_water(g: Region, at: world.BlockPos) -> bool {
+    let there = g.block(at)
+    is_same_block(there, gamedata.state.WATER.id) && gamedata.facts(world.BlockState { id: there }).fluid_level == SOURCE_LEVEL
+}
+
+pub fn Region.freezes(g: Region, at: world.BlockPos) -> bool {
+    let .Some(cold) = g.cold_at(at) else { return false }
+    g.cold_for(cold, at) && g.is_still_water(at)
+}
