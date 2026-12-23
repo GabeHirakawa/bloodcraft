@@ -1,0 +1,122 @@
+/// Witches: the potions that they throw at others and drink themselves.
+namespace bloodcraft
+
+/// A potion that a witch is drinking.
+@derive(Copy)
+pub struct Brew { pub potion: u16, ticks_left: u32 }
+
+priv const DRINKING_TIME: u32 = 32
+/// The square of how far away its target has to be for it to drink for speed.
+priv const HURRIES_AFTER: f64 = 121.0
+/// What is left of magic damage.
+priv const MAGIC_SHARE: f32 = 0.15
+priv const TOSS_SPREAD: f64 = 8.0
+
+/// A tick of drinking, or of deciding to.
+pub fn Game.tick_witch(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].brew is .Some(brew) {
+        if brew.ticks_left > 0 {
+            game.entities.mobs[me.slot].brew = .Some(Brew { ticks_left: brew.ticks_left - 1, ..brew })
+            return
+        }
+        game.entities.mobs[me.slot].brew = .None
+        game.show_in_hand(me)
+        let contents = items.PotionContents { potion: .Some(brew.potion) }
+        for dose in contents.doses(gamedata.item.POTION.potion_scale()) { let _ = game.treat(.Mob(me), dose) }
+        return
+    }
+    if game.pick_brew(me) is .Some(potion) {
+        game.entities.mobs[me.slot].brew = .Some(Brew { potion, ticks_left: DRINKING_TIME })
+        game.show_in_hand(me)
+        game.witch_sound(me, gamedata.sound.ENTITY_WITCH_DRINK)
+    }
+    if game.entities.random.unit() < 0.00075 {
+        let id = game.entities.list[me.at].id
+        let packets = game.packets()
+        packets.entity_event(id, .WitchSparkles)
+        game.send_to_watchers(id, packets)
+    }
+}
+
+/// What a witch would drink now, with some luck.
+priv fn Game.pick_brew(mut game: Game, me: Me) -> Option<u16> {
+    let body = game.entities.list[me.at].body
+    let mob = game.entities.mobs[me.slot]
+    let drowns = body.depth(game.chunks, game.entities.list[me.at].eye_height()).eyes_in_water
+        && !mob.effects.has(gamedata.effect.WATER_BREATHING)
+    let was_burnt = mob.harm is .Some((kind, _)) && gamedata.damage_tag.IS_FIRE.contains(kind)
+    let burns = (mob.life.burning > 0 || was_burnt) && !mob.effects.has(gamedata.effect.FIRE_RESISTANCE)
+    let is_hurt = mob.life.health < mob.life.most_health
+    let is_quick = mob.effects.has(gamedata.effect.SPEED)
+    let is_far = mob.target is .Some(id) && game.gap(me, id) is .Some(gap) && gap > HURRIES_AFTER
+    if drowns && game.entities.random.unit() < 0.15 { return .Some(gamedata.potion.WATER_BREATHING) }
+    if burns && game.entities.random.unit() < 0.15 { return .Some(gamedata.potion.FIRE_RESISTANCE) }
+    if is_hurt && game.entities.random.unit() < 0.05 { return .Some(gamedata.potion.HEALING) }
+    if is_far && !is_quick && game.entities.random.unit() < 0.5 { return .Some(gamedata.potion.SWIFTNESS) }
+    .None
+}
+
+/// Throws the potion that does the most to the target. A witch does not while it drinks.
+pub fn Game.throw_brew(mut game: Game, me: Me, target: u32, being: Being) {
+    if game.entities.mobs[me.slot].brew is .Some(_) { return }
+    let entity = game.entities.list[me.at]
+    let id = entity.id
+    let position = entity.body.position
+    let from_ = world.Vec3 { y: position.y + entity.eye_height() - HAND_BELOW_EYES, ..position }
+    let way = physics.subtract(being.eyes, position)
+    let distance = (way.x * way.x + way.z * way.z).sqrt()
+    way.y += distance * 0.2 - 1.1
+    let stack = items.ItemStack.new(gamedata.item.SPLASH_POTION)
+    stack.components.set(.Potion(items.PotionContents { potion: .Some(game.pick_curse(target, distance)) }))
+    let velocity = game.shot_velocity(way, if distance <= 2.0 { 0.45 } else { 0.75 }, TOSS_SPREAD)
+    let _ = game.launch(gamedata.entity.SPLASH_POTION, from_, velocity, .Thrown(Thrown {
+        shooter: Shooter { id: .Some(id), is_past: false }
+        stack
+    }))
+    game.witch_sound(me, gamedata.sound.ENTITY_WITCH_THROW)
+}
+
+priv fn Game.pick_curse(mut game: Game, target: u32, distance: f64) -> u16 {
+    let .Some(patient) = game.patient(target) else { return gamedata.potion.HARMING }
+    let health = game.life_of(patient).health
+    if distance >= 8.0 && !game.has_effect(patient, gamedata.effect.SLOWNESS) { return gamedata.potion.SLOWNESS }
+    if health >= 8.0 && !game.has_effect(patient, gamedata.effect.POISON) { return gamedata.potion.POISON }
+    if distance <= 3.0 && !game.has_effect(patient, gamedata.effect.WEAKNESS) && game.entities.random.unit() < 0.25 {
+        return gamedata.potion.WEAKNESS
+    }
+    gamedata.potion.HARMING
+}
+
+/// What is left of damage to a witch, which knows magic too well to suffer much from it.
+pub fn Game.after_witchcraft(game: Game, me: Me, damage: Damage, amount: f32) -> f32 {
+    if damage.cause == .Some(game.entities.list[me.at].id) { return 0.0 }
+    if gamedata.damage_tag.WITCH_RESISTANT_TO.contains(damage.kind) { amount * MAGIC_SHARE } else { amount }
+}
+
+priv fn Game.witch_sound(mut game: Game, me: Me, sound: u16) {
+    game.play_sound(protocol.Sound {
+        sound
+        source: .Hostile
+        at: game.entities.list[me.at].body.position
+        pitch: 0.8 + game.entities.random.unit_f32() * 0.4
+    })
+}
+
+/// What a mob holds, as others see it.
+pub fn Mob.in_hand(mob: Mob) -> Option<items.ItemStack> {
+    if mob.brew is .Some(brew) {
+        let bottle = items.ItemStack.new(gamedata.item.POTION)
+        bottle.components.set(.Potion(items.PotionContents { potion: .Some(brew.potion) }))
+        return .Some(bottle)
+    }
+    let .Some(weapon) = mob.traits.weapon else { return .None }
+    .Some(items.ItemStack.new(weapon))
+}
+
+/// Tells those who see the mob what it holds now.
+priv fn Game.show_in_hand(mut game: Game, me: Me) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.equipment(id, .Mainhand, game.entities.mobs[me.slot].in_hand())
+    game.send_to_watchers(id, packets)
+}

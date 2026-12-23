@@ -1,0 +1,505 @@
+/// Mobs that do not walk: fish swim, squid drift, bats flit about and slimes hop.
+namespace bloodcraft
+
+/// How a kind gets about.
+@derive(Copy, Eq, Show)
+pub enum Manner { Walks, Swims, Drifts, Flits, Hops }
+
+/// What such a mob remembers between ticks. Each way of moving uses a part of it.
+pub struct Motion {
+    /// Where a fish or a bat heads, for how many more ticks, and how fast.
+    wish: Option<world.Vec3>
+    wish_left: u32
+    pace: f64
+    why: Reason
+    /// The fish that this one follows.
+    leader: Option<u32>
+    /// The push that a squid gives itself, and how far through its stroke it is, from 0 to a full circle.
+    push: world.Vec3
+    stroke: f64
+    stroke_speed: f64
+    /// A bat that hangs from the ceiling.
+    pub resting: bool
+    /// Ticks until a slime hops again, where it is going, and ticks until it goes elsewhere.
+    hop_wait: i32
+    course: f32
+    course_left: i32
+    was_on_ground: bool
+    /// How many times larger than the smallest a slime is. 1 for all other mobs.
+    pub size: u8
+}
+
+/// Why a fish swims somewhere, the most urgent first.
+@derive(Copy, Eq)
+priv enum Reason { Panic, Fear, School, Whim }
+
+/// How far away fish keep from players, and within how much they hurry.
+priv const SHY_OF_PLAYERS: f64 = 8.0
+priv const HURRIES_WITHIN: f64 = 7.0
+/// How far a fish sees others of its school.
+priv const SCHOOL_RANGE: f64 = 8.0
+priv const LOSES_LEADER: f64 = 11.0
+/// Ticks for which a fish tries to get somewhere, and after which it looks again for its leader.
+priv const SWIM_TRIES: u32 = 100
+priv const LEADER_LOOKS: u32 = 10
+priv const SWIM_POWER: f64 = 0.01
+priv const SQUID_FLEES_WITHIN: f64 = 100.0
+priv const BAT_WAKES_WITHIN: f64 = 4.0
+/// The largest slime that a save may hold.
+priv const LARGEST_SLIME: f64 = 127.0
+
+pub fn Motion.new() -> Motion {
+    Motion {
+        wish: .None
+        wish_left: 0
+        pace: 0.0
+        why: .Whim
+        leader: .None
+        push: physics.ZERO
+        stroke: 0.0
+        stroke_speed: 0.15
+        resting: true
+        hop_wait: 0
+        course: 0.0
+        course_left: 0
+        was_on_ground: true
+        size: 1
+    }
+}
+
+/// How a kind gets about. The ones that this server cannot move yet the way they should walk.
+pub fn way_of(kind: gamedata.EntityType) -> Manner {
+    if is_fish(kind) || kind == gamedata.entity.TADPOLE {
+        .Swims
+    } else if kind == gamedata.entity.SQUID || kind == gamedata.entity.GLOW_SQUID {
+        .Drifts
+    } else if kind == gamedata.entity.BAT {
+        .Flits
+    } else if is_slime(kind) {
+        .Hops
+    } else {
+        .Walks
+    }
+}
+
+priv fn swims_in_schools(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.COD || kind == gamedata.entity.SALMON || kind == gamedata.entity.TROPICAL_FISH
+}
+
+pub fn is_fish(kind: gamedata.EntityType) -> bool { swims_in_schools(kind) || kind == gamedata.entity.PUFFERFISH }
+
+pub fn is_slime(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.SLIME || kind == gamedata.entity.MAGMA_CUBE
+}
+
+/// Kinds that suffocate on land.
+pub fn lives_in_water(kind: gamedata.EntityType) -> bool { way_of(kind) is .Swims | .Drifts }
+
+/// How loud a mob is.
+pub fn Game.loudness(game: Game, me: Me) -> f32 {
+    if game.entities.list[me.at].kind == gamedata.entity.WOLF { return 0.4 }
+    if game.entities.list[me.at].kind == gamedata.entity.ENDER_DRAGON { return 5.0 }
+    match game.traits(me).way {
+        .Flits => 0.1,
+        .Drifts => 0.4,
+        .Hops => 0.4 * game.entities.mobs[me.slot].gait.size.to_f32(),
+        .Walks | .Swims => 1.0,
+    }
+}
+
+/// A tick of getting about for whoever does not walk.
+pub fn Game.get_about(mut game: Game, me: Me, way: Manner, depth: physics.Depth) {
+    match way {
+        .Swims => game.swim(me, depth),
+        .Drifts => game.glide(me, depth),
+        .Flits => game.flit(me, depth),
+        .Hops => game.hop(me, depth),
+        .Walks => (),
+    }
+}
+
+/// Whether the mob thinks in this tick. Like vanilla's, it does so every other tick.
+priv fn Game.looks_now(game: Game, me: Me) -> bool {
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    (ticks + id) % 2 == 0
+}
+
+priv fn Game.swim(mut game: Game, me: Me, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    if depth.water == 0.0 {
+        game.entities.mobs[me.slot].gait.wish = .None
+        game.entities.mobs[me.slot].legs.rest()
+        if body.on_ground {
+            let throw = world.Vec3 {
+                x: game.entities.random.range_f64(-0.05, 0.05), y: 0.4, z: game.entities.random.range_f64(-0.05, 0.05)
+            }
+            game.entities.list[me.at].body.velocity = physics.add(body.velocity, throw)
+            game.entities.list[me.at].body.on_ground = false
+            game.entities.list[me.at].needs_sync = true
+            game.mob_sound(me, flop_sound(game.entities.list[me.at].kind))
+        }
+        game.walk(me, depth)
+        return
+    }
+    if game.looks_now(me) { game.choose_water(me) }
+    let start = body.position
+    let speed = game.entities.mobs[me.slot].legs.speed
+    let velocity = body.velocity
+    if depth.eyes_in_water { velocity.y += 0.005 }
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let fastest = game.mob_attribute(me, gamedata.attribute.MOVEMENT_SPEED, game.traits(me).speed)
+        speed += (game.entities.mobs[me.slot].gait.pace * fastest - speed) * 0.125
+        let way = physics.subtract(goal, start)
+        let far = physics.length_squared(way).sqrt()
+        if far > physics.EPSILON { velocity.y += speed * way.y / far * 0.1 }
+        let yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), 90.0)
+        game.entities.list[me.at].rotation.yaw = yaw
+        let left = game.entities.mobs[me.slot].gait.wish_left
+        game.entities.mobs[me.slot].gait.wish_left = std.u32.saturating_sub(left, 1)
+        if left <= 1 || far < std.f64.max(body.width, 0.5) { game.entities.mobs[me.slot].gait.wish = .None }
+    } else {
+        speed = 0.0
+    }
+    game.entities.mobs[me.slot].legs.speed = speed
+    let yaw = radians(game.entities.list[me.at].rotation.yaw)
+    let push = speed * 0.98 * SWIM_POWER
+    body.velocity = physics.add(velocity, world.Vec3 { x: -yaw.sin() * push, y: 0.0, z: yaw.cos() * push })
+    body.advance(game.chunks)
+    body.velocity = physics.scale(body.velocity, 0.9)
+    body.velocity.y -= 0.005
+    if body.hit_side && !(game.entities.mobs[me.slot].gait.why is .School) { game.entities.mobs[me.slot].gait.wish = .None }
+    game.entities.list[me.at].body = body
+    game.entities.list[me.at].head_yaw = game.entities.list[me.at].rotation.yaw
+}
+
+priv fn flop_sound(kind: gamedata.EntityType) -> Option<u16> {
+    .Some(if kind == gamedata.entity.SALMON {
+        gamedata.sound.ENTITY_SALMON_FLOP
+    } else if kind == gamedata.entity.TROPICAL_FISH {
+        gamedata.sound.ENTITY_TROPICAL_FISH_FLOP
+    } else if kind == gamedata.entity.PUFFERFISH {
+        gamedata.sound.ENTITY_PUFFER_FISH_FLOP
+    } else if kind == gamedata.entity.TADPOLE {
+        gamedata.sound.ENTITY_TADPOLE_FLOP
+    } else {
+        gamedata.sound.ENTITY_COD_FLOP
+    })
+}
+
+/// Has a fish decide where to swim: away from harm and players, after its school, or just somewhere.
+priv fn Game.choose_water(mut game: Game, me: Me) {
+    let gait = game.entities.mobs[me.slot].gait
+    let busy: Option<Reason> = if gait.wish is .Some(_) { .Some(gait.why) } else { .None }
+    let position = game.entities.list[me.at].body.position
+    let kind = game.entities.list[me.at].kind
+    if game.entities.mobs[me.slot].harm is .Some((what, at)) && game.age - at <= HARM_LASTS
+        && gamedata.damage_tag.PANIC_CAUSES.contains(what)
+    {
+        if busy != .Some(.Panic) { game.swim_to(me, game.water_place(me, .None), .Panic, 1.25) }
+        return
+    }
+    if busy is .Some(.Panic | .Fear) { return }
+    if is_fish(kind) && game.nearest_player(position, SHY_OF_PLAYERS) is .Some(who) {
+        let danger = game.players[who].position
+        let is_close = physics.distance_squared(danger, position) < HURRIES_WITHIN * HURRIES_WITHIN
+        game.swim_to(me, game.water_place(me, .Some(danger)), .Fear, if is_close { 1.6 } else { 1.4 })
+        return
+    }
+    if swims_in_schools(kind) && game.leader_of(me) is .Some(leader) {
+        if busy is .None { game.swim_to(me, .Some(leader), .School, 1.0) }
+        return
+    }
+    if busy is .Some(_) || game.entities.mobs[me.slot].idle >= TOO_IDLE || game.entities.random.below(20) != 0 { return }
+    game.swim_to(me, game.water_place(me, .None), .Whim, 1.0)
+}
+
+priv fn Game.swim_to(mut game: Game, me: Me, goal: Option<world.Vec3>, why: Reason, pace: f64) {
+    if goal is .None { return }
+    game.entities.mobs[me.slot].gait.wish = goal
+    game.entities.mobs[me.slot].gait.wish_left = if why is .School { LEADER_LOOKS } else { SWIM_TRIES }
+    game.entities.mobs[me.slot].gait.pace = pace
+    game.entities.mobs[me.slot].gait.why = why
+}
+
+/// Where the fish is that this one follows: the oldest one around, so that nobody follows in circles.
+priv fn Game.leader_of(mut game: Game, me: Me) -> Option<world.Vec3> {
+    let Entity { id, kind, body, .. } = game.entities.list[me.at]
+    if game.entities.mobs[me.slot].gait.leader is .Some(leader) {
+        let place = game.being(leader)
+        if place is .Some(being)
+            && physics.distance_squared(being.position, body.position) <= LOSES_LEADER * LOSES_LEADER
+        {
+            return .Some(being.position)
+        }
+    }
+    game.entities.mobs[me.slot].gait.leader = .None
+    if game.entities.random.below(100) != 0 { return .None }
+    let around = world.Vec3 { x: SCHOOL_RANGE, y: SCHOOL_RANGE, z: SCHOOL_RANGE }
+    let oldest = id
+    for at in game.entities.touching(physics.inflated(body.bounds(), around)) {
+        let other = game.entities.list[at]
+        if other.kind == kind && other.id < oldest && !other.gone { oldest = other.id }
+    }
+    if oldest == id { return .None }
+    game.entities.mobs[me.slot].gait.leader = .Some(oldest)
+    let .Some(being) = game.being(oldest) else { return .None }
+    .Some(being.position)
+}
+
+/// A place in the water nearby that a fish can swim to in a straight line, farther from `danger` than
+/// it is now.
+priv fn Game.water_place(mut game: Game, me: Me, danger: Option<world.Vec3>) -> Option<world.Vec3> {
+    let position = game.entities.list[me.at].body.position
+    for _ in 0..10 {
+        let pos = physics.add(position, world.Vec3 {
+            x: game.entities.random.range_f64(-10.0, 10.0)
+            y: game.entities.random.range_f64(-7.0, 7.0)
+            z: game.entities.random.range_f64(-10.0, 10.0)
+        }).block()
+        if !(physics.fluid_at(game.chunks, pos) is .Some(here) && !here.is_lava) { continue }
+        let place = in_block(pos, 0.5, 0.0, 0.5)
+        if danger is .Some(from_) && physics.distance_squared(place, from_) <= physics.distance_squared(position, from_) { continue }
+        if physics.is_clear(game.chunks, position, place) { return .Some(place) }
+    }
+    .None
+}
+
+/// Squid push themselves on with a stroke of their arms and glide until the next one.
+priv fn Game.glide(mut game: Game, me: Me, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    let is_wet = depth.water > 0.0
+    if game.looks_now(me) {
+        if game.entities.mobs[me.slot].idle > TOO_IDLE {
+            game.entities.mobs[me.slot].gait.push = physics.ZERO
+        } else if game.entities.random.below(25) == 0 || !is_wet
+            || physics.length_squared(game.entities.mobs[me.slot].gait.push) <= 0.00001
+        {
+            let angle = game.entities.random.range_f64(0.0, std.f64.TAU)
+            let rise = game.entities.random.range_f64(-0.1, 0.1)
+            game.entities.mobs[me.slot].gait.push = world.Vec3 { x: angle.cos() * 0.2, y: rise, z: angle.sin() * 0.2 }
+        }
+    }
+    if is_wet && game.flight_of_squid(me) is .Some(away) { game.entities.mobs[me.slot].gait.push = away }
+
+    let stroke = game.entities.mobs[me.slot].gait.stroke + game.entities.mobs[me.slot].gait.stroke_speed
+    if stroke > std.f64.TAU {
+        stroke -= std.f64.TAU
+        if game.entities.random.below(10) == 0 {
+            game.entities.mobs[me.slot].gait.stroke_speed = 0.2 / (game.entities.random.unit() + 1.0)
+        }
+        let id = game.entities.list[me.at].id
+        let packets = game.packets()
+        packets.entity_event(id, .SquidStrokes)
+        game.send_to_watchers(id, packets)
+    }
+    game.entities.mobs[me.slot].gait.stroke = stroke
+    if is_wet {
+        if stroke >= std.f64.PI {
+            body.velocity = physics.scale(body.velocity, 0.9)
+        } else if stroke / std.f64.PI > 0.75 {
+            body.velocity = game.entities.mobs[me.slot].gait.push
+        }
+        if physics.length_squared(body.velocity) > physics.EPSILON {
+            let yaw = game.entities.list[me.at].rotation.yaw
+            game.entities.list[me.at].rotation.yaw = wrapped(yaw + wrapped(yaw_of(body.velocity) - yaw) * 0.1)
+        }
+    } else {
+        let fall = game.sinks_or_floats(me, body.velocity.y, game.traits(me).gravity) * 0.98
+        body.velocity = world.Vec3 { x: 0.0, y: fall, z: 0.0 }
+    }
+    body.advance(game.chunks)
+    game.entities.list[me.at].body = body
+    game.entities.list[me.at].head_yaw = game.entities.list[me.at].rotation.yaw
+}
+
+/// The push of a squid that gets away from whoever hurt it.
+priv fn Game.flight_of_squid(game: Game, me: Me) -> Option<world.Vec3> {
+    let .Some((id, at)) = game.entities.mobs[me.slot].hurt_by else { return .None }
+    if game.age - at > GRUDGE_LASTS { return .None }
+    let position = game.entities.list[me.at].body.position
+    let way = physics.subtract(position, game.being(id)?.position)
+    let gap = physics.length_squared(way)
+    if gap >= SQUID_FLEES_WITHIN || gap == 0.0 { return .None }
+    let pos = physics.add(position, way).block()
+    let is_air = game.chunks.block(pos) is .Some(state) && state.is_air()
+    if !is_air && !(physics.fluid_at(game.chunks, pos) is .Some(here) && !here.is_lava) { return .None }
+    // The farther away, the slower, and never out into the air.
+    let haste = 3.0 - std.f64.max(gap.sqrt() - 5.0, 0.0) / 5.0
+    .Some(physics.scale(if is_air { world.Vec3 { y: 0.0, ..way } } else { way }, haste / 20.0))
+}
+
+priv fn Game.flit(mut game: Game, me: Me, depth: physics.Depth) {
+    let position = game.entities.list[me.at].body.position
+    let ceiling = position.block().neighbor(.Up)
+    let can_hang = gamedata.facts(game.chunks.block(ceiling) ?? world.AIR).has(.ConductsRedstone)
+    if game.entities.mobs[me.slot].gait.resting {
+        if !can_hang || game.nearest_player(position, BAT_WAKES_WITHIN) is .Some(_) { game.wake_bat(me) }
+        if game.entities.random.below(200) == 0 {
+            game.entities.list[me.at].head_yaw = game.entities.random.range_f64(0.0, 360.0).to_f32()
+        }
+        game.entities.list[me.at].body.velocity = physics.ZERO
+        let height = game.entities.list[me.at].body.height
+        game.entities.list[me.at].body.position.y = position.y.floor() + 1.0 - height
+        return
+    }
+    let near = physics.distance_squared(game.entities.mobs[me.slot].gait.wish ?? position, position) < 4.0
+    if near || game.entities.random.below(30) == 0 {
+        let goal = physics.add(position, world.Vec3 {
+            x: game.stray(7).to_f64(), y: game.entities.random.below(6).to_f64() - 2.0, z: game.stray(7).to_f64()
+        })
+        let is_free = game.chunks.block(goal.block()) is .Some(state) && state.is_air()
+        game.entities.mobs[me.slot].gait.wish = if is_free { .Some(in_block(goal.block(), 0.5, 0.1, 0.5)) } else { .None }
+    }
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let way = physics.subtract(goal, position)
+        let v = game.entities.list[me.at].body.velocity
+        let velocity = physics.add(v, world.Vec3 {
+            x: (sign_of(way.x) * 0.5 - v.x) * 0.1
+            y: (sign_of(way.y) * 0.7 - v.y) * 0.1
+            z: (sign_of(way.z) * 0.5 - v.z) * 0.1
+        })
+        game.entities.list[me.at].body.velocity = velocity
+        game.entities.list[me.at].rotation.yaw = wrapped(yaw_of(velocity))
+    }
+    game.entities.mobs[me.slot].legs.forward = 0.5
+    game.walk(me, depth)
+    game.entities.list[me.at].body.velocity.y *= 0.6
+    game.entities.list[me.at].head_yaw = game.entities.list[me.at].rotation.yaw
+    if can_hang && game.entities.random.below(100) == 0 { game.entities.mobs[me.slot].gait.resting = true }
+}
+
+priv fn sign_of(number: f64) -> f64 { if number > 0.0 { 1.0 } else if number < 0.0 { -1.0 } else { 0.0 } }
+
+/// Has a bat let go of the ceiling.
+pub fn Game.wake_bat(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].gait.resting = false
+    game.entities.mobs[me.slot].gait.wish = .None
+    let pos = game.entities.list[me.at].body.position.block()
+    let packets = game.packets()
+    packets.bat_takes_off(pos)
+    game.send_to_viewers(pos.chunk(), packets)
+}
+
+priv fn Game.hop(mut game: Game, me: Me, depth: physics.Depth) {
+    let kind = game.entities.list[me.at].kind
+    let is_magma = kind == gamedata.entity.MAGMA_CUBE
+    let size = game.entities.mobs[me.slot].gait.size
+    // The smallest slimes are harmless.
+    let hurts = is_magma || size > 1
+    if game.looks_now(me) { game.choose_target(me) }
+    let on_ground = game.entities.list[me.at].body.on_ground
+    let is_afloat = depth.water > 0.0 || depth.lava > 0.0
+    let target: Option<Being> = match game.entities.mobs[me.slot].target {
+        .Some(id) => game.being(id),
+        .None => .None,
+    }
+    let yaw = game.entities.list[me.at].rotation.yaw
+    if target is .Some(being) {
+        let way = physics.subtract(being.position, game.entities.list[me.at].body.position)
+        game.entities.mobs[me.slot].gait.course = turned_towards(yaw, yaw_of(way), CALM_TURN)
+    } else if on_ground || is_afloat {
+        game.entities.mobs[me.slot].gait.course_left -= 1
+        if game.entities.mobs[me.slot].gait.course_left <= 0 {
+            game.entities.mobs[me.slot].gait.course_left = 40 + game.entities.random.below(60).to_i32()
+            game.entities.mobs[me.slot].gait.course = game.entities.random.below(360).to_f32()
+        }
+    }
+    let facing = turned_towards(yaw, game.entities.mobs[me.slot].gait.course, 90.0)
+    game.entities.list[me.at].rotation.yaw = facing
+    game.entities.list[me.at].head_yaw = facing
+
+    let pace = if is_afloat { 1.2 } else { 1.0 }
+    let speed = pace * game.mob_attribute(me, gamedata.attribute.MOVEMENT_SPEED, game.traits(me).speed)
+    if is_afloat && game.entities.random.unit() < 0.8 { game.entities.mobs[me.slot].legs.wants_jump = true }
+    if on_ground {
+        game.entities.mobs[me.slot].gait.hop_wait -= 1
+        if game.entities.mobs[me.slot].gait.hop_wait < 0 {
+            let wait = (10 + game.entities.random.below(20).to_i32()) * (if is_magma { 4 } else { 1 })
+            game.entities.mobs[me.slot].gait.hop_wait = if target is .Some(_) && hurts { wait / 3 } else { wait }
+            game.entities.mobs[me.slot].legs.wants_jump = true
+            game.slime_sound(me, "jump")
+        } else {
+            speed = 0.0
+        }
+    }
+    game.entities.mobs[me.slot].legs.set_speed(speed)
+    game.walk(me, depth)
+    let lands = game.entities.list[me.at].body.on_ground
+    if lands && !game.entities.mobs[me.slot].gait.was_on_ground { game.slime_sound(me, "squish") }
+    game.entities.mobs[me.slot].gait.was_on_ground = lands
+    if hurts { game.burn_touched(me) }
+}
+
+priv fn Game.slime_sound(mut game: Game, me: Me, what: str) {
+    let name = if game.entities.list[me.at].kind == gamedata.entity.SLIME { "slime" } else { "magma_cube" }
+    // Not every sound has a version for small ones.
+    let small: Option<u16> = if game.entities.mobs[me.slot].gait.size == 1 { sound_of(name, "${what}_small") } else { .None }
+    game.mob_sound(me, if small is .Some(_) { small } else { sound_of(name, what) })
+}
+
+/// Hurts the players that a slime touches, and the golem that it is after.
+priv fn Game.burn_touched(mut game: Game, me: Me) {
+    let touched: Vec<u32> = []
+    for player in game.players { if game.is_fair_game(player.entity) { touched.push(player.entity) } }
+    if game.entities.mobs[me.slot].target is .Some(id) && game.find_player(id) is .None { touched.push(id) }
+    let id = game.entities.list[me.at].id
+    let extra: f64 = if game.entities.list[me.at].kind == gamedata.entity.MAGMA_CUBE { 2.0 } else { 0.0 }
+    for victim in touched {
+        let .Some(being) = game.being(victim) else { continue }
+        if !game.can_strike(me, being) || !game.sees_being(me, being) { continue }
+        let hit = Damage {
+            kind: gamedata.damage.MOB_ATTACK
+            amount: (game.mob_attribute(me, gamedata.attribute.ATTACK_DAMAGE, game.traits(me).damage) + extra).to_f32()
+            cause: .Some(id)
+            from_: .Some(game.entities.list[me.at].body.position)
+        }
+        if game.hurt(victim, hit) {
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_SLIME_ATTACK))
+            game.after_blow(victim, hit)
+        }
+    }
+}
+
+/// Gives a slime its size, and the strength and health that go with it.
+pub fn Mob.resize(mut mob: Mob, kind: gamedata.EntityType, size: u8) {
+    let much = size.to_f64()
+    mob.gait.size = size
+    mob.traits.most_health = much * much
+    mob.traits.speed = 0.2 + 0.1 * much
+    mob.traits.damage = much
+    if kind == gamedata.entity.MAGMA_CUBE {
+        mob.traits.armor = much * 3.0
+        mob.traits.jump = 0.42 + much * 0.1
+    }
+    if size == 1 {
+        let name = if kind == gamedata.entity.SLIME { "slime" } else { "magma_cube" }
+        mob.traits.hurt_sound = sound_of(name, "hurt_small")
+        mob.traits.death_sound = sound_of(name, "death_small")
+    }
+    mob.life = combat.Life.new(mob.traits.most_health.to_f32())
+}
+
+/// The size in a save, which counts from 0.
+pub fn saved_size(saved: nbt.Compound) -> u8 {
+    ((saved_number(saved, "Size", 0.0, LARGEST_SLIME - 1.0) ?? 0.0) + 1.0).to_u8()
+}
+
+/// What becomes of a large slime when it is gone: two to four of half its size.
+pub fn Game.split_slime(mut game: Game, me: Me) {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let half = game.entities.mobs[me.slot].gait.size / 2
+    if !is_slime(kind) || half == 0 { return }
+    let aside = body.width / 2.0
+    for i in 0..2 + game.entities.random.below(3) {
+        let place = physics.add(body.position, world.Vec3 {
+            x: if i % 2 == 0 { -aside / 2.0 } else { aside / 2.0 }
+            y: 0.5
+            z: if i / 2 == 0 { -aside / 2.0 } else { aside / 2.0 }
+        })
+        let yaw = game.entities.random.range_f64(0.0, 360.0).to_f32()
+        if game.let_out(kind, place, yaw, false) is .Some(child) {
+            game.entities.mobs[child.slot].resize(kind, half)
+            game.fit_body(child)
+        }
+    }
+}
