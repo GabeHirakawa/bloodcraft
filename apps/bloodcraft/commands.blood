@@ -70,6 +70,11 @@ pub enum Action {
     Spread
     Effect
     Attribute
+    Function
+    Return
+    Reload
+    DataPack
+    Schedule
     FillBiome
     ForceLoad
 }
@@ -77,7 +82,7 @@ pub enum Action {
 priv struct Route { level: u8, usage: str, action: Action }
 
 /// Every command but `gamerule`, which has a line for each rule. `Tree.add` explains the notation.
-priv const ROUTES: [Route; 194] = [
+priv const ROUTES: [Route; 207] = [
     Route { level: 0, usage: "help [<command:greedy>]", action: .Help },
     Route { level: 0, usage: "list [uuids]", action: .List },
     Route { level: 0, usage: "me <action:message>", action: .Me },
@@ -144,6 +149,7 @@ priv const ROUTES: [Route; 194] = [
         usage: "execute {if|unless} items block <sourcePos:block_pos> <slots:slots> <item_predicate:item_predicate> [-> execute]"
         action: .Execute
     },
+    Route { level: 2, usage: "execute {if|unless} function <name:function?> -> execute", action: .Execute },
     Route { level: 2, usage: "execute {if|unless} loaded <pos:block_pos> [-> execute]", action: .Execute },
     Route { level: 2, usage: "execute store {result|success} score <targets:holders> <objective:objective> -> execute", action: .Execute },
     Route { level: 2, usage: "execute store {result|success} bossbar <id:id?> {value|max} -> execute", action: .Execute },
@@ -338,6 +344,18 @@ priv const ROUTES: [Route; 194] = [
         usage: "fillbiome <from:block_pos> <to:block_pos> <biome:resource(minecraft:worldgen/biome)> [replace <filter:resource_or_tag(minecraft:worldgen/biome)>]"
         action: .FillBiome
     },
+    Route { level: 2, usage: "function <name:function?> [<arguments:compound>]", action: .Function },
+    Route { level: 2, usage: "return <value:int>", action: .Return },
+    Route { level: 2, usage: "return fail", action: .Return },
+    Route { level: 2, usage: "return run -> /", action: .Return },
+    Route { level: 2, usage: "reload", action: .Reload },
+    Route { level: 2, usage: "datapack list [{available|enabled}]", action: .DataPack },
+    Route { level: 2, usage: "datapack enable <name:quoted?> [{first|last}]", action: .DataPack },
+    Route { level: 2, usage: "datapack enable <name:quoted> {after|before} <existing:quoted?>", action: .DataPack },
+    Route { level: 2, usage: "datapack disable <name:quoted?>", action: .DataPack },
+    Route { level: 4, usage: "datapack create <id:quoted> <description:text>", action: .DataPack },
+    Route { level: 2, usage: "schedule function <name:function?> <time:time(0..)> [{append|replace}]", action: .Schedule },
+    Route { level: 2, usage: "schedule clear <function:id?>", action: .Schedule },
     Route { level: 2, usage: "effect clear [<targets:entities> [<effect:resource_or_tag(minecraft:mob_effect)>]]", action: .Effect },
     Route { level: 2, usage: "effect give <targets:entities> <effect:resource_or_tag(minecraft:mob_effect)> [<seconds:int(1..1000000)> [<amplifier:int(0..255)> [<hideParticles:bool>]]]", action: .Effect },
     Route { level: 2, usage: "effect give <targets:entities> <effect:resource_or_tag(minecraft:mob_effect)> infinite [<amplifier:int(0..255)> [<hideParticles:bool>]]", action: .Effect },
@@ -387,7 +405,11 @@ pub struct Refusal {
     pub reason: protocol.Text
     /// The command runs again once an answer is here, so there is nothing to say yet.
     pub is_waiting: bool = false
+    /// Nobody hears of it.
+    pub is_silent: bool = false
 }
+
+pub fn Refusal.silent() -> Refusal { Refusal { reason: protocol.Text.literal(""), is_silent: true } }
 
 pub fn Refusal.new(key: str, move args: Vec<protocol.Text> = []) -> Refusal {
     Refusal { reason: protocol.Text.translated(key, move args) }
@@ -407,10 +429,14 @@ pub struct Source {
     pub from_eyes: bool
     /// How far the eyes of `who` are above their feet.
     pub eye_height: f64
-    /// Nobody hears what comes of it.
+    /// Nobody hears what comes of it, as inside functions.
     pub silent: bool = false
     /// The last `execute store` on the way here, by its place in `game.stores`.
     pub store: Option<u64> = .None
+    /// The function that the command is in, by its place in `Runs.calls`.
+    pub frame: Option<u64> = .None
+    /// Whether that function returns what the command comes to.
+    pub returns: bool = false
 }
 
 pub fn Commands.new() -> Commands {
@@ -498,9 +524,12 @@ priv fn Game.run_line(mut game: Game, line: str, source: Source) {
     game.lookups.begin(line)
     let back = game.here
     game.enter(if source.typist is .Some(who) { game.players[who].dimension } else { .Overworld })
-    game.stores.clear()
+    game.start_running()
     match (try game.commands.tree.parse(line, source.level)) {
-        .Ok(stages) => game.run_stages(stages, source),
+        .Ok(stages) => {
+            game.run_stages(stages, source)
+            game.go_on(0)
+        }
         .Err(error) => {
             game.tell(source, failure(error.reason.clone()))
             if error.placed { game.tell(source, failure(error.context(line))) }
@@ -510,7 +539,7 @@ priv fn Game.run_line(mut game: Game, line: str, source: Source) {
 }
 
 /// Every stage but the last says for whom and where the next one runs.
-priv fn Game.run_stages(mut game: Game, stages: [command.Stage], source: Source) {
+pub fn Game.run_stages(mut game: Game, stages: [command.Stage], source: Source) {
     let sources: Vec<Source> = [source]
     // Vanilla keeps quiet about failures once a command may run several times.
     let forked = false
@@ -533,16 +562,29 @@ priv fn Game.run_stages(mut game: Game, stages: [command.Stage], source: Source)
         sources = next
     }
     let last = stages[stages.len - 1]
+    game.count_commands(std.num.max(sources.len(), 1))
     for from_ in sources {
+        // A limit may have stopped the functions that a condition asked.
+        if game.runs.halted { return }
+        let returns = from_.returns || last.words[0] == "return"
+        if returns { game.end_function(from_) }
+        let end = CommandEnd { done: false, result: 0 }
+        game.runs.comes_later = false
         match (try game.perform(from_, last)) {
-            .Ok(result) => game.store(from_, CommandEnd { done: true, result }),
+            .Ok(result) => {
+                if game.runs.comes_later { continue }
+                end = CommandEnd { done: true, result }
+            }
             .Err(refusal) => {
-                // What waits for an answer from elsewhere runs again and is stored then.
-                if !refusal.is_waiting { game.store(from_, CommandEnd { done: false, result: 0 }) }
                 if !forked { game.refuse(from_, refusal) }
+                // What waits for an answer from elsewhere runs again and is stored then.
+                if refusal.is_waiting { continue }
             }
         }
+        game.store(from_, end)
+        if returns && from_.frame is .Some(at) { game.hand_up(at, end) }
     }
+    game.start_waiting()
 }
 
 /// Whether a stage of `execute` can run the rest of the line several times or not at all.
@@ -620,6 +662,11 @@ priv fn Game.perform(mut game: Game, source: Source, stage: command.Stage) -> i3
         .Whitelist => game.command_whitelist(source, stage)?,
         .WorldBorder => game.command_border(source, stage)?,
         .FillBiome => game.command_fill_biome(source, stage)?,
+        .Function => game.command_function(source, stage)?,
+        .Return => game.command_return(stage)?,
+        .Schedule => game.command_schedule(source, stage)?,
+        .DataPack => game.command_data_pack(source, stage)?,
+        .Reload => game.command_reload(source),
         .Attribute => game.command_attribute(source, stage)?,
         .Effect => game.command_effect(source, stage)?,
         .Spread => game.command_spread(source, stage)?,
@@ -673,7 +720,7 @@ pub fn Game.report(mut game: Game, source: Source, text: protocol.Text) {
 }
 
 pub fn Game.refuse(mut game: Game, source: Source, refusal: Refusal) {
-    if refusal.is_waiting { return }
+    if refusal.is_waiting || refusal.is_silent { return }
     game.tell(source, failure(refusal.reason.clone()))
 }
 
@@ -726,6 +773,9 @@ priv fn Game.completions(game: Game, who: u64, wanted: command.Completion) -> Ve
         }
         "rate" => ["20"],
         "time" => if wanted.words.contains("sprint") { ["60s", "1d", "3d"] } else { ["1t", "1s"] },
+        "name" if wanted.words[0] == "datapack" => game.pack_names(wanted.words.contains("disable")),
+        "existing" => game.pack_names(true),
+        "name" if wanted.words.contains("function") => game.function_names(),
         "name" => {
             let tags: Vec<str> = []
             for player in game.players {
@@ -735,6 +785,11 @@ priv fn Game.completions(game: Game, who: u64, wanted: command.Completion) -> Ve
                 for tag in entity.tags.items_view() { if !tags.contains(tag) { tags.push(tag.clone()) } }
             }
             tags
+        }
+        "function" => {
+            let names: Vec<str> = []
+            for plan in game.schedule { if !names.contains(plan.name) { names.push(plan.name.clone()) } }
+            names
         }
         "recipe" => [recipe.name() for recipe in book_recipes()],
         "id" if wanted.words[0] == "attribute" => game.modifier_ids(),

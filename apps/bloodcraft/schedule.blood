@@ -1,0 +1,92 @@
+/// `/schedule`: functions that run at a later time of the world.
+namespace bloodcraft
+
+pub struct Planned {
+    /// A time of `Game.time`.
+    pub at: i64
+    /// As in commands, with a `#` before tags.
+    pub name: str
+}
+
+pub fn load_schedule(saved: nbt.Compound) -> Vec<Planned> {
+    let plans: Vec<Planned> = []
+    for tag in saved.get_list_view("events") ?? [] {
+        let .Some(event) = tag.as_compound_view() else { continue }
+        let .Some(name) = event.get_str_view("id") else { continue }
+        plans.push(Planned { at: event.get_i64("trigger_time") ?? 0, name: name.to_owned() })
+    }
+    plans
+}
+
+pub fn save_schedule(plans: [Planned]) -> nbt.Compound {
+    let events: Vec<nbt.Tag> = []
+    for plan in plans {
+        let is_tag = plan.name.starts_with("#")
+        let callback = nbt.Compound.new()
+        callback.push("type", .String("minecraft:function${if is_tag { "_tag" } else { "" }}"))
+        callback.push("id", .String(if is_tag { plan.name[1..plan.name.len()].clone() } else { plan.name.clone() }))
+        let event = nbt.Compound.new()
+        event.push("trigger_time", .Long(plan.at))
+        event.push("id", .String(plan.name.clone()))
+        event.push("callback", .Compound(callback))
+        events.push(.Compound(event))
+    }
+    let saved = nbt.Compound.new()
+    saved.push("events", .List(events))
+    saved
+}
+
+/// Runs what is due.
+pub fn Game.tick_schedule(mut game: Game) {
+    let now = game.time()
+    // They may plan more, which goes behind them.
+    while game.schedule.len() > 0 && game.schedule[0].at <= now {
+        let due = game.schedule.remove(0) catch { std.NotFound { .. } => return }
+        // Packs may have lost it since.
+        if due.name.starts_with("#") {
+            game.run_tagged(due.name[1..due.name.len()].clone())
+        } else if game.runs.library.places.get_cloned(due.name) is .Some(place) {
+            game.run_alone([place])
+        }
+    }
+}
+
+pub fn Game.command_schedule(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    if stage.said("clear") {
+        let .Some(value) = stage.find("function") else { return }
+        let .Text(name) = value else { return }
+        let count = game.unschedule(name)
+        let text = protocol.Text.literal(name.clone())
+        if count == 0 { fail Refusal.new("commands.schedule.cleared.failure", [text]) }
+        game.counted(count)
+        game.report(source, protocol.Text.translated("commands.schedule.cleared.success", [protocol.Text.literal("$count"), text]))
+        return
+    }
+    let places = game.functions_named(stage)?
+    let .Some(value) = stage.find("name") else { return }
+    let .Function { name, is_tag } = value else { return }
+    let delay = stage.whole("time") ?? 0
+    if delay == 0 { fail Refusal.new("commands.schedule.same_tick") }
+    if !is_tag && places.any({ place => !game.runs.library.scripts[place].script.params.is_empty() }) {
+        fail Refusal.new("commands.schedule.macro")
+    }
+    // Vanilla runs the tick functions just before time moves on.
+    let at = game.time() + delay.to_i64() - (if game.runs.is_early { 1i64 } else { 0 })
+    let id = if is_tag { "#$name" } else { name.clone() }
+    if !stage.said("append") { let _ = game.unschedule(id) }
+    if !game.schedule.any({ plan => plan.at == at && plan.name == id }) {
+        let place = game.schedule.find_index({ plan => plan.at > at }) ?? game.schedule.len()
+        game.schedule.insert(place, Planned { at, name: id }) catch { std.NotFound { .. } => return }
+    }
+    game.result = (at % std.i32.MAX.to_i64()).to_i32()
+    game.report(source, protocol.Text.translated("commands.schedule.created.${if is_tag { "tag" } else { "function" }}", [
+        protocol.Text.literal(name.clone()), protocol.Text.literal("$delay"), protocol.Text.literal("$at")
+    ]))
+}
+
+/// Forgets all plans with this name. Answers how many there were.
+priv fn Game.unschedule(mut game: Game, name: str) -> u64 {
+    let before = game.schedule.len()
+    game.schedule.retain({ plan => plan.name != name })
+    before - game.schedule.len()
+}
