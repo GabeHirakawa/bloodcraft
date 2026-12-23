@@ -1,0 +1,195 @@
+/// Explosions: what they hurt, throw and destroy.
+namespace bloodcraft
+
+pub struct Blast {
+    pub at: world.Vec3
+    pub power: f32
+    pub kind: BlastKind
+    /// The entity that blows up. It does not hurt itself.
+    pub source: Option<u32> = .None
+    /// The player or mob to blame.
+    pub cause: Option<u32> = .None
+    pub sets_fire: bool = false
+}
+
+/// What blows up. Each has a game rule about the drops.
+@derive(Copy, Eq, Show)
+pub enum BlastKind {
+    /// A bed or a respawn anchor in the wrong dimension.
+    Block
+    Mob
+    Tnt
+}
+
+/// Drops from one explosion come in stacks of this many at most.
+priv const MOST_IN_STACK: u8 = 16
+/// The square of the distance at which players hear and see an explosion.
+priv const NOTICED: f64 = 4096.0
+
+pub fn Game.explode(mut game: Game, blast: Blast) {
+    let breaks = !(blast.kind is .Mob) || game.rules.on(.MobGriefing)
+    let decays = game.rules.on(match blast.kind {
+        .Block => .BlockExplosionDropDecay,
+        .Mob => .MobExplosionDropDecay,
+        .Tnt => .TntExplosionDropDecay,
+    })
+    let blown = physics.blasted_blocks(game.chunks, blast.at, blast.power, mut game.entities.random)
+    let count = blown.len().to_u32()
+    game.blast_beings(blast, breaks)
+    if breaks { game.blast_blocks(blast, mut blown, if decays { .Some(blast.power) } else { .None }) }
+    if blast.sets_fire { game.scatter_fire(blown) }
+    let packets = game.packets()
+    packets.explosion(protocol.Explosion {
+        at: blast.at, power: blast.power, blocks: count, is_small: blast.power < 2.0 || !breaks
+    })
+    for player in mut game.players {
+        if physics.distance_squared(player.position, blast.at) < NOTICED { player.out.append(packets) }
+    }
+}
+
+/// Hurts and throws everyone and everything around.
+priv fn Game.blast_beings(mut game: Game, blast: Blast, breaks: bool) {
+    let range = blast.power.to_f64() * 2.0
+    if range < 0.00001 { return }
+    let space = physics.inflated(
+        gamedata.Box { min: blast.at, max: blast.at },
+        world.Vec3 { x: range + 1.0, y: range + 1.0, z: range + 1.0 },
+    )
+    let damage = Damage {
+        kind: match blast.kind {
+            .Block => gamedata.damage.BAD_RESPAWN_POINT,
+            _ => if blast.source is .Some(_) && blast.cause is .Some(_) {
+                gamedata.damage.PLAYER_EXPLOSION
+            } else {
+                gamedata.damage.EXPLOSION
+            }
+        }
+        amount: 0.0
+        cause: blast.cause
+        direct: blast.source
+    }
+    for at in game.entities.touching(space) {
+        let Entity { id, body, gone, .. } = game.entities.list[at]
+        if gone || blast.source == .Some(id) { continue }
+        // Without the right to break blocks, items stay too.
+        if game.entities.list[at].what is .Item(_) && !breaks && !game.rules.on(.MobGriefing) { continue }
+        let near = 1.0 - physics.distance_squared(body.position, blast.at).sqrt() / range
+        if near < 0.0 { continue }
+        let exposure = physics.exposure(game.chunks, blast.at, body.bounds())
+        let hit = Damage { amount: blast_damage(near, exposure, range), ..damage }
+        let is_tnt = game.entities.list[at].what is .Tnt(_)
+        let eyes = if is_tnt { 0.0 } else { game.entities.list[at].eye_height() }
+        match game.entities.list[at].what {
+            .Mob { slot } => { let _ = game.hurt_mob(Me { at, slot }, hit) }
+            .Item(_) | .Experience(_) => { let _ = game.harm_thing(at, hit.kind, hit.amount) }
+            .Falling(_) | .Tnt(_) => (),
+        }
+        let push = blast_push(blast.at, body.position, eyes, near * exposure.to_f64())
+        game.entities.list[at].body.velocity = physics.add(game.entities.list[at].body.velocity, push)
+        game.entities.list[at].needs_sync = true
+    }
+    for who in 0..game.players.len() {
+        if !game.players[who].is_present() || game.players[who].mode is .Spectator { continue }
+        let position = game.players[who].position
+        let near = 1.0 - physics.distance_squared(position, blast.at).sqrt() / range
+        if near < 0.0 { continue }
+        let exposure = physics.exposure(game.chunks, blast.at, game.players[who].bounds())
+        let _ = game.hurt_player(who, Damage { amount: blast_damage(near, exposure, range), ..damage })
+        if game.players[who].mode is .Creative && game.players[who].flying { continue }
+        let resistance = game.players[who].attribute(gamedata.attribute.EXPLOSION_KNOCKBACK_RESISTANCE, 0.0)
+        let force = near * exposure.to_f64() * (1.0 - resistance)
+        let push = blast_push(blast.at, position, game.players[who].eye_height(), force)
+        game.players[who].out.push_entity(game.players[who].entity, push)
+    }
+}
+
+/// `near` is 1 at the center and 0 where the blast ends. Whoever is in range takes at least one point.
+priv fn blast_damage(near: f64, exposure: f32, range: f64) -> f32 {
+    let force = near * exposure.to_f64()
+    ((force * force + force) / 2.0 * 7.0 * range + 1.0).to_f32()
+}
+
+priv fn blast_push(center: world.Vec3, feet: world.Vec3, eyes: f64, force: f64) -> world.Vec3 {
+    let way = physics.subtract(world.Vec3 { y: feet.y + eyes, ..feet }, center)
+    if physics.length_squared(way) < physics.EPSILON { return physics.ZERO }
+    physics.scale(physics.normalize(way), force)
+}
+
+/// Destroys blocks and drops what is left of them. `decay` is the power that costs some drops.
+priv fn Game.blast_blocks(mut game: Game, blast: Blast, mut blown: Vec<world.BlockPos>, decay: Option<f32>) {
+    game.entities.random.shuffle(mut blown)
+    let drops: Vec<(world.BlockPos, items.ItemStack)> = []
+    let lit: Vec<world.BlockPos> = []
+    let by_player = blast.cause is .Some(id) && game.find_player(id) is .Some(_)
+    let has_drops = game.rules.on(.BlockDrops)
+    let rules = game.chunks.lend_rules()
+    for pos in blown {
+        let state = game.chunks.block(pos) ?? world.AIR
+        if state.is_air() { continue }
+        let block = gamedata.block_of(state)
+        let event = loot.Event {
+            block: .Some(state)
+            above: game.chunks.block(pos.neighbor(.Up))
+            below: game.chunks.block(pos.neighbor(.Down))
+            explosion_radius: decay
+        }
+        // A chest spills its items here, and a shulker box leaves them for the item that it drops.
+        let _ = rules.set_block(mut game, pos, world.AIR, blocks.CHANGE)
+        let held = game.chunks.systems.containers.take_kept(pos)
+        if block == gamedata.block.TNT {
+            lit.push(pos)
+        } else if has_drops {
+            game.drops_of_blast(pos, event, held, mut drops)
+            if by_player {
+                let points = game.block_experience(block)
+                if points > 0 { game.drop_experience(pos, points) }
+            }
+        }
+    }
+    game.finish_rules(rules)
+    for (pos, stack) in move drops { game.drop_from_block(pos, stack) }
+    if !game.rules.on(.TntExplodes) { return }
+    for pos in lit {
+        // Between half a second and a second and a half.
+        let fuse = 10 + game.entities.random.below(20).to_i32()
+        let _ = game.spawn_primed_tnt(pos, fuse, blast.cause)
+    }
+}
+
+priv fn Game.drops_of_blast(
+    mut game: Game,
+    pos: world.BlockPos,
+    event: loot.Event,
+    held: Option<Storage>,
+    mut drops: Vec<(world.BlockPos, items.ItemStack)>,
+) {
+    let .Some(state) = event.block else { return }
+    let .Some(name) = gamedata.block_of(state).loot_table() else { return }
+    let .Some(table) = loot.Table.from_name(name) else { return }
+    for drop in table.roll(event, mut game.entities.random).drops {
+        let stack = finished(drop, event.block, held, mut game.entities.random)
+        for i in 0..drops.len() {
+            let has = drops[i].1.count
+            let all = has.to_u32() + stack.count.to_u32()
+            if all > stack.max_stack().to_u32() || !items.can_stack(drops[i].1, stack) { continue }
+            let limit = std.num.min(stack.max_stack(), MOST_IN_STACK)
+            let room: u8 = if has < limit { limit - has } else { 0 }
+            let moved = std.num.min(room, stack.count)
+            drops[i].1.count += moved
+            stack.count -= moved
+            if stack.count == 0 { break }
+        }
+        if stack.count > 0 { drops.push((pos, stack)) }
+    }
+}
+
+/// Lights a third of the holes that have a floor.
+priv fn Game.scatter_fire(mut game: Game, blown: [world.BlockPos]) {
+    for pos in blown {
+        if game.entities.random.below(3) != 0 || game.chunks.block(pos) != .Some(world.AIR) { continue }
+        let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+        let facts = gamedata.facts(floor)
+        if !(facts.has(.Occludes) && facts.has(.FullCube)) { continue }
+        let _ = game.change_block(pos, blocks.fire_at(game, pos))
+    }
+}

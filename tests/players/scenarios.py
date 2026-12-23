@@ -600,6 +600,64 @@ async def a_cows_life(target: Target) -> None:
         await farmer.wait_for(lambda: any(e.stack and e.stack[1] == beef for e in farmer.entities.values()), "the beef")
 
 
+async def _workshop(player: Player) -> Position:
+    """Hovers over level ground that is far enough from where the others are to leave holes in it."""
+    assert player.position is not None
+    x, y, z = player.position
+    await _fly_to(player, x + 40, y + 25, z + 40)
+    cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
+    around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+    await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
+    x, ground, z = await _clearing(player)
+    # Across above the trees, and then straight down.
+    await player.walk_to(x + 0.5, player.position[1], z + 0.5, step=0.9)
+    await player.walk_to(x + 0.5, ground + 4, z + 0.5, step=0.9)
+    return x, ground, z
+
+
+@scenario
+async def falling_sand(target: Target) -> None:
+    """Sand that loses its support falls as an entity and lies down as a block."""
+    async with target.player("digger") as digger:
+        x, ground, z = await _workshop(digger)
+        for item, height in (("stone", 0), ("stone", 1), ("sand", 2)):
+            digger.hold(protocol.ITEMS[item])
+            await digger.settle(0.2)
+            digger.place_on((x, ground + height, z))
+        sand, air = protocol.BLOCKS["sand"], protocol.AIR_STATES
+        await digger.wait_for(lambda: digger.block((x, ground + 3, z)) == sand, "the sand on the stones")
+        known = set(digger.entities)
+        digger.dig((x, ground + 2, z))
+        falling = lambda: any(
+            e.kind == protocol.FALLING_BLOCK_ENTITY and e.id not in known for e in digger.entities.values()
+        )
+        await digger.wait_for(falling, "the sand to fall")
+        await digger.wait_for(lambda: digger.block((x, ground + 2, z)) == sand, "the sand to land")
+        expect(digger.block((x, ground + 3, z)) in air, "the sand is in two places")
+        await digger.wait_for(lambda: not falling(), "the falling sand to vanish")
+
+
+@scenario
+async def tnt(target: Target) -> None:
+    """Lit TNT waits for four seconds and digs a hole."""
+    async with target.player("miner") as miner:
+        x, ground, z = await _workshop(miner)
+        miner.hold(protocol.ITEMS["tnt"])
+        miner.place_on((x, ground, z))
+        await miner.wait_for(lambda: miner.block((x, ground + 1, z)) == protocol.BLOCKS["tnt"], "the TNT")
+        known = set(miner.entities)
+        miner.hold(protocol.ITEMS["flint_and_steel"])
+        await miner.settle(0.2)
+        miner.place_on((x, ground + 1, z))
+        find = lambda: next((e for e in miner.entities.values() if e.kind == protocol.TNT_ENTITY and e.id not in known), None)
+        lit = await miner.wait_for(find, "the TNT to be lit")
+        near = lambda: next((e for e in miner.explosions if math.dist(e[0], (x + 0.5, ground + 1, z + 0.5)) < 1), None)
+        at, power, reached = await miner.wait_for(near, "the explosion", 8)
+        expect(power == 4 and reached > 50, f"the explosion had a power of {power} and reached {reached} blocks")
+        await miner.wait_for(lambda: miner.block((x, ground, z)) in protocol.AIR_STATES, "the hole")
+        await miner.wait_for(lambda: lit.id not in miner.entities, "the TNT to vanish")
+
+
 @scenario
 async def stays_connected(target: Target) -> None:
     """An idle player is kept alive for longer than a server's time-out."""
