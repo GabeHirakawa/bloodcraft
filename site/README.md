@@ -20,5 +20,5 @@ npm run build && npm run preview
 
 ## Publishing
 
-`npm run build && npm run deploy` puts it on bloodcraft.dev. The deploy needs `CLOUDFLARE_API_TOKEN` with the
-rights of the "Edit Cloudflare Workers" template. The Worker's name and domains are in `cloudflare.config.ts`.
+Cloudflare builds `main` by itself and puts it on bloodcraft.dev: root directory `site`, build command
+`npm run build`, deploy command `npm run deploy`. The Worker's name and domains are in `cloudflare.config.ts`.
