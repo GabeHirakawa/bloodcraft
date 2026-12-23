@@ -235,6 +235,8 @@ class Player:
         self.hits: list[tuple[int, str, int | None]] = []
         #: Each push of the player's own body.
         self.pushes: list[tuple[float, float, float]] = []
+        #: Each explosion: where, its power and how many blocks it reached.
+        self.explosions: list[tuple[tuple[float, float, float], float, int]] = []
         #: The messages on the player's own death screens.
         self.deaths: list[str] = []
         self.levels = 0
@@ -594,6 +596,12 @@ class Player:
         entity, velocity = r.varint(), r.packed_velocity()
         if entity == self.entity_id:
             self.pushes.append(velocity)
+
+    def _play_explode(self, r: Reader) -> None:
+        self.explosions.append((r.vec3(), r.f32(), r.i32()))
+        r.optional(r.varint)  # The particle, of a kind without data.
+        r.optional(r.varint)  # The sound, from the registry.
+        r.many(lambda: (r.varint(), r.f32(), r.f32(), r.varint()))
 
     def _play_player_combat_kill(self, r: Reader) -> None:
         r.varint()

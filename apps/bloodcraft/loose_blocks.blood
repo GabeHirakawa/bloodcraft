@@ -1,0 +1,228 @@
+/// Blocks on the move as entities: sand that falls, and lit TNT.
+namespace bloodcraft
+
+@derive(Copy)
+pub struct FallingBlock {
+    pub state: world.BlockState
+    pub ticks: u32
+    /// Whether it leaves an item if it cannot land.
+    pub drops: bool
+    /// Breaks without a trace when it lands.
+    pub is_spent: bool
+    /// Damage for each block that it fell, and the most of it. Most falling blocks hurt nobody.
+    pub hurts: Option<(f32, f32)>
+    pub fallen: f64
+}
+
+@derive(Copy)
+pub struct PrimedTnt {
+    /// Ticks until it explodes.
+    pub fuse: i32
+    /// Who lit it.
+    pub owner: Option<u32>
+}
+
+/// The usual fuse of TNT.
+pub const TNT_FUSE: i32 = 80
+priv const TNT_POWER: f32 = 4.0
+priv const LOOSE_GRAVITY: f64 = 0.04
+/// Blocks that never land break after half a minute.
+priv const LONGEST_FALL: u32 = 600
+/// Outside the world, they break sooner.
+priv const LONGEST_FALL_OUTSIDE: u32 = 100
+priv const ANVIL_HARM: (f32, f32) = (2.0, 40.0)
+/// Vanilla goes by the length of the stalactite and has this as the least.
+priv const DRIPSTONE_HARM: (f32, f32) = (6.0, 40.0)
+
+/// The block of `state` comes loose at `pos`, where it is gone already.
+pub fn Game.spawn_falling_block(mut game: Game, pos: world.BlockPos, state: world.BlockState) -> u32 {
+    let block = gamedata.block_of(state)
+    let hurts: Option<(f32, f32)> = if gamedata.block_tag.ANVIL.contains(block.id) {
+        .Some(ANVIL_HARM)
+    } else if block == gamedata.block.POINTED_DRIPSTONE {
+        .Some(DRIPSTONE_HARM)
+    } else {
+        .None
+    }
+    let falling = FallingBlock { state, ticks: 0, drops: true, is_spent: false, hurts, fallen: 0.0 }
+    let id = game.add_entity(gamedata.entity.FALLING_BLOCK, bottom_of(pos), physics.ZERO, .Falling(falling))
+    game.stand_straight(id)
+    id
+}
+
+/// Lights TNT at `pos`, where the block is gone already.
+pub fn Game.spawn_primed_tnt(mut game: Game, pos: world.BlockPos, fuse: i32, owner: Option<u32>) -> u32 {
+    let angle = game.entities.random.range_f64(0.0, std.f64.TAU)
+    let hop = world.Vec3 { x: -angle.sin() * 0.02, y: 0.2, z: -angle.cos() * 0.02 }
+    let id = game.add_entity(gamedata.entity.TNT, bottom_of(pos), hop, .Tnt(PrimedTnt { fuse, owner }))
+    game.stand_straight(id)
+    id
+}
+
+priv fn bottom_of(pos: world.BlockPos) -> world.Vec3 {
+    physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+}
+
+/// Other entities appear turned at random, but these are cubes.
+priv fn Game.stand_straight(mut game: Game, id: u32) {
+    let .Some(at) = game.entities.find(id) else { return }
+    game.entities.list[at].rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+    game.entities.list[at].head_yaw = 0.0
+}
+
+pub fn Game.tick_tnt(mut game: Game, at: u64, tnt: PrimedTnt) {
+    game.entities.list[at].body.sink(game.chunks)
+    let body = game.entities.list[at].body
+    let fuse = tnt.fuse - 1
+    game.entities.list[at].what = .Tnt(PrimedTnt { fuse, ..tnt })
+    if fuse > 0 {
+        // Clients count it down themselves.
+        return
+    }
+    game.entities.list[at].gone = true
+    if !game.rules.on(.TntExplodes) { return }
+    game.explode(Blast {
+        at: world.Vec3 { y: body.position.y + body.height * 0.0625, ..body.position }
+        power: TNT_POWER
+        kind: .Tnt
+        source: .Some(game.entities.list[at].id)
+        cause: tnt.owner
+    })
+}
+
+/// Falls for a tick, and slides and hops a little on the ground.
+priv fn physics.Body.sink(mut body: physics.Body, chunks: ChunkStore) {
+    body.velocity.y -= LOOSE_GRAVITY
+    body.advance(chunks)
+    let slide = if body.on_ground { 0.7 } else { 1.0 }
+    body.velocity = world.Vec3 {
+        x: body.velocity.x * 0.98 * slide
+        y: body.velocity.y * 0.98 * (if body.on_ground { -0.5 } else { 1.0 })
+        z: body.velocity.z * 0.98 * slide
+    }
+}
+
+pub fn Game.tick_falling(mut game: Game, at: u64, was: FallingBlock) {
+    let falling = FallingBlock { ticks: was.ticks + 1, ..was }
+    let before = game.entities.list[at].body.position
+    game.entities.list[at].body.velocity.y -= LOOSE_GRAVITY
+    let speed = physics.length_squared(game.entities.list[at].body.velocity)
+    game.entities.list[at].body.advance(game.chunks)
+    let body = game.entities.list[at].body
+    falling.fallen += std.f64.max(before.y - body.position.y, 0.0)
+    let inside = physics.fluid_at(game.chunks, body.position.block())
+    if inside is .Some(fluid) { falling.fallen *= if fluid.is_lava { 0.5 } else { 0.0 } }
+    if body.on_ground {
+        game.crush(at, mut falling)
+        falling.fallen = 0.0
+    }
+    game.entities.list[at].what = .Falling(falling)
+
+    let pos = body.position.block()
+    let is_powder = blocks.kind_of(falling.state) is .ConcretePowder
+    let is_wet = is_powder && blocks.holds_water(game.chunks.block(pos) ?? world.AIR)
+    if is_powder && !is_wet && speed > 1.0 {
+        // It falls so fast that it could jump over the top of the water.
+        let y = before.block().y
+        while y > pos.y && !is_wet {
+            y -= 1
+            let passed = world.BlockPos { y, ..pos }
+            if blocks.holds_water(game.chunks.block(passed) ?? world.AIR) {
+                pos = passed
+                is_wet = true
+            }
+        }
+    }
+    if body.on_ground || is_wet {
+        game.land_block(at, falling, pos)
+    } else {
+        let height = world.OVERWORLD_HEIGHT
+        let is_outside = pos.y <= height.min_y() || pos.y >= height.end_y()
+        if falling.ticks > LONGEST_FALL || is_outside && falling.ticks > LONGEST_FALL_OUTSIDE {
+            game.drop_loose_block(at, falling)
+            game.entities.list[at].gone = true
+        }
+    }
+    let after = game.entities.list[at].body.velocity
+    game.entities.list[at].body.velocity = physics.scale(after, 0.98)
+}
+
+priv fn Game.land_block(mut game: Game, at: u64, falling: FallingBlock, pos: world.BlockPos) {
+    let velocity = game.entities.list[at].body.velocity
+    game.entities.list[at].body.velocity = world.Vec3 {
+        x: velocity.x * 0.7, y: velocity.y * -0.5, z: velocity.z * 0.7
+    }
+    // Wait for a piston to finish.
+    let under = gamedata.block_of(game.chunks.block(pos) ?? world.AIR)
+    if under == gamedata.block.MOVING_PISTON { return }
+    game.entities.list[at].gone = true
+    let rules = game.chunks.lend_rules()
+    let has_landed = !falling.is_spent && rules.land(mut game, pos, falling.state)
+    if !has_landed { rules.break_loose(pos, falling.state) }
+    game.finish_rules(rules)
+    if !has_landed && !falling.is_spent { game.drop_loose_block(at, falling) }
+}
+
+priv fn Game.drop_loose_block(mut game: Game, at: u64, falling: FallingBlock) {
+    if !falling.drops || !game.rules.on(.EntityDrops) || blocks.kind_of(falling.state) is .Brushable { return }
+    let position = game.entities.list[at].body.position
+    let velocity = game.scatter()
+    let stack = items.ItemStack.new(gamedata.block_of(falling.state).item())
+    let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
+}
+
+/// Hurts whoever is under a block that hurts, which wears an anvil down.
+priv fn Game.crush(mut game: Game, at: u64, mut falling: FallingBlock) {
+    let .Some((each, most)) = falling.hurts else { return }
+    let distance = (falling.fallen - 1.0).ceil()
+    if distance < 0.0 { return }
+    let is_anvil = gamedata.block_tag.ANVIL.contains(gamedata.block_of(falling.state).id)
+    let amount = std.f32.min((distance.to_f32() * each).floor(), most)
+    let Entity { id, body, .. } = game.entities.list[at]
+    let damage = Damage {
+        kind: if is_anvil { gamedata.damage.FALLING_ANVIL } else { gamedata.damage.FALLING_STALACTITE }
+        amount
+        direct: .Some(id)
+    }
+    if amount > 0.0 {
+        for victim in game.entities_touching(body.bounds()) { let _ = game.hurt(victim, damage) }
+    }
+    if !is_anvil || amount <= 0.0 || game.entities.random.unit() >= 0.05 + distance * 0.05 { return }
+    match blocks.worn_anvil(falling.state) {
+        .Some(worn) => falling.state = worn,
+        .None => falling.is_spent = true,
+    }
+}
+
+/// Reads and writes what the save has for these entities besides the usual.
+pub fn FallingBlock.add_fields(falling: FallingBlock, mut out: nbt.Compound) {
+    out.insert("BlockState", anvil.block_state_tag(falling.state.id))
+    out.insert("Time", .Int(falling.ticks.to_i32()))
+    out.insert("DropItem", nbt.Tag.from_bool(falling.drops))
+    out.insert("CancelDrop", nbt.Tag.from_bool(falling.is_spent))
+    out.insert("HurtEntities", nbt.Tag.from_bool(falling.hurts is .Some(_)))
+    if falling.hurts is .Some((each, most)) {
+        out.insert("FallHurtAmount", .Float(each))
+        out.insert("FallHurtMax", .Int(most.to_i32()))
+    }
+    out.insert("fall_distance", .Double(falling.fallen))
+}
+
+/// `.None` if the block is not one of this version.
+pub fn FallingBlock.from_nbt(saved: nbt.Compound) -> Option<FallingBlock> {
+    let .Some(tag) = saved.get_view("BlockState") else { return .None }
+    let known: Option<u16> = try anvil.block_state_from_tag(tag)
+    let .Some(id) = known else { return .None }
+    let state = world.BlockState { id }
+    let is_anvil = gamedata.block_tag.ANVIL.contains(gamedata.block_of(state).id)
+    let each = (saved_number(saved, "FallHurtAmount", 0.0, 1000.0) ?? 0.0).to_f32()
+    let most = (saved_number(saved, "FallHurtMax", 0.0, 1.0e6) ?? 40.0).to_f32()
+    .Some(FallingBlock {
+        state
+        ticks: (saved_number(saved, "Time", 0.0, 1.0e6) ?? 0.0).to_u32()
+        drops: saved.get_bool("DropItem") ?? true
+        is_spent: saved.get_bool("CancelDrop") ?? false
+        hurts: if saved.get_bool("HurtEntities") ?? is_anvil { .Some((each, most)) } else { .None }
+        fallen: saved_number(saved, "fall_distance", 0.0, 1.0e6) ?? 0.0
+    })
+}
