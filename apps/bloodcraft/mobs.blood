@@ -1,0 +1,506 @@
+/// The bodies of mobs: what hurts them, how they die, and how they come into the world.
+namespace bloodcraft
+
+/// What a mob has besides what every entity has. `Entities.mobs` holds these.
+pub struct Mob {
+    traits: Traits
+    pub life: combat.Life
+    /// Ticks until it is grown up, or 0. The young of the walking dead never grow up.
+    pub youth: u32
+    /// Stays in the world however far away players are.
+    pub persistent: bool
+    /// The color of a sheep, from 0 for white.
+    pub color: u8
+    /// Whom it attacks.
+    pub target: Option<u32>
+    /// Who hurt it last, and in which tick.
+    pub hurt_by: Option<(u32, u64)>
+    /// The last damage, and when.
+    pub harm: Option<(u16, u64)>
+    /// When a player last hurt it. That decides about experience.
+    pub player_hit_at: Option<u64>
+    /// Ticks since it last had anything to do with a player.
+    pub idle: u32
+    /// Goes up until it makes a sound.
+    voice: i32
+    pub legs: Legs
+    pub mind: Mind
+    told: MobSeen
+}
+
+/// The parts of a mob that its data for clients comes from, as last sent.
+@derive(Copy, Eq)
+priv struct MobSeen { health: f32, burning: bool, fighting: bool, climbing: bool, is_baby: bool }
+
+/// The places of one mob in `Entities.list` and `Entities.mobs`. They hold until the end of a tick.
+@derive(Copy)
+pub struct Me { pub at: u64, pub slot: u64 }
+
+/// How long a mob panics or holds a grudge, in ticks.
+priv const HARM_LASTS: u64 = 40
+/// Ticks during which a player gets the credit for a death.
+priv const CREDIT_LASTS: u64 = 100
+priv const MOB_KNOCKBACK: f64 = 0.4
+priv const CHILDHOOD: u32 = 24000
+
+/// The places of a mob, or `.None` if this entity is something else.
+pub fn Game.mob_at(game: Game, at: u64) -> Option<Me> {
+    match game.entities.list[at].what {
+        .Mob { slot } => .Some(Me { at, slot }),
+        _ => .None,
+    }
+}
+
+pub fn Game.traits(game: Game, me: Me) -> Traits { game.entities.mobs[me.slot].traits }
+
+/// Puts a mob in the world and answers its id, or `.None` if nothing is known about its kind.
+pub fn Game.spawn_mob(mut game: Game, kind: gamedata.EntityType, at: world.Vec3, is_baby: bool = false) -> Option<u32> {
+    let .Some(traits) = game.entities.species[kind.id.to_u64()].traits else { return .None }
+    let slot = game.entities.free_mobs.pop() ?? game.entities.mobs.len()
+    let id = game.add_entity(kind, at, physics.ZERO, .Mob { slot })
+    let mob = Mob {
+        traits
+        life: combat.Life.new(traits.most_health.to_f32())
+        youth: if is_baby { CHILDHOOD } else { 0 }
+        persistent: false
+        color: if kind == gamedata.entity.SHEEP { game.entities.random_wool() } else { 0 }
+        target: .None
+        hurt_by: .None
+        harm: .None
+        player_hit_at: .None
+        idle: 0
+        voice: -traits.silence
+        legs: Legs.new(at)
+        mind: Mind.new()
+        told: MobSeen { health: 0.0, burning: false, fighting: false, climbing: false, is_baby }
+    }
+    if slot == game.entities.mobs.len() { game.entities.mobs.push(mob) } else { game.entities.mobs[slot] = mob }
+    let place = game.entities.list.len() - 1
+    game.entities.list[place].body.step_height = traits.step_height
+    game.entities.list[place].body.on_ground = true
+    game.fit_body(Me { at: place, slot })
+    .Some(id)
+}
+
+/// The colors of sheep in temperate places, as often as vanilla has them.
+priv fn Entities.random_wool(mut entities: Entities) -> u8 {
+    let drawn = entities.random.below(100000)
+    if drawn < 5000 { return 15 }
+    if drawn < 10000 { return 7 }
+    if drawn < 15000 { return 8 }
+    if drawn < 18000 { return 12 }
+    if drawn < 18164 { 6 } else { 0 }
+}
+
+/// Gives the body the size that fits the mob's age.
+priv fn Game.fit_body(mut game: Game, me: Me) {
+    let kind = game.entities.list[me.at].kind
+    let (width, height) = if game.entities.mobs[me.slot].youth > 0 {
+        game.traits(me).baby_size
+    } else {
+        (kind.width().to_f64(), kind.height().to_f64())
+    }
+    game.entities.list[me.at].body.width = width
+    game.entities.list[me.at].body.height = height
+}
+
+/// How far its eyes are above its feet.
+pub fn Entity.eye_height(entity: Entity) -> f64 {
+    entity.kind.eye_height().to_f64() / entity.kind.height().to_f64() * entity.body.height
+}
+
+pub fn Game.tick_mob(mut game: Game, at: u64) {
+    let .Some(me) = game.mob_at(at) else { return }
+    if game.entities.mobs[me.slot].life.is_dead() {
+        game.lie_dead(me)
+        return
+    }
+    if game.wanders_off(me) {
+        game.entities.list[at].gone = true
+        return
+    }
+    if game.entities.mobs[me.slot].youth > 0 && !is_zombie(game.entities.list[at].kind) {
+        game.entities.mobs[me.slot].youth -= 1
+        if game.entities.mobs[me.slot].youth == 0 { game.fit_body(me) }
+    }
+    if game.entities.mobs[me.slot].life.protection > 0 { game.entities.mobs[me.slot].life.protection -= 1 }
+    game.speak(me)
+    let eyes = game.entities.list[at].eye_height()
+    let depth = game.entities.list[at].body.depth(game.chunks, eyes)
+    game.suffer(me, depth)
+    if game.entities.mobs[me.slot].life.is_dead() { return }
+    // Monsters lose interest faster in the light.
+    game.entities.mobs[me.slot].idle += if game.traits(me).is_monster && game.is_bright(me) { 3 } else { 1 }
+    game.think(me, depth)
+    let before = game.entities.list[at].body.position
+    game.walk(me, depth)
+    game.mob_falls(me, before, depth)
+    game.make_room(me)
+    game.note_changes(me)
+}
+
+/// The dead fall over and vanish.
+priv fn Game.lie_dead(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].life.dead_for += 1
+    if game.entities.mobs[me.slot].life.dead_for >= DYING_TIME {
+        let id = game.entities.list[me.at].id
+        let packets = game.packets()
+        packets.entity_event(id, .Poof)
+        game.send_to_watchers(id, packets)
+        game.entities.list[me.at].gone = true
+        return
+    }
+    game.entities.mobs[me.slot].legs.rest()
+    let eyes = game.entities.list[me.at].eye_height()
+    let depth = game.entities.list[me.at].body.depth(game.chunks, eyes)
+    game.walk(me, depth)
+    game.note_changes(me)
+}
+
+/// How far from any player mobs vanish at once, and how far they may vanish after a while.
+priv const FAR: f64 = 128.0
+priv const AWAY: f64 = 32.0
+/// Ticks without anything to do with a player after which a mob may vanish.
+priv const FORGOTTEN: u32 = 600
+
+/// Whether the mob vanishes now because no player is near, or because the game is peaceful.
+priv fn Game.wanders_off(mut game: Game, me: Me) -> bool {
+    let traits = game.traits(me)
+    if traits.is_monster && game.difficulty is .Peaceful { return true }
+    let position = game.entities.list[me.at].body.position
+    if game.nearest_player(position, AWAY) is .Some(_) {
+        game.entities.mobs[me.slot].idle = 0
+        return false
+    }
+    if traits.stays || game.entities.mobs[me.slot].persistent { return false }
+    if game.nearest_player(position, FAR) is .None { return game.players.any { player => player.is_present() } }
+    game.entities.mobs[me.slot].idle > FORGOTTEN && game.entities.random.below(800) == 0
+}
+
+/// Now and then a mob moos or groans.
+priv fn Game.speak(mut game: Game, me: Me) {
+    let voice = game.entities.mobs[me.slot].voice
+    game.entities.mobs[me.slot].voice = voice + 1
+    if game.entities.random.below(1000).to_i32() >= voice { return }
+    let traits = game.traits(me)
+    game.entities.mobs[me.slot].voice = -traits.silence
+    game.mob_sound(me, traits.idle_sound)
+}
+
+pub fn Game.mob_sound(mut game: Game, me: Me, sound: Option<u16>) {
+    let .Some(id) = sound else { return }
+    let base = if game.entities.mobs[me.slot].youth > 0 { 1.5 } else { 1.0 }
+    let pitch = base + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+    game.play_sound(protocol.Sound {
+        sound: id
+        source: if game.traits(me).is_monster { .Hostile } else { .Neutral }
+        at: game.entities.list[me.at].body.position
+        pitch
+    })
+}
+
+/// What the place where it stands does to a mob.
+priv fn Game.suffer(mut game: Game, me: Me, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    let kind = game.entities.list[me.at].kind
+    let harms: Vec<Damage> = []
+    if body.position.y < world.OVERWORLD_HEIGHT.min_y().to_f64() - 64.0 {
+        harms.push(Damage { kind: gamedata.damage.OUT_OF_WORLD, amount: 4.0 })
+    }
+    if game.is_in_wall(body.position, game.entities.list[me.at].eye_height(), body.width) {
+        harms.push(Damage { kind: gamedata.damage.IN_WALL, amount: 1.0 })
+    }
+    let breathes = !gamedata.entity_tag.CAN_BREATHE_UNDER_WATER.contains(kind.id)
+    if game.entities.mobs[me.slot].life.breathe(depth.eyes_in_water && breathes) {
+        harms.push(Damage { kind: gamedata.damage.DROWN, amount: 2.0 })
+    }
+    let withstands_fire = kind.has(.FireImmune)
+    let touched = game.touched_blocks(body)
+    if !withstands_fire {
+        if depth.lava > 0.0 {
+            game.entities.mobs[me.slot].life.ignite(LAVA_BURNS)
+            harms.push(Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+        } else if game.entities.mobs[me.slot].life.burn() {
+            harms.push(Damage { kind: gamedata.damage.ON_FIRE, amount: 1.0 })
+        }
+        if touched.in_flames { game.entities.mobs[me.slot].life.touch_fire() }
+        if game.is_sunburnt(me, depth) { game.entities.mobs[me.slot].life.ignite(160) }
+    }
+    if depth.water > 0.0 || !touched.in_flames && game.entities.mobs[me.slot].life.burning <= 0 {
+        game.entities.mobs[me.slot].life.cool(MOB_FIRE_RESISTANCE)
+    }
+    for harm in touched.harms { harms.push(harm) }
+    for harm in harms { let _ = game.hurt_mob(me, harm) }
+}
+
+/// How many ticks of flames a mob withstands before catching fire.
+priv const MOB_FIRE_RESISTANCE: i32 = 0
+
+/// Whether the sun sets the undead on fire in this tick.
+priv fn Game.is_sunburnt(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let kind = game.entities.list[me.at].kind
+    if !gamedata.entity_tag.BURN_IN_DAYLIGHT.contains(kind.id) || depth.water > 0.0 || game.weather.is_raining() { return false }
+    let time = game.day_time()
+    if time >= 12542 && time < 23460 { return false }
+    let position = game.entities.list[me.at].body.position
+    let eyes = world.Vec3 { y: position.y + game.entities.list[me.at].eye_height(), ..position }.block()
+    let brightness = game.brightness(eyes)
+    brightness > 0.5
+        && game.entities.random.unit_f32() * 30.0 < (brightness - 0.4) * 2.0
+        && game.chunks.light(eyes, .Sky) == 15
+}
+
+/// How bright a place looks to mobs, from 0 to 1. Vanilla's curve, in which level 12 is half as bright
+/// as full light.
+pub fn Game.brightness(game: Game, pos: world.BlockPos) -> f32 {
+    let sky = game.chunks.light(pos, .Sky).to_i32() - sky_dimming(game.day_time())
+    let level = std.num.max(sky, game.chunks.light(pos, .Block).to_i32()).to_f32() / 15.0
+    level / (4.0 - 3.0 * level)
+}
+
+/// How many levels the light of the sky loses to the time of day: 0 at noon and 11 at night.
+pub fn sky_dimming(day_time: u64) -> i32 {
+    let time = day_time.to_f64()
+    let night = 0.26666668
+    let share = if time < 133.0 {
+        1.0 - (133.0 - time) / 1803.0 * (1.0 - night)
+    } else if time <= 11867.0 {
+        1.0
+    } else if time < 13670.0 {
+        1.0 - (time - 11867.0) / 1803.0 * (1.0 - night)
+    } else if time <= 22330.0 {
+        night
+    } else {
+        night + (time - 22330.0) / 1803.0 * (1.0 - night)
+    }
+    15 - (15.0 * share).to_i32()
+}
+
+/// Counts how far a mob fell, and hurts it when it lands.
+priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    let kind = game.entities.list[me.at].kind
+    let fallen = game.entities.mobs[me.slot].life.fallen + std.f64.max(before.y - body.position.y, 0.0)
+    if fallen == 0.0 { return }
+    let inside = gamedata.block_of(game.chunks.block(body.position.block()) ?? world.AIR)
+    let is_held = depth.water > 0.0 || gamedata.block_tag.FALL_DAMAGE_RESETTING.contains(inside.id)
+    if is_held || game.traits(me).flutters || gamedata.entity_tag.FALL_DAMAGE_IMMUNE.contains(kind.id) {
+        fallen = 0.0
+    }
+    game.entities.mobs[me.slot].life.fallen = if body.on_ground { 0.0 } else { fallen }
+    if !body.on_ground || fallen == 0.0 { return }
+    let landing = game.landing(body.position, fallen)
+    if landing.amount == 0.0 { return }
+    let sound = if landing.amount > 4.0 {
+        gamedata.sound.ENTITY_GENERIC_BIG_FALL
+    } else {
+        gamedata.sound.ENTITY_GENERIC_SMALL_FALL
+    }
+    game.mob_sound(me, .Some(sound))
+    let _ = game.hurt_mob(me, landing)
+}
+
+/// Mobs that stand in each other push each other away, and players push them.
+priv fn Game.make_room(mut game: Game, me: Me) {
+    let body = game.entities.list[me.at].body
+    let box = body.bounds()
+    for other in game.entities.touching(box) {
+        if other == me.at || game.mob_at(other) is .None { continue }
+        let push = push_between(body.position, game.entities.list[other].body.position)
+        game.nudge(me.at, physics.scale(push, -1.0))
+        game.nudge(other, push)
+    }
+    for who in 0..game.players.len() {
+        if !game.players[who].is_present() || !physics.overlaps(game.players[who].bounds(), box) { continue }
+        // Once for the mob's own turn and once for the player's.
+        game.nudge(me.at, physics.scale(push_between(body.position, game.players[who].position), -2.0))
+    }
+}
+
+priv fn Game.nudge(mut game: Game, at: u64, by: world.Vec3) {
+    game.entities.list[at].body.velocity = physics.add(game.entities.list[at].body.velocity, by)
+}
+
+/// Vanilla's push of something at `from_` against something at `to` that it overlaps.
+priv fn push_between(from_: world.Vec3, to: world.Vec3) -> world.Vec3 {
+    let x = to.x - from_.x
+    let z = to.z - from_.z
+    let far = std.f64.max(x.abs(), z.abs())
+    if far < 0.01 { return physics.ZERO }
+    let root = far.sqrt()
+    let power = 0.05 * std.f64.min(1.0 / root, 1.0) / root
+    world.Vec3 { x: x * power, y: 0.0, z: z * power }
+}
+
+/// Hurts a mob, unless something protects it. Answers whether it did.
+pub fn Game.hurt_mob(mut game: Game, me: Me, damage: Damage) -> bool {
+    if game.entities.list[me.at].gone || game.entities.mobs[me.slot].life.is_dead() { return false }
+    let kind = game.entities.list[me.at].kind
+    if gamedata.damage_tag.IS_FIRE.contains(damage.kind) && kind.has(.FireImmune) { return false }
+    if gamedata.damage_tag.IS_FALL.contains(damage.kind) && gamedata.entity_tag.FALL_DAMAGE_IMMUNE.contains(kind.id) {
+        return false
+    }
+    game.entities.mobs[me.slot].idle = 0
+    let (dealt, counts) = match game.entities.mobs[me.slot].life.take_blow(damage.kind, damage.amount) {
+        .Ignored => return false,
+        .Harder(more) => (more, false),
+        .Full(all) => (all, true),
+    }
+    let traits = game.traits(me)
+    if !gamedata.damage_tag.BYPASSES_ARMOR.contains(damage.kind) {
+        dealt = combat.after_armor(dealt, traits.armor.to_f32(), traits.toughness.to_f32())
+    }
+    let _ = game.entities.mobs[me.slot].life.lose(dealt)
+    if damage.cause is .Some(id) {
+        if !gamedata.damage_tag.NO_ANGER.contains(damage.kind) {
+            game.entities.mobs[me.slot].hurt_by = .Some((id, game.age))
+        }
+        if game.find_player(id) is .Some(_) { game.entities.mobs[me.slot].player_hit_at = .Some(game.age) }
+    }
+    game.entities.mobs[me.slot].harm = .Some((damage.kind, game.age))
+    let is_dead = game.entities.mobs[me.slot].life.is_dead()
+    if counts {
+        let id = game.entities.list[me.at].id
+        let packets = game.packets()
+        let direct = if damage.direct is .Some(_) { damage.direct } else { damage.cause }
+        packets.hurt(protocol.Hurt { entity: id, damage: damage.kind, cause: damage.cause, direct })
+        game.send_to_watchers(id, packets)
+        if damage.from_ is .Some(from_) && !gamedata.damage_tag.NO_KNOCKBACK.contains(damage.kind) {
+            let toward = physics.subtract(from_, game.entities.list[me.at].body.position)
+            game.knock_mob_back(me, MOB_KNOCKBACK, toward)
+        }
+        game.mob_sound(me, if is_dead { traits.death_sound } else { traits.hurt_sound })
+    }
+    if is_dead { game.kill_mob(me, damage) }
+    game.note_changes(me)
+    true
+}
+
+/// Pushes a mob away from `toward`, of which only the horizontal direction counts.
+pub fn Game.knock_mob_back(mut game: Game, me: Me, power: f64, toward: world.Vec3) {
+    let force = power * (1.0 - game.traits(me).steadiness)
+    if force <= 0.0 { return }
+    let Entity { body, .. } = game.entities.list[me.at]
+    let pushed = game.pushed(body.velocity, body.on_ground, force, toward)
+    game.entities.list[me.at].body.velocity = pushed
+    game.entities.list[me.at].needs_sync = true
+}
+
+/// What a mob leaves behind.
+priv fn Game.kill_mob(mut game: Game, me: Me, damage: Damage) {
+    let id = game.entities.list[me.at].id
+    let kind = game.entities.list[me.at].kind
+    let position = game.entities.list[me.at].body.position
+    let is_baby = game.entities.mobs[me.slot].youth > 0
+    let is_monster = game.traits(me).is_monster
+    let by_player = game.entities.mobs[me.slot].player_hit_at is .Some(at) && game.age - at <= CREDIT_LASTS
+    if game.rules.on(.MobDrops) && (!is_baby || is_monster) {
+        for stack in move game.loot_of(me, damage, by_player) {
+            let velocity = game.scatter()
+            let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
+        }
+        if by_player { game.spawn_experience(position, game.entities.worth(kind, is_monster, is_baby)) }
+    }
+    let packets = game.packets()
+    packets.entity_event(id, .Death)
+    game.send_to_watchers(id, packets)
+    game.entities.mobs[me.slot].target = .None
+}
+
+/// The experience in a mob.
+priv fn Entities.worth(mut entities: Entities, kind: gamedata.EntityType, is_monster: bool, is_baby: bool) -> u32 {
+    if !is_monster { return 1 + entities.random.below(3).to_u32() }
+    let base: u32 = if kind == gamedata.entity.BLAZE || kind == gamedata.entity.GUARDIAN
+        || kind == gamedata.entity.EVOKER || kind == gamedata.entity.BREEZE
+    {
+        10
+    } else if kind == gamedata.entity.RAVAGER || kind == gamedata.entity.PIGLIN_BRUTE {
+        20
+    } else if kind == gamedata.entity.ENDERMITE || kind == gamedata.entity.VEX {
+        3
+    } else {
+        5
+    }
+    if is_baby && is_zombie(kind) { base * 5 / 2 } else { base }
+}
+
+priv fn Game.loot_of(mut game: Game, me: Me, damage: Damage, by_player: bool) -> Vec<items.ItemStack> {
+    let stacks: Vec<items.ItemStack> = []
+    let kind = game.entities.list[me.at].kind
+    let .Some(name) = kind.loot_table() else { return stacks }
+    let .Some(table) = loot.Table.from_name(name) else { return stacks }
+    let attacker: Option<loot.Entity> = match damage.cause {
+        .Some(id) => match game.kind_of(id) {
+            .Some(theirs) => .Some(loot.Entity { kind: theirs }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let event = loot.Event {
+        this: .Some(loot.Entity {
+            kind
+            on_fire: game.entities.mobs[me.slot].life.burning > 0
+            baby: game.entities.mobs[me.slot].youth > 0
+            variant: if kind == gamedata.entity.SHEEP {
+                DYES[game.entities.mobs[me.slot].color.to_u64()]
+            } else {
+                ""
+            }
+        })
+        attacker
+        damage: .Some(damage.kind)
+        killed_by_player: by_player
+    }
+    for drop in table.roll(event, mut game.entities.random).drops {
+        stacks.push(finished(drop, .None))
+    }
+    stacks
+}
+
+/// By the numbers that entity data has for them.
+priv const DYES: [str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+]
+
+/// The kind of an entity or a player.
+pub fn Game.kind_of(game: Game, id: u32) -> Option<gamedata.EntityType> {
+    if game.find_player(id) is .Some(_) { return .Some(gamedata.entity.PLAYER) }
+    match game.entities.find(id) {
+        .Some(at) => .Some(game.entities.list[at].kind),
+        .None => .None,
+    }
+}
+
+/// Has clients hear of the mob's data if that changed.
+priv fn Game.note_changes(mut game: Game, me: Me) {
+    let mob = game.entities.mobs[me.slot]
+    let now = MobSeen {
+        health: mob.life.health
+        burning: mob.life.burning > 0
+        fighting: mob.mind.arms_up
+        climbing: mob.legs.climbing
+        is_baby: mob.youth > 0
+    }
+    if now == mob.told { return }
+    game.entities.mobs[me.slot].told = now
+    game.entities.list[me.at].changed = true
+}
+
+/// Everything that clients draw a mob from. The indexes above 15 belong to its class.
+pub fn Game.mob_data(game: Game, me: Me) -> Vec<protocol.EntityData> {
+    let mob = game.entities.mobs[me.slot]
+    let kind = game.entities.list[me.at].kind
+    let data: Vec<protocol.EntityData> = [
+        protocol.EntityData { index: 0, value: .Byte(if mob.life.burning > 0 { 1 } else { 0 }) },
+        protocol.EntityData { index: protocol.HEALTH, value: .Float(mob.life.health) },
+        protocol.EntityData { index: 15, value: .Byte(if mob.mind.arms_up { 4 } else { 0 }) },
+    ]
+    let grows = game.traits(me).food is .Some(_) || is_zombie(kind)
+    if grows { data.push(protocol.EntityData { index: 16, value: .Bool(mob.youth > 0) }) }
+    if game.traits(me).climbs {
+        data.push(protocol.EntityData { index: 16, value: .Byte(if mob.legs.climbing { 1 } else { 0 }) })
+    }
+    if kind == gamedata.entity.SHEEP { data.push(protocol.EntityData { index: 18, value: .Byte(mob.color) }) }
+    data
+}

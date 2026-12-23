@@ -1,10 +1,10 @@
-/// Places and blocks that hurt players: fire, water, walls, great depths and hard landings.
+/// Places and blocks that hurt players and mobs: fire, water, walls, great depths and hard landings.
 namespace bloodcraft
 
 /// Boxes that only just touch a block are not in it.
 priv const TOUCH: f64 = 0.00001
 /// How long lava sets things on fire, in ticks.
-priv const LAVA_BURNS: i32 = 300
+pub const LAVA_BURNS: i32 = 300
 
 /// What the blocks around a player do to them this tick.
 pub fn Game.meet_hazards(mut game: Game, who: u64) {
@@ -20,7 +20,7 @@ pub fn Game.meet_hazards(mut game: Game, who: u64) {
     let kind = gamedata.entity.PLAYER
     let body = physics.Body.at(position, kind.width().to_f64(), kind.height().to_f64())
     let depth = body.depth(game.chunks, EYE_HEIGHT)
-    if game.is_in_wall(position) {
+    if game.is_in_wall(position, EYE_HEIGHT, body.width) {
         let _ = game.hurt_player(who, Damage { kind: gamedata.damage.IN_WALL, amount: 1.0 })
     }
     if game.players[who].vitals.life.breathe(depth.eyes_in_water) {
@@ -57,29 +57,40 @@ pub fn Game.meet_hazards(mut game: Game, who: u64) {
 
 /// Hurts the player with the blocks that they stand in or on. Answers whether there is fire.
 priv fn Game.touch_blocks(mut game: Game, who: u64, body: physics.Body) -> bool {
+    let steps = game.players[who].on_ground && !game.players[who].posture.sneaking
+    let touched = game.touched_blocks(physics.Body { on_ground: steps, ..body })
+    for damage in touched.harms { let _ = game.hurt_player(who, damage) }
+    if touched.in_flames { game.players[who].vitals.life.touch_fire() }
+    touched.in_flames
+}
+
+/// What the blocks around a body do to it.
+pub struct Touched { pub harms: Vec<Damage>, pub in_flames: bool }
+
+/// Finds the harmful blocks that a body stands in or on.
+pub fn Game.touched_blocks(game: Game, body: physics.Body) -> Touched {
+    let touched = Touched { harms: [], in_flames: false }
     let box = physics.inflated(body.bounds(), world.Vec3 { x: -TOUCH, y: -TOUCH, z: -TOUCH })
     let low = box.min.block()
     let high = box.max.block()
-    let in_flames = false
     for y in low.y..high.y + 1 {
         for z in low.z..high.z + 1 {
             for x in low.x..high.x + 1 {
                 let state = game.chunks.block(world.BlockPos { x, y, z }) ?? world.AIR
                 if state == world.AIR { continue }
                 let block = gamedata.block_of(state)
-                if block == gamedata.block.FIRE || block == gamedata.block.SOUL_FIRE { in_flames = true }
-                if harm_of(block, state) is .Some(damage) { let _ = game.hurt_player(who, damage) }
+                if block == gamedata.block.FIRE || block == gamedata.block.SOUL_FIRE { touched.in_flames = true }
+                if harm_of(block, state) is .Some(damage) { touched.harms.push(damage) }
             }
         }
     }
-    if in_flames { game.players[who].vitals.life.touch_fire() }
-    if game.players[who].on_ground && !game.players[who].posture.sneaking {
+    if body.on_ground {
         let floor = game.chunks.block(below(body.position)) ?? world.AIR
         if gamedata.block_of(floor) == gamedata.block.MAGMA_BLOCK {
-            let _ = game.hurt_player(who, Damage { kind: gamedata.damage.HOT_FLOOR, amount: 1.0 })
+            touched.harms.push(Damage { kind: gamedata.damage.HOT_FLOOR, amount: 1.0 })
         }
     }
-    in_flames
+    touched
 }
 
 priv fn harm(kind: u16, amount: f32) -> Option<Damage> { .Some(Damage { kind, amount }) }
@@ -100,10 +111,10 @@ priv fn harm_of(block: gamedata.Block, state: world.BlockState) -> Option<Damage
 /// The block that holds a body up, which may be a fence that reaches a little higher.
 priv fn below(feet: world.Vec3) -> world.BlockPos { world.Vec3 { y: feet.y - 0.2, ..feet }.block() }
 
-/// Whether the player's eyes are inside something solid.
-priv fn Game.is_in_wall(game: Game, position: world.Vec3) -> bool {
-    let eyes = world.Vec3 { y: position.y + EYE_HEIGHT, ..position }
-    let box = physics.box_at(eyes, gamedata.entity.PLAYER.width().to_f64() * 0.8, 0.000001)
+/// Whether the eyes of something `width` wide are inside something solid.
+pub fn Game.is_in_wall(game: Game, position: world.Vec3, eye_height: f64, width: f64) -> bool {
+    let eyes = world.Vec3 { y: position.y + eye_height, ..position }
+    let box = physics.box_at(eyes, width * 0.8, 0.000001)
     let low = box.min.block()
     let high = box.max.block()
     for z in low.z..high.z + 1 {
@@ -146,26 +157,30 @@ pub fn Game.fall(mut game: Game, who: u64, moved: world.Vec3) {
 
 priv fn Game.land(mut game: Game, who: u64, fallen: f64) {
     if !(game.players[who].mode is .Survival | .Adventure) { return }
-    let floor = game.chunks.block(below(game.players[who].position)) ?? world.AIR
+    let damage = game.landing(game.players[who].position, fallen)
+    if damage.amount == 0.0 { return }
+    game.play_sound(protocol.Sound {
+        sound: if damage.amount > 4.0 { gamedata.sound.ENTITY_PLAYER_BIG_FALL } else { gamedata.sound.ENTITY_PLAYER_SMALL_FALL }
+        source: .Players
+        at: game.players[who].position
+    })
+    let _ = game.hurt_player(who, damage)
+}
+
+/// What landing on the block under `feet` does after a fall of so many blocks.
+pub fn Game.landing(game: Game, feet: world.Vec3, fallen: f64) -> Damage {
+    let floor = game.chunks.block(below(feet)) ?? world.AIR
     let block = gamedata.block_of(floor)
     let is_spike = block == gamedata.block.POINTED_DRIPSTONE
         && gamedata.property(floor, "vertical_direction") == .Some("up")
         && gamedata.property(floor, "thickness") == .Some("tip")
-    let amount = if is_spike {
-        combat.fall_damage(fallen + 2.5, 2.0)
-    } else if gamedata.block_tag.BEDS.contains(block.id) {
+    if is_spike { return Damage { kind: gamedata.damage.STALAGMITE, amount: combat.fall_damage(fallen + 2.5, 2.0) } }
+    let amount = if gamedata.block_tag.BEDS.contains(block.id) {
         combat.fall_damage(fallen * 0.5, 1.0)
     } else {
         combat.fall_damage(fallen, fall_share(block))
     }
-    if amount == 0.0 { return }
-    game.play_sound(protocol.Sound {
-        sound: if amount > 4.0 { gamedata.sound.ENTITY_PLAYER_BIG_FALL } else { gamedata.sound.ENTITY_PLAYER_SMALL_FALL }
-        source: .Players
-        at: game.players[who].position
-    })
-    let kind = if is_spike { gamedata.damage.STALAGMITE } else { gamedata.damage.FALL }
-    let _ = game.hurt_player(who, Damage { kind, amount })
+    Damage { kind: gamedata.damage.FALL, amount }
 }
 
 /// How much of a fall's damage a block lets through.

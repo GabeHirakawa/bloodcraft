@@ -4,6 +4,7 @@ the official server and against Bloodcraft."""
 from __future__ import annotations
 
 import asyncio
+import math
 import secrets
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -334,6 +335,49 @@ async def dropped_items(target: Target) -> None:
         await thrower.wait_for(lambda: any(taken[0] == item.id for taken in thrower.pickups), "the pickup")
         expect((item.id, catcher.entity_id, 5) in thrower.pickups, f"the pickup shows as {thrower.pickups}")
         await thrower.wait_for(lambda: item.id not in thrower.entities, "the item to vanish")
+
+
+@scenario
+async def a_cows_life(target: Target) -> None:
+    """A cow hatches from an egg, comes for wheat, and dies by the sword, leaving beef."""
+    async with target.player("farmer") as farmer:
+        assert farmer.position is not None and farmer.entity_id is not None
+        cx, cz = int(farmer.position[0] // 16), int(farmer.position[2] // 16)
+        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+        await farmer.wait_for(lambda: all(pos in farmer.chunks for pos in around), "the chunks around", 30)
+        x, ground, z = _clearing(farmer)
+        await _fly_to(farmer, x + 0.5, ground + 4, z + 0.5)
+        # Others may live here already.
+        known = set(farmer.entities)
+        farmer.hold(protocol.ITEMS["cow_spawn_egg"])
+        farmer.place_on((x, ground, z))
+        find = lambda: next((e for e in farmer.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+        cow = await farmer.wait_for(find, "the cow to appear")
+        expect(cow.position == (x + 0.5, ground + 1, z + 0.5), f"the cow hatched at {cow.position}")
+
+        def away() -> float:
+            assert farmer.position is not None
+            return math.hypot(farmer.position[0] - cow.position[0], farmer.position[2] - cow.position[2])
+
+        farmer.hold(protocol.ITEMS["wheat"])
+        await farmer.walk_to(x + 6.5, ground + 4, z + 0.5)
+        before = away()
+        await farmer.wait_for(lambda: away() < before - 2, "the cow to come for the wheat", 20)
+
+        farmer.hold(protocol.ITEMS["diamond_sword"])
+        hits = 0
+        while cow.id in farmer.entities and hits < 8:
+            # It flees at the first blow.
+            await farmer.walk_to(cow.position[0], cow.position[1] + 3, cow.position[2])
+            await farmer.settle(0.7)
+            farmer.attack(cow.id)
+            hits += 1
+            await farmer.settle(0.3)
+            if sum(hit == (cow.id, "player_attack", farmer.entity_id) for hit in farmer.hits) >= 2:
+                break
+        await farmer.wait_for(lambda: cow.id not in farmer.entities, "the cow to die")
+        beef = protocol.ITEMS["beef"]
+        await farmer.wait_for(lambda: any(e.stack and e.stack[1] == beef for e in farmer.entities.values()), "the beef")
 
 
 @scenario

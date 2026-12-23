@@ -49,7 +49,8 @@ PROPERTIES = {
 BLOCKS = ("air", "cave_air", "void_air", "stone", "crafting_table")
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
-    "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull"
+    "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull "
+    "beef cow_spawn_egg diamond_sword"
 ).split()
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
@@ -118,7 +119,7 @@ def extract(directory: Path) -> None:
         "items": {name: registry("item", name) for name in ITEMS},
         "components": {"damage": registry("data_component_type", "damage")},
         "menus": {"crafting": registry("menu", "crafting")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow")},
     }
     Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
 
