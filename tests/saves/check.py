@@ -1,6 +1,6 @@
 """Checks saves and light against Mojang's own server.
 
-    python3 tests/saves/check.py WORK_DIR SAVECHECK --accept-eula
+    python3 tests/saves/check.py WORK_DIR SAVECHECK BLOODCRAFT --accept-eula
 
 1. The official server generates a world, builds a few things in it and saves it.
 2. `savecheck read` loads that world, and compares its heightmaps with ours.
@@ -8,6 +8,8 @@
 4. The official server opens the copy, lights it, answers questions and saves the world.
 5. `savecheck compare` checks that the blocks and biomes are still the same.
 6. `savecheck light` compares the official server's light with ours.
+7. Test players play on Bloodcraft in a new flat world, and the official server opens and saves it. Its
+   blocks and light have to stay the same, and Bloodcraft has to open it again.
 
 The jar is downloaded into WORK_DIR from Mojang and must not be committed. Needs Java 25, from
 $JAVA_HOME or the PATH.
@@ -17,6 +19,8 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -121,10 +125,58 @@ class Server:
             raise SystemExit(f"the official server stopped with status {self.process.returncode}")
 
 
+def play_on_bloodcraft(binary: Path, world: Path, scenarios: list[str]) -> None:
+    """Runs test players on Bloodcraft in `world`, and stops it."""
+    address = "127.0.0.1:25572"
+    server = subprocess.Popen(
+        [binary.resolve(), address, "--offline", "--world", world],
+        stderr=subprocess.PIPE, text=True,
+    )
+    only = [part for name in scenarios for part in ("--only", name)]
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "tests.players", "--wait", "30", *only, address],
+            cwd=Path(__file__).parents[2], timeout=TIMEOUT, check=True,
+        )
+    finally:
+        server.send_signal(signal.SIGTERM)
+        _, log = server.communicate(timeout=60)
+        print(log)
+    if server.returncode != 0 or "the world is saved" not in log:
+        raise SystemExit("Bloodcraft did not save its world")
+
+
+def reopen(directory: Path, world: str, questions: list[str]) -> Server:
+    """Has the official server open `world`, load its middle, answer `questions` and save it."""
+    server = Server(directory, world)
+    server.wait_for("Done (")
+    server.say([*FREEZE, "forceload add -96 -96 111 111"])
+    server.wait_for("to be force loaded")
+    server.say([*questions, "say asked"])
+    server.wait_for("] asked")
+    server.stop()
+    return server
+
+
+def problems(server: Server, answers: list[str]) -> int:
+    """1 if the official server missed an answer or complained, or else 0."""
+    found = 0
+    for answer in answers:
+        if not any(f"] {answer}" in line for line in server.lines):
+            print(f"the official server did not find: {answer}")
+            found = 1
+    for line in server.lines:
+        if TROUBLE.search(line):
+            print("the official server had trouble with our save:", line.rstrip())
+            found = 1
+    return found
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("savecheck", type=Path)
+    parser.add_argument("bloodcraft", type=Path)
     parser.add_argument("--accept-eula", action="store_true", help="you accept https://aka.ms/MinecraftEULA")
     options = parser.parse_args()
     if not options.accept_eula:
@@ -143,24 +195,18 @@ def main() -> int:
     checks = [subprocess.run([options.savecheck.resolve(), "read", original]).returncode]
     subprocess.run([options.savecheck.resolve(), "copy", original, copy], check=True)
 
-    server = Server(options.directory, copy.name)
-    server.wait_for("Done (")
-    server.say([*FREEZE, "forceload add -96 -96 111 111"])
-    server.wait_for("to be force loaded")
-    server.say([*QUESTIONS, "say asked"])
-    server.wait_for("] asked")
-    server.stop()
-
-    for answer in ANSWERS:
-        if not any(f"] {answer}" in line for line in server.lines):
-            print(f"the official server did not find: {answer}")
-            checks.append(1)
-    for line in server.lines:
-        if TROUBLE.search(line):
-            print("the official server had trouble with our save:", line.rstrip())
-            checks.append(1)
+    checks.append(problems(reopen(options.directory, copy.name, QUESTIONS), ANSWERS))
     checks.append(subprocess.run([options.savecheck.resolve(), "compare", original, copy]).returncode)
     checks.append(subprocess.run([options.savecheck.resolve(), "light", copy]).returncode)
+
+    ours, before = options.directory / "ours", options.directory / "ours-before"
+    play_on_bloodcraft(options.bloodcraft, ours, ["movement", "block_changes"])
+    shutil.copytree(ours, before)
+    grass = ["execute if block 40 -61 40 minecraft:grass_block if block 40 -64 40 minecraft:bedrock run say land kept"]
+    checks.append(problems(reopen(options.directory, ours.name, grass), ["land kept"]))
+    checks.append(subprocess.run([options.savecheck.resolve(), "compare", before, ours]).returncode)
+    checks.append(subprocess.run([options.savecheck.resolve(), "light", ours]).returncode)
+    play_on_bloodcraft(options.bloodcraft, ours, ["join", "chunks"])
     return max(checks)
 
 
