@@ -1,0 +1,360 @@
+/// Gradient noise and the octave stacks built from it. Sums run in vanilla's
+/// order and precision, because the terrain depends on the last bit.
+namespace terrain
+
+/// Coordinates wrap at this period, so that far-out terrain keeps its detail.
+const WRAP_PERIOD: f64 = 33_554_432.0
+/// The largest double below half the period.
+const WRAP_LIMIT: f64 = 16_777_215.999_999_998
+/// How much finer the second half of each noise is sampled than the first.
+const SECOND_FREQUENCY: f64 = 1.018_126_888_217_522_7
+const PERLIN_DEVIATION: f64 = 0.270_224_783_124_521_1
+const TARGET_DEVIATION: f64 = 1.0 / 3.0
+
+const GRADIENT_X: [f32; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+const GRADIENT_Y: [f32; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+const GRADIENT_Z: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+
+/// One octave of Perlin noise: a shuffled gradient table and an offset into it.
+pub struct Perlin {
+    priv table: [u8; 256]
+    priv x: f64
+    priv y: f64
+    priv z: f64
+    /// Steps that the height is rounded to before sampling, or 0 for none.
+    priv smear: f64
+}
+
+pub fn Perlin.new(mut random: Random, smear: f64 = 0.0) -> Perlin {
+    let (x, y, z, table) = shuffled_table(mut random, 256.0)
+    Perlin { table, x, y, z, smear }
+}
+
+priv fn shuffled_table(mut random: Random, offset_scale: f64) -> (f64, f64, f64, [u8; 256]) {
+    let x = random.next_f64() * offset_scale
+    let y = random.next_f64() * offset_scale
+    let z = random.next_f64() * offset_scale
+    let table: [u8; 256] = [0; 256]
+    for i in 0..256u64 { table[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let other = i + random.next_below(256 - i.to_i32()).to_u64()
+        let swapped = table[i]
+        table[i] = table[other]
+        table[other] = swapped
+    }
+    (x, y, z, table)
+}
+
+@inline(always)
+priv fn lookup(table: [u8; 256], i: i32) -> i32 { table[(i & 255).to_u64()].to_i32() }
+
+@inline(always)
+priv fn wrap_coordinate(x: f64) -> f64 {
+    if x >= -WRAP_LIMIT && x < WRAP_LIMIT { x } else { x - std.f64.floor(x / WRAP_PERIOD + 0.5) * WRAP_PERIOD }
+}
+
+@inline(always) priv fn smoothstep(x: f32) -> f32 { x * x * x * (x * (x * 6.0 - 15.0) + 10.0) }
+@inline(always) priv fn lerp(t: f32, a: f32, b: f32) -> f32 { a + t * (b - a) }
+
+/// How far below `relative` the smeared height lies.
+@inline
+priv fn smear_offset(smear: f64, original: f64, relative: f64) -> f64 {
+    let limit = if original >= 0.0 && original < relative { original } else { relative }
+    // The bias is a single-precision constant in vanilla, widened here.
+    std.f64.floor(limit / smear + (1.0e-7f32).to_f64()) * smear
+}
+
+@inline(always)
+priv fn corner(hash: i32, x: f32, y: f32, z: f32) -> f32 {
+    let g = (hash & 15).to_u64()
+    GRADIENT_X[g] * x + GRADIENT_Y[g] * y + GRADIENT_Z[g] * z
+}
+
+/// The noise at one point.
+@overflow(wrap)
+pub fn Perlin.sample(p: Perlin, x: f64, y: f64, z: f64) -> f32 {
+    let wx = wrap_coordinate(x) + p.x
+    let wy = wrap_coordinate(y) + p.y
+    let wz = wrap_coordinate(z) + p.z
+    let fx = std.f64.floor(wx)
+    let fy = std.f64.floor(wy)
+    let fz = std.f64.floor(wz)
+    let rx = (wx - fx).to_f32()
+    let exact_ry = wy - fy
+    let rz = (wz - fz).to_f32()
+    let ry = if p.smear == 0.0 { exact_ry.to_f32() } else { (exact_ry - smear_offset(p.smear, y, exact_ry)).to_f32() }
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let x0 = lookup(p.table, ix)
+    let x1 = lookup(p.table, ix + 1)
+    let xy00 = lookup(p.table, x0 + iy) + iz
+    let xy01 = lookup(p.table, x0 + iy + 1) + iz
+    let xy10 = lookup(p.table, x1 + iy) + iz
+    let xy11 = lookup(p.table, x1 + iy + 1) + iz
+    let d000 = corner(lookup(p.table, xy00), rx, ry, rz)
+    let d100 = corner(lookup(p.table, xy10), rx - 1.0, ry, rz)
+    let d010 = corner(lookup(p.table, xy01), rx, ry - 1.0, rz)
+    let d110 = corner(lookup(p.table, xy11), rx - 1.0, ry - 1.0, rz)
+    let d001 = corner(lookup(p.table, xy00 + 1), rx, ry, rz - 1.0)
+    let d101 = corner(lookup(p.table, xy10 + 1), rx - 1.0, ry, rz - 1.0)
+    let d011 = corner(lookup(p.table, xy01 + 1), rx, ry - 1.0, rz - 1.0)
+    let d111 = corner(lookup(p.table, xy11 + 1), rx - 1.0, ry - 1.0, rz - 1.0)
+    let tx = smoothstep(rx)
+    let ty = smoothstep(exact_ry.to_f32())
+    let tz = smoothstep(rz)
+    lerp(
+        tz,
+        lerp(ty, lerp(tx, d000, d100), lerp(tx, d010, d110)),
+        lerp(ty, lerp(tx, d001, d101), lerp(tx, d011, d111)),
+    )
+}
+
+/// Where one sampled height falls in the noise lattice.
+@derive(Copy)
+priv struct HeightStep {
+    cell: i32
+    ty: f32
+    ry: f32
+}
+
+/// The part of a lattice corner that is fixed along a column, and its slope with height.
+@derive(Copy)
+priv struct ColumnCorner { base: f32, slope: f32 }
+
+@inline(always) @overflow(wrap)
+priv fn column_corner(table: [u8; 256], hash: i32, x: f32, z: f32) -> ColumnCorner {
+    let g = (lookup(table, hash) & 15).to_u64()
+    ColumnCorner { base: GRADIENT_X[g] * x + GRADIENT_Z[g] * z, slope: GRADIENT_Y[g] }
+}
+
+@inline(always) priv fn ColumnCorner.at(c: ColumnCorner, y: f32) -> f32 { c.base + c.slope * y }
+
+/// Adds the noise, times `amplitude`, to every point of `volume`.
+///
+/// This sums each corner in another order than `sample`, so the last bit can
+/// differ between the two. Vanilla has the same difference.
+@overflow(wrap)
+pub fn Perlin.add_to_volume(p: Perlin, mut out: [f32], volume: Volume, xz_scale: f64, y_scale: f64, amplitude: f32) {
+    let heights = Vec.with_capacity<HeightStep>(volume.size_y)
+    for iy in 0..volume.size_y {
+        let original = volume.block_y(iy).to_f64() * y_scale
+        let y = wrap_coordinate(original) + p.y
+        let floor = std.f64.floor(y)
+        let exact = y - floor
+        let ry = if p.smear == 0.0 { exact } else { exact - smear_offset(p.smear, original, exact) }
+        heights.push(HeightStep { cell: floor.to_i32(), ty: smoothstep(exact.to_f32()), ry: ry.to_f32() })
+    }
+    let steps = heights.view_of()
+    let index: u64 = 0
+    for ix in 0..volume.size_x {
+        let x = wrap_coordinate(volume.block_x(ix).to_f64() * xz_scale) + p.x
+        let floor_x = std.f64.floor(x)
+        let rx = (x - floor_x).to_f32()
+        let x0 = lookup(p.table, floor_x.to_i32())
+        let x1 = lookup(p.table, floor_x.to_i32() + 1)
+        let tx = smoothstep(rx)
+        for iz in 0..volume.size_z {
+            let z = wrap_coordinate(volume.block_z(iz).to_f64() * xz_scale) + p.z
+            let floor_z = std.f64.floor(z)
+            let rz = (z - floor_z).to_f32()
+            let cell_z = floor_z.to_i32()
+            let tz = smoothstep(rz)
+            let from: u64 = 0
+            while from < steps.len() {
+                let cell = steps[from].cell
+                let xy00 = lookup(p.table, x0 + cell) + cell_z
+                let xy01 = lookup(p.table, x0 + cell + 1) + cell_z
+                let xy10 = lookup(p.table, x1 + cell) + cell_z
+                let xy11 = lookup(p.table, x1 + cell + 1) + cell_z
+                let c000 = column_corner(p.table, xy00, rx, rz)
+                let c100 = column_corner(p.table, xy10, rx - 1.0, rz)
+                let c010 = column_corner(p.table, xy01, rx, rz)
+                let c110 = column_corner(p.table, xy11, rx - 1.0, rz)
+                let c001 = column_corner(p.table, xy00 + 1, rx, rz - 1.0)
+                let c101 = column_corner(p.table, xy10 + 1, rx - 1.0, rz - 1.0)
+                let c011 = column_corner(p.table, xy01 + 1, rx, rz - 1.0)
+                let c111 = column_corner(p.table, xy11 + 1, rx - 1.0, rz - 1.0)
+                while from < steps.len() && steps[from].cell == cell {
+                    let step = steps[from]
+                    let above = step.ry - 1.0
+                    let near = lerp(
+                        step.ty,
+                        lerp(tx, c000.at(step.ry), c100.at(step.ry)),
+                        lerp(tx, c010.at(above), c110.at(above)),
+                    )
+                    let far = lerp(
+                        step.ty,
+                        lerp(tx, c001.at(step.ry), c101.at(step.ry)),
+                        lerp(tx, c011.at(above), c111.at(above)),
+                    )
+                    out[index] += amplitude * lerp(tz, near, far)
+                    index += 1
+                    from += 1
+                }
+            }
+        }
+    }
+}
+
+priv struct Octave {
+    noise: Perlin
+    frequency: f64
+    amplitude: f32
+}
+
+/// Octaves of Perlin noise, summed.
+pub struct OctaveNoise { priv octaves: Vec<Octave> }
+
+pub fn OctaveNoise.sample(n: OctaveNoise, x: f64, y: f64, z: f64) -> f32 {
+    let value: f32 = 0.0
+    for o in n.octaves {
+        value += o.amplitude * o.noise.sample(x * o.frequency, y * o.frequency, z * o.frequency)
+    }
+    value
+}
+
+pub fn OctaveNoise.add_to_volume(n: OctaveNoise, mut out: [f32], volume: Volume, xz_scale: f64, y_scale: f64, amplitude: f32) {
+    for o in n.octaves {
+        o.noise.add_to_volume(mut out, volume, xz_scale * o.frequency, y_scale * o.frequency, amplitude * o.amplitude)
+    }
+}
+
+/// How a noise's amplitude is scaled to its target spread.
+@derive(Copy, Eq)
+pub enum Normalization { Disabled, Enabled, Legacy }
+
+/// The settings of a named noise, as data packs give them.
+pub struct NoiseSettings {
+    pub base_amplitude: f64 = 1.0
+    pub base_octave: i32
+    pub octave_count: u64 = 1
+    pub normalization: Normalization = .Enabled
+    /// One factor for each octave, or empty when all are 1.
+    pub amplitude_modifiers: Vec<f64> = []
+}
+
+/// Builds the noise from two independent stacks of octaves.
+pub fn NoiseSettings.create(s: NoiseSettings, mut random: Random) -> OctaveNoise {
+    let first = random.fork_positional()
+    let second = random.fork_positional()
+    let factor = s.normalization_factor()
+    let octaves: Vec<Octave> = []
+    for i in 0..s.octave_count {
+        let modifier = s.modifier(i)
+        if modifier == 0.0 { continue }
+        let octave = s.base_octave + i.to_i32()
+        let name = "octave_$octave"
+        let frequency = power_of_two(octave)
+        let amplitude = (factor * s.octave_amplitude(i)).to_f32()
+        octaves.push(Octave { noise: Perlin.new(mut first.named(name)), frequency, amplitude })
+        octaves.push(Octave { noise: Perlin.new(mut second.named(name)), frequency: frequency * SECOND_FREQUENCY, amplitude })
+    }
+    OctaveNoise { octaves }
+}
+
+/// Builds the noise the way the Nether's biomes have always seeded it.
+pub fn NoiseSettings.create_legacy_nether(s: NoiseSettings, mut random: Random) -> OctaveNoise {
+    let octaves: Vec<Octave> = []
+    let factor = (s.normalization_factor() * s.base_amplitude).to_f32()
+    for part in [1.0f64, SECOND_FREQUENCY] {
+        let noises: Vec<Octave> = []
+        for i in 0..(1 - s.base_octave).to_u64() {
+            // The octaves are seeded from the finest, at frequency 1, to the coarsest.
+            let octave = -(i.to_i32())
+            let at = (octave - s.base_octave).to_u64()
+            if at >= s.octave_count || s.modifier(at) == 0.0 {
+                // An unused octave costs a fixed number of draws, except the first, which is built anyway.
+                if i == 0 { let _ = Perlin.new(mut random) } else { random.skip(262) }
+                continue
+            }
+            let count = s.octave_count.to_i32()
+            let falloff = power_of_two(count - 1) / (power_of_two(count) - 1.0) * power_of_two(-(at.to_i32()))
+            noises.push(Octave {
+                noise: Perlin.new(mut random)
+                frequency: power_of_two(octave) * part
+                amplitude: (falloff * s.modifier(at)).to_f32() * factor
+            })
+        }
+        noises.reverse()
+        octaves.append_move(move noises)
+    }
+    OctaveNoise { octaves }
+}
+
+priv fn NoiseSettings.modifier(s: NoiseSettings, i: u64) -> f64 {
+    if s.amplitude_modifiers.is_empty() { 1.0 } else { s.amplitude_modifiers[i] }
+}
+
+/// The amplitude of octave `i` before normalization: half of the one before it.
+priv fn NoiseSettings.octave_amplitude(s: NoiseSettings, i: u64) -> f64 {
+    let count = s.octave_count.to_i32()
+    let base = if s.normalization == .Disabled { s.base_amplitude } else {
+        s.base_amplitude * (power_of_two(count - 1) / (power_of_two(count) - 1.0))
+    }
+    base * power_of_two(-(i.to_i32())) * s.modifier(i)
+}
+
+priv fn NoiseSettings.normalization_factor(s: NoiseSettings) -> f64 {
+    let amplitudes = [std.f64.abs(s.octave_amplitude(i)) for i in 0..s.octave_count if s.modifier(i) != 0.0]
+    let variance = 0.0
+    for a in amplitudes {
+        let deviation = PERLIN_DEVIATION * a
+        variance += deviation * deviation
+    }
+    if variance == 0.0 { return 0.0 }
+    if s.normalization == .Legacy { return s.legacy_normalization_factor() }
+    compensated_sum(amplitudes) * TARGET_DEVIATION / (std.f64.sqrt(variance) * std.f64.sqrt(2.0))
+}
+
+priv fn NoiseSettings.legacy_normalization_factor(s: NoiseSettings) -> f64 {
+    let used = [i for i in 0..s.octave_count if s.modifier(i) != 0.0]
+    let span = (used[used.len() - 1] - used[0]).to_f64()
+    s.base_amplitude * 0.5 * TARGET_DEVIATION / (0.1 * (1.0 + 1.0 / (span + 1.0)))
+}
+
+/// Kahan summation, which is how Java adds up a stream of doubles.
+priv fn compensated_sum(xs: [f64]) -> f64 {
+    let sum = 0.0
+    let excess = 0.0
+    for x in xs {
+        let term = x - excess
+        let next = sum + term
+        excess = (next - sum) - term
+        sum = next
+    }
+    sum - excess
+}
+
+/// `2^n`, exactly.
+priv fn power_of_two(n: i32) -> f64 { std.f64.from_bits(((n + 1023).to_u64()) << 52) }
+
+/// The three smeared stacks behind the oldest layer of terrain noise.
+pub struct BlendedNoise {
+    pub min_limit: OctaveNoise
+    pub max_limit: OctaveNoise
+    pub main: OctaveNoise
+}
+
+/// `y_scale` is the scale the limits are sampled at, and `y_factor` how much slower the selector varies.
+pub fn BlendedNoise.new(mut random: Random, y_scale: f64, y_factor: f64, smear_multiplier: f64) -> BlendedNoise {
+    let smear = y_scale * smear_multiplier
+    let limit = (0.999_984_74f32).to_f64()
+    let min_limit = smeared_octaves(mut random, 16, smear, limit)
+    let max_limit = smeared_octaves(mut random, 16, smear, limit)
+    BlendedNoise { min_limit, max_limit, main: smeared_octaves(mut random, 8, smear / y_factor, 12.75) }
+}
+
+priv fn smeared_octaves(mut random: Random, count: i32, smear: f64, value_factor: f64) -> OctaveNoise {
+    let amplitude = value_factor / (power_of_two(count) - 1.0)
+    let octaves: Vec<Octave> = []
+    for i in 0..count {
+        let frequency = power_of_two(-i)
+        octaves.push(Octave {
+            noise: Perlin.new(mut random, smear * frequency)
+            frequency
+            amplitude: (amplitude * power_of_two(i)).to_f32()
+        })
+    }
+    OctaveNoise { octaves }
+}
