@@ -39,6 +39,10 @@ same walks. Unless `--stock` is given, `servers.py` turns off what Bloodcraft la
 random ticks, weather, wandering traders and the locator bar. Java gets time to compile before each
 measurement. Vanilla runs with no JVM flags but the heap size, and Paper with the ones it recommends.
 
+Use `--server paper-tuned` for the natural scenario. By default Paper generates chunks on half the
+cores, and on one thread if there are three or fewer, so there it would lose for its settings rather
+than its speed.
+
 What cannot be turned off, so that **the Java servers still do more**:
 
 - they run their full chunk generator even for flat chunks, and natural terrain has structures;

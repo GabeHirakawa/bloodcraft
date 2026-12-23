@@ -73,7 +73,9 @@ class Settings:
 def _download(url: str, path: Path, algorithm: str, digest: str) -> None:
     if path.exists() and hashlib.new(algorithm, path.read_bytes()).hexdigest() == digest:
         return
-    with urllib.request.urlopen(url, timeout=120) as response:
+    # PaperMC refuses Python's own user agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "server-benchmark/1.0"})
+    with urllib.request.urlopen(request, timeout=120) as response:
         data = response.read()
     if hashlib.new(algorithm, data).hexdigest() != digest:
         raise SystemExit(f"{url} has the wrong checksum")
@@ -232,6 +234,23 @@ class Paper(JavaServer):
         return super().prepare()
 
 
+class PaperTuned(Paper):
+    """Paper with a chunk generation thread for every core. Left alone, it uses
+    half of them, and only one on a machine with three or fewer."""
+
+    def prepare(self) -> list[str]:
+        command = super().prepare()
+        self.name = "Paper, tuned"
+        threads = len(os.sched_getaffinity(0))
+        if self.settings.cpus:
+            listed = subprocess.run(["taskset", "-c", self.settings.cpus, "nproc"], check=True, capture_output=True, text=True)
+            threads = int(listed.stdout)
+        # Paper fills in the settings that a file leaves out.
+        (self.directory / "config").mkdir(exist_ok=True)
+        (self.directory / "config" / "paper-global.yml").write_text(f"chunk-system:\n  worker-threads: {threads}\n")
+        return command
+
+
 class Bloodcraft(Server):
     """Built from the working tree. It has none of the work that `matched` turns
     off elsewhere."""
@@ -257,4 +276,4 @@ class Bloodcraft(Server):
         return command
 
 
-SERVERS: dict[str, type[Server]] = {"vanilla": Vanilla, "paper": Paper, "bloodcraft": Bloodcraft}
+SERVERS: dict[str, type[Server]] = {"vanilla": Vanilla, "paper": Paper, "paper-tuned": PaperTuned, "bloodcraft": Bloodcraft}
