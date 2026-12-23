@@ -1,0 +1,174 @@
+/// Commands about what players carry and how experienced they are.
+namespace bloodcraft
+
+/// More stacks than this are refused at once.
+priv const MOST_STACKS: u32 = 100
+
+/// Whether a block's item has a name of its own.
+priv fn is_named_apart(item: gamedata.Item) -> bool {
+    item == gamedata.item.NETHER_WART || item == gamedata.item.RESIN_CLUMP || item == gamedata.item.WHEAT
+}
+
+/// The name of an item in brackets, which shows the item to whoever points at it.
+pub fn item_text(stack: items.ItemStack) -> protocol.Text {
+    let name = shown_name(stack)
+    let rarity: gamedata.Rarity = if stack.enchantments().is_empty() { stack.item.rarity() } else {
+        match stack.item.rarity() {
+            .Common | .Uncommon => gamedata.Rarity.Rare,
+            _ => gamedata.Rarity.Epic,
+        }
+    }
+    protocol.Text.translated("chat.square_brackets", [name])
+        .with_color(match rarity {
+            .Common => .White,
+            .Uncommon => .Yellow,
+            .Rare => .Aqua,
+            .Epic => .LightPurple,
+        })
+        .with_hover(.ShowItem(stack.clone()))
+}
+
+/// The name that someone gave the item, or else its own.
+priv fn shown_name(stack: items.ItemStack) -> protocol.Text {
+    let shown = protocol.Text.literal("")
+    if stack.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(found) && found is .CustomName(given) {
+        return shown.then(protocol.Text.saved(given)).italic()
+    }
+    if stack.components.get_view(gamedata.component.ITEM_NAME) is .Some(found) && found is .ItemName(given) {
+        return shown.then(protocol.Text.saved(given))
+    }
+    let name = stack.item.name()
+    let is_block = gamedata.Block.from_name(name) is .Some(_) && !is_named_apart(stack.item)
+    let key = "${if is_block { "block" } else { "item" }}.${name.replace(":", ".")}"
+    shown.then(protocol.Text.translated(key))
+}
+
+pub fn Game.command_give(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let .Some(value) = stage.find("item") else { return }
+    let .Stack(one) = value else { return }
+    if one.max_damage() is .Some(_) && one.max_stack() > 1 {
+        fail Refusal.new("arguments.item.malformed", [protocol.Text.literal("it can wear out, so it cannot stack")])
+    }
+    let count = (stage.whole("count") ?? 1).to_u32()
+    let shown = item_text(one)
+    let most = one.max_stack().to_u32() * MOST_STACKS
+    if count > most {
+        fail Refusal.new("commands.give.failed.toomanyitems", [protocol.Text.literal("$most"), shown])
+    }
+    let who = game.targets(source, stage, "targets")?
+    for i in who {
+        let left = count
+        while left > 0 {
+            let part = std.num.min(left, one.max_stack().to_u32())
+            let stack = items.ItemStack { count: part.to_u8(), ..one.clone() }
+            let rest = game.give(i, stack.clone())
+            if rest > 0 { game.hand_over(i, items.ItemStack { count: rest.to_u8(), ..stack }) }
+            left -= part
+        }
+    }
+    game.report(source, protocol.Text.translated(single_or_multiple("commands.give.success", who.len()), [
+        protocol.Text.literal("$count"), shown, game.name_or_count(who),
+    ]))
+}
+
+pub fn Game.command_clear(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.targets(source, stage, "targets", true)?
+    let wanted: Option<command.ItemPattern> = .None
+    if stage.find("item") is .Some(value) && value is .Items(pattern) { wanted = .Some(pattern.clone()) }
+    let most: Option<u32> = if stage.whole("maxCount") is .Some(limit) { .Some(limit.to_u32()) } else { .None }
+    let found: u32 = 0
+    let holders: Vec<u64> = []
+    // The limit is for each player.
+    for i in who {
+        let count = game.take_items(i, { stack => if wanted is .Some(pattern) { pattern.matches(stack) } else { true } }, most)
+        if count > 0 { holders.push(i) }
+        found += count
+    }
+    if found == 0 { fail Refusal.new(single_or_multiple("clear.failed", who.len()), [game.name_or_count(who)]) }
+    let done = if most == .Some(0) { "test" } else { "success" }
+    game.report(source, protocol.Text.translated(single_or_multiple("commands.clear.$done", holders.len()), [
+        protocol.Text.literal("$found"), game.name_or_count(holders),
+    ]))
+}
+
+pub fn Game.command_experience(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.targets(source, stage, "target")?
+    let unit = if stage.said("levels") { "levels" } else { "points" }
+    if stage.said("query") {
+        let vitals = game.players[who[0]].vitals
+        let amount = if unit == "levels" { vitals.level } else { vitals.points() }
+        game.answer(source, protocol.Text.translated("commands.experience.query.$unit", [
+            game.name_or_count(who), protocol.Text.literal("$amount"),
+        ]))
+        return
+    }
+    let amount = stage.whole("amount") ?? 0
+    let verb = if stage.said("set") { "set" } else { "add" }
+    let changed: Vec<u64> = []
+    for i in who {
+        let vitals = game.players[i].vitals
+        if verb == "add" {
+            if unit == "levels" { vitals.change_levels(amount) } else { vitals.change_points(amount) }
+        } else if unit == "levels" {
+            vitals.level = std.num.min(amount.to_u32(), MOST_LEVELS)
+        } else if !vitals.set_points(amount.to_u32()) {
+            continue
+        }
+        changed.push(i)
+        game.players[i].vitals = vitals
+        game.players[i].show_experience()
+    }
+    if changed.is_empty() { fail Refusal.new("commands.experience.set.points.invalid") }
+    let key = single_or_multiple("commands.experience.$verb.$unit.success", changed.len())
+    game.report(source, protocol.Text.translated(key, [protocol.Text.literal("$amount"), game.name_or_count(changed)]))
+}
+
+/// An enchantment as tooltips spell it. The level shows if there can be more than one.
+priv fn enchantment_text(id: u16, level: u32) -> protocol.Text {
+    let registry = gamedata.registry.ENCHANTMENT
+    let shown = protocol.Text.translated("enchantment.${registry.entry_name(id).replace(":", ".")}")
+        .with_color(if gamedata.enchantment_tag.CURSE.contains(id) { .Red } else { .Gray })
+    let enchantment = gamedata.Enchantment { id }
+    if level == 1 && enchantment.max_level() == 1 { return shown }
+    shown.then(protocol.Text.literal(" ")).then(protocol.Text.translated("enchantment.level.$level"))
+}
+
+pub fn Game.command_enchant(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.targets(source, stage, "targets")?
+    let .Some(value) = stage.find("enchantment") else { return }
+    let .Entry(id) = value else { return }
+    let level = (stage.whole("level") ?? 1).to_u32()
+    let wanted = gamedata.Enchantment { id }
+    let most = wanted.max_level().to_u32()
+    if level > most {
+        fail Refusal.new("commands.enchant.failed.level", [
+            protocol.Text.literal("$level"), protocol.Text.literal("$most"),
+        ])
+    }
+    let changed: Vec<u64> = []
+    for i in who {
+        let slot = hand_slot(game.players[i], .Main)
+        let .Some(stack) = game.players[i].inventory[slot].clone() else {
+            // Several targets fail quietly, unless all do.
+            if who.len() > 1 { continue }
+            fail Refusal.new("commands.enchant.failed.itemless", [protocol.Text.literal(game.players[i].profile.name)])
+        }
+        let is_book = stack.item == gamedata.item.ENCHANTED_BOOK
+        let list = if is_book { stack.stored_enchantments() } else { stack.enchantments() }
+        if !wanted.fits(stack.item) || !list.all({ had => wanted.goes_with(gamedata.Enchantment { id: had.id }) }) {
+            if who.len() > 1 { continue }
+            fail Refusal.new("commands.enchant.failed.incompatible", [shown_name(stack)])
+        }
+        // Level 0 succeeds without a change, as in vanilla.
+        if level > 0 {
+            list.push(items.Enchantment { id, level: level.to_u8() })
+            stack.set_enchantments(move list)
+            game.players[i].inventory[slot] = .Some(stack)
+        }
+        changed.push(i)
+    }
+    if changed.is_empty() { fail Refusal.new("commands.enchant.failed") }
+    game.report(source, protocol.Text.translated(single_or_multiple("commands.enchant.success", changed.len()), [
+        enchantment_text(id, level), game.name_or_count(changed),
+    ]))
+}

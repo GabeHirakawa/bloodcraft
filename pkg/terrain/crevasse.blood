@@ -1,0 +1,154 @@
+/// Cracks in glaciers, with water at the bottom and brittle ice on top.
+namespace terrain
+
+pub struct Crevasse {
+    width: i32
+    length: i32
+    least_columns: i32
+    /// How far up and down to look for the surface, along the crack and to its sides.
+    reach: i32
+    side_reach: i32
+    twist: f32
+    taper: f32
+    turn: f32
+    depth: IntProvider
+    fill_depth: IntProvider
+    cover: StateChoice
+    filling: StateChoice
+    carvable: BlockPredicate
+    barrier: BlockPredicate
+}
+
+/// A column to dig out, from the surface down.
+@derive(Copy)
+priv struct CrackColumn { top: world.BlockPos, surface: u16, depth: i32 }
+
+priv fn CrackColumn.bottom(c: CrackColumn) -> i32 { c.top.y - c.depth }
+
+priv fn place_crevasse(c: Crevasse, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let depth = draw_int(c.depth, mut r)
+    if at.y <= land.height.min_y() + depth { return false }
+    let yaw = r.next_f32() * (PI_32 * 2.0)
+    let fill_depth = draw_int(c.fill_depth, mut r)
+    let columns: Map<(i32, i32), CrackColumn> = Map.new()
+    draw_crack(c, mut columns, land, mut r, at, depth, yaw)
+    draw_crack(c, mut columns, land, mut r, at, depth, yaw + PI_32)
+    let kept = connected_columns(columns, at)
+    if kept.len().to_i32() < c.least_columns || kept.is_empty() { return false }
+    let lowest = kept[0].top.y
+    let dug: Map<(i32, i32), CrackColumn> = Map.new()
+    for column in kept {
+        lowest = std.num.min(lowest, column.top.y)
+        dug.insert((column.top.x, column.top.z), column)
+    }
+    kept.sort_by_key({ column => (column.top.x, column.top.z) })
+    let level = std.num.min(at.y - fill_depth, lowest - 1)
+    for column in kept { dig_column(c, mut land, mut r, dug, column, level) }
+    true
+}
+
+/// The highest block to dig near a place, which has air above it.
+priv fn find_surface(c: Crevasse, land: Region, middle: world.BlockPos, reach: i32) -> Option<world.BlockPos> {
+    let at = moved(middle, 0, reach / 2, 0)
+    let is_free = land.is_air(at.neighbor(.Up))
+    let lowest = std.num.max(land.height.min_y(), at.y - reach)
+    while at.y >= lowest {
+        if is_free && c.carvable.holds(land, at) { return .Some(at) }
+        is_free = land.is_air(at)
+        at = at.neighbor(.Down)
+    }
+    .None
+}
+
+/// Follows one arm of the crack and collects the columns in it.
+priv fn draw_crack(
+    c: Crevasse, mut columns: Map<(i32, i32), CrackColumn>, land: Region, mut r: Random, start: world.BlockPos, depth: i32, first_yaw: f32,
+) {
+    let (x, z) = (start.x.to_f64(), start.z.to_f64())
+    let y = start.y
+    let yaw = first_yaw
+    let turning: f32 = 0.0
+    let length = c.length / 2
+    for step in 0..length {
+        let (sin, cos) = exact_sin_cos(yaw.to_f64())
+        x += cos
+        z += sin
+        let bend = r.next_gaussian().to_f32()
+        turning = turning * 0.5 + bend * r.next_f32() * c.twist
+        yaw += turning * c.turn
+        let middle = world.BlockPos { x: x.floor().to_i32(), y, z: z.floor().to_i32() }
+        let .Some(surface) = find_surface(c, land, middle, c.reach) else { continue }
+        let taper = 1.0f32 - step.to_f32() / length.to_f32() * c.taper
+        let radius = std.num.max(c.width.to_f32() * 0.5 * taper, 0.5f32)
+        let most = std.num.max((depth.to_f32() * taper).to_i32(), 1)
+        let edge = radius.ceil().to_i32()
+        for dx in -edge..edge + 1 {
+            for dz in -edge..edge + 1 {
+                if (dx * dx + dz * dz).to_f32() > radius * radius { continue }
+                let place = moved(surface, dx, 0, dz)
+                if columns.contains((place.x, place.z)) { continue }
+                let .Some(top) = find_surface(c, land, place, c.side_reach) else { continue }
+                let dug: i32 = 1
+                while dug < most && c.carvable.holds(land, moved(top, 0, -dug, 0)) { dug += 1 }
+                columns.insert((place.x, place.z), CrackColumn { top, surface: land.block(top), depth: dug - 1 })
+            }
+        }
+        y = surface.y
+    }
+}
+
+/// The columns that can be reached from the start without a step of two blocks.
+priv fn connected_columns(columns: Map<(i32, i32), CrackColumn>, start: world.BlockPos) -> Vec<CrackColumn> {
+    let kept: Vec<CrackColumn> = []
+    let seen: Map<(i32, i32), bool> = Map.new()
+    if columns.lookup((start.x, start.z)) is .Some(first) {
+        if !is_by_step(columns, first) {
+            kept.push(first)
+            seen.insert((start.x, start.z), true)
+        }
+    }
+    let i: u64 = 0
+    while i < kept.len() {
+        for face in world.HORIZONTAL_FACES {
+            let beside = kept[i].top.neighbor(face)
+            let .Some(column) = columns.lookup((beside.x, beside.z)) else { continue }
+            if seen.contains((beside.x, beside.z)) || is_by_step(columns, column) { continue }
+            kept.push(column)
+            seen.insert((beside.x, beside.z), true)
+        }
+        i += 1
+    }
+    kept
+}
+
+priv fn is_by_step(columns: Map<(i32, i32), CrackColumn>, column: CrackColumn) -> bool {
+    for face in world.HORIZONTAL_FACES {
+        let beside = column.top.neighbor(face)
+        if columns.lookup((beside.x, beside.z)) is .Some(other) { if abs_i32(column.top.y - other.top.y) > 1 { return true } }
+    }
+    false
+}
+
+priv fn dig_column(c: Crevasse, mut land: Region, mut r: Random, columns: Map<(i32, i32), CrackColumn>, column: CrackColumn, level: i32) {
+    let any = false
+    for i in 0..column.depth + 1 {
+        let at = moved(column.top, 0, -i, 0)
+        let filling = c.filling.pick(land, mut r, at)
+        let fill: Option<u16> = if at.y <= level { filling } else { .None }
+        if fill is .None && world.HORIZONTAL_FACES.any({ face => gamedata.facts(world.BlockState { id: land.block(at.neighbor(face)) }).fluid != gamedata.fluid.EMPTY.to_u8() }) { break }
+        let state = fill ?? AIR
+        for face in world.HORIZONTAL_FACES {
+            let beside = at.neighbor(face)
+            if c.barrier.holds(land, beside) { continue }
+            if columns.lookup((beside.x, beside.z)) is .Some(other) { if beside.y >= other.bottom() && beside.y <= other.top.y { continue } }
+            if !is_same_block(land.block(beside), state) { land.set(beside, column.surface) }
+        }
+        land.set(at, state)
+        if fill is .Some(_) && at.y == column.bottom() {
+            let below = at.neighbor(.Down)
+            if !c.barrier.holds(land, below) && !is_same_block(land.block(below), state) { land.set(below, column.surface) }
+        }
+        any = true
+    }
+    if any { if c.cover.pick(land, mut r, column.top) is .Some(state) { land.set(column.top, state) } }
+}
