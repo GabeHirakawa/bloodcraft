@@ -21,7 +21,8 @@ test "a new world keeps its seed, and is new until its level is saved" {
         state.level.initialized = true
         state.level.game_time = 500
         state.clocks.push(anvil.Clock { id: OVERWORLD, total_ticks: 6000 })
-        assert do_disk_job(DIR, opened.regions, .SaveLevel { state }) is .None
+        let disk = Disk.new(DIR, opened.regions)
+        assert disk.do_job(.SaveLevel { state }) is .None
 
         let again = open_world(DIR, flat(1234))?
         assert again.generation == flat(77) && again.state.level.initialized
@@ -31,17 +32,42 @@ test "a new world keeps its seed, and is new until its level is saved" {
 
 test "players come back, and a damaged one is not taken for a new one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
-        let regions = open_world(DIR, flat(1))?.regions
+        let disk = Disk.new(DIR, open_world(DIR, flat(1))?.regions)
         let who = ConnectionId { raw: 3 }
         let id = protocol.offline_id("Alice")
-        assert do_disk_job(DIR, regions, .LoadPlayer { who, id }) is .Some(.PlayerLoaded { player: .None, .. })
-        assert do_disk_job(DIR, regions, .SavePlayer { id, player: saved_player(8.0) }) is .None
-        match do_disk_job(DIR, regions, .LoadPlayer { who, id }) {
+        assert disk.do_job(.LoadPlayer { who, id }) is .Some(.PlayerLoaded { player: .None, .. })
+        assert disk.do_job(.SavePlayer { id, player: saved_player(8.0) }) is .None
+        match disk.do_job(.LoadPlayer { who, id }) {
             .Some(.PlayerLoaded { player: .Some(player), .. }) => { assert player.pos.x == 8.0 }
             _ => { assert false }
         }
         std.sys.Fs.write("$DIR/players/data/${id.text()}.dat", b"broken")?
-        assert do_disk_job(DIR, regions, .LoadPlayer { who, id }) is .Some(.PlayerDamaged { .. })
+        assert disk.do_job(.LoadPlayer { who, id }) is .Some(.PlayerDamaged { .. })
+    }
+}
+
+test "what the disk refuses is tried again and not forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let opened = open_world(DIR, flat(1))?
+        let disk = Disk.new(DIR, opened.regions)
+        let who = ConnectionId { raw: 3 }
+        let id = protocol.offline_id("Alice")
+        // Files where directories should be.
+        std.sys.Fs.write("$DIR/players", b"")?
+        std.sys.Fs.remove_tree("$DIR/data")?
+        std.sys.Fs.write("$DIR/data", b"")?
+        assert disk.do_job(.SavePlayer { id, player: saved_player(8.0) }) is .None
+        match disk.do_job(.LoadPlayer { who, id }) {
+            .Some(.PlayerLoaded { player: .Some(player), .. }) => { assert player.pos.x == 8.0 }
+            _ => { assert false }
+        }
+        assert disk.do_job(.SaveLevel { state: move opened.state }) is .None
+        assert disk.do_job(.Finish) is .Some(.Finished { lost: 2 })
+
+        std.sys.Fs.remove_tree("$DIR/players")?
+        std.sys.Fs.remove_tree("$DIR/data")?
+        assert disk.do_job(.Finish) is .Some(.Finished { lost: 0 })
+        assert anvil.read_player(DIR, id)? is .Some(_) && anvil.read_level(DIR)? is .Some(_)
     }
 }
 
@@ -60,8 +86,9 @@ priv fn step_on_disk(mut game: Game, regions: str, move messages: Vec<ToGame>)
 }
 
 priv fn write_all(mut game: Game, regions: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let disk = Disk.new(DIR, regions)
     for job in move std.mem.replace(mut game.disk, []) {
-        if do_disk_job(DIR, regions, move job) is .Some(result) { game.install(move result) }
+        if disk.do_job(move job) is .Some(result) { game.install(move result) }
     }
 }
 
@@ -118,7 +145,8 @@ test "a player who comes back on another connection keeps what they did last" {
         game.players[1].position.x = 12.5
         step_on_disk(mut game, opened.regions, [.Left(ConnectionId { raw: 3 })])
         step_on_disk(mut game, opened.regions, [.Left(ConnectionId { raw: 2 })])
-        match do_disk_job(DIR, opened.regions, .LoadPlayer { who: ConnectionId { raw: 4 }, id: protocol.offline_id("Alice") }) {
+        let disk = Disk.new(DIR, opened.regions)
+        match disk.do_job(.LoadPlayer { who: ConnectionId { raw: 4 }, id: protocol.offline_id("Alice") }) {
             .Some(.PlayerLoaded { player: .Some(player), .. }) => { assert player.pos.x == 12.5 }
             _ => { assert false }
         }
@@ -155,6 +183,12 @@ test "a respawn point comes back with its player" {
     game.players[0].restore(move saved)
     assert game.players[0].respawn == .Some(bed)
     assert game.players[0].respawn_turn == world.Rotation { yaw: 90.0, pitch: 10.0 }
+    // It is a bed's, so it stays one.
+    assert !game.players[0].respawn_forced
+    game.players[0].respawn_forced = true
+    let commanded = game.players[0].to_saved()
+    game.players[0].restore(move commanded)
+    assert game.players[0].respawn_forced
 }
 
 test "clocks and weather stay as they were, and so do clocks from elsewhere" {

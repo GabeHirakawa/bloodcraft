@@ -8,6 +8,8 @@ pub enum DiskJob {
     LoadPlayer { who: ConnectionId, id: std.Uuid }
     SavePlayer { id: std.Uuid, player: anvil.SavedPlayer }
     SaveLevel { state: WorldState }
+    /// The last job. Answered by `Finished`.
+    Finish
 }
 
 pub enum DiskResult {
@@ -18,6 +20,8 @@ pub enum DiskResult {
     PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer> }
     /// There is a save, but it cannot be read. Letting the player in would replace it.
     PlayerDamaged { who: ConnectionId }
+    /// Everything else is on the disk but this many saves of players and the level, which it refused.
+    Finished { lost: u64 }
 }
 
 /// What the world remembers besides chunks and players.
@@ -106,6 +110,25 @@ priv fn write_rules(rules: world.GameRules, mut saved: nbt.Compound) {
     }
 }
 
+/// How often and how far apart to try again what the disk refuses, before the server gives up on it.
+pub const SAVE_ATTEMPTS: u64 = 3
+pub const SAVE_PAUSE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// What the disk task knows.
+pub struct Disk {
+    /// The world's directory.
+    dir: str
+    /// Where the region files of the overworld are.
+    regions: str
+    /// The newest saves that the disk refused, perhaps because it was full.
+    players: Map<std.Uuid, anvil.SavedPlayer>
+    level: Option<WorldState>
+}
+
+pub fn Disk.new(dir: str, regions: str) -> Disk {
+    Disk { dir: dir.clone(), regions: regions.clone(), players: [], level: .None }
+}
+
 /// Does jobs until the game closes `jobs`, and what was asked before that.
 pub fn run_disk(
     world_dir: str,
@@ -114,21 +137,22 @@ pub fn run_disk(
     move results: std.sync.Sink<DiskResult>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     defer std.sync.Sink.release(move results)
+    let disk = Disk.new(world_dir, regions)
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        if do_disk_job(world_dir, regions, move job) is .Some(result) { let _ = results.try_send(move result) }
+        if disk.do_job(move job) is .Some(result) { let _ = results.try_send(move result) }
     }
 }
 
-priv fn do_disk_job(world_dir: str, regions: str, move job: DiskJob) -> Option<DiskResult>
+pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
     match move job {
         .SaveChunk { chunk, game_time } => {
             let pos = chunk.chunk.pos
+            let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u32()
             try {
-                anvil.save_chunk(regions, chunk, game_time, (now_ms / 1000).to_u32())?
+                anvil.save_chunk(disk.regions, chunk, game_time, now_s)?
                 .Some(.ChunkSaved { pos })
             } catch {
                 std.sys.IoError { kind, path } => {
@@ -142,8 +166,12 @@ priv fn do_disk_job(world_dir: str, regions: str, move job: DiskJob) -> Option<D
             }
         }
         .LoadPlayer { who, id } => {
+            // Newer than what is on the disk.
+            if (try disk.players.get(id)) is .Ok(player) {
+                return .Some(.PlayerLoaded { who, player: .Some(player) })
+            }
             try {
-                .Some(.PlayerLoaded { who, player: anvil.read_player(world_dir, id)? })
+                .Some(.PlayerLoaded { who, player: anvil.read_player(disk.dir, id)? })
             } catch {
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
@@ -156,19 +184,57 @@ priv fn do_disk_job(world_dir: str, regions: str, move job: DiskJob) -> Option<D
             }
         }
         .SavePlayer { id, player } => {
-            try { anvil.write_player(world_dir, id, player)? } catch {
-                std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
-                e => std.sys.Stdio.eprintln("bloodcraft: cannot save the player ${id.text()}: $e")
-            }
+            disk.players.insert(id, player)
+            disk.write_player(id)
             .None
         }
         .SaveLevel { state } => {
-            try { save_state(world_dir, state, now_ms)? } catch {
-                std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
-                e => std.sys.Stdio.eprintln("bloodcraft: cannot save the world's state: $e")
-            }
+            disk.level = .Some(state)
+            // The game sends this every few minutes: a good time to try the players again too.
+            let _ = disk.write_rest()
             .None
         }
+        .Finish => {
+            let lost = disk.write_rest()
+            for _ in 1..SAVE_ATTEMPTS {
+                if lost == 0 { break }
+                std.sys.Clock.sleep(SAVE_PAUSE)
+                lost = disk.write_rest()
+            }
+            .Some(.Finished { lost })
+        }
+    }
+}
+
+/// Writes what is still waiting. Answers how much of it the disk refused.
+priv fn Disk.write_rest(mut disk: Disk) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ids = [id for id in disk.players.keys()]
+    for id in ids { disk.write_player(id) }
+    disk.write_level()
+    disk.players.len() + (if disk.level is .Some(_) { 1 } else { 0 })
+}
+
+/// Writes a player who waits in `players`. They stay there if the disk refuses.
+priv fn Disk.write_player(mut disk: Disk, id: std.Uuid) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(player) = (try disk.players.get(id)) else { return }
+    try {
+        anvil.write_player(disk.dir, id, player)?
+        let _ = disk.players.remove(id)
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
+        e => std.sys.Stdio.eprintln("bloodcraft: cannot save the player ${id.text()}: $e")
+    }
+}
+
+/// The same for the level.
+priv fn Disk.write_level(mut disk: Disk) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(state) = disk.level.clone() else { return }
+    try {
+        save_state(disk.dir, state, std.sys.Clock.wall().ns / 1_000_000)?
+        disk.level = .None
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind"),
+        e => std.sys.Stdio.eprintln("bloodcraft: cannot save the world's state: $e")
     }
 }
 
