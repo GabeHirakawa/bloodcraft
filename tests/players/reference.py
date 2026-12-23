@@ -23,7 +23,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import client, protocol
+from . import client, operators, protocol
 
 JAR_URL = "https://piston-data.mojang.com/v1/objects/{sha1}/server.jar"
 JAR_SHA1 = "20079a472e74225dc17f924ae69eb7710b372f58"  # 26.4.1
@@ -174,6 +174,7 @@ def run(directory: Path, world: str, mode: str, seed: int, command: list[str]) -
         properties["difficulty"] = "easy"  # On peaceful, players heal too fast to look at.
     (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in properties.items()))
     shutil.rmtree(directory / WORLD, ignore_errors=True)  # Every run starts afresh.
+    operators.write(directory)
     log = directory / "server.log"
     with log.open("wb") as output:
         server = subprocess.Popen(
