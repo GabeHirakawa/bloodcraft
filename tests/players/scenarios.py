@@ -879,7 +879,7 @@ async def fist_fight(target: Target) -> None:
 @survival_scenario
 async def dig_by_hand(target: Target) -> None:
     """Breaking the ground takes a moment, and gives a block of dirt."""
-    async with target.player("digger") as player:
+    async with target.operator() as player:
         x, y, z = _building_site(player)
         ground = (x, y, z)
         # Grass takes 0.9 seconds.
@@ -891,6 +891,9 @@ async def dig_by_hand(target: Target) -> None:
         await player.wait_for(lambda: player.block(ground) in protocol.AIR_STATES, "the ground to break")
         dirt = (1, protocol.ITEMS["dirt"])
         await player.wait_for(lambda: any(e.stack == dirt for e in player.entities.values()), "the dirt to drop")
+        # The next player may spawn right here, and could not walk out of a hole.
+        player.command(f"setblock {x} {y} {z} grass_block")
+        await player.wait_for(lambda: player.block(ground) not in protocol.AIR_STATES, "the hole to be filled")
 
 
 @survival_scenario
