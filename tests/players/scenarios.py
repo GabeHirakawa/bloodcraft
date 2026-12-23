@@ -728,6 +728,38 @@ async def furnaces(target: Target) -> None:
 
 
 @scenario
+async def hoppers(target: Target) -> None:
+    """A hopper carries items from the chest on it to the chest below, and picks some up itself."""
+    async with target.player("miner") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 2.5, ground + 2, z + 0.5)
+        below = await _put(player, "chest", (x, ground, z))
+        # Without sneaking, the click would open the chest.
+        player.sneak(True)
+        hopper = await _put(player, "hopper", below)
+        above = await _put(player, "chest", hopper)
+        player.sneak(False)
+        player.set_creative(36, protocol.ITEMS["stone"], 3)
+        await _open(player, above, "generic_9x3")
+        player.click(54, 0, QUICK_MOVE)
+        await player.wait_for(lambda: not any(player.windows[player.window][:27]), "the chest to empty itself")
+        player.close_window()
+        # A chest shows what is in it only without a full block on top, and a hopper is none.
+        await _open(player, below, "generic_9x3")
+        shown = lambda slot: player.windows[player.window][slot]
+        await player.wait_for(lambda: shown(0) == stack("stone", 3), "three stones to arrive")
+        player.close_window()
+        player.dig(above)
+        await player.wait_for(lambda: player.block(above) in protocol.AIR_STATES, "the upper chest to break")
+        await _fly_to(player, x + 0.5, ground + 5, z + 0.5)
+        player.look(0, 90)
+        player.throw(protocol.ITEMS["cobblestone"], 5)
+        await _open(player, below, "generic_9x3")
+        await player.wait_for(lambda: shown(1) == stack("cobblestone", 5), "the stones that fell into the hopper")
+
+
+@scenario
 async def brewing_stands(target: Target) -> None:
     """A brewing stand takes blaze powder and shows its bottles."""
     async with target.player("brewer") as player:
