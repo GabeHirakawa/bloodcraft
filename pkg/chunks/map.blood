@@ -32,7 +32,7 @@ pub struct Changes {
 
 /// Work for a worker.
 pub enum Job {
-    /// Load this chunk, or generate it if it was never saved. Answer with `install`.
+    /// Load this chunk, or generate it if it was never saved. Answer with `install` or `load_failed`.
     Load { pos: world.ChunkPos }
     /// Save this chunk. Answer with `saved` or `save_failed`. Saves of one chunk have to run in order.
     Save { chunk: anvil.SavedChunk }
@@ -56,6 +56,10 @@ pub struct ChunkMap {
     priv loading: Set<world.ChunkPos>
     /// Saves under way for each chunk. Until they are done, the disk holds old data.
     priv saving: Map<world.ChunkPos, u32>
+    /// Chunks that the disk gave trouble with, until `retry`: what it did not take, each once and no
+    /// longer loaded, and what it did not give.
+    priv refused: Vec<anvil.SavedChunk>
+    priv unread: Vec<world.ChunkPos>
     priv jobs: std.VecDeque<Job>
     priv ready: Vec<world.ChunkPos>
     /// Chunks whose `changes` are not empty.
@@ -64,7 +68,7 @@ pub struct ChunkMap {
     /// times, always close to one chunk, so it must not search a map for each.
     priv near: world.ChunkPos
     priv near_slots: [u64; 9]
-    /// Where `save_some` goes on, so that chunks that always change do not keep the others waiting.
+    /// Where `save_next` goes on, so that every chunk gets its turn.
     priv next_save: u64
 }
 
@@ -80,6 +84,8 @@ pub fn ChunkMap.new(height: world.Height) -> ChunkMap
         needs: Map.new(),
         loading: Set.new(),
         saving: Map.new(),
+        refused: [],
+        unread: [],
         jobs: std.VecDeque.new(),
         ready: [],
         changed: [],
@@ -174,6 +180,9 @@ pub fn ChunkMap.install(mut map: ChunkMap, move prepared: Prepared) {
     if around == 9 { map.ready.push(pos) }
 }
 
+/// A `Load` job failed, and the chunk may be on the disk all the same. `retry` asks for it again.
+pub fn ChunkMap.load_failed(mut map: ChunkMap, pos: world.ChunkPos) { map.unread.push(pos) }
+
 /// Chunks that became ready since the last call.
 pub fn ChunkMap.take_ready(mut map: ChunkMap) -> Vec<world.ChunkPos> { std.mem.replace(mut map.ready, []) }
 
@@ -184,10 +193,12 @@ pub fn ChunkMap.block_at(map: ChunkMap, pos: world.BlockPos) -> Option<world.Blo
 }
 
 /// Changes a block, with the heightmaps and light that depend on it. Returns the block it replaced, or
-/// `.None`, without a change, outside the dimension or where nothing is loaded.
+/// `.None`, without a change, outside the dimension or in a chunk that is not ready. Its light could
+/// reach a neighbor that is not loaded, which would come back with the light of a lamp long gone.
 pub fn ChunkMap.set_block(mut map: ChunkMap, pos: world.BlockPos, state: world.BlockState) -> Option<world.BlockState> {
     if !map.height.contains(pos.y) { return .None }
     let .Some(slot) = map.slots.get_cloned(pos.chunk()) else { return .None }
+    if map.loaded[slot].around < 9 { return .None }
     let old = map.loaded[slot].chunk.set_block(pos.x, pos.y, pos.z, state)
     if old == state { return .Some(old) }
     let chunk = map.loaded[slot].chunk
@@ -233,17 +244,14 @@ priv fn ChunkMap.note_change(mut map: ChunkMap, slot: u64) {
     }
 }
 
-/// Queues saves for up to `limit` chunks with changes, which stay loaded. Call it now and then so that
-/// a crash loses little.
-pub fn ChunkMap.save_some<D: LiveData>(mut map: ChunkMap, limit: u64, data: D) {
-    let left = limit
-    let count = map.loaded.len()
-    for _ in 0..count {
-        if left == 0 { return }
-        let slot = if map.next_save < count { map.next_save } else { 0 }
+/// Goes on to the next `count` chunks, around and around, and queues saves for those with changes. They
+/// stay loaded. A few of them every tick spread the work, and a crash loses only what changed since
+/// the last time around.
+pub fn ChunkMap.save_next<D: LiveData>(mut map: ChunkMap, count: u64, data: D) {
+    for _ in 0..std.num.min(count, map.loaded.len()) {
+        let slot = if map.next_save < map.loaded.len() { map.next_save } else { 0 }
         map.next_save = slot + 1
         if !map.loaded[slot].unsaved { continue }
-        left -= 1
         map.loaded[slot].unsaved = false
         let chunk = map.loaded[slot].clone().into_saved(data)
         map.start_save(move chunk)
@@ -288,19 +296,38 @@ pub fn ChunkMap.saved(mut map: ChunkMap, pos: world.ChunkPos) {
     if map.needs.contains(pos) { map.request(pos) }
 }
 
-/// A save failed, and this is the chunk that is not on the disk. Tries again later.
+/// A save failed, and this is the chunk that is not on the disk. Answer in the order of the saves.
 pub fn ChunkMap.save_failed(mut map: ChunkMap, move chunk: anvil.SavedChunk) {
     let pos = chunk.chunk.pos
     if map.slots.get_cloned(pos) is .Some(slot) {
+        // `save_next` gets to it again.
         map.loaded[slot].unsaved = true
         map.saved(pos)
+    } else if (map.saving.get_cloned(pos) ?? 0) > 1 {
+        // A newer save is under way, which this one must not replace.
+        map.saved(pos)
     } else {
-        map.jobs.push_back(.Save { chunk })
+        map.refused.push(chunk)
     }
 }
 
-/// How many saves are not done yet. A server stops once this is 0.
-pub fn ChunkMap.saves_left(map: ChunkMap) -> u64 { map.saving.len() }
+/// Asks the disk again for what it failed at. Call it every few seconds: a full disk stays full for a
+/// while, and each failure costs a line in the log.
+pub fn ChunkMap.retry(mut map: ChunkMap) {
+    for chunk in move std.mem.replace(mut map.refused, []) { map.jobs.push_back(.Save { chunk: move chunk }) }
+    for pos in move std.mem.replace(mut map.unread, []) {
+        if map.loading.remove(pos) && map.needs.contains(pos) { map.request(pos) }
+    }
+}
+
+/// How many saves are queued or on their way to the disk. Once this is 0, `unsaved_left` says whether
+/// all is well.
+pub fn ChunkMap.saves_left(map: ChunkMap) -> u64 { map.saving.len() - map.refused.len() }
+
+/// How many chunks differ from what is on the disk, or on its way there.
+pub fn ChunkMap.unsaved_left(map: ChunkMap) -> u64 {
+    map.refused.len() + map.loaded.count({ chunk => chunk.unsaved })
+}
 
 priv fn Loaded.into_saved<D: LiveData>(move chunk: Loaded, data: D) -> anvil.SavedChunk {
     let Loaded { chunk: blocks, heightmaps, light: lit, rest, section_rest, .. } = move chunk

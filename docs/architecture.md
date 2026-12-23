@@ -115,6 +115,9 @@ which keeps heightmaps and light right, marks the chunk to be saved, and notes w
 `take_changes`. Systems that keep part of a chunk in their own form, such as containers, take it out with
 `take_field` and give it back through `LiveData`.
 
+A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
+chunks go to players and take changes.
+
 ## Loot
 
 `loot.Table.roll(event, random)` says what drops. The caller describes what happened in an
