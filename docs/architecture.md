@@ -139,6 +139,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Commands | `commands.blood` | `Game.run_command`, called for every command |
+| Game rules | `game_rules.blood` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
 | Mobs, items on the ground, combat | `entities.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
