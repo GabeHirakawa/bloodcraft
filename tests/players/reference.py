@@ -50,10 +50,11 @@ PROPERTIES = {
 BLOCKS = (
     *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
     *("brewing_stand", "sand", "tnt", "water", "water[level=1]", "lava", "redstone_lamp", "redstone_lamp[lit=true]"),
-    *("nether_portal[axis=x]", "nether_portal[axis=z]"),
+    *("nether_portal[axis=x]", "nether_portal[axis=z]", "end_portal", "obsidian"),
+    *("respawn_anchor[charges=0]", "respawn_anchor[charges=1]"),
 )
 ITEMS = (
-    "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
+    "stone dirt armor_stand ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
     "beef cow_spawn_egg sheep_spawn_egg shears diamond_sword sand tnt flint_and_steel bow arrow "
     "lever redstone_lamp oak_door water_bucket "
@@ -163,7 +164,7 @@ def extract(directory: Path) -> None:
         "potions": {name: registry("potion", name) for name in ("swiftness", "harming")},
         "menus": {name: registry("menu", name) for name in MENUS},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "sheep", "tnt", "falling_block", "arrow", "ender_pearl", "area_effect_cloud", "item_frame", "painting")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "sheep", "tnt", "falling_block", "arrow", "ender_pearl", "area_effect_cloud", "item_frame", "painting", "armor_stand")},
         **{
             field: {
                 name.removeprefix("minecraft:"): entry["protocol_id"]

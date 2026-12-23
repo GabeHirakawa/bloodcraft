@@ -1,7 +1,7 @@
 /// Where players stand when they leave a bed or come back to life.
 namespace bloodcraft
 
-/// The place that a bed or a command gave a player to come back to.
+/// The place that a bed, an anchor or a command gave a player to come back to.
 @derive(Copy, Eq, Show)
 pub struct Respawn {
     pub dimension: world.Dimension
@@ -11,8 +11,10 @@ pub struct Respawn {
     pub forced: bool
 }
 
-/// What a player waits for who comes back from the dead.
+/// What a player waits for who goes back to their respawn point.
 pub struct Returning {
+    /// Whether they come back from the dead, and not from the End.
+    was_dead: bool
     dimension: world.Dimension
     /// The chunks around their respawn point.
     around: Vec<world.ChunkPos>
@@ -21,9 +23,17 @@ pub struct Returning {
 /// Beds up to this many blocks away can matter to where someone stands beside one.
 priv const REACH_AROUND: i32 = 3
 
-/// Brings a dead player back, once the blocks around their respawn point are there to look at.
+/// Brings back a player who died or saw the end of the game.
 pub fn Game.ask_respawn(mut game: Game, who: u64) {
-    if !game.players[who].vitals.life.is_dead() || game.players[who].returning is .Some(_) { return }
+    if game.players[who].vitals.life.is_dead() || game.players[who].in_credits { game.go_home(who) }
+}
+
+/// Takes a player to their respawn point, once the blocks around it are there to look at.
+pub fn Game.go_home(mut game: Game, who: u64) {
+    let was_dead = game.players[who].vitals.life.is_dead()
+    if game.players[who].returning is .Some(earlier) && earlier.was_dead == was_dead { return }
+    // Or else they died on their way out of the End.
+    game.stop_returning(who)
     let around: Vec<world.ChunkPos> = []
     let dimension = game.here
     if game.players[who].respawn is .Some(respawn) {
@@ -42,24 +52,38 @@ pub fn Game.ask_respawn(mut game: Game, who: u64) {
         game.chunks.load(chunk)
     }
     game.enter(back)
-    game.players[who].returning = .Some(Returning { dimension, around })
+    game.players[who].returning = .Some(Returning { was_dead, dimension, around })
     game.keep_returning(who)
 }
 
-pub fn Game.keep_returning(mut game: Game, who: u64) {
-    let .Some(Returning { dimension, around }) = game.players[who].returning.clone() else { return }
+/// Takes everyone on who is on the way to their respawn point.
+pub fn Game.tick_returning(mut game: Game) {
+    for who in 0..game.players.len() {
+        if !game.players[who].leaving && game.players[who].returning is .Some(_) { game.keep_returning(who) }
+    }
+}
+
+priv fn Game.keep_returning(mut game: Game, who: u64) {
+    let .Some(Returning { was_dead, dimension, around }) = game.players[who].returning.clone() else { return }
+    let player = game.players[who]
+    if player.vitals.life.is_dead() != was_dead || !was_dead && !(player.dimension is .End) {
+        // They died on the way, or something else took them out of the End.
+        game.stop_returning(who)
+        return
+    }
     let back = game.here
     game.enter(dimension)
     let is_there = around.all { chunk => game.chunks.is_loaded(chunk) }
     game.enter(back)
     if !is_there { return }
-    game.respawn(who)
+    game.enter(game.players[who].dimension)
+    if was_dead { game.respawn(who) } else { game.come_home(who) }
     game.stop_returning(who)
     game.enter(back)
 }
 
 pub fn Game.stop_returning(mut game: Game, who: u64) {
-    if game.players[who].returning.take() is .Some(Returning { dimension, around }) {
+    if game.players[who].returning.take() is .Some(Returning { dimension, around, .. }) {
         let back = game.here
         game.enter(dimension)
         for chunk in around { game.chunks.release(chunk) }
@@ -67,11 +91,56 @@ pub fn Game.stop_returning(mut game: Game, who: u64) {
     }
 }
 
+/// Where a player starts again.
+pub struct Home {
+    pub dimension: world.Dimension
+    pub at: world.Vec3
+    pub turn: world.Rotation
+    /// Whether they had a respawn point of their own that no longer works.
+    pub is_lost: bool
+}
+
+/// The player's own respawn point, whose surroundings are loaded, or else the world's. An anchor pays for
+/// it with a charge if the player comes back from the dead.
+pub fn Game.home_of(mut game: Game, who: u64, was_dead: bool) -> Home {
+    let home = Home { dimension: game.spawn_dimension, at: game.spawn, turn: game.spawn_turn, is_lost: false }
+    let respawn = game.players[who].respawn ?? return home
+    let back = game.here
+    game.enter(respawn.dimension)
+    let own = game.own_respawn(respawn)
+    let charges = charges_of(game.chunks.block(respawn.pos) ?? world.AIR) ?? 0
+    if own is .Some(_) && charges > 0 && was_dead && !respawn.forced {
+        let anchor = blocks.with_number(gamedata.state.RESPAWN_ANCHOR, .Charges, charges - 1)
+        let _ = game.change_block(respawn.pos, anchor)
+    }
+    game.enter(back)
+    let (at, turn) = own ?? return Home { is_lost: true, ..home }
+    Home { dimension: respawn.dimension, at, turn, is_lost: false }
+}
+
+/// Puts a living player at their respawn point.
+priv fn Game.come_home(mut game: Game, who: u64) {
+    let home = game.home_of(who, false)
+    let saw_credits = game.players[who].in_credits
+    game.players[who].in_credits = false
+    game.travel(who, home.dimension, home.at, home.turn, false)
+    if home.is_lost {
+        game.players[who].out.no_respawn_block()
+        // Vanilla makes a new player after the credits, and does not give them the lost point.
+        if saw_credits { game.players[who].respawn = .None }
+    }
+}
+
 /// Where a player's own respawn point puts them, if it still works. The game has to be in its dimension,
 /// with its chunks loaded.
 pub fn Game.own_respawn(game: Game, respawn: Respawn) -> Option<(world.Vec3, world.Rotation)> {
     let state = game.chunks.block(respawn.pos) ?? return .None
-    if gamedata.block_tag.BEDS.contains(gamedata.block_of(state).id) && !is_straw_bed(state) {
+    if charges_of(state) is .Some(charges) && game.here is .Nether && (charges > 0 || respawn.forced) {
+        let at = game.place_beside_anchor(respawn.pos) ?? return .None
+        return .Some((at, look_at_bed(at, respawn.pos)))
+    }
+    let is_bed = gamedata.block_tag.BEDS.contains(gamedata.block_of(state).id) && !is_straw_bed(state)
+    if is_bed && game.here is .Overworld {
         let at = game.place_beside_bed(respawn.pos, state, respawn.turn.yaw) ?? return .None
         return .Some((at, look_at_bed(at, respawn.pos)))
     }
@@ -83,7 +152,35 @@ pub fn Game.own_respawn(game: Game, respawn: Respawn) -> Option<(world.Vec3, wor
     .Some((world.Vec3 { y: feet.y + 0.1, ..feet }, respawn.turn))
 }
 
-/// The turn of someone at `from_` who looks at the bed.
+/// Has a respawn anchor bring the player back from now on.
+pub fn Game.anchor(mut game: Game, who: u64, pos: world.BlockPos) {
+    if game.respawns_at(who, pos) { return }
+    game.set_respawn(who, pos, .{ yaw: 0.0, pitch: 0.0 })
+    game.play_block_sound(pos, gamedata.sound.BLOCK_RESPAWN_ANCHOR_SET_SPAWN, 1.0, 1.0, .None)
+}
+
+/// `.None` if it is no respawn anchor.
+pub fn charges_of(state: world.BlockState) -> Option<i32> {
+    if gamedata.block_of(state) != gamedata.block.RESPAWN_ANCHOR { return .None }
+    .Some(blocks.number_of(state, .Charges))
+}
+
+/// A free place to stand around an anchor: beside it, then beside the block below or above, then on top.
+priv fn Game.place_beside_anchor(game: Game, anchor: world.BlockPos) -> Option<world.Vec3> {
+    let around: [(i32, i32); 8] = [(0, -1), (-1, 0), (0, 1), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+    for careful in [true, false] {
+        for y in [0i32, -1, 1] {
+            for (x, z) in around {
+                let pos = world.BlockPos { x: anchor.x + x, y: anchor.y + y, z: anchor.z + z }
+                if game.standing_place(pos, careful) is .Some(at) { return .Some(at) }
+            }
+        }
+        if game.standing_place(anchor.neighbor(.Up), careful) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// The turn of someone at `from_` who looks at the bed or the anchor.
 pub fn look_at_bed(from_: world.Vec3, bed: world.BlockPos) -> world.Rotation {
     let way = physics.subtract(middle(bed), from_)
     let yaw = std.f64.atan2(way.z, way.x) * 180.0 / std.f64.PI - 90.0
