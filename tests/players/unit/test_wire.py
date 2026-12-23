@@ -1,7 +1,8 @@
 import struct
 import unittest
+from collections import Counter
 
-from tests.players.chunk import check_ids, read_container, unpack_entries
+from tests.players.chunk import Chunk, Container, check_ids, count_entries, read_container
 from tests.players.wire import Reader, WireError, Writer, plain_text
 
 
@@ -49,16 +50,27 @@ class Text(unittest.TestCase):
         self.assertEqual(plain_text(component), "chat.type.text bob abc")
 
 
+def entries(container: Container, count: int = 4096) -> list[int]:
+    return [container[index] for index in range(count)]
+
+
 class Containers(unittest.TestCase):
     def test_entries_do_not_straddle_longs(self) -> None:
         # The example from the protocol documentation: 5 bits per entry.
-        longs = [0x0020863148418841, 0x01018A7260F68C87]
+        longs = (0x0020863148418841, 0x01018A7260F68C87)
         expected = [1, 2, 2, 3, 4, 4, 5, 6, 6, 4, 8, 0, 7, 4, 3, 13, 15, 16, 9, 14, 10, 12, 0, 2]
-        self.assertEqual(unpack_entries(longs, 5, 24), expected)
+        counts = count_entries(longs, 5, 24)
+        self.assertEqual(counts, Counter(expected))
+        self.assertEqual(entries(Container(5, None, longs, counts), 24), expected)
+
+    def test_unused_entries_of_the_last_long_do_not_count(self) -> None:
+        self.assertEqual(count_entries((0, 0), 5, 14), {0: 14})
 
     def test_a_single_value_has_no_array(self) -> None:
         reader = Reader(b"\x00\x09")
-        self.assertEqual(read_container(reader, 4, 16), [9] * 4096)
+        container = read_container(reader, 4, 16)
+        self.assertEqual(entries(container), [9] * 4096)
+        self.assertEqual(container.counts, {9: 4096})
         reader.finish()
 
     def test_registry_ids_cannot_be_negative(self) -> None:
@@ -73,8 +85,17 @@ class Containers(unittest.TestCase):
     def test_biomes_take_one_entry_per_block(self) -> None:
         data = Writer().u8(1).varint(2).varint(7).varint(3).raw(struct.pack(">Q", 0b10) * 64)
         reader = Reader(data.bytes())
-        self.assertEqual(read_container(reader, 1, 7), ([7, 3] + [7] * 62) * 64)
+        container = read_container(reader, 1, 7)
+        self.assertEqual(entries(container), ([7, 3] + [7] * 62) * 64)
+        self.assertEqual(container.counts, {7: 4032, 3: 64})
         reader.finish()
+
+    def test_a_block_change_stays_in_its_chunk(self) -> None:
+        stone = Container(0, (1,), (), {1: 4096})
+        here, there = Chunk(0, 0, 0, [stone, stone], []), Chunk(1, 0, 0, [stone, stone], [])
+        here.set_block(3, 17, 5, 9)
+        self.assertEqual([here.block(3, y, 5) for y in (1, 17, 18)], [1, 9, 1])
+        self.assertEqual(there.block(19, 17, 5), 1)
 
 
 if __name__ == "__main__":
