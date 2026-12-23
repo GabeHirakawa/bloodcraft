@@ -479,9 +479,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
-| Data by path | `command_data.blood`, `tag_text.blood`, `pkg/nbt/path.blood`, `pkg/command/path.blood` | `/data`, `execute if data`, `execute store` and `function ... with` read and change saves of blocks and entities through `Game.data_in` and `Game.change_data`; `game.storage` holds what belongs to commands alone. `compute` is missing, and of the fields that this server has no use for, such as `Silent`, it only keeps the value |
 | Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
-| Loot by command | `command_loot.blood` | `/loot`. It rolls the tables of `pkg/loot` and hands the stacks out through the slots of `/item`. Loot tables written into the command are not read |
 | Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
 | Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
 | Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |

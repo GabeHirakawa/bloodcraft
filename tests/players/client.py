@@ -269,9 +269,6 @@ class Player:
         self.scores: dict[tuple[str, str], int] = {}  # By holder and objective.
         self.displays: dict[int, str] = {}  # The objective in each display slot.
         self.teams: dict[str, set[str]] = {}
-        #: Where the locator bar points for each entity it shows: a block, a chunk or an angle.
-        self.waypoints: dict[uuid.UUID, tuple[int, ...] | float] = {}
-        self.waypoint_colors: dict[uuid.UUID, tuple[int, ...] | None] = {}
         self.commands: Commands | None = None
         self.block_changes: list[tuple[Position, int]] = []
         self.acknowledged = -1
@@ -858,23 +855,6 @@ class Player:
             members = {r.string() for _ in range(r.varint())}
             self.teams[name] = self.teams[name] | members if action == 3 else self.teams[name] - members
         r.raw(r.remaining)
-
-    def _play_waypoint(self, r: Reader) -> None:
-        operation = r.varint()
-        if not r.boolean():
-            raise WireError("a waypoint with a name, which nothing in the game has")
-        entity = r.uuid()
-        r.string()  # The style.
-        color = r.optional(lambda: tuple(r.raw(3)))
-        kind = r.varint()
-        if operation == 1:
-            self.waypoints.pop(entity, None)
-            return
-        if kind == 3:
-            self.waypoints[entity] = r.f32()
-        else:
-            self.waypoints[entity] = tuple(r.varint() for _ in range({1: 3, 2: 2}[kind]))
-        self.waypoint_colors[entity] = color
 
     def _play_commands(self, r: Reader) -> None:
         self.commands = Commands(r)
