@@ -1,0 +1,616 @@
+"""A headless player: connects, answers what a real client must, and remembers
+what it was shown so that scenarios can assert on it."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+import zlib
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Callable, TypeVar
+
+from . import protocol
+from .chunk import OVERWORLD_SECTIONS, Chunk, read_chunk
+from .wire import Reader, WireError, Writer, plain_text
+
+T = TypeVar("T")
+Position = tuple[int, int, int]
+
+MAX_FRAME = 2097151  # What fits the three length bytes a client accepts.
+MAX_PACKET = 8388608
+TICK = 0.05
+
+
+class Disconnected(Exception):
+    """The server ended the connection."""
+
+
+class ScenarioTimeout(Exception):
+    """The server did not do something in time."""
+
+
+class Connection:
+    """Frames, compression and protocol state for one socket."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+        self.state = "handshake"
+        self.compression: int | None = None
+
+    @classmethod
+    async def open(cls, host: str, port: int) -> Connection:
+        return cls(*await asyncio.wait_for(asyncio.open_connection(host, port), 10))
+
+    def send(self, name: str, body: Writer | None = None) -> None:
+        packet = Writer().varint(protocol.serverbound(self.state, name)).raw(body.bytes() if body else b"").bytes()
+        if self.compression is not None:
+            if len(packet) >= self.compression:
+                packet = Writer().varint(len(packet)).raw(zlib.compress(packet)).bytes()
+            else:
+                packet = b"\0" + packet
+        self.send_raw(Writer().varint(len(packet)).raw(packet).bytes())
+
+    def send_raw(self, data: bytes) -> None:
+        self._writer.write(data)
+
+    async def _frame_length(self) -> int:
+        length = 0
+        for index in range(3):
+            byte = (await self._reader.readexactly(1))[0]
+            length |= (byte & 0x7F) << (7 * index)
+            if not byte & 0x80:
+                return length
+        raise WireError("frame length takes more than 3 bytes")
+
+    async def receive(self) -> tuple[str, Reader]:
+        try:
+            data = await self._reader.readexactly(await self._frame_length())
+        except (asyncio.IncompleteReadError, ConnectionError) as error:
+            raise Disconnected("the server closed the connection") from error
+        reader = Reader(data)
+        if self.compression is not None:
+            size = reader.varint()
+            packed = reader.raw(reader.remaining)
+            if size:
+                if not self.compression <= size <= MAX_PACKET:
+                    raise WireError(f"compressed packet of {size} bytes, threshold {self.compression}")
+                unzip = zlib.decompressobj()
+                packed = unzip.decompress(packed, size + 1)
+                if len(packed) != size or not unzip.eof:
+                    raise WireError(f"packet does not unpack to the {size} bytes it declares")
+            reader = Reader(packed)
+        number = reader.varint()
+        name = protocol.clientbound(self.state, number)
+        if name is None:
+            raise WireError(f"no clientbound {self.state} packet has id {number:#x}")
+        return name, reader
+
+    async def close(self) -> None:
+        self._writer.close()
+        try:
+            await self._writer.wait_closed()
+        except ConnectionError:
+            pass
+
+
+def intention(host: str, port: int, next_state: int, version: int = protocol.PROTOCOL_VERSION) -> Writer:
+    return Writer().varint(version).string(host).u16(port).varint(next_state)
+
+
+def _position(position: tuple[float, float, float]) -> Writer:
+    x, y, z = position
+    return Writer().f64(x).f64(y).f64(z)
+
+
+async def status(host: str, port: int) -> tuple[dict[str, Any], int]:
+    """What the multiplayer screen does. Returns the status and the echoed ping."""
+    connection = await Connection.open(host, port)
+    try:
+        connection.send("intention", intention(host, port, 1))
+        connection.state = "status"
+        connection.send("status_request")
+        name, reader = await asyncio.wait_for(connection.receive(), 5)
+        if name != "status_response":
+            raise WireError(f"expected status_response, got {name}")
+        answer = json.loads(reader.string())
+        reader.finish()
+        connection.send("ping_request", Writer().i64(0x1122334455667788))
+        name, reader = await asyncio.wait_for(connection.receive(), 5)
+        if name != "pong_response":
+            raise WireError(f"expected pong_response, got {name}")
+        echoed = reader.i64()
+        reader.finish()
+        return answer, echoed
+    finally:
+        await connection.close()
+
+
+@dataclass
+class Entity:
+    id: int
+    uuid: uuid.UUID
+    kind: int
+    position: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class ChatLine:
+    kind: str  # "player", "disguised" or "system"
+    sender: str
+    text: str
+
+
+class Player:
+    """One client. Use `async with Player(host, port, name) as player`."""
+
+    def __init__(self, host: str, port: int, name: str, *, known_packs: bool = True, version: int = protocol.PROTOCOL_VERSION) -> None:
+        self.host, self.port, self.name = host, port, name
+        self._claim_packs = known_packs
+        self._version = version
+        self.connection: Connection
+        self.uuid: uuid.UUID | None = None
+        self.received: Counter[str] = Counter()
+        self.registries: dict[str, list[tuple[str, Any]]] = {}
+        self.tags: dict[str, dict[str, list[int]]] = {}
+        self.entity_id: int | None = None
+        self.dimension: str | None = None
+        self.game_mode: int | None = None
+        self.view_distance = 0
+        self.position: tuple[float, float, float] | None = None
+        self.rotation = (0.0, 0.0)
+        self.teleports = 0
+        self.chunks: dict[tuple[int, int], Chunk] = {}
+        self.chunk_center: tuple[int, int] | None = None
+        self.chunk_batches = 0
+        self.entities: dict[int, Entity] = {}
+        self.tab_list: dict[uuid.UUID, str] = {}
+        self.chat: list[ChatLine] = []
+        self.block_changes: list[tuple[Position, int]] = []
+        self.acknowledged = -1
+        self._sequence = 0
+        self._route: list[tuple[float, float, float]] = []
+        self._changed = asyncio.Condition()
+        self._failure: BaseException | None = None
+        self._tasks: list[asyncio.Task[None]] = []
+
+    async def __aenter__(self) -> Player:
+        try:
+            await self.join()
+        except BaseException:
+            await self.leave()
+            raise
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.leave()
+
+    # Connecting
+
+    async def join(self, timeout: float = 30) -> None:
+        """Log in and wait until a real client would hide its loading screen."""
+        self.connection = await Connection.open(self.host, self.port)
+        self.connection.send("intention", intention(self.host, self.port, 2, self._version))
+        self.connection.state = "login"
+        # The server ignores this id when it does not verify accounts.
+        self.connection.send("hello", Writer().string(self.name).uuid(uuid.uuid4()))
+        self._tasks.append(asyncio.create_task(self._read()))
+        await self.wait_for(lambda: self.position is not None, "a spawn position", timeout)
+        await self.wait_for(lambda: self._own_chunk() is not None, "the chunk at the spawn position", timeout)
+        self.connection.send("player_loaded")
+        self._tasks.append(asyncio.create_task(self._tick()))
+
+    async def leave(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        if hasattr(self, "connection"):
+            await self.connection.close()
+
+    def _own_chunk(self) -> Chunk | None:
+        assert self.position is not None
+        return self.chunks.get((int(self.position[0] // 16), int(self.position[2] // 16)))
+
+    async def _tick(self) -> None:
+        """Real clients send at most one move, then the end of their tick.
+        The official server disconnects a client that moves twice in a tick."""
+        while True:
+            await asyncio.sleep(TICK)
+            if self._route:
+                self.position = self._route.pop(0)
+                self.connection.send("move_player_pos", _position(self.position).u8(0))
+            self.connection.send("client_tick_end")
+            async with self._changed:
+                self._changed.notify_all()
+
+    async def _read(self) -> None:
+        try:
+            while True:
+                name, reader = await self.connection.receive()
+                handler = getattr(self, f"_{self.connection.state}_{name}", None)
+                state = self.connection.state
+                if handler is not None:
+                    try:
+                        handler(reader)
+                        reader.finish()
+                    except WireError as error:
+                        raise WireError(f"{state} packet {name}: {error}") from error
+                async with self._changed:
+                    self.received[f"{state}/{name}"] += 1
+                    self._changed.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as error:  # Handed to whoever waits next.
+            async with self._changed:
+                self._failure = error
+                self._changed.notify_all()
+
+    def check(self) -> None:
+        """Raise if the connection has failed since the last look."""
+        if self._failure is not None:
+            raise self._failure
+
+    async def wait_for(self, ready: Callable[[], T], what: str, timeout: float = 10) -> T:
+        """Wait until `ready` returns something true, and return it."""
+
+        async def wait() -> T:
+            async with self._changed:
+                while not (value := ready()):
+                    self.check()
+                    await self._changed.wait()
+                return value
+
+        try:
+            return await asyncio.wait_for(wait(), timeout)
+        except asyncio.TimeoutError:
+            raise ScenarioTimeout(f"{self.name} waited {timeout:g} s for {what}") from None
+
+    async def settle(self, seconds: float) -> None:
+        """Let the server react, failing if it drops the connection."""
+        await asyncio.sleep(seconds)
+        self.check()
+
+    # Login
+
+    def _login_login_disconnect(self, r: Reader) -> None:
+        raise Disconnected(plain_text(json.loads(r.string(262144))))
+
+    def _login_key(self, _: Reader) -> None:
+        raise Disconnected("the server wants encryption; run it with online mode off")
+
+    def _login_custom_query(self, r: Reader) -> None:
+        transaction = r.varint()
+        r.string()
+        r.raw(r.remaining)
+        self.connection.send("custom_query_answer", Writer().varint(transaction).boolean(False))
+
+    def _login_setup_compression(self, r: Reader) -> None:
+        self._threshold = r.varint()
+
+    def _login_login_finished(self, r: Reader) -> None:
+        self.uuid = r.uuid()
+        name = r.string(16)
+        if name != self.name:
+            raise WireError(f"logged in as {name}, not {self.name}")
+        r.many(lambda: (r.string(64), r.string(), r.optional(lambda: r.string(1024))), 16)
+        r.uuid()  # The server's session.
+        options = r.u8()
+        self.connection.send("login_acknowledged")
+        # Compression starts here, after the acknowledgement, not when
+        # setup_compression names the threshold.
+        if options & 2:
+            if not hasattr(self, "_threshold"):
+                raise WireError("compression enabled without a threshold")
+            self.connection.compression = self._threshold
+        self.connection.state = "configuration"
+        self.connection.send("custom_payload", Writer().string("minecraft:brand").string("vanilla"))
+        self.connection.send(
+            "client_information",
+            Writer().string("en_us").u8(8).varint(0).boolean(True).u8(0x7F).varint(1).boolean(False).boolean(True).varint(0),
+        )
+
+    # Configuration
+
+    def _configuration_disconnect(self, r: Reader) -> None:
+        raise Disconnected(plain_text(r.nbt()))
+
+    def _configuration_keep_alive(self, r: Reader) -> None:
+        self.connection.send("keep_alive", Writer().i64(r.i64()))
+
+    def _configuration_select_known_packs(self, r: Reader) -> None:
+        packs = r.many(lambda: (r.string(), r.string(), r.string()), 64)
+        if not self._claim_packs:
+            packs = []
+        answer = Writer().varint(len(packs))
+        for part in (part for pack in packs for part in pack):
+            answer.string(part)
+        self.connection.send("select_known_packs", answer)
+
+    def _configuration_registry_data(self, r: Reader) -> None:
+        name = r.string()
+        self.registries[name] = r.many(lambda: (r.string(), r.optional(r.nbt)))
+
+    def _configuration_update_tags(self, r: Reader) -> None:
+        for _ in range(r.count()):
+            registry = r.string()
+            self.tags[registry] = {r.string(): r.many(r.varint) for _ in range(r.count())}
+
+    def _configuration_update_enabled_features(self, r: Reader) -> None:
+        r.many(r.string)
+
+    def _configuration_finish_configuration(self, _: Reader) -> None:
+        self.connection.send("finish_configuration")
+        self.connection.state = "play"
+
+    # Play
+
+    def _play_disconnect(self, r: Reader) -> None:
+        raise Disconnected(plain_text(r.nbt()))
+
+    def _play_keep_alive(self, r: Reader) -> None:
+        self.connection.send("keep_alive", Writer().i64(r.i64()))
+
+    def _play_ping(self, r: Reader) -> None:
+        self.connection.send("pong", Writer().raw(r.raw(4)))
+
+    def _play_login(self, r: Reader) -> None:
+        self.entity_id = r.i32()
+        r.boolean()  # Hardcore.
+        worlds = r.many(r.string)
+        r.varint()  # Maximum players.
+        self.view_distance = r.varint()
+        r.varint()  # Simulation distance.
+        r.boolean(), r.boolean(), r.boolean()
+        kind = r.varint()  # Index in the dimension type registry.
+        if not 0 <= kind < len(self.registries.get("minecraft:dimension_type", [])):
+            raise WireError(f"dimension type {kind} is not in the registry")
+        self.dimension = r.string()
+        if self.dimension not in worlds:
+            raise WireError(f"spawned in {self.dimension}, which is not in the world list")
+        self.game_mode = r.varint()
+        r.varint()  # Previous game mode, 0 for none.
+        r.boolean()  # Flat world.
+        r.optional(lambda: (r.string(), r.block_pos()))
+        r.varint(), r.varint()  # Portal cooldown, sea level.
+        r.boolean(), r.boolean()  # Online mode, secure chat.
+
+    def _play_player_position(self, r: Reader) -> None:
+        teleport = r.varint()
+        change = r.vec3()
+        r.vec3()
+        yaw, pitch, relative = r.f32(), r.f32(), r.i32()
+        base = self.position or (0.0, 0.0, 0.0)
+        x, y, z = (new + old if relative >> bit & 1 else new for bit, (new, old) in enumerate(zip(change, base)))
+        self.position = (x, y, z)
+        self.rotation = (
+            yaw + self.rotation[0] if relative & 8 else yaw,
+            pitch + self.rotation[1] if relative & 16 else pitch,
+        )
+        self.teleports += 1
+        answer = Writer().varint(teleport).raw(_position((x, y, z)).bytes()).f32(self.rotation[0]).f32(self.rotation[1])
+        self.connection.send("accept_teleportation", answer)
+
+    def _play_set_chunk_cache_center(self, r: Reader) -> None:
+        self.chunk_center = (r.varint(), r.varint())
+
+    def _play_set_chunk_cache_radius(self, r: Reader) -> None:
+        self.view_distance = r.varint()
+
+    def _play_chunk_batch_start(self, _: Reader) -> None:
+        self._batch_seen = 0
+
+    def _play_level_chunk_with_light(self, r: Reader) -> None:
+        chunk = read_chunk(r)
+        if self.dimension == "minecraft:overworld" and len(chunk.sections) != OVERWORLD_SECTIONS:
+            raise WireError(f"{len(chunk.sections)} sections, the overworld has {OVERWORLD_SECTIONS}")
+        self.chunks[chunk.x, chunk.z] = chunk
+        self._batch_seen = getattr(self, "_batch_seen", 0) + 1
+
+    def _play_chunk_batch_finished(self, r: Reader) -> None:
+        size = r.varint()
+        if size != self._batch_seen:
+            raise WireError(f"batch of {self._batch_seen} chunks declared as {size}")
+        self.chunk_batches += 1
+        self.connection.send("chunk_batch_received", Writer().f32(25.0))
+
+    def _play_forget_level_chunk(self, r: Reader) -> None:
+        packed = r.i64()
+        x, z = ((part & 0xFFFFFFFF ^ 0x80000000) - 0x80000000 for part in (packed, packed >> 32))
+        self.chunks.pop((x, z), None)
+
+    def _record_block(self, pos: Position, state: int) -> None:
+        if not 0 <= state < protocol.BLOCK_STATE_COUNT:
+            raise WireError(f"block state {state} does not exist")
+        self.block_changes.append((pos, state))
+        chunk = self.chunks.get((pos[0] >> 4, pos[2] >> 4))
+        if chunk is not None:
+            chunk.set_block(*pos, state)
+
+    def _play_block_update(self, r: Reader) -> None:
+        self._record_block(r.block_pos(), r.varint())
+
+    def _play_section_blocks_update(self, r: Reader) -> None:
+        x, y, z = r.section_pos()
+        for _ in range(r.count(4096)):
+            change = r.varlong()
+            local = (x * 16 + (change >> 8 & 15), y * 16 + (change & 15), z * 16 + (change >> 4 & 15))
+            self._record_block(local, change >> 12)
+
+    def _play_block_changed_ack(self, r: Reader) -> None:
+        self.acknowledged = r.varint()
+
+    def _play_player_info_update(self, r: Reader) -> None:
+        actions = r.u8()
+        for _ in range(r.count()):
+            profile = r.uuid()
+            if actions & 1:
+                self.tab_list[profile] = r.string(16)
+                r.many(lambda: (r.string(64), r.string(), r.optional(lambda: r.string(1024))), 16)
+            if actions & 2:
+                r.optional(lambda: (r.uuid(), r.i64(), r.byte_array(512), r.byte_array(4096)))
+            if actions & 4:
+                r.varint()
+            if actions & 8:
+                r.boolean()
+            if actions & 16:
+                r.varint()
+            if actions & 32:
+                r.optional(r.nbt)
+            if actions & 64:
+                r.varint()
+            if actions & 128:
+                r.boolean()
+
+    def _play_player_info_remove(self, r: Reader) -> None:
+        for profile in r.many(r.uuid):
+            self.tab_list.pop(profile, None)
+
+    def _play_add_entity(self, r: Reader) -> None:
+        entity = Entity(r.varint(), r.uuid(), r.varint(), r.vec3())
+        r.packed_velocity()
+        r.raw(3)  # Pitch, yaw and head yaw.
+        r.varint()
+        self.entities[entity.id] = entity
+
+    def _play_remove_entities(self, r: Reader) -> None:
+        for number in r.many(r.varint):
+            self.entities.pop(number, None)
+
+    def _step_entity(self, number: int, r: Reader) -> None:
+        delta = (r.i16(), r.i16(), r.i16())
+        if (entity := self.entities.get(number)) is not None:
+            x, y, z = (old + step / 4096 for old, step in zip(entity.position, delta))
+            entity.position = (x, y, z)
+
+    def _read_entity_move(self, r: Reader) -> None:
+        number, properties = r.varint(), r.varint()
+        steps = properties >> 1
+        if steps == 0:
+            self._step_entity(number, r)
+            return
+        r.boolean()  # Whether to start at once.
+        for _ in range(steps):
+            r.varint()  # Ticks into the path.
+            self._step_entity(number, r)
+
+    def _play_move_entity_pos(self, r: Reader) -> None:
+        self._read_entity_move(r)
+
+    def _play_move_entity_pos_rot(self, r: Reader) -> None:
+        self._read_entity_move(r)
+        r.raw(2)
+
+    def _play_move_entity_rot(self, r: Reader) -> None:
+        r.varint(), r.boolean(), r.raw(2)
+
+    def _play_entity_position_sync(self, r: Reader) -> None:
+        number, kind = r.varint(), r.varint()
+        if kind == 0:
+            position = r.vec3()
+        elif kind == 1:
+            steps = r.many(lambda: (r.vec3(), r.varint()))
+            if not steps:
+                raise WireError("stepped path without steps")
+            r.boolean()
+            position = steps[-1][0]
+        else:
+            raise WireError(f"unknown path type {kind}")
+        r.f32(), r.f32(), r.f32(), r.boolean()
+        if number in self.entities:
+            self.entities[number].position = position
+
+    def _play_teleport_entity(self, r: Reader) -> None:
+        number, change = r.varint(), r.vec3()
+        r.vec3(), r.f32(), r.f32()
+        relative = r.i32()
+        r.boolean()
+        if (entity := self.entities.get(number)) is not None:
+            x, y, z = (new + old if relative >> bit & 1 else new for bit, (new, old) in enumerate(zip(change, entity.position)))
+            entity.position = (x, y, z)
+
+    def _chat_type(self, r: Reader) -> str:
+        """The bound chat type; returns the sender's name."""
+        kind = r.varint()  # 0 would introduce an inline definition.
+        if not 0 < kind <= len(self.registries.get("minecraft:chat_type", [])):
+            raise WireError(f"chat type {kind - 1} is not in the registry")
+        name = plain_text(r.nbt())
+        r.optional(r.nbt)
+        return name
+
+    def _play_player_chat(self, r: Reader) -> None:
+        r.varint(), r.uuid(), r.varint()
+        r.optional(lambda: r.raw(256))
+        text = r.string(256)
+        r.i64(), r.i64()
+        for _ in range(r.count(20)):
+            if r.varint() == 0:
+                r.raw(256)
+        unsigned = r.optional(r.nbt)
+        if r.varint() == 2:
+            r.bit_set()
+        self.chat.append(ChatLine("player", self._chat_type(r), plain_text(unsigned) or text))
+
+    def _play_disguised_chat(self, r: Reader) -> None:
+        text = plain_text(r.nbt())
+        self.chat.append(ChatLine("disguised", self._chat_type(r), text))
+
+    def _play_system_chat(self, r: Reader) -> None:
+        text = plain_text(r.nbt())
+        r.boolean()
+        self.chat.append(ChatLine("system", "", text))
+
+    # Acting
+
+    async def walk_to(self, x: float, y: float, z: float, step: float = 0.4) -> None:
+        """Move in a straight line at a speed that servers accept."""
+        assert self.position is not None
+        start = self.position
+        target = (x, y, z)
+        distance = max(abs(a - b) for a, b in zip(start, target))
+        steps = max(1, int(distance / step + 0.999))
+        teleports = self.teleports
+        for index in range(1, steps + 1):
+            px, py, pz = (a + (b - a) * index / steps for a, b in zip(start, target))
+            self._route.append((px, py, pz))
+        await self.wait_for(lambda: not self._route or self.teleports != teleports, "the walk to end", steps * TICK * 3 + 5)
+        await self.settle(0.2)
+        if self.teleports != teleports:
+            self._route.clear()
+            raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
+
+    def fly(self) -> None:
+        self.connection.send("player_abilities", Writer().u8(2))
+
+    def say(self, text: str) -> None:
+        now = int(time.time() * 1000)
+        # No signature, no messages seen, and 0 for "do not check".
+        self.connection.send("chat", Writer().string(text).i64(now).i64(0).boolean(False).varint(0).raw(b"\0\0\0").u8(0))
+
+    def command(self, text: str) -> None:
+        self.connection.send("chat_command", Writer().string(text))
+
+    def hold(self, item: int) -> None:
+        """Put one creative item in the first hotbar slot and select it."""
+        self.connection.send("set_creative_mode_slot", Writer().i16(36).varint(1).varint(item).varint(0).varint(0))
+        self.connection.send("set_carried_item", Writer().i16(0))
+
+    def place_on(self, pos: Position) -> int:
+        """Use the held item on the top face of a block."""
+        self._sequence += 1
+        body = Writer().varint(0).block_pos(pos).varint(1).f32(0.5).f32(1.0).f32(0.5)
+        self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
+        return self._sequence
+
+    def dig(self, pos: Position) -> int:
+        """Start breaking a block, which is all a creative player needs."""
+        self._sequence += 1
+        self.connection.send("player_action", Writer().varint(0).block_pos(pos).u8(1).varint(self._sequence))
+        return self._sequence
+
+    def block(self, pos: Position) -> int | None:
+        chunk = self.chunks.get((pos[0] >> 4, pos[2] >> 4))
+        return None if chunk is None else chunk.block(*pos)

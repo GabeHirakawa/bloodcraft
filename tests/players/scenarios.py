@@ -1,0 +1,210 @@
+"""What a player must be able to do. Every scenario runs unchanged against
+the official server and against Bloodcraft."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from dataclasses import dataclass
+from typing import Awaitable, Callable
+
+from . import protocol
+from .client import Disconnected, Player, Position, status
+
+
+@dataclass(frozen=True)
+class Target:
+    host: str
+    port: int
+
+    def player(self, role: str, **options: object) -> Player:
+        # Fresh names, because servers remember where a player left.
+        return Player(self.host, self.port, f"{role}_{secrets.token_hex(3)}", **options)  # type: ignore[arg-type]
+
+
+Scenario = Callable[[Target], Awaitable[None]]
+SCENARIOS: dict[str, Scenario] = {}
+
+
+def scenario(run: Scenario) -> Scenario:
+    SCENARIOS[run.__name__] = run
+    return run
+
+
+def expect(condition: object, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+@scenario
+async def status_ping(target: Target) -> None:
+    """The server list shows the version, the player count and a ping."""
+    answer, echoed = await status(target.host, target.port)
+    expect(answer["version"]["protocol"] == protocol.PROTOCOL_VERSION, f"status reports {answer['version']}")
+    expect(answer["players"]["max"] > 0, f"status reports {answer['players']}")
+    expect("description" in answer, "status has no description")
+    expect(echoed == 0x1122334455667788, f"ping came back as {echoed:#x}")
+
+
+@scenario
+async def wrong_version(target: Target) -> None:
+    """An outdated client is told why, instead of being dropped."""
+    player = target.player("old", version=protocol.PROTOCOL_VERSION - 1)
+    try:
+        await player.join(10)
+    except Disconnected as reason:
+        expect(player.received["login/login_disconnect"] or "closed" not in str(reason), "dropped without a reason")
+    else:
+        raise AssertionError("a client of another version got in")
+    finally:
+        await player.leave()
+
+
+@scenario
+async def join(target: Target) -> None:
+    """A player logs in, gets registries and a position, and stands on something."""
+    async with target.player("join") as player:
+        expect(player.game_mode == 1, f"game mode is {player.game_mode}; run the server in creative")
+        expect(player.uuid in player.tab_list, "the player is not in their own tab list")
+        for registry in ("dimension_type", "worldgen/biome", "chat_type", "damage_type"):
+            expect(player.registries.get(f"minecraft:{registry}"), f"no {registry} registry")
+        expect(player.tags.get("minecraft:block"), "no block tags")
+        assert player.position is not None
+        x, _, z = (int(part // 1) for part in player.position)
+        chunk = player.chunks[x >> 4, z >> 4]
+        expect(chunk.top(x, z) is not None, "there is nothing below the spawn position")
+
+
+@scenario
+async def registries_in_full(target: Target) -> None:
+    """A client without the built-in data pack gets every registry entry's data."""
+    async with target.player("full", known_packs=False) as player:
+        missing = [
+            f"{name}/{entry}" for name, entries in player.registries.items() for entry, data in entries if data is None
+        ]
+        expect(not missing, f"{len(missing)} registry entries have no data, such as {missing[:3]}")
+
+
+@scenario
+async def chunks(target: Target) -> None:
+    """Every chunk in view arrives, decodes, and is centred on the player."""
+    async with target.player("chunks") as player:
+        assert player.position is not None
+        cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
+        reach = player.view_distance - 1
+        square = [(cx + dx, cz + dz) for dx in range(-reach, reach + 1) for dz in range(-reach, reach + 1)
+                  if dx * dx + dz * dz <= reach * reach]
+        await player.wait_for(lambda: all(pos in player.chunks for pos in square), f"{len(square)} chunks", 60)
+        expect(player.chunk_center == (cx, cz), f"chunks are centred on {player.chunk_center}, not {(cx, cz)}")
+        expect(player.chunk_batches > 0, "chunks came outside a batch")
+
+
+@scenario
+async def movement(target: Target) -> None:
+    """Flying two chunks over moves the view, loads chunks and drops others."""
+    async with target.player("walker") as player:
+        assert player.position is not None
+        x, y, z = player.position
+        old_center = player.chunk_center
+        player.fly()
+        await player.walk_to(x, y + 40, z)
+        await player.walk_to(x + 33, y + 40, z, step=0.8)
+        assert old_center is not None
+        expected = (int((x + 33) // 16), old_center[1])
+        await player.wait_for(lambda: player.chunk_center == expected, f"the view to centre on {expected}")
+        ahead = (expected[0] + player.view_distance - 1, expected[1])
+        await player.wait_for(lambda: ahead in player.chunks, f"chunk {ahead} ahead", 20)
+        await player.wait_for(lambda: player.received["play/forget_level_chunk"], "chunks behind to unload")
+
+
+@scenario
+async def chat(target: Target) -> None:
+    """Both players see a message once, with its sender's name."""
+    async with target.player("alice") as alice, target.player("bob") as bob:
+        text = f"hello {secrets.token_hex(4)} \u00e9\u4e16"
+        alice.say(text)
+        for reader in (alice, bob):
+            lines = await reader.wait_for(lambda: [line for line in reader.chat if text in line.text], "the message")
+            expect(alice.name in lines[0].sender + lines[0].text, f"message has no sender: {lines[0]}")
+        await bob.settle(0.3)
+        seen = sum(text in line.text for line in bob.chat)
+        expect(seen == 1, f"bob saw the message {seen} times")
+
+
+@scenario
+async def players_see_each_other(target: Target) -> None:
+    """Joining, moving and leaving all show up for another player."""
+    async with target.player("watcher") as watcher:
+        mover = target.player("mover")
+        async with mover:
+            find = lambda: next((e for e in watcher.entities.values() if e.uuid == mover.uuid), None)
+            entity = await watcher.wait_for(find, "the other player to appear")
+            expect(entity.kind == protocol.PLAYER_ENTITY, f"the other player has entity type {entity.kind}")
+            expect(watcher.tab_list.get(mover.uuid) == mover.name, "the other player is not in the tab list")  # type: ignore[arg-type]
+            await mover.wait_for(lambda: any(e.uuid == watcher.uuid for e in mover.entities.values()), "the first player")
+            assert mover.position is not None
+            x, y, z = mover.position
+            mover.fly()
+            await mover.walk_to(x + 3, y + 5, z - 2)
+            goal = mover.position
+
+            def arrived() -> bool:
+                return all(abs(a - b) < 0.05 for a, b in zip(entity.position, goal))
+
+            await watcher.wait_for(arrived, f"the other player to reach {goal}")
+        await watcher.wait_for(lambda: entity.id not in watcher.entities, "the other player to vanish")
+        await watcher.wait_for(lambda: mover.uuid not in watcher.tab_list, "the tab list entry to go")
+
+
+def _building_site(player: Player) -> Position:
+    """Solid ground within reach, away from anyone standing at spawn."""
+    assert player.position is not None
+    px, py, pz = (int(part // 1) for part in player.position)
+    for dx, dz in ((dx, dz) for r in (2, 3) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r):
+        chunk = player.chunks.get((px + dx >> 4, pz + dz >> 4))
+        top = chunk.top(px + dx, pz + dz) if chunk else None
+        if top is not None and abs(top + 1 - py) <= 2 and chunk and chunk.block(px + dx, top, pz + dz) in protocol.GROUND_STATES:
+            return px + dx, top, pz + dz
+    raise AssertionError("no solid ground near spawn to build on")
+
+
+@scenario
+async def block_changes(target: Target) -> None:
+    """A placed block is acknowledged, seen by others, kept, and breakable."""
+    stone = protocol.BLOCKS["stone"]
+    async with target.player("witness") as witness:
+        async with target.player("builder") as builder:
+            ground = _building_site(builder)
+            spot = (ground[0], ground[1] + 1, ground[2])
+            await witness.wait_for(lambda: witness.block(spot) is not None, "the building site's chunk")
+            builder.hold(protocol.ITEMS["stone"])
+            sequence = builder.place_on(ground)
+            await builder.wait_for(lambda: builder.acknowledged >= sequence, "the server to acknowledge the block")
+            await builder.wait_for(lambda: builder.block(spot) == stone, f"stone at {spot}")
+            await witness.wait_for(lambda: witness.block(spot) == stone, f"the other player's stone at {spot}")
+            async with target.player("late") as late:
+                await late.wait_for(lambda: late.block(spot) is not None, "the building site's chunk")
+                expect(late.block(spot) == stone, f"a new player sees state {late.block(spot)} at {spot}, not stone")
+            sequence = builder.dig(spot)
+            await builder.wait_for(lambda: builder.acknowledged >= sequence, "the server to acknowledge the dig")
+            await witness.wait_for(lambda: witness.block(spot) == 0, f"air at {spot}")
+
+
+@scenario
+async def stays_connected(target: Target) -> None:
+    """An idle player is kept alive for longer than a server's time-out."""
+    async with target.player("idle") as player:
+        await player.settle(35)
+        expect(player.received["play/keep_alive"] >= 2, f"{player.received['play/keep_alive']} keep-alives in 35 s")
+
+
+#: Runs beside the others, since it mostly waits.
+BACKGROUND = {"stays_connected"}
+
+
+async def run_one(name: str, target: Target) -> BaseException | None:
+    try:
+        await asyncio.wait_for(SCENARIOS[name](target), 120)
+    except Exception as error:
+        return error
+    return None
