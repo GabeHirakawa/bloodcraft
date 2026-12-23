@@ -735,6 +735,57 @@ async def farm_animals(target: Target) -> None:
 
 
 @scenario
+async def wind_charge(target: Target) -> None:
+    """The wind that bursts out of a wind charge pulls a lever."""
+    async with target.player("breezy") as player:
+        x, ground, z = await _workshop(player)
+        lever = (x, ground + 1, z)
+        player.hold(protocol.ITEMS["lever"])
+        player.place_on((x, ground, z))
+        await player.wait_for(lambda: player.block(lever) not in protocol.AIR_STATES, "the lever")
+        before = player.block(lever)
+        player.hold(protocol.ITEMS["wind_charge"])
+        await player.settle(0.2)
+        player.use(0, 90)
+        await player.wait_for(lambda: player.block(lever) != before, "the wind to pull the lever")
+        expect(player.block(lever) not in protocol.AIR_STATES, "the wind broke the lever")
+        expect(len(player.explosions) == 1, f"there were {len(player.explosions)} bursts")
+
+
+@scenario
+async def trident_storm(target: Target) -> None:
+    """In a thunderstorm, a trident calls lightning onto a pig and returns."""
+    async with target.operator() as fisher:
+        fisher.command("weather thunder")
+        x, ground, z = await _workshop(fisher)
+        known = set(fisher.entities)
+        new = lambda kind: next((e for e in fisher.entities.values() if e.kind == kind and e.id not in known), None)
+        fisher.hold(protocol.ITEMS["pig_spawn_egg"])
+        fisher.place_on((x, ground, z))
+        pig = await fisher.wait_for(lambda: new(protocol.PIG_ENTITY), "the pig")
+        fisher.hold_enchanted(protocol.ITEMS["trident"], loyalty=3, channeling=1)
+        # It takes five seconds for the thunder to come up.
+        await fisher.settle(6)
+        struck = False
+        is_hit = lambda: (pig.id, "trident", fisher.entity_id) in fisher.hits
+        for _ in range(8):
+            if is_hit():
+                break
+            await fisher.walk_to(pig.position[0], pig.position[1] + 5, pig.position[2])
+            await _shoot(fisher, *_aim(fisher, (pig.position[0], pig.position[1] + 0.5, pig.position[2])))
+            # The bolt stays for a few ticks only.
+            for _ in range(20):
+                bolt = new(protocol.LIGHTNING_ENTITY)
+                # Not one that strikes somewhere by chance.
+                struck = struck or (is_hit() and bolt is not None and math.dist(bolt.position, pig.position) < 2)
+                await fisher.settle(0.05)
+        expect(is_hit(), f"no trident hit the pig, only {fisher.hits}")
+        expect(struck, "no lightning struck the pig")
+        await fisher.wait_for(lambda: not new(protocol.TRIDENT_ENTITY), "the trident to come back")
+        fisher.command("weather clear")
+
+
+@scenario
 async def enchanted_sword(target: Target) -> None:
     """A sword of the highest sharpness kills a cow at once, and the client hears of what else is on it."""
     async with target.player("knight") as knight:

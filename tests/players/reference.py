@@ -55,7 +55,7 @@ BLOCKS = (
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
-    "beef cow_spawn_egg sheep_spawn_egg shears diamond_sword sand tnt flint_and_steel bow arrow "
+    "beef cow_spawn_egg sheep_spawn_egg shears wind_charge trident pig_spawn_egg diamond_sword sand tnt flint_and_steel bow arrow "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
     "comparator red_bed enchanting_table lapis_lazuli iron_sword anvil "
@@ -65,6 +65,9 @@ ITEMS = (
     "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion "
     "oak_sign glow_ink_sac honeycomb "
     "lectern writable_book written_book book jukebox music_disc_cat chiseled_bookshelf oak_shelf campfire"
+).split()
+ENTITIES = (
+    "player item cow sheep pig lightning_bolt tnt falling_block arrow ender_pearl area_effect_cloud trident"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
@@ -162,7 +165,7 @@ def extract(directory: Path) -> None:
         "potions": {name: registry("potion", name) for name in ("swiftness", "harming")},
         "menus": {name: registry("menu", name) for name in MENUS},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "sheep", "tnt", "falling_block", "arrow", "ender_pearl", "area_effect_cloud")},
+        "entity_types": {name: registry("entity_type", name) for name in ENTITIES},
         **{
             field: {
                 name.removeprefix("minecraft:"): entry["protocol_id"]

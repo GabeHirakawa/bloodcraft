@@ -10,6 +10,8 @@ pub struct Blast {
     /// The player or mob to blame.
     pub cause: Option<u32> = .None
     pub sets_fire: bool = false
+    /// How hard it throws, where 1 is usual.
+    pub push: f64 = 1.0
 }
 
 /// What blows up. Each has a game rule about the drops.
@@ -19,6 +21,8 @@ pub enum BlastKind {
     Block
     Mob
     Tnt
+    /// Throws, but hurts and breaks nothing.
+    Wind
 }
 
 /// Drops from one explosion come in stacks of this many at most.
@@ -27,20 +31,28 @@ priv const MOST_IN_STACK: u8 = 16
 priv const NOTICED: f64 = 4096.0
 
 pub fn Game.explode(mut game: Game, blast: Blast) {
+    let is_wind = blast.kind is .Wind
     let breaks = !(blast.kind is .Mob) || game.rules.on(.MobGriefing)
     let decays = game.rules.on(match blast.kind {
         .Block => .BlockExplosionDropDecay,
         .Mob => .MobExplosionDropDecay,
-        .Tnt => .TntExplosionDropDecay,
+        .Tnt | .Wind => .TntExplosionDropDecay,
     })
-    let blown = physics.blasted_blocks(game.chunks, blast.at, blast.power, mut game.entities.random)
+    let blown = physics.blasted_blocks(game.chunks, blast.at, blast.power, mut game.entities.random, is_wind)
     let count = blown.len().to_u32()
     game.blast_beings(blast, breaks)
-    if breaks { game.blast_blocks(blast, mut blown, if decays { .Some(blast.power) } else { .None }) }
+    if is_wind {
+        game.entities.random.shuffle(mut blown)
+        let rules = game.chunks.lend_rules()
+        for pos in blown { rules.gust(mut game, pos) }
+        game.finish_rules(rules)
+    } else if breaks {
+        game.blast_blocks(blast, mut blown, if decays { .Some(blast.power) } else { .None })
+    }
     if blast.sets_fire { game.scatter_fire(blown) }
     let packets = game.packets()
     packets.explosion(protocol.Explosion {
-        at: blast.at, power: blast.power, blocks: count, is_small: blast.power < 2.0 || !breaks
+        at: blast.at, power: blast.power, blocks: count, is_small: blast.power < 2.0 || !breaks, is_wind
     })
     for player in mut game.players {
         if player.is_here && physics.distance_squared(player.position, blast.at) < NOTICED { player.out.append(packets) }
@@ -79,13 +91,14 @@ priv fn Game.blast_beings(mut game: Game, blast: Blast, breaks: bool) {
         let exposure = physics.exposure(game.chunks, blast.at, body.bounds())
         let hit = Damage { amount: blast_damage(near, exposure, range), ..damage }
         let is_tnt = game.entities.list[at].what is .Tnt(_)
+        let hurts = !(blast.kind is .Wind)
         let eyes = if is_tnt { 0.0 } else { game.entities.list[at].eye_height() }
         match game.entities.list[at].what {
-            .Mob { slot } => { let _ = game.hurt_mob(Me { at, slot }, hit) }
-            .Item(_) | .Experience(_) => { let _ = game.harm_thing(at, hit.kind, hit.amount) }
-            .Falling(_) | .Tnt(_) | .Arrow(_) | .Thrown(_) | .Cloud(_) => (),
+            .Mob { slot } => if hurts { let _ = game.hurt_mob(Me { at, slot }, hit) }
+            .Item(_) | .Experience(_) => if hurts { let _ = game.harm_thing(at, hit.kind, hit.amount) }
+            .Falling(_) | .Tnt(_) | .Arrow(_) | .Thrown(_) | .Cloud(_) | .Bolt(_) => (),
         }
-        let push = blast_push(blast.at, body.position, eyes, near * exposure.to_f64())
+        let push = blast_push(blast.at, body.position, eyes, near * exposure.to_f64() * blast.push)
         game.entities.list[at].body.velocity = physics.add(game.entities.list[at].body.velocity, push)
         game.entities.list[at].needs_sync = true
     }
@@ -95,12 +108,16 @@ priv fn Game.blast_beings(mut game: Game, blast: Blast, breaks: bool) {
         let near = 1.0 - physics.distance_squared(position, blast.at).sqrt() / range
         if near < 0.0 { continue }
         let exposure = physics.exposure(game.chunks, blast.at, game.players[who].bounds())
-        let _ = game.hurt_player(who, Damage { amount: blast_damage(near, exposure, range), ..damage })
+        if !(blast.kind is .Wind) {
+            let _ = game.hurt_player(who, Damage { amount: blast_damage(near, exposure, range), ..damage })
+        }
         if game.players[who].mode is .Creative && game.players[who].flying { continue }
         let resistance = game.players[who].attribute(gamedata.attribute.EXPLOSION_KNOCKBACK_RESISTANCE, 0.0)
-        let force = near * exposure.to_f64() * std.f64.clamp(1.0 - resistance, 0.0, 1.0)
+        let force = near * exposure.to_f64() * blast.push * std.f64.clamp(1.0 - resistance, 0.0, 1.0)
         let push = blast_push(blast.at, position, game.players[who].eye_height(), force)
         game.players[who].out.push_entity(game.players[who].entity, push)
+        // Whoever flies on a wind charge lands softly where they took off.
+        if blast.kind is .Wind && blast.source is .Some(_) { game.players[who].vitals.take_off(position.y) }
     }
 }
 
