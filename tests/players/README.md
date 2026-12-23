@@ -8,9 +8,11 @@ the server on purpose: a misreading of the protocol in `pkg/protocol` cannot hid
 
 ## Run them
 
-Against a server that is already running, in offline mode, creative, without a whitelist:
+Against a server that is already running, in offline mode, creative, without a whitelist. The first
+line goes before the start of the server and makes one of the players an operator:
 
 ```sh
+python3 -m tests.players.operators DIRECTORY_OF_THE_SERVER
 python3 -m tests.players 127.0.0.1:25565
 python3 -m tests.players --only join --only chunks 127.0.0.1:25565
 python3 -m tests.players --list

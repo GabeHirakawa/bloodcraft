@@ -245,6 +245,7 @@ class Player:
         self.pushes: list[tuple[float, float, float]] = []
         #: The messages on the player's own death screens.
         self.deaths: list[str] = []
+        self.levels = 0
         self._changed = asyncio.Condition()
         self._failure: BaseException | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -585,6 +586,11 @@ class Player:
 
     def _play_set_health(self, r: Reader) -> None:
         self.vitals.append((r.f32(), r.varint(), r.f32()))
+
+    def _play_set_experience(self, r: Reader) -> None:
+        r.f32()  # How full the bar is.
+        self.levels = r.varint()
+        r.varint()  # All points together.
 
     def _play_damage_event(self, r: Reader) -> None:
         victim, kind, cause = r.varint(), r.varint(), r.varint() - 1
