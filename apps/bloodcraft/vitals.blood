@@ -1,9 +1,35 @@
 /// Health, food and experience of players.
 namespace bloodcraft
 
+priv const RESTING_RISE: f64 = -0.0784
+/// Ticks after which a client that never says so counts as having loaded the world.
+priv const LOADING_TIME: u32 = 60
+/// How many ticks of flames a player withstands before catching fire.
+pub const FIRE_RESISTANCE_TICKS: i32 = 20
+/// Ticks for which a player who fought someone gets the blame for what happens to them.
+pub const BLAME_TIME: u64 = 100
+
 /// What a player's body has and needs.
-@derive(Copy)
 pub struct Vitals {
+    pub life: combat.Life
+    pub hunger: combat.Hunger
+    /// Nothing hurts players who still look at the loading screen. Ticks until that ends by itself.
+    pub loading: u32
+    /// Ticks since the last swing of the item in hand.
+    pub rested: u32
+    /// What was in the main hand in the last tick. A new kind of item has to be drawn first.
+    held: Option<gamedata.Item>
+    /// A push that the player's client must hear of, since clients move themselves.
+    pub push: Option<world.Vec3>
+    /// Vanilla's idea of how fast the player rises, which pushes start from. Even on the ground it
+    /// is a tick of gravity.
+    pub rise: f64
+    /// Who last attacked the player, and in which tick.
+    pub attacker: Option<(u32, u64)>
+    pub died_at: Option<world.BlockPos>
+    pub using: Option<Use>
+    /// What the client was last told.
+    told: Told
     pub level: u32
     /// How far to the next level, from 0 to 1.
     pub progress: f32
@@ -13,7 +39,138 @@ pub struct Vitals {
     pub orb_delay: u32
 }
 
-pub fn Vitals.new() -> Vitals { Vitals { level: 0, progress: 0.0, total_experience: 0, orb_delay: 0 } }
+@derive(Copy, Eq)
+priv struct Told { health: f32, food: u32, hungry: bool, air: i32, burning: bool }
+
+pub fn Vitals.new() -> Vitals {
+    Vitals {
+        life: combat.Life { burning: -FIRE_RESISTANCE_TICKS, ..combat.Life.new(20.0) }
+        hunger: combat.Hunger.new()
+        loading: LOADING_TIME
+        rested: 0
+        held: .None
+        push: .None
+        rise: RESTING_RISE
+        attacker: .None
+        died_at: .None
+        using: .None
+        // Differs from every real state, so that the first tick tells everything.
+        told: Told { health: -1.0, food: 0, hungry: false, air: combat.FULL_AIR, burning: false }
+        level: 0
+        progress: 0.0
+        total_experience: 0
+        orb_delay: 0
+    }
+}
+
+/// Lets every player's body live for a tick.
+pub fn Game.tick_players(mut game: Game) {
+    for who in 0..game.players.len() {
+        if game.players[who].leaving { continue }
+        if game.players[who].vitals.life.is_dead() {
+            game.players[who].vitals.life.dead_for += 1
+        } else {
+            game.tick_body(who)
+        }
+        game.tell_vitals(who)
+    }
+}
+
+priv fn Game.tick_body(mut game: Game, who: u64) {
+    if game.players[who].vitals.loading > 0 { game.players[who].vitals.loading -= 1 }
+    if game.players[who].vitals.life.protection > 0 { game.players[who].vitals.life.protection -= 1 }
+    game.players[who].vitals.rested += 1
+    let held: Option<gamedata.Item> = match game.players[who].item_in(.Main) {
+        .Some(stack) => .Some(stack.item),
+        .None => .None,
+    }
+    if held != game.players[who].vitals.held {
+        game.players[who].vitals.held = held
+        game.players[who].vitals.rested = 0
+    }
+    let rise = game.players[who].vitals.rise
+    game.players[who].vitals.rise = if game.players[who].on_ground { RESTING_RISE } else { (rise - 0.08) * 0.98 }
+    if game.players[who].flying { game.players[who].vitals.life.fallen = 0.0 }
+    if game.players[who].mode is .Spectator { return }
+    game.meet_hazards(who)
+    game.keep_eating(who)
+    game.digest(who)
+}
+
+priv fn Game.digest(mut game: Game, who: u64) {
+    let heals = game.rules.on(.NaturalHealthRegeneration)
+    if game.difficulty is .Peaceful && heals {
+        if game.age % TICKS_PER_SECOND == 0 {
+            game.players[who].vitals.life.heal(1.0)
+            let hunger = game.players[who].vitals.hunger
+            hunger.saturation = std.f32.min(hunger.saturation + 1.0, 20.0)
+            game.players[who].vitals.hunger = hunger
+        }
+        let food = game.players[who].vitals.hunger.food
+        if game.age % 10 == 0 && food < combat.FULL_FOOD { game.players[who].vitals.hunger.food = food + 1 }
+    }
+    let body = combat.Condition { life: game.players[who].vitals.life, difficulty: game.difficulty, heals }
+    match game.players[who].vitals.hunger.tick(body) {
+        .Nothing => (),
+        .Heal(amount) => game.players[who].vitals.life.heal(amount),
+        .Starve => {
+            let _ = game.hurt_player(who, Damage { kind: gamedata.damage.STARVE, amount: 1.0 })
+        }
+    }
+}
+
+/// Hunger from exertion. Creative players do not tire.
+pub fn Player.exhaust(mut player: Player, amount: f32) {
+    if player.mode is .Survival | .Adventure { player.vitals.hunger.exhaust(amount) }
+}
+
+/// Tells clients what changed about a player's body.
+priv fn Game.tell_vitals(mut game: Game, who: u64) {
+    if game.players[who].vitals.push.take() is .Some(push) {
+        let entity = game.players[who].entity
+        game.players[who].out.entity_velocity(entity, push)
+    }
+    let life = game.players[who].vitals.life
+    let hunger = game.players[who].vitals.hunger
+    let told = game.players[who].vitals.told
+    let now = Told {
+        health: life.health
+        food: hunger.food
+        hungry: hunger.saturation == 0.0
+        air: life.air
+        burning: life.burning > 0
+    }
+    if now == told { return }
+    game.players[who].vitals.told = now
+    if now.health != told.health || now.food != told.food || now.hungry != told.hungry {
+        game.players[who].out.health(life.health, hunger.food, hunger.saturation)
+    }
+    let entity = game.players[who].entity
+    let packets = game.packets()
+    if now.burning != told.burning { packets.posture(entity, game.players[who].stance()) }
+    if now.health != told.health || now.air != told.air {
+        packets.entity_data(entity, [
+            protocol.EntityData { index: protocol.AIR, value: .Int(life.air.to_u32()) },
+            protocol.EntityData { index: protocol.HEALTH, value: .Float(life.health) },
+        ])
+    }
+    game.show_to_all(who, packets)
+}
+
+/// How others see the player stand.
+pub fn Player.stance(player: Player) -> protocol.Posture {
+    protocol.Posture { burning: player.vitals.life.burning > 0, ..player.posture }
+}
+
+/// Whether the player can act and be acted on: in the world, not dead and done loading.
+pub fn Player.is_active(player: Player) -> bool { player.is_present() && player.vitals.loading == 0 }
+
+/// Sends packets about a player to everyone who sees them, and to themselves.
+pub fn Game.show_to_all(mut game: Game, who: u64, packets: protocol.Packets) {
+    if packets.is_empty() { return }
+    game.players[who].out.append(packets)
+    game.send_to_watchers(game.players[who].entity, packets)
+}
 
 /// Takes over what a player's save says.
 pub fn Vitals.restore(mut vitals: Vitals, saved: nbt.Compound) {
@@ -69,12 +226,14 @@ pub fn Game.take_levels(mut game: Game, who: u64, levels: u32) -> bool {
 }
 
 pub fn Player.show_experience(mut player: Player) {
-    let vitals = player.vitals
-    player.out.experience(vitals.progress, vitals.level, vitals.total_experience)
+    let Vitals { progress, level, total_experience, .. } = player.vitals
+    player.out.experience(progress, level, total_experience)
 }
 
 /// Whether the player takes part in the world: alive, connected and no ghost.
-pub fn Player.is_present(player: Player) -> bool { !player.leaving && !(player.mode is .Spectator) }
+pub fn Player.is_present(player: Player) -> bool {
+    !player.leaving && !(player.mode is .Spectator) && !player.vitals.life.is_dead()
+}
 
 pub fn Player.bounds(player: Player) -> gamedata.Box {
     let kind = gamedata.entity.PLAYER
