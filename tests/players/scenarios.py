@@ -68,7 +68,8 @@ async def broken_packets(target: Target) -> None:
             "a frame length that never ends": b"\xff" * 5,
             "an unknown packet id": b"\x01\x7f",
             "a handshake cut short": b"\x03\x00\x8b\x06",
-            "a negative string length": b"\x07\x00\xff\xff\xff\xff\x0f\x00",
+            # Complete apart from the host's length of -1, so nothing else is there to object to.
+            "a negative string length": b"\x0b\x00\x8b\x06\xff\xff\xff\xff\x0f\x63\xdd\x01",
         }.items():
             connection = await Connection.open(target.host, target.port)
             try:
