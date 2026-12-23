@@ -16,6 +16,10 @@ BLOCK_STATE_COUNT: int = DATA["block_state_count"]
 ITEMS: dict[str, int] = DATA["items"]
 COMPONENTS: dict[str, int] = DATA["components"]
 MENUS: dict[str, int] = DATA["menus"]
+#: Oak doors in all directions, by their half and whether they are open.
+DOOR_STATES: dict[tuple[str, bool], frozenset[int]] = {
+    (key.split(",")[0], key.endswith("true")): frozenset(states) for key, states in DATA["door_states"].items()
+}
 BLOCK_ENTITIES: dict[str, int] = DATA["block_entities"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 ITEM_ENTITY: int = DATA["entity_types"]["item"]
@@ -25,6 +29,8 @@ SUGGESTION_TYPES: dict[int, str] = {number: name for name, number in DATA["sugge
 AIR_STATES = frozenset(BLOCKS[name] for name in ("air", "cave_air", "void_air"))
 #: Full cubes that a scenario may build on.
 GROUND_STATES: frozenset[int] = frozenset(DATA["ground_states"])
+#: Those that doors stand on and that take up no water, so no leaves.
+FIRM_STATES: frozenset[int] = frozenset(DATA["firm_states"])
 #: Plants and snow that one creative click removes from on top of the ground.
 COVER_STATES: frozenset[int] = frozenset(DATA["cover_states"])
 
