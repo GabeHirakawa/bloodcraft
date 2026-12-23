@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, TypeVar
 
 from . import protocol
-from .chunk import OVERWORLD_SECTIONS, Chunk, read_chunk
+from .chunk import HEIGHTS, Chunk, read_chunk
 from .commands import Commands
 from .recipes import BookEntry, read_display, read_entry
 from .wire import Reader, WireError, Writer, plain_text
@@ -548,9 +548,11 @@ class Player:
         self._batch_seen = 0
 
     def _play_level_chunk_with_light(self, r: Reader) -> None:
-        chunk = read_chunk(r, len(self.registries.get("minecraft:worldgen/biome", [])))
-        if self.dimension == "minecraft:overworld" and len(chunk.sections) != OVERWORLD_SECTIONS:
-            raise WireError(f"{len(chunk.sections)} sections, the overworld has {OVERWORLD_SECTIONS}")
+        assert self.dimension is not None
+        min_y, sections = HEIGHTS[self.dimension]
+        chunk = read_chunk(r, len(self.registries.get("minecraft:worldgen/biome", [])), min_y)
+        if len(chunk.sections) != sections:
+            raise WireError(f"{len(chunk.sections)} sections, {self.dimension} has {sections}")
         self.chunks[chunk.x, chunk.z] = chunk
         self._batch_seen = getattr(self, "_batch_seen", 0) + 1
 
@@ -814,6 +816,12 @@ class Player:
             if await self._walk(target, step):
                 return
         raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
+
+    async def step_to(self, x: float, y: float, z: float) -> None:
+        """Move in one go, at most a few blocks. Unlike `walk_to`, does not go on if the server takes the
+        player elsewhere, as a portal does."""
+        self._lands = False
+        await self._walk((x, y, z), 10)
 
     async def _walk(self, target: tuple[float, float, float], step: float) -> bool:
         """Whether the server let the player go all the way."""

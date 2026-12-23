@@ -11,8 +11,8 @@ from functools import lru_cache
 from .protocol import AIR_STATES, BLOCK_STATE_COUNT
 from .wire import Reader, WireError
 
-OVERWORLD_MIN_Y = -64
-OVERWORLD_SECTIONS = 24
+#: The lowest y and the number of sections of each dimension.
+HEIGHTS = {"minecraft:overworld": (-64, 24), "minecraft:the_nether": (0, 16), "minecraft:the_end": (0, 16)}
 #: Bits per entry when a container indexes the global block state list.
 GLOBAL_BLOCK_BITS = (BLOCK_STATE_COUNT - 1).bit_length()
 
@@ -134,7 +134,7 @@ def read_light(r: Reader) -> None:
             raise WireError(f"{name} light array is not 2048 bytes")
 
 
-def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chunk:
+def read_chunk(r: Reader, biome_count: int, min_y: int = -64) -> Chunk:
     x, z = r.i32(), r.i32()
     heightmaps = {r.varint(): r.long_array() for _ in range(r.count(6))}
     data = Reader(r.byte_array())

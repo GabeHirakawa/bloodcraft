@@ -50,6 +50,7 @@ PROPERTIES = {
 BLOCKS = (
     *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
     *("brewing_stand", "sand", "tnt", "water", "water[level=1]", "lava", "redstone_lamp", "redstone_lamp[lit=true]"),
+    *("nether_portal[axis=x]", "nether_portal[axis=z]"),
 )
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "

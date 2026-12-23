@@ -421,6 +421,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
+| Travel, Nether portals | `travel.blood`, `portals.blood`, `pkg/blocks/portals.blood` | `Player.passage`; `Game.use_portals` for each player in step 2, and `Game.tick_journeys` after the dimensions |
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
@@ -473,3 +474,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 - Jobs and results of the workers and the disk name their dimension, and `Vec`s with something for each
   dimension go by `Dimension.index`.
 - Ask `game.here.height()` for the lowest and highest blocks, and `game.is_raining()` for the weather.
+- `Game.travel` takes a living player to a place in another dimension, packets and all. The place must be
+  loaded, so whoever sends them starts a `Journey` with `Game.set_out`: it keeps the chunks at the other
+  end loaded over the next ticks, and then finds or builds the exit.
+- `game.chunks.portals` knows the blocks of Nether portals in every chunk that was loaded or searched. A
+  worker searches saved chunks for them; nobody loads 289 chunks to find a portal.
