@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -236,16 +237,18 @@ class PaperTuned(Paper):
     half of them, and only one on a machine with three or fewer."""
 
     def prepare(self) -> list[str]:
-        command = super().prepare()
+        start = super().prepare()
         self.name = "Paper, tuned"
         threads = len(os.sched_getaffinity(0))
         if self.settings.cpus:
-            listed = subprocess.run(["taskset", "-c", self.settings.cpus, "nproc"], check=True, capture_output=True, text=True)
-            threads = int(listed.stdout)
+            # Not nproc, which OpenMP's variables can override.
+            count = "import os; print(len(os.sched_getaffinity(0)))"
+            command = ["taskset", "-c", self.settings.cpus, sys.executable, "-c", count]
+            threads = int(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
         # Paper fills in the settings that a file leaves out.
         (self.directory / "config").mkdir(exist_ok=True)
         (self.directory / "config" / "paper-global.yml").write_text(f"chunk-system:\n  worker-threads: {threads}\n")
-        return command
+        return start
 
 
 class Bloodcraft(Server):
