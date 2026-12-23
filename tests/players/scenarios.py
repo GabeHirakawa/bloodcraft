@@ -301,6 +301,49 @@ async def operator_scores(target: Target) -> None:
 
 
 @scenario
+async def nether_portal(target: Target) -> None:
+    """A lit portal takes a player to the Nether, and the one that they come out of back again."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, _, z = _building_site(bob)
+        y = 150
+        portals = {protocol.BLOCKS["nether_portal[axis=x]"], protocol.BLOCKS["nether_portal[axis=z]"]}
+
+        def is_inside() -> bool:
+            assert bob.position is not None
+            return bob.block(tuple(math.floor(part) for part in bob.position)) in portals
+
+        bob.fly()
+        chief.command(f"tp @s {bob.name}")
+        chief.command(f"fill {x} {y} {z} {x + 3} {y + 4} {z} obsidian")
+        chief.command(f"fill {x + 1} {y + 1} {z} {x + 2} {y + 3} {z} air")
+        chief.command(f"setblock {x + 1} {y + 1} {z} fire")
+        await bob.wait_for(lambda: bob.block((x + 2, y + 3, z)) in portals, "the portal to light up")
+        # Integers would mean the middle of a block.
+        chief.command(f"tp {bob.name} {x + 2}.0 {y + 1} {z + 2.5}")
+        await bob.wait_for(lambda: bob.position == (x + 2, y + 1, z + 2.5), "being teleported")
+        await bob.step_to(x + 2, y + 1, z + 0.5)
+        await bob.wait_for(lambda: bob.dimension == "minecraft:the_nether", "the Nether", timeout=30)
+        await bob.wait_for(is_inside, "the portal in the Nether", timeout=30)
+        assert bob.position is not None
+        ax, ay, az = bob.position
+        # One block here is worth eight there, and a new portal is up to 16 blocks off.
+        expect(abs(ax - x / 8) <= 20 and abs(az - z / 8) <= 20, f"arrived at {bob.position} from {x}, {z}")
+        expect(0 < ay < 128, f"arrived at the height {ay}")
+        # Whoever stays in the portal stays here.
+        await bob.settle(1)
+        expect(bob.dimension == "minecraft:the_nether", "went straight back")
+        await bob.step_to(ax, ay, az + 1)
+        await bob.settle(1)
+        await bob.step_to(ax, ay, az)
+        await bob.wait_for(lambda: bob.dimension == "minecraft:overworld", "the overworld", timeout=30)
+        await bob.wait_for(is_inside, "the first portal", timeout=30)
+        expect(bob.position[1] == y + 1 and abs(bob.position[2] - z - 0.5) < 0.01, f"came back at {bob.position}")
+        # Or the next run would come back out of this portal.
+        chief.command(f"fill {x} {y} {z} {x + 3} {y + 4} {z} air")
+        await chief.wait_for(lambda: chief.block((x + 2, y + 3, z)) not in portals, "the portal to go")
+
+
+@scenario
 async def players_see_each_other(target: Target) -> None:
     """Joining, moving and leaving all show up for another player."""
     async with target.player("watcher") as watcher:
