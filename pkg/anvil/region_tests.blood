@@ -1,0 +1,125 @@
+namespace anvil
+
+priv const DIR: str = "/w/region"
+
+priv fn at(x: i32, z: i32) -> world.ChunkPos { world.ChunkPos { x, z } }
+
+/// Bytes that do not compress, so that a chunk takes a known number of sectors.
+priv fn noise(len: u64, seed: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    [rng.next().to_u8() for _ in 0..len]
+}
+
+test "a chunk that was never saved is none" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        assert read_region_chunk(DIR, at(0, 0))? is .None
+        write_region_chunk(DIR, at(0, 0), b"abc", 7)?
+        assert read_region_chunk(DIR, at(1, 0))? is .None
+    }
+}
+
+test "chunks land in the file, entry and format that Minecraft expects" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        write_region_chunk(DIR, at(-1, 33), b"abc", 0x01020304)?
+        let file = std.sys.Fs.read("/w/region/r.-1.1.mca")?
+        assert file.len() == 3 * SECTOR
+        // Chunk -1, 33 is column 31, row 1 of its region.
+        let entry = (32 + 31) * 4
+        assert std.bytes.load_u32_be(file, entry) == (2 << 8 | 1)
+        assert std.bytes.load_u32_be(file, SECTOR + entry) == 0x01020304
+        let len = std.bytes.load_u32_be(file, HEADER).to_u64()
+        assert file[HEADER + 4] == ZLIB
+        let packed = file.view_of()[HEADER + 5..HEADER + 4 + len]
+        assert std.compress.deflate.inflate_zlib(packed, .default())? == b"abc"
+    }
+}
+
+test "chunks that grow, shrink and move keep their data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let rng = std.rand.seeded(5)
+        let saved: Vec<Vec<u8>> = [[] for _ in 0..8]
+        for round in 0..60u64 {
+            let i = rng.below(8)
+            let data = noise(rng.below(5 * SECTOR), round)
+            write_region_chunk(DIR, at(i.to_i32(), 0), data, 0)?
+            saved[i] = move data
+            for j in 0..8u64 {
+                let got = read_region_chunk(DIR, at(j.to_i32(), 0))?
+                assert (got ?? []) == saved[j]
+            }
+        }
+        // Eight chunks of at most six sectors, plus room to write a ninth copy, with holes reused.
+        assert std.sys.Fs.read("/w/region/r.0.0.mca")?.len() <= (2 + 14 * 6) * SECTOR
+    }
+}
+
+test "a chunk too big for the table goes to its own file and back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let big = noise(MAX_SECTORS * SECTOR + 1, 1)
+        write_region_chunk(DIR, at(40, -2), big, 0)?
+        assert std.sys.Fs.exists("/w/region/c.40.-2.mcc")?
+        assert read_region_chunk(DIR, at(40, -2))? == .Some(move big)
+        write_region_chunk(DIR, at(40, -2), b"small", 0)?
+        assert !std.sys.Fs.exists("/w/region/c.40.-2.mcc")?
+        assert read_region_chunk(DIR, at(40, -2))? == .Some(b"small")
+    }
+}
+
+priv fn read_fault(file: Vec<u8>) -> Option<Error> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/w/region/r.0.0.mca", file)?
+    try {
+        let _ = read_region_chunk(DIR, at(0, 0))?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        e => .Some(e)
+    }
+}
+
+test "a file of its own that is too big is refused without reading it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        write_region_chunk(DIR, at(0, 0), noise(MAX_SECTORS * SECTOR + 1, 1), 0)?
+        let fd = std.sys.Fs.open("/w/region/c.0.0.mcc", .ReadWrite)?
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_CHUNK_BYTES + 1)?
+        }
+        let got: Option<Option<Vec<u8>>> = try read_region_chunk(DIR, at(0, 0))
+        assert got is .None
+    }
+}
+
+test "damaged region files fail without trapping" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        write_region_chunk(DIR, at(0, 0), b"abc", 0)?
+        let good = std.sys.Fs.read("/w/region/r.0.0.mca")?
+
+        assert read_fault([0, 1, 2])? is .None
+
+        let past_end = good.clone()
+        past_end.put_u32_be(0, 9 << 8 | 1)
+        assert read_fault(past_end)? == .Some(.BadRegion)
+
+        let in_table = good.clone()
+        in_table.put_u32_be(0, 1 << 8 | 1)
+        assert read_fault(in_table)? == .Some(.BadRegion)
+
+        let too_long = good.clone()
+        too_long.put_u32_be(HEADER, 0x7FFF_FFFF)
+        assert read_fault(too_long)? == .Some(.BadRegion)
+
+        let lz4 = good.clone()
+        lz4[HEADER + 4] = 4
+        assert read_fault(lz4)? == .Some(.UnknownCompression { kind: 4 })
+
+        let garbled = good.clone()
+        garbled[HEADER + 7] = garbled[HEADER + 7] ^ 0xFF
+        assert read_fault(garbled)? == .Some(.BadCompression)
+    }
+}
