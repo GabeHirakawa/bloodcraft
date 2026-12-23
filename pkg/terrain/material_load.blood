@@ -1,0 +1,195 @@
+/// Reading material rules from data packs.
+namespace terrain
+
+priv struct MaterialLoader {
+    out: Materials = Materials {}
+    /// Rules and conditions read so far, by file. None marks one that is being read.
+    named: Map<str, Option<u32>>
+}
+
+/// Reads the rule in `json`, which is part of `file`.
+priv fn load_materials(mut l: DensityLoader, data: WorldgenData, file: str, json: std.json.Cursor) -> Materials fails { DataError } {
+    let m = MaterialLoader { named: Map.new() }
+    let root = try { read_rule(mut m, mut l, data, json)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    m.out.root = root
+    move m.out
+}
+
+/// Names the file in an error that does not have one yet.
+priv fn in_file(e: DataError, file: str) -> DataError {
+    match e {
+        .Invalid { file: inner, reason } if inner.is_empty() => .Invalid { file: file.clone(), reason: reason.clone() }
+        _ => e.clone()
+    }
+}
+
+/// Reads a rule or a condition by name, or gives back the one read before.
+priv fn read_named(
+    mut m: MaterialLoader, mut l: DensityLoader, data: WorldgenData, file: str, is_rule: bool,
+) -> u32 fails { DataError } {
+    if m.named.lookup(file) is .Some(known) {
+        if known is .Some(index) { return index }
+        fail .Invalid { file: file.clone(), reason: "it refers to itself" }
+    }
+    m.named.insert(file.clone(), .None)
+    let json = data.open(file)?
+    let index = try { if is_rule { read_rule(mut m, mut l, data, json)? } else { read_condition(mut m, mut l, data, json)? } } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    m.named.insert(file.clone(), .Some(index))
+    index
+}
+
+priv fn read_rule(
+    mut m: MaterialLoader, mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor,
+) -> u32 fails { std.json.Bad, DataError } {
+    if json.kind()? == .Str { return read_named(mut m, mut l, data, "material_rule/${local_name(json.as_str()?)}", true)? }
+    let kind = local_name(json.field("type")?.as_str()?)
+    let rule: Rule = match kind {
+        "block" => .Block { state: read_state(json.field("result_state")?)? }
+        "sequence" => {
+            let items = json.field("sequence")?
+            let list: Vec<u32> = []
+            while items.next_elem()? is .Some(item) { list.push(read_rule(mut m, mut l, data, item)?) }
+            m.out.sequences.push(move list)
+            .Sequence { list: (m.out.sequences.len() - 1).to_u32() }
+        }
+        "condition" => {
+            let condition = read_condition(mut m, mut l, data, json.field("if_true")?)?
+            .When { condition, then: read_rule(mut m, mut l, data, json.field("then_run")?)? }
+        }
+        "bandlands" => .Bands
+        "ore_vein" => {
+            let vein = OreVein {
+                ore: read_state(json.field("ore_block")?)?
+                raw_ore: read_state(json.field("raw_ore_block")?)?
+                filler: read_state(json.field("filler_block")?)?
+                raw_ore_chance: json_f32(json.field("raw_ore_chance")?)?
+                density: read_density(mut l, data, json.field("density")?)?
+                richness: read_density(mut l, data, json.field("richness")?)?
+                gap: read_density(mut l, data, json.field("filler_gap")?)?
+            }
+            m.out.veins.push(vein)
+            .Vein { index: (m.out.veins.len() - 1).to_u32() }
+        }
+        _ => fail unsupported("unknown material rule $kind")
+    }
+    m.out.rules.push(rule)
+    (m.out.rules.len() - 1).to_u32()
+}
+
+priv fn read_condition(
+    mut m: MaterialLoader, mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor,
+) -> u32 fails { std.json.Bad, DataError } {
+    if json.kind()? == .Str { return read_named(mut m, mut l, data, "material_condition/${local_name(json.as_str()?)}", false)? }
+    let kind = local_name(json.field("type")?.as_str()?)
+    let condition: Condition = match kind {
+        "above_preliminary_surface" => .AboveSurface
+        "biome" => {
+            m.out.biome_sets.push(read_biome_set(json.field("biome_is")?)?)
+            .Biome { set: (m.out.biome_sets.len() - 1).to_u32() }
+        }
+        "hole" => .Hole
+        "noise_threshold" => .Noise {
+            noise: l.noise(data, json.field("noise")?.as_str()?)?
+            min: json.field("min_threshold")?.as_f64()?
+            max: json.field("max_threshold")?.as_f64()?
+            is_3d: json.bool_or("is_3d", false)?
+        }
+        "not" => .Not { condition: read_condition(mut m, mut l, data, json.field("invert")?)? }
+        "steep" => .Steep
+        "stone_depth" => .StoneDepth {
+            offset: small_i32(json.field("offset")?)?
+            soil: json.field("add_surface_depth")?.as_bool()?
+            secondary_range: small_i32(json.field("secondary_depth_range")?)?
+            ceiling: match json.field("surface_type")?.as_str()? {
+                "ceiling" => true
+                "floor" => false
+                _ => fail unsupported("unknown surface_type")
+            }
+        }
+        "temperature" => .Freezing
+        "vertical_gradient" => {
+            let name = local_name(json.field("random_name")?.as_str()?)
+            let random = l.random.named("minecraft:$name")
+            m.out.gradients.push(random.fork_positional())
+            .Gradient {
+                random: (m.out.gradients.len() - 1).to_u32()
+                from: l.heights.resolve(json.field("true_at_and_below")?)?
+                to: l.heights.resolve(json.field("false_at_and_above")?)?
+            }
+        }
+        "water" => .Water {
+            offset: small_i32(json.field("offset")?)?
+            soil_factor: small_i32(json.field("surface_depth_multiplier")?)?
+            stone: json.field("add_stone_depth")?.as_bool()?
+        }
+        "y_above" => .Above {
+            y: l.heights.resolve(json.field("anchor")?)?
+            soil_factor: small_i32(json.field("surface_depth_multiplier")?)?
+            stone: json.field("add_stone_depth")?.as_bool()?
+        }
+        _ => fail unsupported("unknown material condition $kind")
+    }
+    m.out.conditions.push(condition)
+    (m.out.conditions.len() - 1).to_u32()
+}
+
+/// Reads an offset or factor. The bound keeps sums of a few of them far from overflow.
+priv fn small_i32(json: std.json.Cursor) -> i32 fails { std.json.Bad, DataError } {
+    let value = json_i32(json)?
+    if value < -65536 || value > 65536 { fail unsupported("an integer out of range") }
+    value
+}
+
+/// Reads a function that is part of another file, ready for sampling.
+priv fn read_density(mut l: DensityLoader, data: WorldgenData, json: std.json.Cursor) -> Density fails { DataError } {
+    let d = l.read_in(data, "", json)?
+    l.graph.optimize(d)
+}
+
+/// Reads a block state: a name, or an object with a name and properties.
+priv fn read_state(json: std.json.Cursor) -> u16 fails { std.json.Bad, DataError } {
+    if json.kind()? == .Str { return block_named(json.as_str()?)?.default_state().id }
+    let state = block_named(json.field("id")?.as_str()?)?.default_state()
+    if json.opt_field("properties")? is .Some(properties) {
+        while properties.next_field()? is .Some(field) {
+            let (name, value) = (field.key_str()?, field.value.as_str()?)
+            let .Some(changed) = gamedata.with_property(state, name, value) else { fail unsupported("no block state with $name=$value") }
+            state = changed
+        }
+    }
+    state.id
+}
+
+priv fn block_named(name: str) -> gamedata.Block fails { DataError } {
+    let .Some(block) = gamedata.Block.from_name("minecraft:${local_name(name)}") else { fail unsupported("unknown block $name") }
+    block
+}
+
+/// Reads one biome, a list of them or a tag, as whether each biome is in it.
+priv fn read_biome_set(json: std.json.Cursor) -> Vec<bool> fails { std.json.Bad, DataError } {
+    let set = Vec.filled(gamedata.registry.BIOME.len().to_u64(), false)
+    if json.kind()? == .Str {
+        let name = json.as_str()?
+        if name.starts_with("#") {
+            let .Some(tag) = gamedata.registry.BIOME.tag(name.replace("#", "")) else { fail unsupported("unknown biome tag $name") }
+            for i in 0..tag.len() { set[tag.at(i).to_u64()] = true }
+        } else {
+            set[biome_named(name)?.id.to_u64()] = true
+        }
+        return set
+    }
+    let items = json
+    while items.next_elem()? is .Some(item) { set[biome_named(item.as_str()?)?.id.to_u64()] = true }
+    set
+}
+
+priv fn biome_named(name: str) -> world.Biome fails { DataError } {
+    let .Some(id) = gamedata.registry.BIOME.id_of("minecraft:${local_name(name)}") else { fail unsupported("unknown biome $name") }
+    world.Biome { id }
+}
