@@ -10,12 +10,14 @@ A package may depend only on packages above it in this table.
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
-
+| `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
+| `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
+| `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
@@ -81,12 +83,13 @@ loaded chunks.
 ## Terrain
 
 `pkg/terrain` makes the same chunks as vanilla for a seed. The numbers that shape them live in
-Mojang's data pack, which we may not ship, so the app reads the files under
-`data/minecraft/worldgen/` and hands them over: they are in the server's own jar, nested in the
-`server.jar` that the operator downloads, at `META-INF/versions/<version>/server-<version>.jar`.
+Mojang's data pack, which we may not ship, so the app takes them from the `server.jar` that the
+operator downloads. `--server-jar` names it; without one the world is flat.
 
-- Fill a `WorldgenData` with `add("noise/offset", json)`, then make one `WorldGenerator` for each
-  dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- `WorldgenData.from_server_jar` finds the files in the jar's bytes. Then make one `WorldGenerator`
+  for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
+  `main.blood` is the one place that decides the seed.
 - Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
   biomes of nearby chunks, so a worker is fastest on chunks next to each other.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
@@ -118,6 +121,18 @@ which keeps heightmaps and light right, marks the chunk to be saved, and notes w
 A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
 chunks go to players and take changes.
 
+## Item stacks
+
+`items.ItemStack` is the one type for items in slots, hands, chests and on the ground. A slot is an
+`Option<ItemStack>`; a stack is never empty. `gamedata.Item` knows what a plain stack of a kind does,
+and `ItemStack` answers for this stack: `max_stack`, `max_damage`, `enchantment_level`.
+
+- `components` holds what differs from the item's defaults, so plain stacks carry nothing. Set a
+  value back to its default with `reset`, or the stack will not merge with plain ones.
+- `to_nbt` and `from_nbt` are Minecraft's save format. A component that `items` does not know stays in
+  the stack as `Component.Other` and is saved again, but clients are not told of it.
+- `pkg/protocol/item.blood` puts stacks in packets. What a creative client made up is checked there.
+
 ## Loot
 
 `loot.Table.roll(event, random)` says what drops. The caller describes what happened in an
@@ -127,6 +142,18 @@ parts that are missing do not hold, so fill in all that the event has.
 Each `Drop` is a stack that fits a slot, with `finishes` for the caller to apply in order. Those need
 more than the tables know: choosing enchantments that suit an item, finding a structure for a map, or
 copying components from a block entity.
+
+## Commands
+
+`pkg/command` reads a line and says what was typed; `apps/bloodcraft` acts on it. A `Tree` is built
+from usage lines such as `gamemode <mode:gamemode> [<target:players>]`, each with a number and a
+permission level. The same tree parses lines, completes them, and becomes the packet from which
+clients check and complete commands as the player types.
+
+- `Tree.parse` gives one `Stage` for each command in the line: `execute as @a run seed` has two.
+  Selectors and relative coordinates stay as typed, because they mean something else for each stage.
+- A `SyntaxError` holds vanilla's own translation key and place, so players read the usual message.
+- The answers are compared with those of the official server, so keep its wording and its oddities.
 
 ## How the server runs
 
