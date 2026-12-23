@@ -944,6 +944,9 @@ class Player:
                 stack = replace(stack, damage=r.varint())
             elif component == known["custom_name"]:
                 stack = replace(stack, name=r.nbt())
+            elif component == known["entity_data"]:
+                r.varint()
+                r.nbt()
             elif component == known["repair_cost"]:
                 stack = replace(stack, repair_cost=r.varint())
             elif component in (known["enchantments"], known["stored_enchantments"]):

@@ -71,7 +71,7 @@ ITEMS = (
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
-    *("bundle_contents", "map_id", "map_post_processing", "potion_contents"),
+    *("entity_data", "bundle_contents", "map_id", "map_post_processing", "potion_contents"),
     *("writable_book_content", "written_book_content"),
 )
 MENUS = (
