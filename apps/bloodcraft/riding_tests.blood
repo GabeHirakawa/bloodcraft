@@ -1,0 +1,116 @@
+/// Players and mobs on top of each other, in a flat world.
+namespace bloodcraft
+
+/// Alice, who may use commands, and a pig two blocks from her, by its id.
+priv fn stable() -> (Game, u32) {
+    let game = farmer(gamedata.item.AIR)
+    game.set_level(0, 4)
+    let (pig, _) = livestock(mut game, gamedata.entity.PIG)
+    step(mut game, [])
+    (game, pig)
+}
+
+priv fn rides(mut game: Game, rider: str, vehicle: str) {
+    step(mut game, [says(2, .Command("ride @e[limit=1,type=$rider] mount @e[limit=1,type=$vehicle]"))])
+}
+
+priv fn entity_in(game: Game, id: u32) -> u64 { game.entities.find(id) ?? { assert false } }
+
+/// Alice's client confirms the last teleport.
+priv fn confirms(game: Game) -> ToGame { says(2, .TeleportAccepted(game.players[0].last_teleport)) }
+
+test "whoever rides sits on the animal, and walks nowhere by themselves" {
+    let (game, pig) = stable()
+    let _ = sent_to(mut game, 2)
+    rides(mut game, "player,name=Alice", "pig")
+    assert game.players[0].vehicle == .Some(pig)
+    let packets = sent_to(mut game, 2)
+    assert packets.contains(number(.SetPassengers)) && packets.contains(number(.PlayerPosition))
+    for _ in 0..40 { step(mut game, [confirms(game)]) }
+    let back = game.entities.list[entity_in(game, pig)].body.position
+    let seat = game.players[0].position
+    // The seat of a pig is 0.86875 blocks up, and players sink 0.6 into theirs.
+    assert near((seat.y - back.y).to_f32(), 0.26875) && seat.x == back.x && seat.z == back.z
+    step(mut game, [says(2, .Move(protocol.Movement { position: .Some(spot(3.5, -60.0, 0.5)), rotation: .None, on_ground: true }))])
+    assert game.players[0].position.x != 3.5
+}
+
+test "sneaking gets a rider off, onto the ground beside" {
+    let (game, pig) = stable()
+    rides(mut game, "player,name=Alice", "pig")
+    step(mut game, [confirms(game), says(2, .Input(protocol.Input { bits: 0x20 }))])
+    assert game.players[0].vehicle is .None && game.entities.list[entity_in(game, pig)].riders.is_empty()
+    let block = game.entities.list[entity_in(game, pig)].body.position.block()
+    let feet = game.players[0].position
+    assert feet.y == -60.0 && feet.block() != block
+    assert (feet.block().x - block.x).abs() <= 1 && (feet.block().z - block.z).abs() <= 1
+}
+
+test "nobody rides in a circle, and a tower moves as one" {
+    let (game, pig) = stable()
+    let (cow, _) = livestock(mut game, gamedata.entity.COW, 8.5)
+    let (hen, _) = livestock(mut game, gamedata.entity.CHICKEN, 6.5)
+    rides(mut game, "cow", "pig")
+    rides(mut game, "chicken", "cow")
+    rides(mut game, "pig", "chicken")
+    assert game.vehicle_of(pig) is .None && game.vehicle_of(cow) == .Some(pig) && game.vehicle_of(hen) == .Some(cow)
+    assert game.root_of(hen) == pig && game.tower_on(pig).len() == 3
+    game.move_entity(pig, spot(20.5, -60.0, 20.5), world.Rotation { yaw: 0.0, pitch: 0.0 })
+    assert game.entities.list[entity_in(game, hen)].body.position.x == 20.5
+    let heights = [game.entities.list[entity_in(game, id)].body.position.y for id in game.tower_on(pig)]
+    assert near(heights[1].to_f32(), -59.13125) && near(heights[2].to_f32(), -57.7625)
+}
+
+test "riders land where they are when their animal goes" {
+    let (game, pig) = stable()
+    let (cow, _) = livestock(mut game, gamedata.entity.COW, 8.5)
+    rides(mut game, "cow", "pig")
+    game.remove_entity(pig)
+    step(mut game, [])
+    assert game.entities.find(pig) is .None && game.vehicle_of(cow) is .None
+    assert game.entities.list[entity_in(game, cow)].body.position.x < 2.0
+}
+
+test "a fall hurts the riders too" {
+    let (game, pig) = stable()
+    let (_, slot) = livestock(mut game, gamedata.entity.COW, 8.5)
+    rides(mut game, "cow", "pig")
+    game.move_entity(pig, spot(0.5, -52.0, 0.5), world.Rotation { yaw: 0.0, pitch: 0.0 })
+    for _ in 0..40 { step(mut game, []) }
+    let life = game.entities.mobs[slot].life
+    assert life.health == 5.0
+}
+
+test "a save keeps towers, with riders that this server does not know" {
+    let (game, pig) = stable()
+    let (cow, _) = livestock(mut game, gamedata.entity.COW, 8.5)
+    rides(mut game, "cow", "pig")
+    let at = entity_in(game, pig)
+    let stranger = nbt.Compound.new()
+    stranger.insert("id", .String("mod:dragon"))
+    game.entities.list[at].rest.insert("Passengers", .List([.Compound(stranger)]))
+    let chunk = game.entities.list[at].body.position.block().chunk()
+    let saved = game.entities.to_save(chunk, false) ?? []
+    assert saved.len() == 1
+    let other = duel()
+    let .Some(back) = other.wake_tower(saved[0]) else { assert false }
+    assert other.tower_on(back).len() == 2
+    let again = other.entities.saved(entity_in(other, back))
+    assert (again.get_list_view("Passengers") ?? []).len == 2
+    assert game.vehicle_of(cow) == .Some(pig)
+}
+
+test "whoever leaves takes along what they ride alone" {
+    let (game, pig) = stable()
+    rides(mut game, "player,name=Alice", "pig")
+    let chunk = game.players[0].position.block().chunk()
+    assert (game.entities.to_save(chunk, false) ?? []).is_empty()
+    let saved = nbt.Compound.new()
+    game.add_vehicle(0, mut saved)
+    game.take_vehicle(0)
+    assert game.entities.find(pig) is .None && game.players[0].vehicle is .None
+    let vehicle = saved.get_compound_view("RootVehicle") ?? { assert false }
+    game.bring_vehicle(0, vehicle)
+    let .Some(back) = game.players[0].vehicle else { assert false }
+    assert game.kind_of(back) == .Some(gamedata.entity.PIG)
+}

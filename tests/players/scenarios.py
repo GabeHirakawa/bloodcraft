@@ -280,6 +280,41 @@ async def operator_mobs(target: Target) -> None:
 
 
 @scenario
+async def riding(target: Target) -> None:
+    """An operator puts a player on a cow. The player leaves with it, comes back on it and gets off."""
+    async with target.operator() as chief:
+        bob = target.player("bob")
+        async with bob:
+            assert bob.position is not None
+            x, y, z = bob.position
+            known = set(bob.entities)
+            chief.command(f"tp @s {bob.name}")
+            chief.command(f"summon cow {x} {y + 1} {z}")
+            find = lambda: next((e for e in bob.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+            cow = await bob.wait_for(find, "the cow to appear")
+            before = bob.teleports
+            chief.command(f"ride {bob.name} mount {cow.uuid}")
+            await chief.wait_for(lambda: list(chief.riders.values()) == [[bob.entity_id]], "others to see the rider")
+            await bob.wait_for(lambda: bob.riders.get(cow.id) == [bob.entity_id] and bob.teleports > before, "the ride")
+            seat = bob.position[1] - cow.position[1]
+            expect(abs(seat - 0.76875) < 0.6, f"the rider sits {seat} above the cow")
+            await bob.settle(1)
+        await chief.wait_for(lambda: cow.id not in chief.entities, "the cow to leave with its rider")
+        bob = Player(bob.host, bob.port, bob.name)
+        async with bob:
+            back = await bob.wait_for(lambda: next((e for e, who in bob.riders.items() if who == [bob.entity_id]), None), "the cow to be back")
+            cow = await bob.wait_for(lambda: bob.entities.get(back), "to see the cow")
+            before = bob.teleports
+            bob.sneak(True)
+            await bob.wait_for(lambda: bob.riders[back] == [] and bob.teleports > before, "getting off")
+            bob.sneak(False)
+            aside = max(abs(bob.position[0] - cow.position[0]), abs(bob.position[2] - cow.position[2]))
+            expect(aside < 3, f"the rider got off {aside} blocks away")
+            chief.command(f"kill {cow.uuid}")
+            await bob.wait_for(lambda: back not in bob.entities, "the cow to vanish")
+
+
+@scenario
 async def operator_scores(target: Target) -> None:
     """An operator puts a player on a team and shows their score."""
     async with target.operator() as chief, target.player("bob") as bob:

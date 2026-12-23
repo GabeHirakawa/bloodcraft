@@ -397,8 +397,14 @@ are. `Me` holds both places for the length of a tick.
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
   animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
+- `riding.blood` says who rides what: `Game.mount`, `Game.dismount` for getting off onto the ground, and
+  `Game.leave_seat` for whoever is put somewhere else right after. `Entity.riders` and `Player.vehicle` or
+  `Entity.vehicle` always agree, so change them only through these. After something with riders moved,
+  `Game.seat_riders` takes them along; `Game.tick_entities` does so by itself. Seats come from
+  `EntityType.seat`.
 - `entity_saves.blood` saves entities of every kind with their chunk, in vanilla's format, and wakes them
-  when the chunk loads. Kinds and fields that this server does not know stay in the save as they were.
+  when the chunk loads. Kinds and fields that this server does not know stay in the save as they were. Riders
+  are saved with what they ride, and what one player alone rides is saved with that player.
   Whoever adds state to an entity adds it there: `Entities.saved` writes it and `Game.wake_entity` reads it.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.

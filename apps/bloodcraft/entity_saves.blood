@@ -57,8 +57,10 @@ pub fn Entities.to_save(mut entities: Entities, chunk: world.ChunkPos, is_leavin
     let saved: Vec<nbt.Compound> = []
     for id in entities.in_chunk(chunk) {
         let .Some(at) = entities.find(id) else { continue }
+        // Riders are saved with what they ride, wherever that is, and what carries one player with them.
+        if entities.list[at].vehicle is .Some(_) || entities.players_on(at) == 1 { continue }
         saved.push(entities.saved(at))
-        if is_leaving { entities.list[at].gone = true }
+        if is_leaving { entities.take_along(at) }
     }
     if entities.archive.strangers.get_cloned(chunk) is .Some(strangers) {
         for stranger in move strangers { saved.push(stranger) }
@@ -78,7 +80,24 @@ pub fn Entities.keep_refused(mut entities: Entities, chunk: world.ChunkPos, move
     entities.archive.refused.insert(chunk, saved)
 }
 
-priv fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
+/// How many players ride an entity, directly or not.
+pub fn Entities.players_on(entities: Entities, at: u64) -> u64 {
+    let found: u64 = 0
+    for rider in entities.list[at].riders {
+        found += if entities.place_of(rider) is .Some(mob) { entities.players_on(mob) } else { 1 }
+    }
+    found
+}
+
+/// Has an entity leave the world with everyone who rides it.
+pub fn Entities.take_along(mut entities: Entities, at: u64) {
+    entities.list[at].gone = true
+    for rider in entities.list[at].riders.clone() {
+        if entities.place_of(rider) is .Some(mob) { entities.take_along(mob) }
+    }
+}
+
+pub fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
     let entity = entities.list[at]
     let out = entity.rest.clone()
     let body = entity.body
@@ -90,6 +109,14 @@ priv fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
     out.insert("OnGround", nbt.Tag.from_bool(body.on_ground))
     if entity.name is .Some(name) { out.insert("CustomName", .String(name.clone())) }
     if !entity.tags.is_empty() { out.insert("Tags", .List([.String(tag.clone()) for tag in entity.tags.items()])) }
+    let riders: Vec<nbt.Tag> = []
+    if out.get_list_view("Passengers") is .Some(strangers) {
+        for i in 0..strangers.len { riders.push(strangers[i].clone()) }
+    }
+    for id in entity.riders {
+        if entities.find(id) is .Some(rider) { riders.push(.Compound(entities.saved(rider))) }
+    }
+    if !riders.is_empty() { out.insert("Passengers", .List(riders)) }
     match entity.what {
         .Item(item) => {
             out.insert("Health", short(entity.health.to_i64()))
@@ -185,14 +212,40 @@ priv fn short(value: i64) -> nbt.Tag { .Short(std.num.clamp(value, -0x8000, 0x7F
 priv fn doubles(v: world.Vec3) -> nbt.Tag { .List([.Double(v.x), .Double(v.y), .Double(v.z)]) }
 
 /// Puts a saved entity in the world. Answers whether this server knows its kind and the save makes sense.
-pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool {
-    let .Some(kind) = gamedata.EntityType.from_name(saved.get_str_view("id") ?? "") else { return false }
-    let .Some(position) = vector(saved, "Pos") else { return false }
+pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool { game.wake_tower(saved) is .Some(_) }
+
+/// How many may sit on top of each other in a save.
+priv const TALLEST_TOWER: u32 = 16
+
+/// Puts a saved entity in the world with everyone who rides it, unless this server does not know its
+/// kind or the save makes no sense. Answers its id. `below` counts what it rides itself.
+pub fn Game.wake_tower(mut game: Game, saved: nbt.Compound, below: u32 = 0) -> Option<u32> {
+    let id = game.wake_alone(saved)?
+    let .Some(tags) = saved.get_list_view("Passengers") else { return .Some(id) }
+    // Those that this server does not know go back into the save as they were.
+    let strangers: Vec<nbt.Tag> = []
+    for i in 0..tags.len {
+        let rider: Option<u32> = if tags[i] is .Compound(fields) && below < TALLEST_TOWER {
+            game.wake_tower(fields, below + 1)
+        } else {
+            .None
+        }
+        if rider is .Some(known) { game.mount(known, id) } else { strangers.push(tags[i].clone()) }
+    }
+    let .Some(at) = game.entities.find(id) else { return .Some(id) }
+    let _ = game.entities.list[at].rest.remove("Passengers")
+    if !strangers.is_empty() { game.entities.list[at].rest.insert("Passengers", .List(strangers)) }
+    .Some(id)
+}
+
+priv fn Game.wake_alone(mut game: Game, saved: nbt.Compound) -> Option<u32> {
+    let .Some(kind) = gamedata.EntityType.from_name(saved.get_str_view("id") ?? "") else { return .None }
+    let .Some(position) = vector(saved, "Pos") else { return .None }
     let far = 3.0e7
-    if position.x.abs() > far || position.z.abs() > far || position.y.abs() > far { return false }
+    if position.x.abs() > far || position.z.abs() > far || position.y.abs() > far { return .None }
     let id = if kind == gamedata.entity.ITEM {
         let .Some(stack) = items.ItemStack.from_nbt(saved.get_compound_view("Item") ?? nbt.Compound.new()) else {
-            return false
+            return .None
         }
         game.add_entity(kind, position, physics.ZERO, .Item(DroppedItem {
             stack
@@ -207,7 +260,7 @@ pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool {
             age: (saved_number(saved, "Age", 0.0, 32767.0) ?? 0.0).to_u32()
         }))
     } else if kind == gamedata.entity.FALLING_BLOCK {
-        let .Some(block) = FallingBlock.from_nbt(saved) else { return false }
+        let .Some(block) = FallingBlock.from_nbt(saved) else { return .None }
         game.add_entity(kind, position, physics.ZERO, .Falling(block))
     } else if kind == gamedata.entity.TNT {
         let fuse = (saved_number(saved, "fuse", 0.0, 32767.0) ?? TNT_FUSE.to_f64()).to_i32()
@@ -217,7 +270,7 @@ pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool {
     } else if kind == gamedata.entity.AREA_EFFECT_CLOUD {
         game.add_entity(kind, position, physics.ZERO, .Cloud(Cloud.from_nbt(saved)))
     } else if is_hanging(kind) {
-        let .Some(hanging) = Hanging.from_nbt(kind, position, saved) else { return false }
+        let .Some(hanging) = Hanging.from_nbt(kind, position, saved) else { return .None }
         game.hang(kind, hanging)
     } else if kind == gamedata.entity.ARMOR_STAND {
         game.add_stand(position, 0.0, Stand.from_nbt(saved))
@@ -226,17 +279,17 @@ pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> bool {
     } else {
         let age = saved_number(saved, "Age", -1.0e6, 0.0) ?? 0.0
         let is_baby = age < 0.0 || (saved.get_bool("IsBaby") ?? false)
-        let .Some(id) = game.spawn_mob(kind, position, is_baby) else { return false }
+        let .Some(id) = game.spawn_mob(kind, position, is_baby) else { return .None }
         id
     }
-    let .Some(at) = game.entities.find(id) else { return false }
+    let .Some(at) = game.entities.find(id) else { return .None }
     game.entities.list[at].restore(saved)
     game.entities.straighten(at)
     if game.entities.list[at].what is .Mob { slot } {
         game.entities.mobs[slot].restore(kind, saved)
         game.entities.list[at].body.step_height = game.entities.mobs[slot].traits.step_height
     }
-    true
+    .Some(id)
 }
 
 priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
