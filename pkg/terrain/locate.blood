@@ -1,0 +1,185 @@
+/// Searches for the nearest structure or biome, with the answers that vanilla gives. They can take seconds, so run
+/// them on a worker thread.
+namespace terrain
+
+/// A structure that starts in the world, whether its chunk was made yet or not.
+@derive(Eq, Show)
+pub struct FoundStructure {
+    /// Such as `minecraft:village_plains`.
+    pub name: str
+    /// Where vanilla says that it is: the corner of its first chunk, or close to it, at height 0.
+    pub position: world.BlockPos
+}
+
+@derive(Copy, Eq, Show)
+pub struct FoundBiome { pub biome: world.Biome, pub position: world.BlockPos }
+
+/// The names of all structures that may start somewhere in this dimension.
+pub fn WorldGenerator.structure_names(t: WorldGenerator) -> Vec<str> {
+    let names: Set<str> = []
+    let found: Vec<str> = []
+    for set in t.structures.sets {
+        for (_, kind) in set.members {
+            let k = t.structures.kinds[kind.to_u64()]
+            if !(k.plan is .Never | .Unknown) && names.insert(k.name.clone()) { found.push(full_name(k.name)) }
+        }
+    }
+    found
+}
+
+priv fn full_name(local: str) -> str { if local.contains(":") { local.clone() } else { "minecraft:$local" } }
+
+/// The structure among `wanted`, by name, that is nearest to `origin`. Structures that are spread over the whole world
+/// are searched in up to `radius` steps outward, each as long as they are apart on average. As in vanilla, the search
+/// ends with the first step that has one, so a nearer one in the next step can be missed.
+pub fn WorldGenerator.locate_structure(
+    t: WorldGenerator, mut s: ChunkScratch, wanted: [str], origin: world.BlockPos, radius: i32,
+) -> Option<FoundStructure> {
+    let is_wanted: Vec<bool> = [wanted.any { name => local_name(name) == kind.name } for kind in t.structures.kinds]
+    let nearest: Option<FoundStructure> = .None
+    let spread: Vec<u64> = []
+    let sets = t.structures.sets
+    for i in 0..sets.len() {
+        if !sets[i].members.any({ member => is_wanted[member.1.to_u64()] }) { continue }
+        match sets[i].places {
+            .Spread { .. } => spread.push(i)
+            .Rings { chunks, near } => {
+                if nearest_in_rings(t, mut s.densities, is_wanted, sets[i], chunks, near, origin) is .Some(found) {
+                    keep_nearer(mut nearest, found, origin)
+                }
+            }
+        }
+    }
+    let middle = origin.chunk()
+    for step in 0..(if spread.is_empty() { 0 } else { radius + 1 }) {
+        let found_any = false
+        for i in spread {
+            let .Some(found) = first_of_step(t, mut s.densities, is_wanted, i, middle, step) else { continue }
+            found_any = true
+            keep_nearer(mut nearest, found, origin)
+        }
+        if found_any { break }
+    }
+    nearest
+}
+
+priv fn keep_nearer(mut nearest: Option<FoundStructure>, found: FoundStructure, origin: world.BlockPos) {
+    if nearest is .Some(old) && squared_distance(old.position, origin) <= squared_distance(found.position, origin) { return }
+    nearest = .Some(found.clone())
+}
+
+priv fn squared_distance(a: world.BlockPos, b: world.BlockPos) -> i64 {
+    let (x, y, z) = ((a.x - b.x).to_i64(), (a.y - b.y).to_i64(), (a.z - b.z).to_i64())
+    x * x + y * y + z * z
+}
+
+/// The structure of `set` that starts in a chunk, if it is a wanted one.
+priv fn wanted_start(
+    t: WorldGenerator, mut s: Scratch, is_wanted: Vec<bool>, set: StructureSet, chunk: world.ChunkPos,
+) -> Option<FoundStructure> {
+    let start = start_of_set(t, mut s, set, chunk, true)?
+    if !is_wanted[start.kind.to_u64()] { return .None }
+    let (x, y, z) = set.shown_at
+    .Some(FoundStructure {
+        name: full_name(t.structures.kinds[start.kind.to_u64()].name)
+        position: world.BlockPos { x: chunk.x * 16 + x, y, z: chunk.z * 16 + z }
+    })
+}
+
+/// The first one in the square of cells that is `step` cells away from the one of `middle`, from west to east and then
+/// from north to south.
+priv fn first_of_step(
+    t: WorldGenerator, mut s: Scratch, is_wanted: Vec<bool>, index: u64, middle: world.ChunkPos, step: i32,
+) -> Option<FoundStructure> {
+    let sets = t.structures.sets
+    let .Spread { spread } = sets[index].places else { return .None }
+    let (cell_x, cell_z) = (floor_div(middle.x, spread.spacing), floor_div(middle.z, spread.spacing))
+    for x in 0..2 * step + 1 {
+        let is_side = x == 0 || x == 2 * step
+        for z in 0..2 * step + 1 {
+            if !is_side && z != 0 && z != 2 * step { continue }
+            let chunk = spread.chosen(t.seed, cell_x + x - step, cell_z + z - step)
+            if chosen_chunks(sets, index.to_u32(), t.seed, chunk, 0).is_empty() { continue }
+            if wanted_start(t, mut s, is_wanted, sets[index], chunk) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+/// How far a structure can be from the middle of the chunk that its place in the ring asks for, in blocks.
+const RING_DRIFT: f64 = 176.0
+
+/// Looks at the places from the nearest on. Finding out where one really is takes long, so this stops once the others
+/// are too far away, however they move.
+priv fn nearest_in_rings(
+    t: WorldGenerator, mut s: Scratch, is_wanted: Vec<bool>, set: StructureSet, places: Vec<RingPlace>, near: Vec<bool>,
+    origin: world.BlockPos,
+) -> Option<FoundStructure> {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..places.len() { order.push((squared_distance(ring_middle(places[i].chunk), origin), i)) }
+    order.sort()
+    let best: Option<(i64, FoundStructure)> = .None
+    for (rough, i) in order {
+        if best is .Some((distance, _)) && rough.to_f64().sqrt() - RING_DRIFT > distance.to_f64().sqrt() { break }
+        let chunk = settle_ring(t, mut s, places[i], near)
+        let distance = squared_distance(ring_middle(chunk), origin)
+        if best is .Some((old, _)) && old <= distance { continue }
+        if wanted_start(t, mut s, is_wanted, set, chunk) is .Some(found) { best = .Some((distance, found)) }
+    }
+    let (_, found) = best?
+    .Some(found)
+}
+
+/// Where vanilla measures the way to a place in a ring from.
+priv fn ring_middle(chunk: world.ChunkPos) -> world.BlockPos { world.BlockPos { x: chunk.x * 16 + 8, y: 32, z: chunk.z * 16 + 8 } }
+
+/// The nearest place, as vanilla searches, with one of the biomes that `is_wanted` marks by id. It looks at one block in
+/// every `step`, up to `radius` away to each side, and in each column at heights `step_y` apart, beginning at the origin's.
+pub fn WorldGenerator.locate_biome(
+    t: WorldGenerator, mut s: ChunkScratch, wanted: [world.Biome], origin: world.BlockPos, radius: i32, step: i32, step_y: i32,
+) -> Option<FoundBiome> {
+    let is_wanted = Vec.filled(gamedata.registry.BIOME.len().to_u64(), false)
+    let possible = t.biomes.possible()
+    let any = false
+    for biome in wanted {
+        if !possible[biome.id.to_u64()] { continue }
+        is_wanted[biome.id.to_u64()] = true
+        any = true
+    }
+    if !any { return .None }
+    let heights = heights_outward(origin.y, t.height.min_y() + 1, t.height.end_y(), step_y)
+    // A spiral: east, south, west, north, with sides that grow by one after every second turn.
+    let (x, z): (i32, i32) = (0, 0)
+    let ways: [world.Face; 4] = [.East, .South, .West, .North]
+    let side: i32 = 0
+    let left: i32 = 1
+    for _ in 0..(2 * (radius / step) + 1) * (2 * (radius / step) + 1) {
+        for y in heights {
+            let at = world.BlockPos { x: origin.x + x * step, y, z: origin.z + z * step }
+            let biome = biome_at(t, mut s.densities, at.x, at.y, at.z)
+            if is_wanted[biome.id.to_u64()] { return .Some(FoundBiome { biome, position: at }) }
+        }
+        let next = world.BlockPos { x, y: 0, z }.neighbor(ways[(side % 4).to_u64()])
+        x = next.x
+        z = next.z
+        left -= 1
+        if left == 0 {
+            side += 1
+            left = side / 2 + 1
+        }
+    }
+    .None
+}
+
+/// Heights from `from` on, one step up, one down and so on, as far as they are between the limits.
+priv fn heights_outward(from: i32, lowest: i32, highest: i32, step: i32) -> Vec<i32> {
+    let middle = std.num.clamp(from, lowest, highest)
+    let heights: Vec<i32> = [middle]
+    let away = step
+    while middle - away >= lowest || middle + away <= highest {
+        if middle + away <= highest { heights.push(middle + away) }
+        if middle - away >= lowest { heights.push(middle - away) }
+        away += step
+    }
+    heights
+}

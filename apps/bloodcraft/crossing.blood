@@ -1,0 +1,177 @@
+/// Mobs, items and everything else that is no player, on their way through portals. As in vanilla, what
+/// comes out is a new entity, made from what the old one would have saved.
+namespace bloodcraft
+
+/// Ticks until something can take the next portal.
+priv const THING_COOLDOWN: u32 = 300
+priv const PROJECTILE_COOLDOWN: u32 = 2
+/// How far something may move between two looks for a portal, in blocks. They are a quarter thick.
+priv const STRIDE: f64 = 0.25
+/// Nothing moves farther than this many strides in a tick.
+priv const MOST_STRIDES: f64 = 64.0
+/// How long the land around an exit stays loaded after someone arrived, in ticks.
+priv const TICKET_LASTS: u64 = 300
+
+/// Keeps the land around an exit loaded, so that what came out of it lives on without a player.
+pub struct PortalTicket {
+    dimension: world.Dimension
+    chunk: world.ChunkPos
+    until: u64
+}
+
+/// Keeps a chunk of this dimension and the ones around it loaded for a while.
+pub fn Game.keep_loaded(mut game: Game, chunk: world.ChunkPos) {
+    let until = game.age + TICKET_LASTS
+    for ticket in mut game.tickets {
+        if ticket.dimension == game.here && ticket.chunk == chunk {
+            ticket.until = until
+            return
+        }
+    }
+    game.chunks.want(chunk)
+    game.chunks.load(chunk)
+    game.tickets.push(PortalTicket { dimension: game.here, chunk, until })
+}
+
+pub fn Game.drop_tickets(mut game: Game) {
+    let now = game.age
+    if !game.tickets.any({ ticket => ticket.until <= now }) { return }
+    let back = game.here
+    let left: Vec<PortalTicket> = []
+    for ticket in move std.mem.replace(mut game.tickets, []) {
+        if ticket.until > now {
+            left.push(ticket)
+            continue
+        }
+        game.enter(ticket.dimension)
+        game.chunks.release(ticket.chunk)
+    }
+    game.tickets = left
+    game.enter(back)
+}
+
+/// Sends an entity through the portal that it got into. Answers whether it waits for the other end now.
+pub fn Game.send_through(mut game: Game, at: u64) -> bool {
+    let passage = game.entities.list[at].passage
+    // Nearly always.
+    if passage.cooldown == 0 && passage.entry is .None { return false }
+    let entry = game.entities.list[at].passage.tick(0) ?? return false
+    game.entities.list[at].passage.cooldown = game.entities.list[at].what.portal_cooldown()
+    if !game.may_leave(at, entry) { return false }
+    let Entity { id, body, what, .. } = game.entities.list[at]
+    let traveler = Traveler {
+        who: id
+        at: body.position
+        width: body.width
+        height: body.height
+        is_alive: what is .Mob { .. } | .Stand(_)
+        creates: true
+    }
+    let leaves = game.leave_through(traveler, entry)
+    game.entities.list[at].passage.is_leaving = leaves
+    leaves
+}
+
+priv fn What.portal_cooldown(what: What) -> u32 {
+    if what is .Arrow(_) | .Thrown(_) { PROJECTILE_COOLDOWN } else { THING_COOLDOWN }
+}
+
+/// The pearls of those who have not seen the credits stay in the End, or they would miss them.
+priv fn Game.may_leave(game: Game, at: u64, entry: world.BlockPos) -> bool {
+    if !(game.here is .End) || game.entities.list[at].kind != gamedata.entity.ENDER_PEARL { return true }
+    if game.chunks.block(entry) != .Some(gamedata.state.END_PORTAL) { return true }
+    let owner = game.shooter_of(at) ?? return true
+    let id = owner.id ?? return true
+    let who = game.find_player(id) ?? return true
+    game.players[who].passage.seen_credits
+}
+
+priv fn Game.shooter_of(game: Game, at: u64) -> Option<Shooter> {
+    match game.entities.list[at].what {
+        .Arrow(arrow) => .Some(arrow.shooter),
+        .Thrown(thrown) => .Some(thrown.shooter),
+        _ => .None,
+    }
+}
+
+/// Notes the portal that an entity got into on its way from `before`.
+pub fn Game.find_portal(mut game: Game, at: u64, before: world.Vec3) {
+    if game.entities.list[at].gone || game.entities.list[at].what is .Cloud(_) | .Hanging(_) { return }
+    if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() { return }
+    let Entity { body, .. } = game.entities.list[at]
+    let way = physics.subtract(body.position, before)
+    let strides = std.f64.clamp((physics.length_squared(way).sqrt() / STRIDE).ceil(), 1.0, MOST_STRIDES)
+    for i in 1..strides.to_i32() + 1 {
+        let place = physics.add(before, physics.scale(way, i.to_f64() / strides))
+        let pos = game.portal_around(physics.box_at(place, body.width, body.height)) ?? continue
+        if game.chunks.block(pos) == .Some(gamedata.state.END_GATEWAY) && !game.use_gateway(pos) { continue }
+        let cooldown = game.entities.list[at].what.portal_cooldown()
+        game.entities.list[at].passage.touch(pos, cooldown)
+        return
+    }
+}
+
+/// Which way an entity looks that waits for the other end of its portal. `.None` if it is gone, dead or
+/// was unloaded meanwhile.
+pub fn Game.look_of_waiting(mut game: Game, id: u32) -> Option<world.Rotation> {
+    let at = game.entities.find(id)?
+    if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() {
+        game.entities.list[at].passage.is_leaving = false
+        return .None
+    }
+    .Some(game.entities.list[at].rotation)
+}
+
+/// The portal leads nowhere after all.
+pub fn Game.stop_waiting(mut game: Game, id: u32) {
+    if game.entities.find(id) is .Some(at) { game.entities.list[at].passage.is_leaving = false }
+}
+
+/// Puts an entity where its journey ends.
+pub fn Game.deliver_entity(mut game: Game, journey: Journey, to: world.Vec3, turn: world.Rotation) {
+    game.enter(journey.from_)
+    let at = game.entities.find(journey.traveler.who) ?? return
+    // Pearls come to a halt in gateways.
+    let is_pearl = game.entities.list[at].kind == gamedata.entity.ENDER_PEARL
+    if is_pearl && journey.way is .Gateway(_) { game.entities.list[at].body.velocity = physics.ZERO }
+    game.entities.list[at].passage.is_leaving = false
+    game.entities.list[at].body.position = to
+    let (was, velocity) = (game.entities.list[at].rotation, game.entities.list[at].body.velocity)
+    game.entities.list[at].body.velocity = turned_speed(velocity, was.yaw - turn.yaw, was.pitch - turn.pitch)
+    game.entities.list[at].rotation = turn
+    game.entities.list[at].head_yaw = turn.yaw
+    game.entities.list[at].needs_sync = true
+    if journey.to == journey.from_ {
+        if game.mob_at(at) is .Some(me) { game.entities.mobs[me.slot].legs.path = .None }
+        game.entities.move_index(at)
+        return
+    }
+    let saved = game.entities.saved(at)
+    // Saves do not name the player who shot it.
+    let shooter = game.shooter_of(at)
+    game.entities.list[at].gone = true
+    game.enter(journey.to)
+    let id = game.wake_entity(saved) ?? return
+    let there = game.entities.find(id) ?? return
+    let known = shooter ?? return
+    match std.mem.replace(mut game.entities.list[there].what, placeholder()) {
+        .Arrow(arrow) => {
+            arrow.shooter = known
+            game.entities.list[there].what = .Arrow(arrow)
+        }
+        .Thrown(thrown) => {
+            thrown.shooter = known
+            game.entities.list[there].what = .Thrown(thrown)
+        }
+        other => game.entities.list[there].what = other,
+    }
+}
+
+/// What flies out of a portal turns with the portal.
+priv fn turned_speed(way: world.Vec3, yaw: f32, pitch: f32) -> world.Vec3 {
+    if yaw == 0.0 && pitch == 0.0 { return way }
+    let (up, around) = (pitch.to_f64() * std.f64.PI / 180.0, yaw.to_f64() * std.f64.PI / 180.0)
+    let y = way.y * up.cos() + way.z * up.sin()
+    let z = way.z * up.cos() - way.y * up.sin()
+    world.Vec3 { x: way.x * around.cos() + z * around.sin(), y, z: z * around.cos() - way.x * around.sin() }
+}
