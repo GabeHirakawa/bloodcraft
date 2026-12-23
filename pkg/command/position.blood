@@ -1,0 +1,159 @@
+namespace command
+
+/// One coordinate as typed: `5` or `~5`.
+@derive(Copy, Eq, Show)
+pub struct Coordinate {
+    pub value: f64
+    /// Counts from where the command runs.
+    pub relative: bool
+}
+
+/// A place as typed. It becomes a point once it is known who runs the command, and where.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    /// `1 64 ~3`
+    World { x: Coordinate, y: Coordinate, z: Coordinate }
+    /// `^ ^ ^5`: along the way that the one who runs the command looks.
+    Local { left: f64, up: f64, forward: f64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Turn { pub yaw: Coordinate, pub pitch: Coordinate }
+
+/// The point that `place` means for someone at `from_` who looks along `rotation`.
+pub fn Place.resolve(place: Place, from_: world.Vec3, rotation: world.Rotation) -> world.Vec3 {
+    match place {
+        .World { x, y, z } => world.Vec3 {
+            x: x.resolve(from_.x)
+            y: y.resolve(from_.y)
+            z: z.resolve(from_.z)
+        },
+        .Local { left, up, forward } => {
+            let ahead = look(rotation.yaw, rotation.pitch)
+            let above = look(rotation.yaw, rotation.pitch - 90.0)
+            // Their cross product, turned to the left.
+            let side = world.Vec3 {
+                x: -(ahead.y * above.z - ahead.z * above.y)
+                y: -(ahead.z * above.x - ahead.x * above.z)
+                z: -(ahead.x * above.y - ahead.y * above.x)
+            }
+            world.Vec3 {
+                x: from_.x + ahead.x * forward + above.x * up + side.x * left
+                y: from_.y + ahead.y * forward + above.y * up + side.y * left
+                z: from_.z + ahead.z * forward + above.z * up + side.z * left
+            }
+        }
+    }
+}
+
+pub fn Turn.resolve(turn: Turn, from_: world.Rotation) -> world.Rotation {
+    world.Rotation {
+        yaw: turn.yaw.resolve(from_.yaw.to_f64()).to_f32()
+        pitch: turn.pitch.resolve(from_.pitch.to_f64()).to_f32()
+    }
+}
+
+pub fn Coordinate.resolve(c: Coordinate, from_: f64) -> f64 { if c.relative { from_ + c.value } else { c.value } }
+
+/// The direction of a look, one block long.
+pub fn look(yaw: f32, pitch: f32) -> world.Vec3 {
+    let turn = yaw.to_f64() * RADIANS
+    let tilt = pitch.to_f64() * RADIANS
+    world.Vec3 {
+        x: -turn.sin() * tilt.cos()
+        y: -tilt.sin()
+        z: turn.cos() * tilt.cos()
+    }
+}
+
+priv const RADIANS: f64 = 0.017453292519943295
+
+/// Three coordinates. Whole numbers on x and z mean the middle of the block if `center`.
+pub fn Reader.place(mut r: Reader, center: bool) -> Place fails { SyntaxError } {
+    let start = r.at
+    if r.peek() == '^' {
+        let left = r.local_part(start)?
+        r.next_part(start)?
+        let up = r.local_part(start)?
+        r.next_part(start)?
+        return .Local { left, up, forward: r.local_part(start)? }
+    }
+    let x = r.coordinate(center)?
+    r.next_part(start)?
+    let y = r.coordinate(false)?
+    r.next_part(start)?
+    .World { x, y, z: r.coordinate(center)? }
+}
+
+/// Three coordinates that name a block, so they must be whole numbers unless they are relative.
+pub fn Reader.block_place(mut r: Reader) -> Place fails { SyntaxError } {
+    if r.peek() == '^' { return r.place(false)? }
+    let start = r.at
+    let x = r.block_coordinate()?
+    r.next_part(start)?
+    let y = r.block_coordinate()?
+    r.next_part(start)?
+    .World { x, y, z: r.block_coordinate()? }
+}
+
+/// Two coordinates, x and z. The y of the answer is 0.
+pub fn Reader.column(mut r: Reader, whole: bool) -> Place fails { SyntaxError } {
+    let start = r.at
+    if r.is_done() { fail r.error("argument.pos2d.incomplete") }
+    let x = if whole { r.block_coordinate()? } else { r.coordinate(true)? }
+    if !r.eat(' ') {
+        r.at = start
+        fail r.error("argument.pos2d.incomplete")
+    }
+    let z = if whole { r.block_coordinate()? } else { r.coordinate(true)? }
+    .World { x, y: Coordinate { value: 0.0, relative: false }, z }
+}
+
+pub fn Reader.turn(mut r: Reader) -> Turn fails { SyntaxError } {
+    let start = r.at
+    if r.is_done() { fail r.error("argument.rotation.incomplete") }
+    let yaw = r.coordinate(false)?
+    if !r.eat(' ') {
+        r.at = start
+        fail r.error("argument.rotation.incomplete")
+    }
+    Turn { yaw, pitch: r.coordinate(false)? }
+}
+
+priv fn Reader.next_part(mut r: Reader, start: u64) fails { SyntaxError } {
+    if !r.eat(' ') {
+        r.at = start
+        fail r.error("argument.pos3d.incomplete")
+    }
+}
+
+priv fn Reader.local_part(mut r: Reader, start: u64) -> f64 fails { SyntaxError } {
+    if r.is_done() { fail r.error("argument.pos.missing.double") }
+    if !r.eat('^') {
+        r.at = start
+        fail r.error("argument.pos.mixed")
+    }
+    if r.is_done() || r.peek() == ' ' { 0.0 } else { r.fraction()? }
+}
+
+priv fn Reader.coordinate(mut r: Reader, center: bool) -> Coordinate fails { SyntaxError } {
+    if r.peek() == '^' { fail r.error("argument.pos.mixed") }
+    if r.is_done() { fail r.error("argument.pos.missing.double") }
+    if r.eat('~') { return r.offset()? }
+    let start = r.at
+    let value = r.fraction()?
+    let is_whole = !r.line[start..r.at].contains(".")
+    Coordinate { value: if center && is_whole { value + 0.5 } else { value }, relative: false }
+}
+
+priv fn Reader.block_coordinate(mut r: Reader) -> Coordinate fails { SyntaxError } {
+    if r.peek() == '^' { fail r.error("argument.pos.mixed") }
+    if r.is_done() { fail r.error("argument.pos.missing.int") }
+    if r.eat('~') { return r.offset()? }
+    Coordinate { value: r.integer()?.to_f64(), relative: false }
+}
+
+/// What follows a `~`.
+priv fn Reader.offset(mut r: Reader) -> Coordinate fails { SyntaxError } {
+    Coordinate { value: if r.is_done() || r.peek() == ' ' { 0.0 } else { r.fraction()? }, relative: true }
+}
