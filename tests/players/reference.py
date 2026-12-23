@@ -138,6 +138,13 @@ def extract(directory: Path) -> None:
         "components": {"damage": registry("data_component_type", "damage")},
         "menus": {"crafting": registry("menu", "crafting")},
         "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
+        **{
+            field: {
+                name.removeprefix("minecraft:"): entry["protocol_id"]
+                for name, entry in reports["registries"][key(registry_name)]["entries"].items()
+            }
+            for field, registry_name in (("argument_types", "command_argument_type"), ("suggestion_types", "command_suggestion_type"))
+        },
     }
     Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
 
