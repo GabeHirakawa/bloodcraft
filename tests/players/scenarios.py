@@ -23,11 +23,18 @@ class Target:
 
 
 Scenario = Callable[[Target], Awaitable[None]]
-SCENARIOS: dict[str, Scenario] = {}
+#: By the game mode that the server must give new players.
+MODES: dict[str, dict[str, Scenario]] = {"creative": {}, "survival": {}}
+SCENARIOS = MODES["creative"]
 
 
 def scenario(run: Scenario) -> Scenario:
     SCENARIOS[run.__name__] = run
+    return run
+
+
+def survival_scenario(run: Scenario) -> Scenario:
+    MODES["survival"][run.__name__] = run
     return run
 
 
@@ -127,9 +134,12 @@ async def movement(target: Target) -> None:
         assert player.position is not None
         x, y, z = player.position
         old_center = player.chunk_center
-        player.fly()
-        await player.walk_to(x, y + 40, z)
-        await player.walk_to(x + 33, y + 40, z, step=0.8)
+        columns = [(int((x + dx) // 1), int((z + dz) // 1)) for dx in range(-8, 36) for dz in range(-8, 9)]
+        await player.wait_for(lambda: all((cx >> 4, cz >> 4) in player.chunks for cx, cz in columns), "the way's chunks", 30)
+        # Spawn may lie at the foot of a mountain.
+        height = max(player.chunks[cx >> 4, cz >> 4].top(cx, cz) for cx, cz in columns) + 5
+        await _rise(player, height)
+        await player.walk_to(x + 33, height, z, step=0.8)
         assert old_center is not None
         expected = (int((x + 33) // 16), old_center[1])
         await player.wait_for(lambda: player.chunk_center == expected, f"the view to centre on {expected}")
@@ -258,12 +268,43 @@ async def _clearing(player: Player) -> Position:
     raise AssertionError("no level ground near spawn")
 
 
+def _way_out(player: Player) -> list[tuple[int, int]] | None:
+    """The columns to pass, at the height where the player is, to stand under the open sky. None if
+    no way leads there through the chunks that have arrived."""
+    assert player.position is not None
+    x, y, z = (int(part // 1) for part in player.position)
+    free = protocol.AIR_STATES | protocol.COVER_STATES
+    ways = [[(x, z)]]
+    seen = {(x, z)}
+    for way in ways:
+        cx, cz = way[-1]
+        chunk = player.chunks.get((cx >> 4, cz >> 4))
+        top = chunk.top(cx, cz) if chunk else None
+        if top is not None and top <= y:
+            return way
+        for column in ((cx + 1, cz), (cx - 1, cz), (cx, cz + 1), (cx, cz - 1)):
+            if column in seen or not all(player.block((column[0], level, column[1])) in free for level in (y, y + 1)):
+                continue
+            seen.add(column)
+            ways.append([*way, column])
+    return None
+
+
+async def _rise(player: Player, height: float) -> None:
+    """Straight up, once no tree hangs overhead."""
+    assert player.position is not None
+    player.fly()
+    y = player.position[1]
+    for x, z in await player.wait_for(lambda: _way_out(player), f"a way to the open sky from {player.position}"):
+        await player.walk_to(x + 0.5, y, z + 0.5)
+    await player.walk_to(player.position[0], height, player.position[2], step=0.8)
+
+
 async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
     """Over the trees and hills, then down."""
     assert player.position is not None
     height = max(y, player.position[1]) + 25
-    player.fly()
-    await player.walk_to(player.position[0], height, player.position[2], step=0.9)
+    await _rise(player, height)
     await player.walk_to(x, height, z, step=0.9)
     await player.walk_to(x, y, z, step=0.9)
 
@@ -301,13 +342,77 @@ async def stays_connected(target: Target) -> None:
         expect(player.received["play/keep_alive"] >= 2, f"{player.received['play/keep_alive']} keep-alives in 35 s")
 
 
+async def _face_off(attacker: Player, victim: Player) -> None:
+    """Puts one player a block and a half in front of the other, on open ground."""
+    await attacker.settle(1)
+    x, ground, z = _clearing(attacker)
+    await asyncio.gather(
+        attacker.walk_to(x + 0.5, ground + 1, z - 0.5, lands=True), victim.walk_to(x + 0.5, ground + 1, z + 1, lands=True)
+    )
+    # This client reads chunks slowly, and what happens in a fight waits behind them.
+    seen = -1
+    while seen != (seen := len(attacker.chunks) + len(victim.chunks)):
+        await victim.settle(1)
+
+
+@survival_scenario
+async def fist_fight(target: Target) -> None:
+    """A punch costs half a heart and pushes its victim; one right after it does nothing."""
+    async with target.player("fighter") as fighter, target.player("victim") as victim:
+        await _face_off(fighter, victim)
+        assert fighter.entity_id is not None and victim.entity_id is not None
+        await victim.wait_for(lambda: victim.vitals, "the first health")
+        expect(victim.vitals[-1][:2] == (20, 20), f"players start with {victim.vitals[-1]}")
+        victim.vitals.clear()
+        fighter.attack(victim.entity_id)
+        await victim.wait_for(lambda: victim.vitals, "the damage")
+        expect(victim.vitals[0][0] == 19, f"a punch left {victim.vitals[0][0]} health")
+        await victim.wait_for(lambda: victim.pushes, "the push")
+        x, y, z = victim.pushes[0]
+        expect(abs(x) < 0.001 and abs(y - 0.3608) < 0.001 and abs(z - 0.4) < 0.001, f"the push is {victim.pushes[0]}")
+        hit = (victim.entity_id, "player_attack", fighter.entity_id)
+        for player in (fighter, victim):
+            await player.wait_for(lambda: hit in player.hits, f"the hit; saw {player.hits}")
+        await victim.settle(0.1)
+        fighter.attack(victim.entity_id)
+        await victim.settle(0.3)
+        expect(victim.hits.count(hit) == 1, f"the hasty second punch counted: {victim.hits}")
+        await victim.wait_for(lambda: victim.vitals[-1][0] == 20, "a full stomach to heal the wound")
+        print(f"  health, food and saturation went {victim.vitals}")
+
+
+@survival_scenario
+async def death_and_return(target: Target) -> None:
+    """A long fall kills, everyone reads why, and the player comes back whole."""
+    async with target.player("watcher") as watcher, target.player("jumper") as jumper:
+        await _face_off(watcher, jumper)
+        find = lambda: next((e for e in watcher.entities.values() if e.uuid == jumper.uuid), None)
+        await watcher.wait_for(find, "the other player to appear")
+        assert jumper.position is not None
+        x, y, z = jumper.position
+        await jumper.walk_to(x, y + 9, z)
+        await jumper.walk_to(x, y, z, lands=True)
+        await jumper.wait_for(lambda: jumper.vitals[-1][0] == 14, f"a nine block fall to cost six health; got {jumper.vitals}")
+        await jumper.walk_to(x, y + 30, z, step=0.9)
+        await jumper.walk_to(x, y, z, step=0.9, lands=True)
+        await jumper.wait_for(lambda: jumper.deaths, "the death screen")
+        expect(jumper.vitals[-1][0] == 0, f"died with {jumper.vitals[-1]}")
+        expect(jumper.name in jumper.deaths[0], f"the death screen says {jumper.deaths}")
+        print(f"  the death screen says {jumper.deaths[0]!r}")
+        await watcher.wait_for(lambda: any(line.text == jumper.deaths[0] for line in watcher.chat), "the news of the death")
+        await watcher.wait_for(lambda: find() is None, "the body to vanish")
+        await jumper.respawn()
+        await jumper.wait_for(lambda: jumper.vitals[-1][:2] == (20, 20), "full health")
+        await watcher.wait_for(find, "the player to come back")
+
+
 #: Runs beside the others, since it mostly waits.
 BACKGROUND = {"stays_connected"}
 
 
-async def run_one(name: str, target: Target) -> BaseException | None:
+async def run_one(run: Scenario, target: Target) -> BaseException | None:
     try:
-        await asyncio.wait_for(SCENARIOS[name](target), 120)
+        await asyncio.wait_for(run(target), 120)
     except Exception as error:
         return error
     return None

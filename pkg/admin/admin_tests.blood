@@ -1,0 +1,144 @@
+namespace admin
+
+priv const BOB: str = "d664f4b4-d688-4d28-9fbd-3d58ef2844b4"
+priv const ALICE: str = "f0a8f4ba-99f5-412a-9189-db832c934913"
+
+/// As the real server wrote them.
+priv const BANNED_PLAYERS: str = """
+[
+  {
+    "uuid": "d664f4b4-d688-4d28-9fbd-3d58ef2844b4",
+    "name": "Bob",
+    "created": "2026-12-23 10:08:38 +0000",
+    "source": "Server",
+    "expires": "forever",
+    "reason": "griefing"
+  }
+]
+"""
+priv const BANNED_ADDRESSES: str = """
+[
+  {
+    "ip": "1.2.3.4",
+    "created": "2026-12-23 10:08:38 +0000",
+    "source": "Server",
+    "expires": "forever"
+  },
+  {
+    "ip": "1.2.3.5",
+    "created": "2026-12-23 10:08:38 +0000",
+    "source": "Server",
+    "expires": "forever",
+    "reason": "because"
+  }
+]
+"""
+priv const OPERATORS: str = """
+[
+  {
+    "uuid": "f0a8f4ba-99f5-412a-9189-db832c934913",
+    "name": "Alice",
+    "level": 4,
+    "bypassesPlayerLimit": false
+  }
+]
+"""
+priv const NOW: i64 = 1_800_000_000
+
+test "the lists read and write as the real server's files" {
+    let access = Access.new()
+    access.read_banned_players(std.bytes.of_str(BANNED_PLAYERS))?
+    access.read_banned_addresses(std.bytes.of_str(BANNED_ADDRESSES))?
+    access.read_operators(std.bytes.of_str(OPERATORS))?
+    assert access.banned_players_json(NOW) == BANNED_PLAYERS.trim()
+    assert access.banned_addresses_json(NOW) == BANNED_ADDRESSES.trim()
+    assert access.operators_json() == OPERATORS.trim()
+    assert access.whitelist_json() == "[]"
+    let ban = access.ban_of(std.Uuid.parse(BOB)?, NOW).get()?
+    assert ban.created == 1_798_020_518
+    assert ban.reason == .Some("griefing")
+}
+
+test "a broken list is an error and changes nothing" {
+    let access = Access.new()
+    access.read_operators(std.bytes.of_str(OPERATORS))?
+    for broken in ["", "[{", "[{\"uuid\":\"x\",\"name\":\"x\"}]"] {
+        let refused = try {
+            access.read_operators(std.bytes.of_str(broken))?
+            false
+        } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => true
+        }
+        assert refused
+    }
+    assert access.level_of(std.Uuid.parse(ALICE)?) == 4
+}
+
+test "a ban ends when it says so, in any time zone" {
+    let access = Access.new()
+    access.read_banned_players(std.bytes.of_str(
+        "[{\"uuid\":\"$BOB\",\"name\":\"Bob\",\"expires\":\"2027-01-15 09:00:00 +0100\"}]",
+    ))?
+    let bob = std.Uuid.parse(BOB)?
+    assert access.refusal(bob, "10.0.0.1", false, NOW) is .Some(_)
+    assert access.refusal(bob, "10.0.0.1", false, NOW + 1) is .None
+    assert access.banned_players(NOW + 1).is_empty()
+    assert access.banned_players_json(NOW + 1) == "[]"
+}
+
+test "the whitelist lets in operators and those on it" {
+    let access = Access.new()
+    let alice = std.Uuid.parse(ALICE)?
+    let bob = std.Uuid.parse(BOB)?
+    assert access.refusal(bob, "", false, NOW) is .None
+    access.is_whitelist_on = true
+    assert access.refusal(bob, "", false, NOW) == .Some(.NotListed)
+    access.add_to_whitelist(Account { id: bob, name: "Bob" })
+    access.add_operator(Operator { account: Account { id: alice, name: "Alice" }, level: 4, bypasses_limit: true })
+    assert access.refusal(bob, "", false, NOW) is .None
+    assert access.refusal(alice, "", false, NOW) is .None
+    // A full server only takes those who bypass its limit.
+    assert access.refusal(bob, "", true, NOW) == .Some(.Full)
+    assert access.refusal(alice, "", true, NOW) is .None
+    assert access.remove_from_whitelist(bob)
+    assert !access.remove_from_whitelist(bob)
+    assert access.remove_operator(alice)
+    assert access.level_of(alice) == 0
+}
+
+test "a banned address keeps everyone on it out until it is pardoned" {
+    let access = Access.new()
+    access.read_banned_addresses(std.bytes.of_str(BANNED_ADDRESSES))?
+    let alice = std.Uuid.parse(ALICE)?
+    assert access.refusal(alice, "1.2.3.4", false, NOW) is .Some(.BannedAddress(_))
+    assert access.refusal(alice, "1.2.3.40", false, NOW) is .None
+    assert access.pardon_address("1.2.3.4")
+    assert !access.pardon_address("1.2.3.4")
+    assert access.refusal(alice, "1.2.3.4", false, NOW) is .None
+}
+
+test "properties read what Java's format allows" {
+    let properties = Properties.parse(std.bytes.of_str(
+        "# a comment \\\n! another\n\n  motd = two \\\n    lines\r\nlevel-type=minecraft\\:flat\na\\ b:c\nblank\nspaced value here\nsnow=\\u2603\\ud83d\\ude00\nmotd2=\u{e9}\nblank=later\n",
+    ))
+    assert properties.get("motd") == .Some("two lines")
+    assert properties.get("level-type") == .Some("minecraft:flat")
+    assert properties.get("a b") == .Some("c")
+    assert properties.get("blank") == .Some("later")
+    assert properties.get("spaced") == .Some("value here")
+    assert properties.get("snow") == .Some("\u{2603}\u{1f600}")
+    assert properties.get("motd2") == .Some("\u{e9}")
+    assert properties.get("#") is .None
+    // Latin-1, and escapes cut short.
+    let latin: Vec<u8> = ['a', '=', 0xe9, '\\', 'u', '1', '\\']
+    assert Properties.parse(latin).get("a") == .Some("\u{e9}u1")
+}
+
+test "properties write as the real server does" {
+    let properties = Properties.parse(std.bytes.of_str("white-list=false\nlevel-type=minecraft\\:flat"))
+    properties.set("motd", " A = B # \\\n")
+    let text = properties.text(1_798_020_715)
+    assert text == "#Minecraft server properties\n#Wed Dec 23 10:11:55 UTC 2026\nlevel-type=minecraft\\:flat\nmotd=\\ A \\= B \\# \\\\\\n\nwhite-list=false\n"
+    let again = Properties.parse(std.bytes.of_str(text))
+    assert again.get("motd") == .Some(" A = B # \\\n")
+}
