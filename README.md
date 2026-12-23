@@ -27,8 +27,9 @@ players carry is not saved yet. Stop the server with Ctrl-C or SIGTERM, so that 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
 is only read, never run. The same seed gives the same land, caves, ores, plants and trees as in
-vanilla, and the same villages, outposts, ancient cities, trial chambers, trail ruins and camps. Other
-structures, such as strongholds and mineshafts, are still to come.
+vanilla, and the same villages, outposts, ancient cities, trial chambers, trail ruins, camps, igloos,
+shipwrecks, ocean ruins and buried treasure. Other structures, such as strongholds and mineshafts, are
+still to come.
 
 ```sh
 ./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026

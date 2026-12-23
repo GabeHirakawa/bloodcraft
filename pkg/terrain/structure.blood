@@ -39,6 +39,21 @@ priv enum Plan {
     /// One whose biomes this dimension does not have.
     Never
     Jigsaw { plan: JigsawPlan }
+    Igloo { top: u32, middle: u32, bottom: u32 }
+    /// `height` is where to start looking down for ground.
+    NetherFossil { height: HeightProvider, fossils: Vec<u32> }
+    Shipwreck { is_beached: bool, wrecks: Vec<u32> }
+    OceanRuin { ruins: RuinPlan }
+    BuriedTreasure
+}
+
+/// Ruins on the bottom of the sea. Each is one or more buildings in the same place, one for each layer.
+priv struct RuinPlan {
+    small: Vec<Vec<u32>>
+    large: Vec<Vec<u32>>
+    large_share: f32
+    /// How many of the large ones have small ones around them.
+    cluster_share: f32
 }
 
 /// Buildings that connect at their jigsaw blocks, starting from one in the middle.
@@ -181,9 +196,17 @@ priv fn read_structure(
     }
     let step = step_named(json.field("step")?.as_str()?)?
     // The buildings of what never starts here would only take time and memory.
-    let plan: Plan = if !fits { .Never } else if local_name(json.field("type")?.as_str()?) == "jigsaw" {
-        .Jigsaw { plan: read_jigsaw_plan(mut l, json)? }
-    } else { .Unknown }
+    let plan: Plan = if !fits { .Never } else {
+        match local_name(json.field("type")?.as_str()?) {
+            "jigsaw" => .Jigsaw { plan: read_jigsaw_plan(mut l, json)? }
+            "igloo" => load_igloo(mut l, data)?
+            "nether_fossil" => load_nether_fossil(mut l, data, json)?
+            "shipwreck" => load_shipwreck(mut l, data, json.field("is_beached")?.as_bool()?)?
+            "ocean_ruin" => load_ocean_ruin(mut l, data, json)?
+            "buried_treasure" => .BuriedTreasure
+            _ => .Unknown
+        }
+    }
     Structure { name: name.clone(), biomes, step, turn: 0, ground, plan }
 }
 
@@ -285,7 +308,7 @@ priv fn read_pool(mut l: StructureLoader, data: WorldgenData, json: std.json.Cur
     let items = json.field("elements")?
     while items.next_elem()? is .Some(item) {
         let element = read_element(mut l, data, item.field("element")?)?
-        if element_bounds(l.made, element, .None) is .Some(bounds) {
+        if element_bounds(l.made, element, Stance {}) is .Some(bounds) {
             pool.tallest = std.num.max(pool.tallest, bounds.max.y - bounds.min.y + 1)
         }
         for _ in 0..read_ranged(item.field("weight")?, 1, 150)? { pool.choices.push(element) }
@@ -301,14 +324,7 @@ priv fn read_element(mut l: StructureLoader, data: WorldgenData, json: std.json.
     let made: ElementKind = match kind {
         "single_pool_element" | "legacy_single_pool_element" => {
             let name = json.field("location")?.as_str()?
-            let template = l.templates.id(name)
-            // The number is new if there is no such template yet.
-            if template.to_u64() == l.made.templates.len() {
-                // Vanilla's own data names a wall that has no file. It counts as a building of nothing.
-                l.made.templates.push(if data.has_template(name) { load_template(data, name, false)? } else {
-                    Template { width: 0, height: 0, depth: 0, palettes: [] }
-                })
-            }
+            let template = template_named(mut l, data, name)?
             let joints: Vec<Vec<Joint>> = []
             for palette in l.made.templates[template.to_u64()].joints.clone() {
                 let all: Vec<Joint> = []
@@ -343,21 +359,33 @@ priv fn read_element(mut l: StructureLoader, data: WorldgenData, json: std.json.
     (l.made.elements.len() - 1).to_u32()
 }
 
-/// The box that an element fills when it stands at the origin, or nothing if it has none.
-priv fn element_bounds(s: Structures, element: u32, turn: QuarterTurn) -> Option<Bounds> {
+/// The number of a template, which is loaded if it is not yet.
+priv fn template_named(mut l: StructureLoader, data: WorldgenData, name: str) -> u32 fails { DataError } {
+    let template = l.templates.id(name)
+    if template.to_u64() == l.made.templates.len() {
+        // Vanilla's own data names a wall that has no file. It counts as a building of nothing.
+        l.made.templates.push(if data.has_template(name) { load_template(data, name, false)? } else {
+            Template { width: 0, height: 0, depth: 0, palettes: [] }
+        })
+    }
+    template
+}
+
+/// The box that an element fills when its corner is at the origin, or nothing if it has none.
+priv fn element_bounds(s: Structures, element: u32, stance: Stance) -> Option<Bounds> {
     let origin = world.BlockPos { x: 0, y: 0, z: 0 }
     match s.elements[element.to_u64()].kind {
         .Nothing => .None
         .Building { template, .. } => {
             let t = s.templates[template.to_u64()]
-            let far = Stance { turn }.move_place(world.BlockPos { x: t.width - 1, y: t.height - 1, z: t.depth - 1 })
-            .Some(Bounds.around(origin, far))
+            let far = stance.move_place(world.BlockPos { x: t.width - 1, y: t.height - 1, z: t.depth - 1 })
+            .Some(Bounds.around(stance.move_place(origin), far))
         }
         .Feature { .. } => .Some(Bounds { min: origin, max: origin })
         .Several { parts } => {
             let all: Option<Bounds> = .None
             for part in parts {
-                let .Some(bounds) = element_bounds(s, part, turn) else { continue }
+                let .Some(bounds) = element_bounds(s, part, stance) else { continue }
                 all = .Some(if all is .Some(known) { known.joined(bounds) } else { bounds })
             }
             all
