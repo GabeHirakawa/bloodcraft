@@ -8,16 +8,33 @@ priv const OVERWORLD: str = "minecraft:overworld"
 
 /// Ticks between questions whether a client still answers.
 priv const PING_EVERY: u64 = 15 * TICKS_PER_SECOND
+/// Ticks until the disk is asked again for what it refused.
+priv const RETRY_EVERY: u64 = 5 * TICKS_PER_SECOND
+/// Ticks between saves of the players and the state of the world.
+priv const SAVE_EVERY: u64 = 30 * TICKS_PER_SECOND
 /// Ticks between looks for chunks that nobody sees.
 priv const UNLOAD_EVERY: u64 = 10 * TICKS_PER_SECOND
 
 pub struct Game {
-    config: Config
+    pub config: Config
     pub chunks: ChunkStore
     pub players: Vec<Player>
     pub entities: Entities
+    pub containers: Containers
     /// For the network task, in order.
     pub outbox: Vec<ToNetwork>
+    /// Who may join and who may do what.
+    pub access: admin.Access
+    pub properties: admin.Properties
+    /// For the storage task, in order.
+    pub files: Vec<FileJob>
+    /// Whether the storage task is reading the whitelist, and what commands did to it since.
+    pub awaits_whitelist: bool
+    pub whitelist_edits: Vec<WhitelistEdit>
+    /// Lines for the console.
+    pub console: Vec<str>
+    /// The time in seconds since 1970. The game loop sets it before every tick.
+    pub now: i64
     pub rules: world.GameRules
     pub difficulty: world.Difficulty
     /// Where players appear who have no place of their own.
@@ -29,27 +46,64 @@ pub struct Game {
     pub weather: Weather
     commands: Commands
     random: std.rand.Rng
+    /// For the disk task, in order.
+    pub disk: Vec<DiskJob>
+    /// Players whose saves the disk task is reading.
+    arriving: Vec<NewPlayer>
+    /// Ends the server after this tick, as `/stop` does.
+    pub stopping: bool
+    /// What the save holds besides the fields here.
+    level: anvil.Level
+    /// The same for clocks, of which there may be more than this server knows.
+    saved_clocks: Vec<anvil.Clock>
     /// Ticks since the world began.
     age: u64
     next_entity: u32
 }
 
-pub fn Game.new(config: Config) -> Game {
+pub fn Game.new(
+    config: Config,
+    move saved: WorldState,
+    move access: admin.Access = admin.Access.new(),
+    move properties: admin.Properties = admin.Properties.new(),
+) -> Game {
+    let WorldState { level, clocks, weather, rules } = move saved
+    if !level.initialized {
+        level.initialized = true
+        level.game_mode = config.mode
+        level.difficulty = config.difficulty
+        level.spawn = anvil.Spawn { pos: config.spawn.block(), ..level.spawn }
+    }
+    let at = level.spawn.pos
+    let age = std.num.max(level.game_time, 0).to_u64()
     Game {
         config: config.clone()
         chunks: ChunkStore.new(config.compression_threshold)
         players: []
         entities: Entities.new(config.seed)
+        containers: Containers.new()
         outbox: []
-        rules: world.GameRules.new()
-        difficulty: config.difficulty
-        spawn: config.spawn
-        spawn_turn: world.Rotation { yaw: 0.0, pitch: 0.0 }
-        clocks: Vec.filled(gamedata.registry.WORLD_CLOCK.len().to_u64(), Clock.new())
-        weather: Weather.new()
+        access
+        properties
+        files: []
+        awaits_whitelist: false
+        whitelist_edits: []
+        console: []
+        now: 0
+        rules
+        difficulty: level.difficulty
+        spawn: middle(at)
+        spawn_turn: level.spawn.rotation
+        clocks: load_clocks(clocks)
+        weather: Weather.load(weather)
         commands: Commands.new()
         random: std.rand.seeded(config.seed)
-        age: 0
+        disk: []
+        arriving: []
+        stopping: false
+        level
+        saved_clocks: clocks
+        age
         next_entity: 1
     }
 }
@@ -59,7 +113,7 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     game.age += 1
     for message in move messages {
         match move message {
-            .Joined(player) => game.join(move player),
+            .Joined(player) => game.await_save(move player),
             .Packet { from_, packet } => {
                 if game.find(from_) is .Some(who) && !game.players[who].leaving {
                     game.handle(who, move packet, now_ms)
@@ -69,28 +123,97 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
         }
     }
     game.tick_sky()
+    game.tick_players()
     game.tick_mining()
     game.tick_entities()
-    game.send_block_changes()
     game.check_windows()
+    game.send_block_changes()
     game.send_slots()
     game.show_equipment()
     game.track_players()
     game.track_entities()
     game.bury_entities()
     for player in mut game.players {
+        player.view.claim_chunks(mut game.chunks)
         player.view.send_chunks(mut game.chunks, mut player.out)
     }
     game.check_pings(now_ms)
-    if game.age % UNLOAD_EVERY == 0 { game.unload_chunks() }
+    game.save_and_unload()
     game.flush()
 }
 
-/// Sends every player away. Call `tick` no more after this.
-pub fn Game.stop(mut game: Game) {
-    for i in 0..game.players.len() {
-        game.kick(i, protocol.Text.translated("multiplayer.disconnect.server_shutdown"))
+/// Every chunk in turn, and the rest now and then, so that a crash costs little.
+priv fn Game.save_and_unload(mut game: Game) {
+    game.chunks.autosave()
+    if game.age % RETRY_EVERY == 0 { game.chunks.retry() }
+    if game.age % UNLOAD_EVERY == 0 { game.chunks.unload() }
+    if game.age % SAVE_EVERY == 0 { game.save_players_and_level() }
+}
+
+/// Queues saves for everything that changed, as `/save-all` does.
+pub fn Game.save_all(mut game: Game) {
+    game.chunks.save_all()
+    game.save_players_and_level()
+}
+
+priv fn Game.save_players_and_level(mut game: Game) {
+    for i in 0..game.players.len() { game.save_player(i) }
+    game.save_level()
+}
+
+priv fn Game.save_player(mut game: Game, who: u64) {
+    // Saved when they were told to leave. The same player may be back since, with a newer save.
+    if game.players[who].leaving { return }
+    game.disk.push(.SavePlayer { id: game.players[who].profile.id, player: game.players[who].to_saved() })
+}
+
+priv fn Game.save_level(mut game: Game) {
+    let level = game.level.clone()
+    level.difficulty = game.difficulty
+    level.spawn.pos = game.spawn.block()
+    level.game_time = game.time()
+    level.spawn.rotation = game.spawn_turn
+    game.disk.push(.SaveLevel { state: WorldState {
+        level
+        clocks: save_clocks(game.clocks, game.saved_clocks)
+        weather: game.weather.save()
+        rules: game.rules.clone()
+    } })
+}
+
+/// Takes in what the disk task finished.
+pub fn Game.install(mut game: Game, move result: DiskResult) {
+    match move result {
+        .ChunkSaved(pos) => game.chunks.saved(pos),
+        .ChunkFailed(chunk) => game.chunks.save_failed(chunk),
+        .PlayerLoaded { who, player } => {
+            if game.take_arriving(who) is .Some(arrived) {
+                // Someone may have banned them since.
+                if game.access.refusal(arrived.profile.id, arrived.address, false, game.now) is .Some(reason) {
+                    game.turn_away(who, refusal_text(reason))
+                } else {
+                    game.join(arrived, player)
+                }
+            }
+        }
+        // Comes only once the game is over.
+        .Finished(_) => (),
+        .PlayerDamaged(who) => {
+            if game.take_arriving(who) is .Some(_) {
+                game.turn_away(who, protocol.Text.literal(
+                    "The server cannot read your saved data. Its owner finds the reason in the log.",
+                ))
+            }
+        }
     }
+}
+
+/// Sends every player away and queues saves for everything. Call `tick` no more after this.
+pub fn Game.stop(mut game: Game) {
+    let reason = protocol.Text.translated("multiplayer.disconnect.server_shutdown")
+    for i in 0..game.players.len() { game.kick(i, reason) }
+    for player in move std.mem.replace(mut game.arriving, []) { game.turn_away(player.connection, reason) }
+    game.save_all()
     game.flush()
 }
 
@@ -101,12 +224,14 @@ pub fn Game.find(game: Game, who: ConnectionId) -> Option<u64> {
 /// Tells a player why they must go. The game forgets them when the network task reports `Left`.
 pub fn Game.kick(mut game: Game, who: u64, reason: protocol.Text) {
     if game.players[who].leaving { return }
+    game.save_player(who)
     game.players[who].out.disconnect(reason)
     game.players[who].leaving = true
 }
 
 /// Shows a line in everybody's chat.
 pub fn Game.announce(mut game: Game, text: protocol.Text) {
+    game.log(text)
     let packets = game.packets()
     packets.message(text)
     for player in mut game.players { player.out.append(packets) }
@@ -125,51 +250,86 @@ pub fn Game.send_to_watchers(mut game: Game, entity: u32, packets: protocol.Pack
     }
 }
 
-priv fn Game.join(mut game: Game, move who: NewPlayer) {
-    // The same player again, perhaps from another computer: the newer connection wins.
-    for i in 0..game.players.len() {
-        if game.players[i].profile.id == who.profile.id {
-            game.kick(i, protocol.Text.translated("multiplayer.disconnect.duplicate_login"))
-        }
+/// Appends packets to every player who has the chunk.
+pub fn Game.send_to_viewers_of(mut game: Game, chunk: world.ChunkPos, packets: protocol.Packets) {
+    for player in mut game.players {
+        if player.view.has(chunk) { player.out.append(packets) }
     }
-    // The network task refuses most of these sooner, but it hears of new players late, so several who
-    // log in at once all come this far.
-    if game.players.count({ player => !player.leaving }) >= game.config.max_players.to_u64() {
-        let refusal = game.packets()
-        refusal.disconnect(protocol.Text.translated("multiplayer.disconnect.server_full"))
-        game.outbox.push(.Send { to: who.connection, wire: refusal.take_wire() })
-        game.outbox.push(.Close(who.connection))
+}
+
+/// Plays a sound for everyone near enough to hear it, except perhaps one player whose client plays
+/// it by itself.
+pub fn Game.play_sound(mut game: Game, sound: protocol.Sound, except: Option<u64> = .None) {
+    let range = 16.0 * std.f64.max(sound.volume.to_f64(), 1.0)
+    let packets = game.packets()
+    packets.sound(protocol.Sound { seed: game.entities.random.next(), ..sound })
+    for i in 0..game.players.len() {
+        if except == .Some(i) { continue }
+        if physics.distance_squared(game.players[i].position, sound.at) > range * range { continue }
+        game.players[i].out.append(packets)
+    }
+}
+
+/// Sends away someone who is not in the game yet.
+priv fn Game.turn_away(mut game: Game, who: ConnectionId, reason: protocol.Text) {
+    let refusal = game.packets()
+    refusal.disconnect(reason)
+    game.outbox.push(.Send { to: who, wire: refusal.take_wire() })
+    game.outbox.push(.Close(who))
+}
+
+/// Has a new player's save read. They join when it is there.
+priv fn Game.await_save(mut game: Game, move who: NewPlayer) {
+    // The network task refuses most of these sooner, but it hears of new players and bans late, so some
+    // come this far.
+    let id = who.profile.id
+    let others = game.players.count({ player => !player.leaving && player.profile.id != id })
+        + game.arriving.count({ player => player.profile.id != id })
+    let is_full = others >= game.config.max_players.to_u64()
+    if game.access.refusal(id, who.address, is_full, game.now) is .Some(reason) {
+        game.turn_away(who.connection, refusal_text(reason))
         return
     }
+    // The same player again, perhaps from another computer: the newer connection wins. The older one
+    // is saved now, before the save is read.
+    let duplicate = protocol.Text.translated("multiplayer.disconnect.duplicate_login")
+    for i in 0..game.players.len() {
+        if game.players[i].profile.id == who.profile.id { game.kick(i, duplicate) }
+    }
+    if game.arriving.find_index({ other => other.profile.id == who.profile.id }) is .Some(at) {
+        if game.arriving.try_remove(at) is .Some(older) { game.turn_away(older.connection, duplicate) }
+    }
+    game.disk.push(.LoadPlayer { who: who.connection, id: who.profile.id })
+    game.arriving.push(who)
+}
+
+/// Someone whose save was asked for, unless they are gone again.
+priv fn Game.take_arriving(mut game: Game, who: ConnectionId) -> Option<NewPlayer> {
+    let .Some(at) = game.arriving.find_index({ player => player.connection == who }) else { return .None }
+    game.arriving.try_remove(at)
+}
+
+priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.SavedPlayer>) {
     let config = game.config.clone()
     let entity = game.next_entity
     game.next_entity += 1
     let player = Player.new(
-        move who, entity, config.mode, game.spawn, config.view_distance, config.compression_threshold, game.age,
+        move who, entity, game.level.game_mode, game.spawn, config.view_distance, config.compression_threshold, game.age,
     )
+    player.rotation = game.spawn_turn
+    if saved.take() is .Some(returning) { player.restore(returning) }
     player.out.join(protocol.Join {
         entity
-        mode: player.mode
         dimensions: [OVERWORLD]
-        dimension: OVERWORLD
-        dimension_type: gamedata.registry.DIMENSION_TYPE.id_of(OVERWORLD) ?? 0
         max_players: config.max_players
         view_distance: player.view.radius
         simulation_distance: player.view.radius
-        flat: config.flat
-        sea_level: if config.flat { -63 } else { 63 }
         online_mode: false
+        arrival: game.arrival(player)
     })
-    player.out.abilities(player.mode, player.flying)
-    player.out.difficulty(game.difficulty)
-    player.out.select_slot(player.slot)
-    player.rotation = game.spawn_turn
-    player.teleport_to(game.spawn)
-    player.out.default_spawn(OVERWORLD, game.spawn.block(), game.spawn_turn)
-    game.show_sky(mut player.out)
-    player.out.health(20.0, 20, 5.0)
-    player.show_experience()
-    player.out.wait_for_chunks()
+    let place = player.position
+    player.teleport_to(place)
+    player.out.append(game.surroundings(player))
     player.out.view_center(player.view.center)
 
     let arrival = game.packets()
@@ -182,16 +342,44 @@ priv fn Game.join(mut game: Game, move who: NewPlayer) {
     player.out.append(arrival)
     let name = player.profile.name.clone()
     game.players.push(move player)
-    // Nobody is an operator until the server has a list of them.
-    game.set_level(game.players.len() - 1, 0)
+    let last = game.players.len() - 1
+    game.set_level(last, game.access.level_of(game.players[last].profile.id))
     game.announce(protocol.Text.translated("multiplayer.player.joined", [protocol.Text.literal(name)])
         .with_color(.Yellow))
     game.outbox.push(.Online(game.players.len().to_u32()))
 }
 
+/// The world as a player enters it, on joining and after death.
+pub fn Game.arrival(game: Game, player: Player) -> protocol.Arrival {
+    protocol.Arrival {
+        mode: player.mode
+        dimension: OVERWORLD
+        dimension_type: gamedata.registry.DIMENSION_TYPE.id_of(OVERWORLD) ?? 0
+        flat: game.config.flat
+        sea_level: if game.config.flat { -63 } else { 63 }
+        died_at: player.vitals.died_at
+    }
+}
+
+/// What a client must know once its player is in the world.
+pub fn Game.surroundings(game: Game, player: Player) -> protocol.Packets {
+    let out = game.packets()
+    out.abilities(player.mode, player.flying)
+    out.difficulty(game.difficulty)
+    out.select_slot(player.slot)
+    out.default_spawn(OVERWORLD, game.spawn.block(), game.spawn_turn)
+    game.show_sky(mut out)
+    out.experience(player.vitals.progress, player.vitals.level, player.vitals.total_experience)
+    out.wait_for_chunks()
+    out
+}
+
 priv fn Game.leave(mut game: Game, connection: ConnectionId) {
+    let _ = game.take_arriving(connection)
     let .Some(at) = game.find(connection) else { return }
+    game.save_player(at)
     let .Some(gone) = game.players.try_remove(at) else { return }
+    gone.view.release_chunks(mut game.chunks)
     let departure = game.packets()
     departure.remove_entities([gone.entity])
     game.send_to_watchers(gone.entity, departure)
@@ -214,10 +402,7 @@ priv fn Game.send_block_changes(mut game: Game) {
         let .Some(state) = game.chunks.block(pos) else { continue }
         let packets = game.packets()
         packets.block_update(pos, state)
-        let chunk = pos.chunk()
-        for player in mut game.players {
-            if player.view.has(chunk) { player.out.append(packets) }
-        }
+        game.send_to_viewers_of(pos.chunk(), packets)
     }
     for player in mut game.players {
         if player.block_sequence.take() is .Some(sequence) { player.out.block_changed_ack(sequence) }
@@ -237,13 +422,9 @@ priv fn Game.check_pings(mut game: Game, now_ms: u64) {
     }
 }
 
-priv fn Game.unload_chunks(mut game: Game) {
-    let players = game.players.view_of()
-    game.chunks.unload { pos => players.any({ player => player.view.contains(pos) }) }
-}
-
-/// Hands this tick's packets to the network task.
+/// Hands out this tick's packets, and work for the other tasks.
 priv fn Game.flush(mut game: Game) {
+    game.chunks.queue_work(mut game.disk, game.time())
     for player in mut game.players {
         if !player.out.is_empty() {
             game.outbox.push(.Send { to: player.connection, wire: player.out.take_wire() })
@@ -251,5 +432,8 @@ priv fn Game.flush(mut game: Game) {
         }
     }
 }
+
+/// Ticks since the world began.
+pub fn Game.time(game: Game) -> i64 { game.age.to_i64() }
 
 pub fn Game.view_distance(game: Game) -> u32 { game.config.view_distance }

@@ -46,10 +46,10 @@ PROPERTIES = {
     "simulation-distance": "6",
 }
 
-BLOCKS = ("air", "cave_air", "void_air", "stone", "crafting_table")
+BLOCKS = ("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box")
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
-    "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull"
+    "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box"
 ).split()
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
@@ -117,8 +117,16 @@ def extract(directory: Path) -> None:
         "cover_states": states(COVER),
         "items": {name: registry("item", name) for name in ITEMS},
         "components": {"damage": registry("data_component_type", "damage")},
-        "menus": {"crafting": registry("menu", "crafting")},
+        "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box")},
+        "block_entities": {"chest": registry("block_entity_type", "chest")},
         "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
+        **{
+            field: {
+                name.removeprefix("minecraft:"): entry["protocol_id"]
+                for name, entry in reports["registries"][key(registry_name)]["entries"].items()
+            }
+            for field, registry_name in (("argument_types", "command_argument_type"), ("suggestion_types", "command_suggestion_type"))
+        },
     }
     Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
 
@@ -133,10 +141,12 @@ def wait_until_open(server: subprocess.Popen[bytes], log: Path) -> None:
     raise SystemExit(f"the official server did not start in {START_TIMEOUT} s:\n{log.read_text()[-3000:]}")
 
 
-def run(directory: Path, world: str, seed: int, command: list[str]) -> int:
+def run(directory: Path, world: str, mode: str, seed: int, command: list[str]) -> int:
     jar = download(directory)
     (directory / "eula.txt").write_text("eula=true\n")
-    properties = {**PROPERTIES, "level-type": f"minecraft\\:{world}", "level-seed": str(seed)}
+    properties = {**PROPERTIES, "level-type": f"minecraft\\:{world}", "level-seed": str(seed), "gamemode": mode}
+    if mode == "survival":
+        properties["difficulty"] = "easy"  # On peaceful, players heal too fast to look at.
     (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in properties.items()))
     shutil.rmtree(directory / WORLD, ignore_errors=True)  # Every run starts afresh.
     log = directory / "server.log"
@@ -168,6 +178,7 @@ def main() -> int:
         "--world", choices=("flat", "normal"), default="flat",
         help="normal terrain has the mixed blocks and biomes that a flat world never sends",
     )
+    parser.add_argument("--mode", choices=("creative", "survival"), default="creative", help="which scenarios to run")
     parser.add_argument("--seed", type=int, default=1, help="the world seed (default: %(default)s)")
     parser.add_argument("command", nargs="*", help="for run: the command to run while the server is up")
     options = parser.parse_args()
@@ -177,8 +188,8 @@ def main() -> int:
         return 0
     if not options.accept_eula:
         parser.error("run needs --accept-eula")
-    default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}"]
-    return run(options.directory, options.world, options.seed, options.command or default)
+    default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}", "--mode", options.mode]
+    return run(options.directory, options.world, options.mode, options.seed, options.command or default)
 
 
 if __name__ == "__main__":

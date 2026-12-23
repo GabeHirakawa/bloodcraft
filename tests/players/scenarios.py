@@ -23,11 +23,18 @@ class Target:
 
 
 Scenario = Callable[[Target], Awaitable[None]]
-SCENARIOS: dict[str, Scenario] = {}
+#: By the game mode that the server must give new players.
+MODES: dict[str, dict[str, Scenario]] = {"creative": {}, "survival": {}}
+SCENARIOS = MODES["creative"]
 
 
 def scenario(run: Scenario) -> Scenario:
     SCENARIOS[run.__name__] = run
+    return run
+
+
+def survival_scenario(run: Scenario) -> Scenario:
+    MODES["survival"][run.__name__] = run
     return run
 
 
@@ -127,9 +134,12 @@ async def movement(target: Target) -> None:
         assert player.position is not None
         x, y, z = player.position
         old_center = player.chunk_center
-        player.fly()
-        await player.walk_to(x, y + 40, z)
-        await player.walk_to(x + 33, y + 40, z, step=0.8)
+        columns = [(int((x + dx) // 1), int((z + dz) // 1)) for dx in range(-8, 36) for dz in range(-8, 9)]
+        await player.wait_for(lambda: all((cx >> 4, cz >> 4) in player.chunks for cx, cz in columns), "the way's chunks", 30)
+        # Spawn may lie at the foot of a mountain.
+        height = max(player.chunks[cx >> 4, cz >> 4].top(cx, cz) for cx, cz in columns) + 5
+        await _rise(player, height)
+        await player.walk_to(x + 33, height, z, step=0.8)
         assert old_center is not None
         expected = (int((x + 33) // 16), old_center[1])
         await player.wait_for(lambda: player.chunk_center == expected, f"the view to centre on {expected}")
@@ -150,6 +160,42 @@ async def chat(target: Target) -> None:
         await bob.settle(0.3)
         seen = sum(text in line.text for line in bob.chat)
         expect(seen == 1, f"bob saw the message {seen} times")
+
+
+@scenario
+async def commands(target: Target) -> None:
+    """A player without permissions is offered, and may run, only everyone's commands."""
+    async with target.player("alice") as alice, target.player("bob") as bob:
+        tree = await alice.wait_for(lambda: alice.commands, "the list of commands")
+        expect({"help", "list", "me", "msg"} <= tree.names(), f"commands are missing: {tree.names()}")
+        expect(not {"op", "gamemode", "stop"} & tree.names(), f"a player is offered {tree.names()}")
+        # Clients complete such an argument with the names in their tab list.
+        expect(tree.find("msg", "targets").argument == "entity", "msg does not take a player")
+        expect(tree.find("tell", "targets", "message").executable, "tell does not lead to msg")
+
+        def system_lines() -> list[str]:
+            return [line.text for line in alice.chat if line.kind == "system"]
+
+        alice.command("list")
+        await alice.wait_for(lambda: [text for text in system_lines() if alice.name in text and bob.name in text], "the list")
+        before = len(system_lines())
+        alice.command("gamemode survival")
+        await alice.wait_for(lambda: len(system_lines()) > before, "a refusal")
+        await alice.settle(0.2)
+        expect(alice.game_mode == 1, "a player without permissions changed their game mode")
+
+
+@scenario
+async def private_message(target: Target) -> None:
+    """A private message reaches its target and nobody else."""
+    async with target.player("alice") as alice, target.player("bob") as bob, target.player("eve") as eve:
+        text = f"secret {secrets.token_hex(4)}"
+        alice.command(f"msg {bob.name} {text}")
+        lines = await bob.wait_for(lambda: [line for line in bob.chat if text in line.text], "the message")
+        expect(alice.name in lines[0].sender + lines[0].text, f"message has no sender: {lines[0]}")
+        await alice.wait_for(lambda: [line for line in alice.chat if text in line.text], "a copy for the sender")
+        await eve.settle(0.3)
+        expect(not any(text in line.text for line in eve.chat), "a private message reached someone else")
 
 
 @scenario
@@ -231,11 +277,13 @@ async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, f
     raise AssertionError(f"the entity still moves, at {entity.position}")
 
 
-def _clearing(player: Player) -> Position:
+async def _clearing(player: Player) -> Position:
     """The nearest three by three blocks of level ground under the open sky, out of reach of the
     players who stand around."""
     assert player.position is not None
     px, _, pz = (int(part // 1) for part in player.position)
+    around = [((px >> 4) + dx, (pz >> 4) + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+    await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
 
     def top(x: int, z: int) -> int | None:
         chunk = player.chunks.get((x >> 4, z >> 4))
@@ -250,18 +298,49 @@ def _clearing(player: Player) -> Position:
     ]
     for x, z in sorted(columns, key=lambda at: (at[0] - px) ** 2 + (at[1] - pz) ** 2):
         y = top(x, z)
-        around = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
-        if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.GROUND_STATES for at in around):
+        square = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
+        if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.GROUND_STATES for at in square):
             return x, y, z
     raise AssertionError("no level ground near spawn")
+
+
+def _way_out(player: Player) -> list[tuple[int, int]] | None:
+    """The columns to pass, at the height where the player is, to stand under the open sky. None if
+    no way leads there through the chunks that have arrived."""
+    assert player.position is not None
+    x, y, z = (int(part // 1) for part in player.position)
+    free = protocol.AIR_STATES | protocol.COVER_STATES
+    ways = [[(x, z)]]
+    seen = {(x, z)}
+    for way in ways:
+        cx, cz = way[-1]
+        chunk = player.chunks.get((cx >> 4, cz >> 4))
+        top = chunk.top(cx, cz) if chunk else None
+        if top is not None and top <= y:
+            return way
+        for column in ((cx + 1, cz), (cx - 1, cz), (cx, cz + 1), (cx, cz - 1)):
+            if column in seen or not all(player.block((column[0], level, column[1])) in free for level in (y, y + 1)):
+                continue
+            seen.add(column)
+            ways.append([*way, column])
+    return None
+
+
+async def _rise(player: Player, height: float) -> None:
+    """Straight up, once no tree hangs overhead."""
+    assert player.position is not None
+    player.fly()
+    y = player.position[1]
+    for x, z in await player.wait_for(lambda: _way_out(player), f"a way to the open sky from {player.position}"):
+        await player.walk_to(x + 0.5, y, z + 0.5)
+    await player.walk_to(player.position[0], height, player.position[2], step=0.8)
 
 
 async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
     """Over the trees and hills, then down."""
     assert player.position is not None
     height = max(y, player.position[1]) + 25
-    player.fly()
-    await player.walk_to(player.position[0], height, player.position[2], step=0.9)
+    await _rise(player, height)
     await player.walk_to(x, height, z, step=0.9)
     await player.walk_to(x, y, z, step=0.9)
 
@@ -270,11 +349,7 @@ async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
 async def dropped_items(target: Target) -> None:
     """A thrown stack falls and lies where everyone sees it, until someone comes for it."""
     async with target.player("catcher") as catcher, target.player("thrower") as thrower:
-        assert catcher.position is not None
-        cx, cz = int(catcher.position[0] // 16), int(catcher.position[2] // 16)
-        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
-        await catcher.wait_for(lambda: all(pos in catcher.chunks for pos in around), "the chunks around", 30)
-        x, ground, z = _clearing(catcher)
+        x, ground, z = await _clearing(catcher)
         await asyncio.gather(
             _fly_to(thrower, x + 0.5, ground + 7, z + 0.5), _fly_to(catcher, x + 0.5, ground + 12, z + 0.5)
         )
@@ -303,13 +378,77 @@ async def stays_connected(target: Target) -> None:
         expect(player.received["play/keep_alive"] >= 2, f"{player.received['play/keep_alive']} keep-alives in 35 s")
 
 
+async def _face_off(attacker: Player, victim: Player) -> None:
+    """Puts one player a block and a half in front of the other, on open ground."""
+    await attacker.settle(1)
+    x, ground, z = await _clearing(attacker)
+    await asyncio.gather(
+        attacker.walk_to(x + 0.5, ground + 1, z - 0.5, lands=True), victim.walk_to(x + 0.5, ground + 1, z + 1, lands=True)
+    )
+    # This client reads chunks slowly, and what happens in a fight waits behind them.
+    seen = -1
+    while seen != (seen := len(attacker.chunks) + len(victim.chunks)):
+        await victim.settle(1)
+
+
+@survival_scenario
+async def fist_fight(target: Target) -> None:
+    """A punch costs half a heart and pushes its victim; one right after it does nothing."""
+    async with target.player("fighter") as fighter, target.player("victim") as victim:
+        await _face_off(fighter, victim)
+        assert fighter.entity_id is not None and victim.entity_id is not None
+        await victim.wait_for(lambda: victim.vitals, "the first health")
+        expect(victim.vitals[-1][:2] == (20, 20), f"players start with {victim.vitals[-1]}")
+        victim.vitals.clear()
+        fighter.attack(victim.entity_id)
+        await victim.wait_for(lambda: victim.vitals, "the damage")
+        expect(victim.vitals[0][0] == 19, f"a punch left {victim.vitals[0][0]} health")
+        await victim.wait_for(lambda: victim.pushes, "the push")
+        x, y, z = victim.pushes[0]
+        expect(abs(x) < 0.001 and abs(y - 0.3608) < 0.001 and abs(z - 0.4) < 0.001, f"the push is {victim.pushes[0]}")
+        hit = (victim.entity_id, "player_attack", fighter.entity_id)
+        for player in (fighter, victim):
+            await player.wait_for(lambda: hit in player.hits, f"the hit; saw {player.hits}")
+        await victim.settle(0.1)
+        fighter.attack(victim.entity_id)
+        await victim.settle(0.3)
+        expect(victim.hits.count(hit) == 1, f"the hasty second punch counted: {victim.hits}")
+        await victim.wait_for(lambda: victim.vitals[-1][0] == 20, "a full stomach to heal the wound")
+        print(f"  health, food and saturation went {victim.vitals}")
+
+
+@survival_scenario
+async def death_and_return(target: Target) -> None:
+    """A long fall kills, everyone reads why, and the player comes back whole."""
+    async with target.player("watcher") as watcher, target.player("jumper") as jumper:
+        await _face_off(watcher, jumper)
+        find = lambda: next((e for e in watcher.entities.values() if e.uuid == jumper.uuid), None)
+        await watcher.wait_for(find, "the other player to appear")
+        assert jumper.position is not None
+        x, y, z = jumper.position
+        await jumper.walk_to(x, y + 9, z)
+        await jumper.walk_to(x, y, z, lands=True)
+        await jumper.wait_for(lambda: jumper.vitals[-1][0] == 14, f"a nine block fall to cost six health; got {jumper.vitals}")
+        await jumper.walk_to(x, y + 30, z, step=0.9)
+        await jumper.walk_to(x, y, z, step=0.9, lands=True)
+        await jumper.wait_for(lambda: jumper.deaths, "the death screen")
+        expect(jumper.vitals[-1][0] == 0, f"died with {jumper.vitals[-1]}")
+        expect(jumper.name in jumper.deaths[0], f"the death screen says {jumper.deaths}")
+        print(f"  the death screen says {jumper.deaths[0]!r}")
+        await watcher.wait_for(lambda: any(line.text == jumper.deaths[0] for line in watcher.chat), "the news of the death")
+        await watcher.wait_for(lambda: find() is None, "the body to vanish")
+        await jumper.respawn()
+        await jumper.wait_for(lambda: jumper.vitals[-1][:2] == (20, 20), "full health")
+        await watcher.wait_for(find, "the player to come back")
+
+
 #: Runs beside the others, since it mostly waits.
 BACKGROUND = {"stays_connected"}
 
 
-async def run_one(name: str, target: Target) -> BaseException | None:
+async def run_one(run: Scenario, target: Target) -> BaseException | None:
     try:
-        await asyncio.wait_for(SCENARIOS[name](target), 120)
+        await asyncio.wait_for(run(target), 120)
     except Exception as error:
         return error
     return None
@@ -486,3 +625,76 @@ async def hands_and_armor_show(target: Target) -> None:
             async with target.player("late") as late:
                 await late.wait_for(lambda: worn(late, 1) == stack("stone"), "stone in the other hand")
                 await late.wait_for(lambda: worn(late, 5) == stack("iron_helmet"), "a helmet")
+
+
+async def _put(player: Player, name: str, ground: Position | None = None) -> Position:
+    """Places a block on the ground, near the player if not told where, and answers where it is."""
+    ground = ground or _building_site(player)
+    spot = (ground[0], ground[1] + 1, ground[2])
+    if player.block(spot) not in protocol.AIR_STATES:
+        player.dig(spot)
+        await player.wait_for(lambda: player.block(spot) == 0, f"the plant at {spot} to break")
+    player.select(8)
+    player.set_creative(44, protocol.ITEMS[name], 1)
+    player.place_on(ground)
+    await player.wait_for(lambda: player.block(spot) not in protocol.AIR_STATES, f"a {name} at {spot}")
+    player.set_creative(44, 0, 0)
+    return spot
+
+
+async def _open(player: Player, spot: Position, menu: str) -> None:
+    before = player.window
+    player.place_on(spot)
+    await player.wait_for(lambda: player.window not in (0, before) and player.window in player.windows, f"{menu} to open")
+    expect(player.window_kind == protocol.MENUS[menu], f"a window of kind {player.window_kind} opened, not {menu}")
+
+
+@scenario
+async def containers(target: Target) -> None:
+    """Two players share a chest, and its items fall out when it is broken."""
+    async with target.player("keeper") as keeper, target.player("guest") as guest:
+        for player in (keeper, guest):
+            await _clear(player)
+        # Under the open sky, where nothing is in the way of coming for the items.
+        x, ground, z = await _clearing(guest)
+        await asyncio.gather(*(_fly_to(player, x + 0.5, ground + 4, z + 0.5) for player in (keeper, guest)))
+        spot = await _put(keeper, "chest", (x, ground, z))
+        async with target.player("late") as late:
+            await late.wait_for(lambda: late.block(spot) is not None, "the chest's chunk")
+            kind = late.chunks[spot[0] >> 4, spot[2] >> 4].block_entities.get(spot)
+            expect(kind == protocol.BLOCK_ENTITIES["chest"], f"block entity {kind} at {spot}, so clients draw no chest")
+        keeper.set_creative(36, protocol.ITEMS["stone"], 10)
+        for player in (keeper, guest):
+            await _open(player, spot, "generic_9x3")
+        # The hotbar starts at 54 of this window.
+        keeper.click(54, 0, QUICK_MOVE)
+        await _expect_slots(keeper, {0: stack("stone", 10)})
+        await guest.wait_for(lambda: guest.windows[guest.window][0] == stack("stone", 10), "the stones to show")
+        guest.click(0, RIGHT)
+        await _expect_slots(guest, {0: stack("stone", 5)}, stack("stone", 5))
+        await _expect_slots(keeper, {0: stack("stone", 5)})
+        guest.click(26)
+        await _expect_slots(keeper, {0: stack("stone", 5), 26: stack("stone", 5)})
+        keeper.dig(spot)
+        for player in (keeper, guest):
+            await player.wait_for(lambda: player.window == 0, "the window to close with its chest")
+        fallen = lambda: [e for e in guest.entities.values() if e.stack and e.stack[1] == protocol.ITEMS["stone"]]
+        await guest.wait_for(lambda: sum(e.stack[0] for e in fallen() if e.stack) == 10, "ten stones to fall out")
+        # Leave none for the next scenario to trip over.
+        await guest.settle(1)
+        while fallen():
+            await _fly_to(guest, *fallen()[0].position)
+
+
+@scenario
+async def shulker_boxes(target: Target) -> None:
+    """A shulker box takes anything but other shulker boxes."""
+    async with target.player("mover") as player:
+        await _clear(player)
+        spot = await _put(player, "shulker_box")
+        player.set_creative(36, protocol.ITEMS["stone"], 10)
+        player.set_creative(37, protocol.ITEMS["shulker_box"], 1)
+        await _open(player, spot, "shulker_box")
+        for slot in (54, 55):
+            player.click(slot, 0, QUICK_MOVE)
+        await _expect_slots(player, {0: stack("stone", 10), 55: stack("shulker_box")})

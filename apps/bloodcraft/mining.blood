@@ -72,6 +72,13 @@ pub fn Game.stop_mining(mut game: Game, who: u64) {
     game.players[who].mining.now = .None
 }
 
+/// Also gives up a block that would have broken by itself in a moment. The dead finish nothing.
+pub fn Game.abandon_mining(mut game: Game, who: u64) {
+    if game.players[who].mining.late is .Some((pos, _)) { game.show_cracks(who, pos, .None) }
+    game.players[who].mining.late = .None
+    game.stop_mining(who)
+}
+
 /// Moves the cracks on, and breaks blocks whose time has come after all.
 pub fn Game.tick_mining(mut game: Game) {
     for who in 0..game.players.len() {
@@ -174,13 +181,24 @@ priv fn Game.break_block(mut game: Game, who: u64, pos: world.BlockPos) {
         game.show_real_block(who, pos)
         return
     }
+    let held = game.block_removed(pos, old)
     // The one who broke it saw and heard it already.
     let packets = game.packets()
     packets.block_break_effect(pos, old)
     for i in 0..game.players.len() {
         if i != who && game.players[i].view.has(pos.chunk()) { game.players[i].out.append(packets) }
     }
-    if creative { return }
+    if creative {
+        // Nothing drops, except a shulker box that would take its contents with it.
+        if held is .Some(storage) && !storage.is_empty() {
+            let box = items.ItemStack.new(gamedata.block_of(old).item())
+            for component in [gamedata.component.CUSTOM_NAME, gamedata.component.CONTAINER] {
+                storage.write_to(mut box, component)
+            }
+            game.drop_from_block(pos, box)
+        }
+        return
+    }
 
     // The tool counts as it was before this block wore it.
     let gets_drops = game.players[who].gets_drops(old)
@@ -188,7 +206,7 @@ priv fn Game.break_block(mut game: Game, who: u64, pos: world.BlockPos) {
     if tool is .Some(used) && gamedata.block_of(old).hardness() != 0.0 {
         game.wear_item(who, .Mainhand, used.item.mining_wear().to_u32())
     }
-    if gets_drops { game.drop_loot(who, pos, old, above, below, tool) }
+    if gets_drops { game.drop_loot(who, pos, old, above, below, tool, held) }
 }
 
 /// Damages something that a player holds or wears. Creative players' things last forever.
@@ -212,6 +230,7 @@ priv fn Game.drop_loot(
     above: Option<world.BlockState>,
     below: Option<world.BlockState>,
     tool: Option<items.ItemStack>,
+    held: Option<Storage>,
 ) {
     if !game.rules.on(.BlockDrops) { return }
     let block = gamedata.block_of(old)
@@ -229,7 +248,7 @@ priv fn Game.drop_loot(
             this: .Some(loot.Entity { kind: gamedata.entity.PLAYER })
         }
         let found = table.roll(event, mut game.entities.random)
-        for drop in found.drops { game.drop_from_block(pos, finished(drop, .Some(old))) }
+        for drop in found.drops { game.drop_from_block(pos, finished(drop, .Some(old), held)) }
     }
     if silk { return }
     let points = game.block_experience(block)
@@ -274,9 +293,12 @@ priv const EXPERIENCE: [(gamedata.Block, u32, u32); 17] = [
     (gamedata.block.SCULK_SHRIEKER, 5, 5),
 ]
 
-/// A dropped stack with what its loot table does to it. Random enchantments, maps to structures and
-/// what block entities hold have to wait until the server knows those.
-pub fn finished(drop: loot.Drop, block: Option<world.BlockState>) -> items.ItemStack {
+/// A dropped stack with what its loot table does to it. `block` and `held` are the block that dropped
+/// it and what was in it. Random enchantments and maps to structures have to wait until the server
+/// knows those.
+pub fn finished(
+    drop: loot.Drop, block: Option<world.BlockState>, held: Option<Storage> = .None,
+) -> items.ItemStack {
     let stack = items.ItemStack.new(drop.item, drop.count)
     for finish in drop.finishes {
         match finish {
@@ -310,7 +332,10 @@ pub fn finished(drop: loot.Drop, block: Option<world.BlockState>) -> items.ItemS
                 properties.push((name.clone(), value))
                 stack.components.set(.BlockState(properties))
             }
-            .EnchantRandomly(_) | .EnchantWithLevels(_, _) | .Map(_) | .DiscardWithoutMap | .FromBlockEntity(_) => (),
+            .FromBlockEntity(component) => {
+                if held is .Some(storage) { storage.write_to(mut stack, component) }
+            }
+            .EnchantRandomly(_) | .EnchantWithLevels(_, _) | .Map(_) | .DiscardWithoutMap => (),
         }
     }
     stack

@@ -17,27 +17,38 @@ priv fn settings() -> protocol.ClientSettings {
 
 priv fn joining(id: u64, name: str) -> ToGame {
     let profile = protocol.Profile { id: protocol.offline_id(name), name: name.clone(), properties: [] }
-    .Joined(NewPlayer { connection: ConnectionId { raw: id }, profile, settings: settings() })
+    .Joined(NewPlayer { connection: ConnectionId { raw: id }, address: "10.0.0.$id", profile, settings: settings() })
 }
 
 priv fn says(id: u64, move packet: protocol.PlayPacket) -> ToGame {
     .Packet { from_: ConnectionId { raw: id }, packet }
 }
 
-/// What a worker answers in a flat world.
+/// A new flat world for `config`.
+priv fn new_game(move config: Config) -> Game { Game.new(config, WorldState.new("test")) }
+
+/// What a worker answers in a flat world that was never saved.
 priv fn do_flat_job(move job: ChunkJob) -> ChunkResult {
     let source: ChunkSource = .Flat
     let pool = terrain.new_chunk_pool()
     defer terrain.release_chunk_pool(move pool)
-    do_job(move job, THRESHOLD, source, pool, mut source.maker())
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        do_job(move job, "/region", THRESHOLD, source, pool, mut source.maker())
+    }
 }
 
-/// Runs a tick and then does the workers' jobs, which arrive before the next one.
+/// Runs a tick and then does the other tasks' jobs, whose results arrive before the next one. The disk
+/// forgets everything.
 priv fn step(mut game: Game, move messages: Vec<ToGame>) {
     game.tick(move messages, game.age * 50)
-    let jobs: Vec<ChunkJob> = []
-    std.mem.swap(mut jobs, mut game.chunks.jobs)
-    for job in move jobs { game.chunks.install(do_flat_job(move job)) }
+    for job in move std.mem.replace(mut game.chunks.jobs, []) { game.chunks.install(do_flat_job(move job)) }
+    for job in move std.mem.replace(mut game.disk, []) {
+        match move job {
+            .LoadPlayer { who, .. } => game.install(.PlayerLoaded { who, player: .None }),
+            .SaveChunk { chunk, .. } => game.install(.ChunkSaved(chunk.chunk.pos)),
+            .SavePlayer { .. } | .SaveLevel { .. } | .Finish => (),
+        }
+    }
 }
 
 /// The ids of all packets for one player since the last call, which empties the outbox.
@@ -63,7 +74,7 @@ priv fn number(kind: protocol.id.PlayClientbound) -> u32 { kind.index().to_u32()
 
 /// A game with Alice (2) and Bob (3), both settled in.
 priv fn two_players() -> Game {
-    let game = Game.new(Config { compression_threshold: THRESHOLD })
+    let game = new_game(Config { compression_threshold: THRESHOLD })
     step(mut game, [joining(2, "Alice"), joining(3, "Bob")])
     step(mut game, [says(2, .TeleportAccepted(1)), says(3, .TeleportAccepted(1))])
     for _ in 0..20 {
@@ -74,13 +85,18 @@ priv fn two_players() -> Game {
 }
 
 test "a player who joins gets the world around them" {
-    let game = Game.new(Config { compression_threshold: THRESHOLD })
+    let game = new_game(Config { compression_threshold: THRESHOLD })
     step(mut game, [joining(2, "Alice")])
+    step(mut game, [])
     let first = sent_to(mut game, 2)
     assert first[0] == number(.Login)
     assert first.contains(number(.PlayerPosition))
-    step(mut game, [])
-    let chunks = sent_to(mut game, 2)
+    let chunks: Vec<u32> = []
+    for _ in 0..4 {
+        if chunks.contains(number(.LevelChunkWithLight)) { break }
+        step(mut game, [])
+        chunks = sent_to(mut game, 2)
+    }
     assert chunks.contains(number(.LevelChunkWithLight))
     // Unanswered batches hold up the rest.
     step(mut game, [])
@@ -186,6 +202,7 @@ test "a second login of the same player ends the first" {
     let game = two_players()
     step(mut game, [joining(4, "Alice")])
     assert game.players[0].leaving
+    step(mut game, [])
     assert !game.players[2].leaving
     let _ = sent_to(mut game, 3)
     step(mut game, [.Left(ConnectionId { raw: 2 })])
@@ -195,7 +212,7 @@ test "a second login of the same player ends the first" {
 }
 
 test "players who log in at once do not overfill the server" {
-    let game = Game.new(Config { compression_threshold: THRESHOLD, max_players: 1 })
+    let game = new_game(Config { compression_threshold: THRESHOLD, max_players: 1 })
     step(mut game, [joining(2, "Alice"), joining(3, "Bob")])
     assert game.players.len() == 1
     assert sent_to(mut game, 3) == [number(.Disconnect)]
@@ -210,8 +227,11 @@ test "clients that stop answering are dropped" {
 test "a view moves with its player" {
     let view = View.new(world.ChunkPos { x: 0, z: 0 }, 2)
     let store = ChunkStore.new(THRESHOLD)
+    let disk: Vec<DiskJob> = []
     let out = protocol.Packets.new(.Some(THRESHOLD))
     for _ in 0..40 {
+        view.claim_chunks(mut store)
+        store.queue_work(mut disk, 0)
         view.send_chunks(mut store, mut out)
         view.answered(64.0)
         let jobs: Vec<ChunkJob> = []
