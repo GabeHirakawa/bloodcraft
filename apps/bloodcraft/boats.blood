@@ -1,0 +1,344 @@
+/// Boats and rafts. Whoever sits in front steers with their own client; the server moves the others.
+namespace bloodcraft
+
+@derive(Copy)
+pub struct Boat {
+    knocks: Knocks = Knocks {}
+    left_paddle: bool = false
+    right_paddle: bool = false
+    /// How far each paddle is in its stroke, for the sound of it.
+    left_stroke: f32 = 0.0
+    right_stroke: f32 = 0.0
+    /// Ticks under water.
+    sunk_for: u32 = 0
+    was_in_air: bool = false
+    /// Ticks until the bubbles under it capsize it or throw it up.
+    rocks: u32 = 0
+}
+
+/// Ticks under water after which everyone falls out.
+priv const FLOODED: u32 = 60
+/// Ticks that a boat rocks on a column of bubbles.
+priv const ROCKING: u32 = 60
+/// How far a paddle goes in a tick, in radians, and where in its stroke it is heard.
+priv const STROKE: f32 = 0.3926991
+priv const SPLASH_AT: f32 = 0.7853982
+priv const TURN: f32 = 6.2831855
+/// The square of how far a client may take a boat in one move, and how far it may end up from where
+/// blocks let it go.
+priv const FASTEST_BOAT: f64 = 100.0
+priv const BOAT_LEEWAY: f64 = 0.0625
+/// How far away players place boats.
+priv const PLACING_REACH: f64 = 4.5
+
+/// Where on a boat someone sits: above its bottom, and ahead of its middle.
+@derive(Copy)
+pub struct Seat { pub height: f64, pub ahead: f64 }
+
+pub fn is_boat(kind: gamedata.EntityType) -> bool {
+    gamedata.entity_tag.BOAT.contains(kind.id) || is_chest_boat(kind)
+}
+
+pub fn is_chest_boat(kind: gamedata.EntityType) -> bool {
+    let name = kind.name()
+    name.ends_with("_chest_boat") || name.ends_with("_chest_raft")
+}
+
+/// How many fit on a boat.
+pub fn boat_room(kind: gamedata.EntityType) -> u64 { if is_chest_boat(kind) { 1 } else { 2 } }
+
+/// The seat of the rider with this number, of `count`.
+pub fn boat_seat(boat: gamedata.EntityType, nth: u64, count: u64, is_animal: bool) -> Seat {
+    let is_raft = boat == gamedata.entity.BAMBOO_RAFT || boat == gamedata.entity.BAMBOO_CHEST_RAFT
+    let height = boat.height().to_f64() * if is_raft { 0.8888889 } else { 1.0 / 3.0 }
+    let ahead: f64 = if count < 2 {
+        if is_chest_boat(boat) { 0.15 } else { 0.0 }
+    } else {
+        (if nth == 0 { 0.2 } else { -0.6 }) + (if is_animal { 0.2 } else { 0.0 })
+    }
+    Seat { height, ahead }
+}
+
+pub fn Boat.data(boat: Boat) -> Vec<protocol.EntityData> {
+    let data = boat.knocks.data()
+    data.push(protocol.EntityData { index: protocol.LEFT_PADDLE, value: .Bool(boat.left_paddle) })
+    data.push(protocol.EntityData { index: protocol.RIGHT_PADDLE, value: .Bool(boat.right_paddle) })
+    data.push(protocol.EntityData { index: protocol.BOAT_ROCKS, value: .Int(boat.rocks) })
+    data
+}
+
+/// Whether two states of a boat look different to clients.
+priv fn Boat.looks_like(a: Boat, b: Boat) -> bool {
+    a.knocks == b.knocks && a.rocks == b.rocks
+        && a.left_paddle == b.left_paddle && a.right_paddle == b.right_paddle
+}
+
+/// Puts a boat into the world, looking along `yaw`. Answers its id.
+priv fn Game.set_afloat(mut game: Game, kind: gamedata.EntityType, at: world.Vec3, yaw: f32) -> u32 {
+    let id = game.add_entity(kind, at, physics.ZERO, .Boat(Boat {}))
+    if game.entities.find(id) is .Some(place) {
+        game.entities.list[place].rotation = world.Rotation { yaw, pitch: 0.0 }
+        game.entities.list[place].head_yaw = yaw
+    }
+    id
+}
+
+/// The boat that an item turns into.
+priv fn boat_in(item: gamedata.Item) -> Option<gamedata.EntityType> {
+    if !gamedata.item_tag.BOATS.contains(item.id) && !gamedata.item_tag.CHEST_BOATS.contains(item.id) { return .None }
+    gamedata.EntityType.from_name(item.name())
+}
+
+/// Has a player put the boat in their hand where they look. Answers whether they hold one.
+pub fn Game.place_boat(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(stack) = game.players[who].item_in(hand) else { return false }
+    let .Some(kind) = boat_in(stack.item) else { return false }
+    let player = game.players[who]
+    let own = player.entity
+    let yaw = player.rotation.yaw
+    let eye = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+    let reach = if player.mode is .Creative { PLACING_REACH + 0.5 } else { PLACING_REACH }
+    let .Some(aimed) = blocks.aim(game, eye, player.rotation, reach, true) else { return true }
+    // Nobody places a boat from inside another one or a mob.
+    if game.is_crowded(gamedata.Box { min: eye, max: eye }, .Some(own)) { return true }
+    let at = physics.add(physics.corner(aimed.pos), aimed.cursor)
+    let box = physics.box_at(at, kind.width().to_f64(), kind.height().to_f64())
+    if !physics.is_free(game.chunks, box) || game.is_crowded(box, .None) { return true }
+    let _ = game.set_afloat(kind, at, yaw)
+    game.take_held(who, hand)
+    true
+}
+
+/// Whether someone or a boat is inside a box, apart from `except`.
+priv fn Game.is_crowded(game: Game, box: gamedata.Box, except: Option<u32>) -> bool {
+    game.entities_touching(box).any { id =>
+        except != .Some(id) && (game.being(id) is .Some(_) || game.kind_of(id) is .Some(kind) && is_boat(kind))
+    }
+}
+
+/// Has a dispenser set a boat afloat in front of it. Answers whether there is water for it.
+pub fn Game.dispense_boat(mut game: Game, pos: world.BlockPos, face: world.Face, item: gamedata.Item) -> Option<bool> {
+    let kind = boat_in(item)?
+    let front = pos.neighbor(face)
+    let rise = if game.has_water(front) {
+        1.0
+    } else if (game.chunks.block(front) ?? world.AIR).is_air() && game.has_water(front.neighbor(.Down)) {
+        0.0
+    } else {
+        return .Some(false)
+    }
+    let aside = 0.5625 + kind.width().to_f64() / 2.0
+    let at = physics.add(physics.corner(pos), world.Vec3 {
+        x: 0.5 + face.dx().to_f64() * aside
+        y: 0.5 + face.dy().to_f64() * 1.125 + rise
+        z: 0.5 + face.dz().to_f64() * aside
+    })
+    let ahead = world.Vec3 { x: face.dx().to_f64(), y: 0.0, z: face.dz().to_f64() }
+    let _ = game.set_afloat(kind, at, if face.is_horizontal() { yaw_of(ahead) } else { 0.0 })
+    .Some(true)
+}
+
+priv fn Game.has_water(game: Game, pos: world.BlockPos) -> bool {
+    physics.fluid_at(game.chunks, pos) is .Some(fluid) && !fluid.is_lava
+}
+
+/// A player clicks a boat to get in.
+pub fn Game.board(mut game: Game, who: u64, at: u64) -> bool {
+    let .Boat(boat) = game.entities.list[at].what else { return false }
+    let sneaks = game.players[who].posture.sneaking
+    if is_chest_boat(game.entities.list[at].kind) && (sneaks || !game.has_seat(at)) {
+        game.open_cargo(who, at)
+        return true
+    }
+    if sneaks || boat.sunk_for >= FLOODED || !game.has_seat(at) { return false }
+    game.mount(game.players[who].entity, game.entities.list[at].id)
+    true
+}
+
+/// Whether another rider fits on a boat, which nobody boards under water.
+priv fn Game.has_seat(game: Game, at: u64) -> bool {
+    let Entity { kind, body, .. } = game.entities.list[at]
+    game.entities.list[at].riders.len() < boat_room(kind)
+        && !body.depth(game.chunks, kind.eye_height().to_f64()).eyes_in_water
+}
+
+/// The boat that a player steers.
+priv fn Game.steered_by(game: Game, who: u64) -> Option<u64> {
+    let at = game.entities.find(game.players[who].vehicle?)?
+    if !(game.entities.list[at].what is .Boat(_)) { return .None }
+    if game.entities.list[at].riders[0] == game.players[who].entity { .Some(at) } else { .None }
+}
+
+pub fn Game.paddle(mut game: Game, who: u64, left: bool, right: bool) {
+    let .Some(at) = game.steered_by(who) else { return }
+    let .Boat(boat) = game.entities.list[at].what else { return }
+    if boat.left_paddle == left && boat.right_paddle == right { return }
+    game.entities.list[at].what = .Boat(Boat { left_paddle: left, right_paddle: right, ..boat })
+    game.entities.list[at].changed = true
+}
+
+/// Moves what a player steers to where their client has it, unless it cannot have come there.
+pub fn Game.steer_vehicle(mut game: Game, who: u64, to: world.Vec3, rotation: world.Rotation, on_ground: bool) {
+    if game.players[who].teleport is .Some(_) || !game.players[who].is_active() { return }
+    let .Some(at) = game.steered_by(who) else { return }
+    let body = game.entities.list[at].body
+    let position = world.Vec3 {
+        x: std.num.clamp(to.x, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+        y: std.num.clamp(to.y, -MAX_VERTICAL, MAX_VERTICAL)
+        z: std.num.clamp(to.z, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+    }
+    let way = physics.subtract(position, body.position)
+    if physics.length_squared(way) > FASTEST_BOAT || !game.can_go(body, way) {
+        game.players[who].out.vehicle_position(body.position, game.entities.list[at].rotation)
+        return
+    }
+    game.entities.list[at].body.position = position
+    game.entities.list[at].body.on_ground = on_ground
+    game.entities.list[at].rotation = turn_within_reach(rotation)
+    game.entities.list[at].head_yaw = game.entities.list[at].rotation.yaw
+    game.entities.move_index(at)
+    game.seat_riders(at)
+}
+
+/// Whether blocks let a body go this way. One that is stuck in some already may go anywhere.
+priv fn Game.can_go(game: Game, body: physics.Body, way: world.Vec3) -> bool {
+    let box = body.bounds()
+    if !physics.is_free(game.chunks, slack(box)) { return true }
+    let missing = physics.subtract(way, physics.reach(game.chunks, box, way, 0.0, body.on_ground))
+    missing.x * missing.x + missing.z * missing.z <= BOAT_LEEWAY
+        && physics.is_free(game.chunks, slack(physics.shifted(box, way)))
+}
+
+/// Clients round what they send.
+priv fn slack(box: gamedata.Box) -> gamedata.Box { physics.inflated(box, world.Vec3 { x: -0.00001, y: -0.00001, z: -0.00001 }) }
+
+pub fn Game.tick_boat(mut game: Game, at: u64, was: Boat) {
+    let boat = was
+    let body = game.entities.list[at].body
+    let footing = body.footing(game.chunks)
+    let is_sunk = footing is .Sunk(_)
+    boat.sunk_for = if is_sunk { boat.sunk_for + 1 } else { 0 }
+    if boat.sunk_for >= FLOODED { game.empty_seats(at) }
+    boat.knocks.heal()
+
+    let is_steered = game.entities.list[at].riders.len() > 0
+        && game.find_player(game.entities.list[at].riders[0]) is .Some(_)
+    if is_steered {
+        // Whoever steers has the speed too.
+        body.velocity = physics.ZERO
+    } else {
+        boat.left_paddle = false
+        boat.right_paddle = false
+        body.float(game.chunks, footing, boat.was_in_air)
+        body.advance(game.chunks)
+    }
+    boat.was_in_air = footing is .Air
+    game.entities.list[at].body = body
+    let sound: Option<u16> = match footing {
+        .Water(_) | .Sunk(_) => .Some(gamedata.sound.ENTITY_BOAT_PADDLE_WATER),
+        .Land(_) => .Some(gamedata.sound.ENTITY_BOAT_PADDLE_LAND),
+        .Air => .None,
+    }
+    let is_moving = (boat.left_paddle, boat.right_paddle)
+    game.stroke(at, is_moving.0, -1.0, sound, mut boat.left_stroke)
+    game.stroke(at, is_moving.1, 1.0, sound, mut boat.right_stroke)
+    let dives = game.rock(at, mut boat, is_steered)
+    game.entities.list[at].what = .Boat(boat)
+    if !was.looks_like(boat) { game.entities.list[at].changed = true }
+    if dives { game.empty_seats(at) }
+    if body.depth(game.chunks, 0.0).lava > 0.0 {
+        let _ = game.hurt_vehicle(at, Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+    }
+    game.meet_neighbors(at, is_steered)
+    game.seat_riders(at)
+}
+
+/// Moves a paddle on, and plays its sound where it dips in, to the side of the boat.
+priv fn Game.stroke(mut game: Game, at: u64, moves: bool, side: f64, sound: Option<u16>, mut angle: f32) {
+    if !moves {
+        angle = 0.0
+        return
+    }
+    let was = angle % TURN
+    if sound is .Some(id) && was <= SPLASH_AT && (angle + STROKE) % TURN >= SPLASH_AT {
+        let turn = radians(game.entities.list[at].rotation.yaw)
+        let from_ = game.entities.list[at].body.position
+        game.play_sound(protocol.Sound {
+            sound: id
+            source: .Neutral
+            at: world.Vec3 { x: from_.x - turn.cos() * side, y: from_.y, z: from_.z - turn.sin() * side }
+            pitch: 0.8 + 0.4 * game.entities.random.unit_f32()
+        })
+    }
+    angle = was + STROKE
+}
+
+/// Has a column of bubbles rock a boat, and after a while throw it up. Answers whether it capsizes
+/// instead, because the bubbles go down.
+priv fn Game.rock(mut game: Game, at: u64, mut boat: Boat, is_steered: bool) -> bool {
+    let Entity { id, body, .. } = game.entities.list[at]
+    let .Some(drags) = game.bubbles_under(body.bounds()) else {
+        boat.rocks = 0
+        return false
+    }
+    if boat.rocks == 0 { boat.rocks = ROCKING }
+    boat.rocks -= 1
+    if boat.rocks > 0 { return false }
+    let packets = game.packets()
+    packets.entity_event(id, if drags { .Capsizes } else { .Bounces })
+    game.send_to_watchers(id, packets)
+    if !is_steered {
+        game.entities.list[at].body.velocity.y = if drags { body.velocity.y - 0.7 } else { 0.6 }
+    }
+    drags
+}
+
+/// Whether the bubbles that break the surface in a box go down, or `.None` if there are none.
+priv fn Game.bubbles_under(game: Game, box: gamedata.Box) -> Option<bool> {
+    let low = box.min.block()
+    let high = box.max.block()
+    for x in low.x..high.x + 1 {
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let state = game.chunks.block(pos) ?? world.AIR
+                if gamedata.block_of(state) != gamedata.block.BUBBLE_COLUMN { continue }
+                let above = gamedata.facts(game.chunks.block(pos.neighbor(.Up)) ?? world.AIR)
+                if above.fluid != 0 || above.collision.len() > 0 { continue }
+                return .Some(gamedata.property(state, "drag") == .Some("true"))
+            }
+        }
+    }
+    .None
+}
+
+/// Takes on mobs that touch the boat, and pushes away whatever else is in its way.
+priv fn Game.meet_neighbors(mut game: Game, at: u64, is_steered: bool) {
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    let space = physics.inflated(body.bounds(), world.Vec3 { x: 0.2, y: -0.01, z: 0.2 })
+    for other in game.entities.touching(space) {
+        if other == at || game.entities.list[other].vehicle is .Some(_) { continue }
+        let near = game.entities.list[other].body
+        let is_ship = game.entities.list[other].what is .Boat(_)
+        if !is_ship && !(game.mob_at(other) is .Some(me) && !game.entities.mobs[me.slot].life.is_dead()) { continue }
+        if !is_ship && !is_steered && game.entities.list[other].boarding_pause == 0 && near.width < body.width
+            && !gamedata.entity_tag.CANNOT_BE_PUSHED_ONTO_BOATS.contains(game.entities.list[other].kind.id)
+            && game.has_seat(at) {
+            game.mount(game.entities.list[other].id, id)
+            continue
+        }
+        // Mobs on deck do not push.
+        let meets = if is_ship { near.position.y < body.position.y + body.height } else { near.position.y <= body.position.y }
+        if !meets { continue }
+        let push = push_between(body.position, near.position)
+        game.nudge(other, push)
+        if game.entities.list[at].riders.is_empty() { game.nudge(at, physics.scale(push, -1.0)) }
+    }
+    if !game.entities.list[at].riders.is_empty() { return }
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_present() || player.vehicle is .Some(_) || player.position.y > body.position.y { continue }
+        if !physics.overlaps(player.bounds(), space) { continue }
+        game.nudge(at, physics.scale(push_between(body.position, player.position), -1.0))
+    }
+}

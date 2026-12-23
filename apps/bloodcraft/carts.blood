@@ -1,0 +1,458 @@
+/// Minecarts: what is in them, who gets into them, and what they do besides following rails, which is in
+/// `pkg/physics`.
+namespace bloodcraft
+
+@derive(Copy)
+pub struct Cart {
+    knocks: Knocks = Knocks {}
+    /// Whether it points against the way that its rotation says.
+    flipped: bool = false
+    /// Blocks that it fell so far.
+    fallen: f64 = 0.0
+    /// Ticks until its TNT explodes, or -1 while nobody lit it, and who is to blame.
+    fuse: i32 = -1
+    lit_by: Option<u32> = .None
+    /// Whether an activator rail with power stopped its hopper.
+    is_stopped: bool = false
+    /// Ticks for which its furnace still burns, and where that pushes it.
+    fuel: u32 = 0
+    push: world.Vec3 = physics.ZERO
+}
+
+/// Where riders sit in a cart.
+pub const CART_SEAT: Seat = Seat { height: 0.1875, ahead: 0.0 }
+
+priv const CART_GRAVITY: f64 = 0.04
+priv const CART_GRAVITY_IN_WATER: f64 = 0.005
+priv const FASTEST_CART: f64 = 0.4
+priv const FASTEST_CART_IN_WATER: f64 = 0.2
+/// How much of its speed a cart keeps in a tick: empty, with a rider, and with a full chest.
+priv const KEEPS_EMPTY: f64 = 0.96
+priv const KEEPS_RIDDEN: f64 = 0.997
+priv const KEEPS_WITH_CHEST: f64 = 0.98
+/// How much more it keeps for each step that a comparator would read less than full.
+priv const KEEPS_PER_STEP: f64 = 0.001
+priv const KEEPS_IN_WATER: f64 = 0.95
+/// The square of the speed from which carts take on mobs, and from which TNT in them goes off.
+priv const FAST: f64 = 0.01
+/// How much harm it does to a cart that a rail throws its riders out.
+priv const SHAKEN_OUT: f32 = 50.0
+priv const FUEL_FROM_ITEM: u32 = 3600
+priv const MOST_FUEL: u32 = 32000
+priv const CART_FUSE: i32 = 80
+/// The least that a cart with TNT falls to go off.
+priv const LONG_DROP: f64 = 3.0
+priv const CART_TNT_POWER: f64 = 4.0
+
+pub fn is_cart(kind: gamedata.EntityType) -> bool { kind.name().ends_with("minecart") }
+
+/// The cart that an item turns into.
+priv fn cart_in(item: gamedata.Item) -> Option<gamedata.EntityType> {
+    if !item.name().ends_with("minecart") { return .None }
+    gamedata.EntityType.from_name(item.name())
+}
+
+pub fn Cart.data(cart: Cart, kind: gamedata.EntityType) -> Vec<protocol.EntityData> {
+    let data = cart.knocks.data()
+    if kind == gamedata.entity.FURNACE_MINECART {
+        data.push(protocol.EntityData { index: protocol.CART_BURNS, value: .Bool(cart.fuel > 0) })
+    }
+    data
+}
+
+pub fn Cart.from_nbt(saved: nbt.Compound) -> Cart {
+    Cart {
+        flipped: saved.get_bool("FlippedRotation") ?? false
+        fuse: (saved_number(saved, "fuse", -1.0, 32767.0) ?? -1.0).to_i32()
+        is_stopped: !(saved.get_bool("Enabled") ?? true)
+        fuel: (saved_number(saved, "Fuel", 0.0, MOST_FUEL.to_f64()) ?? 0.0).to_u32()
+        push: world.Vec3 {
+            x: saved_number(saved, "PushX", -100.0, 100.0) ?? 0.0
+            y: 0.0
+            z: saved_number(saved, "PushZ", -100.0, 100.0) ?? 0.0
+        }
+        fallen: saved_number(saved, "fall_distance", 0.0, 1.0e6) ?? 0.0
+    }
+}
+
+pub fn Cart.add_fields(cart: Cart, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    out.insert("FlippedRotation", nbt.Tag.from_bool(cart.flipped))
+    out.insert("fall_distance", .Double(cart.fallen))
+    if kind == gamedata.entity.TNT_MINECART { out.insert("fuse", .Int(cart.fuse)) }
+    if kind == gamedata.entity.HOPPER_MINECART { out.insert("Enabled", nbt.Tag.from_bool(!cart.is_stopped)) }
+    if kind == gamedata.entity.FURNACE_MINECART {
+        out.insert("Fuel", .Short(cart.fuel.to_i16()))
+        out.insert("PushX", .Double(cart.push.x))
+        out.insert("PushZ", .Double(cart.push.z))
+    }
+}
+
+/// Where the front of the cart is.
+pub fn Cart.heading(cart: Cart, yaw: f32) -> world.Face {
+    let side = world.Face.from_yaw(yaw)
+    if cart.flipped { side.opposite().clockwise() } else { side.clockwise() }
+}
+
+/// Puts the cart that a player clicked a rail with on it. Answers whether that worked.
+pub fn Game.set_on_rails(mut game: Game, item: gamedata.Item, pos: world.BlockPos) -> bool {
+    let .Some(kind) = cart_in(item) else { return false }
+    if !game.has_rail(pos) { return false }
+    let track = physics.Track.of(pos, game.chunks.block(pos) ?? world.AIR)
+    let lift = physics.RAIL_TOP + if track.is_slope() { 0.5 } else { 0.0 }
+    let at = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: lift, z: 0.5 })
+    game.add_cart(kind, at)
+    true
+}
+
+priv fn Game.add_cart(mut game: Game, kind: gamedata.EntityType, at: world.Vec3) {
+    let id = game.add_entity(kind, at, physics.ZERO, .Cart(Cart {}))
+    if game.entities.find(id) is .Some(place) {
+        game.entities.list[place].rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+        game.entities.list[place].head_yaw = 0.0
+    }
+}
+
+pub fn Game.has_rail(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos) is .Some(state) && blocks.is_rail(state)
+}
+
+/// Has a dispenser put a cart on the rail in front of it, or below that. Answers whether there is one.
+pub fn Game.dispense_cart(mut game: Game, pos: world.BlockPos, face: world.Face, item: gamedata.Item) -> Option<bool> {
+    let kind = cart_in(item)?
+    let front = pos.neighbor(face)
+    let under = front.neighbor(.Down)
+    let rise = if game.has_rail(front) {
+        if physics.Track.of(front, game.chunks.block(front) ?? world.AIR).is_slope() { 0.6 } else { 0.1 }
+    } else if (game.chunks.block(front) ?? world.AIR).is_air() && game.has_rail(under) {
+        let slopes = physics.Track.of(under, game.chunks.block(under) ?? world.AIR).is_slope()
+        if slopes && !(face is .Down) { -0.4 } else { -0.9 }
+    } else {
+        return .Some(false)
+    }
+    game.add_cart(kind, physics.add(physics.corner(pos), world.Vec3 {
+        x: 0.5 + face.dx().to_f64() * 1.125
+        y: face.dy().to_f64() + rise
+        z: 0.5 + face.dz().to_f64() * 1.125
+    }))
+    .Some(true)
+}
+
+/// A player clicks a cart to get in, or to feed its furnace.
+pub fn Game.use_cart(mut game: Game, who: u64, at: u64, hand: protocol.Hand) -> bool {
+    let .Cart(cart) = game.entities.list[at].what else { return false }
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    if kind == gamedata.entity.MINECART {
+        if game.players[who].posture.sneaking || !game.entities.list[at].riders.is_empty() { return false }
+        game.mount(game.players[who].entity, id)
+    } else if kind == gamedata.entity.FURNACE_MINECART {
+        let is_fuel = game.players[who].item_in(hand) is .Some(stack)
+            && gamedata.item_tag.FURNACE_MINECART_FUEL.contains(stack.item.id)
+        if !is_fuel || cart.fuel + FUEL_FROM_ITEM > MOST_FUEL { return false }
+        let away = physics.subtract(body.position, game.players[who].position)
+        game.entities.list[at].what = .Cart(Cart {
+            fuel: cart.fuel + FUEL_FROM_ITEM, push: world.Vec3 { y: 0.0, ..away }, ..cart
+        })
+        game.entities.list[at].changed = true
+        game.take_held(who, hand)
+    } else if cargo_size(kind) > 0 {
+        game.open_cargo(who, at)
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn Game.tick_cart(mut game: Game, at: u64, was: Cart) {
+    let cart = was
+    cart.knocks.heal()
+    let Entity { kind, body, rotation, .. } = game.entities.list[at]
+    let start = body.position
+    let in_water = body.depth(game.chunks, 0.0).water > 0.0
+    body.velocity.y -= if in_water { CART_GRAVITY_IN_WATER } else { CART_GRAVITY }
+    let fastest = if in_water { FASTEST_CART_IN_WATER } else { FASTEST_CART }
+    if kind == gamedata.entity.FURNACE_MINECART { fastest *= if in_water { 0.75 } else { 0.5 } }
+    let activator: Option<bool> = .None
+    if physics.track_at(game.chunks, start) is .Some(track) {
+        cart.fallen = 0.0
+        let is_ridden = !game.entities.list[at].riders.is_empty()
+        let height = track.snap(start).y
+        body.roll(game.chunks, track, physics.Ride { is_ridden, in_water, fastest, urge: game.urge_of(at) })
+        let room = if game.entities.list[at].rest.contains("LootTable") { 0 } else { 15 - game.cargo_signal(at) }
+        body.velocity = cart.slowed(kind, body.velocity, is_ridden, in_water, room)
+        body.settle(game.chunks, track, height)
+        let rail = game.chunks.block(track.pos) ?? world.AIR
+        if gamedata.block_of(rail) == gamedata.block.ACTIVATOR_RAIL { activator = .Some(track.has_power) }
+    } else {
+        body.derail(game.chunks, fastest)
+        cart.fallen = if in_water { 0.0 } else { cart.fallen + std.f64.max(start.y - body.position.y, 0.0) }
+    }
+
+    let moved = physics.subtract(start, body.position)
+    let yaw = rotation.yaw
+    if moved.x * moved.x + moved.z * moved.z > 0.001 {
+        yaw = (moved.z.atan2(moved.x) * 180.0 / std.f64.PI).to_f32() + if cart.flipped { 180.0 } else { 0.0 }
+    }
+    let turned = wrapped(yaw - rotation.yaw)
+    if turned < -170.0 || turned >= 170.0 {
+        yaw += 180.0
+        cart.flipped = !cart.flipped
+    }
+    game.entities.list[at].rotation = world.Rotation { yaw: yaw % 360.0, pitch: 0.0 }
+    game.entities.list[at].head_yaw = yaw % 360.0
+    game.entities.list[at].body = body
+    if cart.fuel > 0 { cart.fuel -= 1 }
+    if cart.fuel == 0 { cart.push = physics.ZERO }
+    game.entities.list[at].what = .Cart(cart)
+    if was.knocks != cart.knocks || (was.fuel > 0) != (cart.fuel > 0) { game.entities.list[at].changed = true }
+
+    if activator is .Some(has_power) {
+        if kind == gamedata.entity.HOPPER_MINECART {
+            game.entities.list[at].what = .Cart(Cart { is_stopped: has_power, ..cart })
+        } else if has_power {
+            game.activate_cart(at)
+        }
+    }
+    for damage in game.touched_blocks(physics.Body { on_ground: false, ..body }).harms {
+        let _ = game.hurt_vehicle(at, damage)
+    }
+    if body.depth(game.chunks, 0.0).lava > 0.0 {
+        let _ = game.hurt_vehicle(at, Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+    }
+    game.meet_on_rails(at)
+    game.seat_riders(at)
+    if kind == gamedata.entity.TNT_MINECART { game.burn_fuse(at) }
+    if kind == gamedata.entity.HOPPER_MINECART && game.entities.list[at].what is .Cart(now) && !now.is_stopped {
+        game.collect_cargo(at)
+    }
+    if body.on_ground && game.entities.list[at].what is .Cart(now) {
+        game.entities.list[at].what = .Cart(Cart { fallen: 0.0, ..now })
+    }
+}
+
+/// Where the player in a cart wants it to go.
+priv fn Game.urge_of(game: Game, at: u64) -> world.Vec3 {
+    if game.entities.list[at].riders.is_empty() { return physics.ZERO }
+    let .Some(who) = game.find_player(game.entities.list[at].riders[0]) else { return physics.ZERO }
+    let (ahead, left) = game.players[who].input.way()
+    if ahead == 0 && left == 0 { return physics.ZERO }
+    let turn = radians(game.players[who].rotation.yaw)
+    let (z, x) = (ahead.to_f64(), left.to_f64())
+    physics.normalize(world.Vec3 { x: x * turn.cos() - z * turn.sin(), y: 0.0, z: z * turn.cos() + x * turn.sin() })
+}
+
+/// What is left of a cart's speed after a tick on rails, with the push of its furnace.
+priv fn Cart.slowed(
+    mut cart: Cart, kind: gamedata.EntityType, speed: world.Vec3, is_ridden: bool, in_water: bool, room: u8,
+) -> world.Vec3 {
+    let flat = world.Vec3 { y: 0.0, ..speed }
+    let wet = if in_water { KEEPS_IN_WATER } else { 1.0 }
+    if cargo_size(kind) > 0 {
+        return physics.scale(flat, (KEEPS_WITH_CHEST + room.to_f64() * KEEPS_PER_STEP) * wet)
+    }
+    if kind == gamedata.entity.FURNACE_MINECART {
+        let power = physics.length_squared(cart.push)
+        if power > 0.0000001 {
+            if power > 0.0001 && physics.length_squared(flat) > 0.001 {
+                // It pushes along the rail, forward or back, as hard as before.
+                let along = cart.push.x * flat.x + cart.push.z * flat.z
+                let way = physics.normalize(physics.scale(flat, if along < 0.0 { -1.0 } else { 1.0 }))
+                cart.push = physics.scale(way, if along == 0.0 { 0.0 } else { power.sqrt() })
+            }
+            flat = physics.add(physics.scale(flat, 0.8), cart.push)
+            if in_water { flat = physics.scale(flat, 0.1) }
+        } else {
+            flat = physics.scale(flat, 0.98)
+        }
+    }
+    physics.scale(flat, (if is_ridden { KEEPS_RIDDEN } else { KEEPS_EMPTY }) * wet)
+}
+
+/// A cart passes an activator rail with power.
+pub fn Game.activate_cart(mut game: Game, at: u64) {
+    let kind = game.entities.list[at].kind
+    if kind == gamedata.entity.TNT_MINECART {
+        game.light_cart(at, .None)
+    } else if kind == gamedata.entity.MINECART {
+        game.empty_seats(at)
+        let .Cart(cart) = game.entities.list[at].what else { return }
+        if cart.knocks.shake > 0 { return }
+        cart.knocks.hit(SHAKEN_OUT)
+        game.entities.list[at].what = .Cart(cart)
+        game.entities.list[at].changed = true
+        game.entities.list[at].needs_sync = true
+    }
+}
+
+/// How something at `from_` pushes something at `to` when one of them is a cart.
+priv fn cart_push(from_: world.Vec3, to: world.Vec3) -> world.Vec3 {
+    let way = world.Vec3 { y: 0.0, ..physics.subtract(to, from_) }
+    let far = physics.length_squared(way)
+    if far < 0.0001 { return physics.ZERO }
+    let root = far.sqrt()
+    physics.scale(way, 0.05 * std.f64.min(1.0 / root, 1.0) / root)
+}
+
+/// Pushes away whoever is in the way of a cart, or takes them on, and is pushed by them.
+priv fn Game.meet_on_rails(mut game: Game, at: u64) {
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    let box = body.bounds()
+    let speed = game.entities.list[at].body.velocity
+    let is_fast = kind == gamedata.entity.MINECART && speed.x * speed.x + speed.z * speed.z >= FAST
+    let space = physics.inflated(box, world.Vec3 { x: 0.2, y: 0.0, z: 0.2 })
+    for other in game.entities.touching(space) {
+        if other == at || game.entities.list[other].vehicle == .Some(id) { continue }
+        if game.entities.list[other].what is .Cart(_) {
+            game.shove_cart(other, at)
+            continue
+        }
+        let .Some(me) = game.mob_at(other) else { continue }
+        if game.entities.mobs[me.slot].life.is_dead() { continue }
+        let near = game.entities.list[other].body
+        if is_fast {
+            let may_board = game.entities.list[at].riders.is_empty() && game.entities.list[other].vehicle is .None
+                && game.entities.list[other].kind != gamedata.entity.IRON_GOLEM
+            if may_board {
+                if game.entities.list[other].boarding_pause == 0 { game.mount(game.entities.list[other].id, id) }
+                continue
+            }
+            let push = push_between(body.position, near.position)
+            game.nudge(other, push)
+            if game.entities.list[at].riders.is_empty() { game.nudge(at, physics.scale(push, -1.0)) }
+        }
+        if physics.overlaps(near.bounds(), box) {
+            let push = cart_push(body.position, near.position)
+            game.nudge(at, physics.scale(push, -1.0))
+            game.nudge(other, physics.scale(push, 0.25))
+        }
+    }
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_present() || player.mode is .Spectator || player.vehicle is .Some(_) { continue }
+        let place = player.position
+        let touches = physics.overlaps(player.bounds(), box)
+        let is_near = touches || physics.overlaps(player.bounds(), space)
+        // Players move themselves, so only the cart feels it here.
+        if is_fast && is_near && game.entities.list[at].riders.is_empty() {
+            game.nudge(at, physics.scale(push_between(body.position, place), -1.0))
+        }
+        if touches { game.nudge(at, physics.scale(cart_push(body.position, place), -1.0)) }
+    }
+}
+
+/// `by` runs into another cart, and they share their speed if they are on one line.
+priv fn Game.shove_cart(mut game: Game, at: u64, by: u64) {
+    let push = cart_push(game.entities.list[at].body.position, game.entities.list[by].body.position)
+    if push == physics.ZERO { return }
+    let turn = radians(game.entities.list[at].rotation.yaw)
+    let way = physics.normalize(push)
+    if (way.x * turn.cos() + way.z * turn.sin()).abs() < 0.8 { return }
+    let mine = game.entities.list[at].body.velocity
+    let theirs = game.entities.list[by].body.velocity
+    let is_engine = game.entities.list[at].kind == gamedata.entity.FURNACE_MINECART
+    let has_engine = game.entities.list[by].kind == gamedata.entity.FURNACE_MINECART
+    let (a, b) = if has_engine && !is_engine {
+        (physics.add(share_of(mine, 0.2), physics.subtract(flat_part(theirs), push)), share_of(theirs, 0.95))
+    } else if is_engine && !has_engine {
+        (share_of(mine, 0.95), physics.add(share_of(theirs, 0.2), physics.add(flat_part(mine), push)))
+    } else {
+        let middle = physics.scale(flat_part(physics.add(mine, theirs)), 0.5)
+        (
+            physics.add(share_of(mine, 0.2), physics.subtract(middle, push)),
+            physics.add(share_of(theirs, 0.2), physics.add(middle, push)),
+        )
+    }
+    game.entities.list[at].body.velocity = a
+    game.entities.list[by].body.velocity = b
+}
+
+priv fn flat_part(speed: world.Vec3) -> world.Vec3 { world.Vec3 { y: 0.0, ..speed } }
+
+/// Leaves so much of the speed along the ground.
+priv fn share_of(speed: world.Vec3, share: f64) -> world.Vec3 {
+    world.Vec3 { x: speed.x * share, y: speed.y, z: speed.z * share }
+}
+
+/// Lights the TNT in a cart, unless it burns already.
+priv fn Game.light_cart(mut game: Game, at: u64, by: Option<u32>) {
+    let .Cart(cart) = game.entities.list[at].what else { return }
+    if cart.fuse >= 0 || !game.rules.on(.TntExplodes) { return }
+    let Entity { id, body, .. } = game.entities.list[at]
+    game.entities.list[at].what = .Cart(Cart { fuse: CART_FUSE, lit_by: by, ..cart })
+    let packets = game.packets()
+    packets.entity_event(id, .LightsFuse)
+    game.send_to_watchers(id, packets)
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_TNT_PRIMED, source: .Blocks, at: body.position })
+}
+
+/// The fuse of a cart with TNT burns on. A crash sets it off too, and a fall.
+priv fn Game.burn_fuse(mut game: Game, at: u64) {
+    if game.entities.list[at].gone { return }
+    let .Cart(cart) = game.entities.list[at].what else { return }
+    let body = game.entities.list[at].body
+    let speed = body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z
+    if body.on_ground && cart.fallen >= LONG_DROP {
+        game.blow_up_cart(at, cart.lit_by, cart.fallen * cart.fallen / 100.0)
+    } else if cart.fuse > 0 {
+        game.entities.list[at].what = .Cart(Cart { fuse: cart.fuse - 1, ..cart })
+        if body.hit_side && speed >= FAST { game.blow_up_cart(at, cart.lit_by, speed) }
+    } else if cart.fuse == 0 || (body.hit_side && speed >= FAST) {
+        game.blow_up_cart(at, cart.lit_by, speed)
+    }
+}
+
+/// `speed` is the square of how fast it is, which makes the explosion stronger.
+priv fn Game.blow_up_cart(mut game: Game, at: u64, blame: Option<u32>, speed: f64) {
+    let .Cart(cart) = game.entities.list[at].what else { return }
+    let is_lit = cart.fuse >= 0
+    if !game.rules.on(.TntExplodes) {
+        if is_lit { game.entities.list[at].gone = true }
+        return
+    }
+    game.entities.list[at].gone = true
+    let extra = game.entities.random.range_f64(0.0, 1.0) * 1.5 * std.f64.min(speed.sqrt(), 5.0)
+    game.explode(Blast {
+        at: game.entities.list[at].body.position
+        power: (CART_TNT_POWER + extra).to_f32()
+        kind: .Tnt
+        source: .Some(game.entities.list[at].id)
+        cause: blame
+        spares_rails: is_lit
+    })
+}
+
+/// Whether a burning arrow hits the TNT in a cart, which goes off at once.
+pub fn Game.arrow_sets_off(mut game: Game, at: u64, damage: Damage) -> bool {
+    if game.entities.list[at].kind != gamedata.entity.TNT_MINECART { return false }
+    let .Some(arrow) = game.burning_arrow(damage) else { return false }
+    let speed = physics.length_squared(game.entities.list[arrow].body.velocity)
+    game.blow_up_cart(at, damage.cause, speed)
+    game.entities.list[at].gone
+}
+
+priv fn Game.burning_arrow(game: Game, damage: Damage) -> Option<u64> {
+    let at = game.entities.place_of(damage.direct?)?
+    if game.entities.list[at].what is .Arrow(arrow) && arrow.burns { .Some(at) } else { .None }
+}
+
+/// Whether damage of this kind lights the TNT in a cart.
+pub fn Game.is_set_off_by(game: Game, at: u64, damage: Damage) -> bool {
+    if game.entities.list[at].kind != gamedata.entity.TNT_MINECART { return false }
+    gamedata.damage_tag.IS_FIRE.contains(damage.kind) || gamedata.damage_tag.IS_EXPLOSION.contains(damage.kind)
+        || game.burning_arrow(damage) is .Some(_)
+}
+
+/// A cart with TNT breaks. If it is fast or set off, its fuse burns instead, but not for long. Answers
+/// whether that is so.
+pub fn Game.goes_off_when_broken(mut game: Game, at: u64, damage: Damage, sets_off: bool) -> bool {
+    let Entity { kind, body, .. } = game.entities.list[at]
+    if kind != gamedata.entity.TNT_MINECART { return false }
+    let speed = body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z
+    if !sets_off && speed < FAST { return false }
+    if !(game.entities.list[at].what is .Cart(before) && before.fuse < 0) { return true }
+    game.light_cart(at, damage.cause)
+    if game.entities.list[at].what is .Cart(cart) {
+        let fuse = game.entities.random.range_i32(0, 20) + game.entities.random.range_i32(0, 20)
+        game.entities.list[at].what = .Cart(Cart { fuse, ..cart })
+    }
+    true
+}

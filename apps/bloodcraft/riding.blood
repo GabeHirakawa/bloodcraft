@@ -1,0 +1,250 @@
+/// Who rides what, and where they sit and get off.
+namespace bloodcraft
+
+/// Ticks for which a mob that got off does not board anything by itself again.
+priv const BOARDING_PAUSE: u32 = 60
+/// How far below their feet players sit.
+priv const PLAYER_SEAT: f64 = 0.6
+/// How far a mob in a boat can turn its head from its body, in degrees.
+priv const HEAD_TURN: f32 = 75.0
+
+/// What a player or a mob rides.
+pub fn Game.vehicle_of(game: Game, rider: u32) -> Option<u32> {
+    if game.find_player(rider) is .Some(who) { return game.players[who].vehicle }
+    game.entities.list[game.entities.find(rider)?].vehicle
+}
+
+/// Seats a player or a mob on an entity, which must have room for them. Players sit in front of mobs,
+/// so that they steer.
+pub fn Game.mount(mut game: Game, rider: u32, vehicle: u32) {
+    let .Some(at) = game.entities.find(vehicle) else { return }
+    if rider == vehicle || game.vehicle_of(rider) == .Some(vehicle) { return }
+    let _ = game.leave_seat(rider)
+    let riders = game.entities.list[at].riders.clone()
+    let who = game.find_player(rider)
+    let is_first = who is .Some(_) && !(riders.len() > 0 && game.find_player(riders[0]) is .Some(_))
+    let order: Vec<u32> = if is_first { [rider] } else { [] }
+    for other in riders { order.push(other) }
+    if !is_first { order.push(rider) }
+    game.entities.list[at].riders = order.clone()
+    game.entities.list[at].seats_changed = true
+    if who is .Some(player) {
+        game.players[player].vehicle = .Some(vehicle)
+        game.seat_riders(at)
+        let place = game.players[player].position
+        // They look where they looked, and learn at once where they sit.
+        game.players[player].teleport_to(place, .Look)
+        game.players[player].out.riders(vehicle, order)
+    } else if game.entities.find(rider) is .Some(mob) {
+        game.entities.list[mob].vehicle = .Some(vehicle)
+        game.seat_riders(at)
+    }
+    game.note_boarding(at)
+}
+
+/// Takes someone off what they ride, without saying where they are from now on. Answers what they rode.
+pub fn Game.leave_seat(mut game: Game, rider: u32) -> Option<u32> {
+    let vehicle: Option<u32> = .None
+    let who = game.find_player(rider)
+    if who is .Some(player) {
+        vehicle = game.players[player].vehicle.take()
+        // Clients must not glide from where they last saw the player on foot.
+        game.players[player].shown.age = EXACT_EVERY
+    } else if game.entities.place_of(rider) is .Some(mob) {
+        vehicle = game.entities.list[mob].vehicle.take()
+        game.entities.list[mob].boarding_pause = BOARDING_PAUSE
+    }
+    let ridden = vehicle?
+    if game.entities.place_of(ridden) is .Some(at) {
+        game.entities.list[at].riders = [id for id in game.entities.list[at].riders if id != rider]
+        game.entities.list[at].seats_changed = true
+        // A client that still thinks it rides would ignore where it is put next.
+        if who is .Some(player) { game.players[player].out.riders(ridden, game.entities.list[at].riders) }
+    }
+    .Some(ridden)
+}
+
+/// Has someone get off what they ride, onto the ground beside it if there is room.
+pub fn Game.dismount(mut game: Game, rider: u32) {
+    let .Some(vehicle) = game.leave_seat(rider) else { return }
+    let to = game.place_to_stand(rider, vehicle)
+    if game.find_player(rider) is .Some(who) {
+        game.players[who].teleport_to(to, .Look)
+        game.players[who].vitals.life.fallen = 0.0
+        game.update_view(who)
+    } else if game.entities.place_of(rider) is .Some(at) {
+        game.entities.list[at].body.position = to
+        game.entities.list[at].needs_sync = true
+        game.entities.move_index(at)
+    }
+}
+
+/// Has everyone get off an entity.
+pub fn Game.empty_seats(mut game: Game, at: u64) {
+    let riders = game.entities.list[at].riders.clone()
+    for rider in riders { game.dismount(rider) }
+}
+
+/// Has players get off who want to or no longer can ride.
+pub fn Game.tick_riders(mut game: Game) {
+    for who in 0..game.players.len() {
+        if game.players[who].vehicle is .None || !game.players[who].is_here { continue }
+        let id = game.players[who].entity
+        if !game.players[who].is_present() {
+            let _ = game.leave_seat(id)
+        } else if game.players[who].posture.sneaking {
+            game.dismount(id)
+        }
+    }
+}
+
+/// Before entities leave the world, has their riders get off and themselves leave their seats.
+pub fn Game.clear_seats(mut game: Game) {
+    for at in 0..game.entities.list.len() {
+        if !game.entities.list[at].gone { continue }
+        if !game.entities.list[at].riders.is_empty() { game.empty_seats(at) }
+        if game.entities.list[at].vehicle is .Some(_) { let _ = game.leave_seat(game.entities.list[at].id) }
+    }
+}
+
+/// Puts the riders of an entity where it carried them.
+pub fn Game.seat_riders(mut game: Game, at: u64) {
+    let count = game.entities.list[at].riders.len()
+    if count == 0 { return }
+    let riders = game.entities.list[at].riders.clone()
+    let vehicle = game.entities.list[at].kind
+    let position = game.entities.list[at].body.position
+    let yaw = game.entities.list[at].rotation.yaw
+    let turn = radians(yaw)
+    let is_ship = is_boat(vehicle)
+    for nth in 0..count {
+        let .Some(kind) = game.kind_of(riders[nth]) else { continue }
+        let seat = if is_ship { boat_seat(vehicle, nth, count, kind.category() is .Creature) } else { CART_SEAT }
+        let place = world.Vec3 {
+            x: position.x - turn.sin() * seat.ahead
+            y: position.y + seat.height - sunk_in_seat(kind)
+            z: position.z + turn.cos() * seat.ahead
+        }
+        if game.find_player(riders[nth]) is .Some(who) {
+            game.players[who].position = place
+            game.players[who].moved = physics.ZERO
+            game.players[who].vitals.life.fallen = 0.0
+            game.update_view(who)
+        } else if game.entities.find(riders[nth]) is .Some(mob) {
+            game.entities.list[mob].body.position = place
+            game.entities.list[mob].body.velocity = physics.ZERO
+            if is_ship {
+            // Two animals in a boat sit across it, each to its own side.
+            let across: f32 = if kind.category() is .Creature && count == boat_room(vehicle) {
+                if riders[nth] % 2 == 0 { 90.0 } else { 270.0 }
+            } else {
+                0.0
+            }
+            game.entities.list[mob].face(yaw + across)
+            }
+            game.entities.move_index(mob)
+        }
+    }
+}
+
+/// Turns the body, and the head as far as it must follow.
+priv fn Entity.face(mut entity: Entity, yaw: f32) {
+    entity.rotation.yaw = yaw
+    let aside = std.f32.clamp(wrapped(entity.head_yaw - yaw), -HEAD_TURN, HEAD_TURN)
+    entity.head_yaw = yaw + aside
+}
+
+/// How far below what they sit on the feet of a rider are.
+priv fn sunk_in_seat(kind: gamedata.EntityType) -> f64 {
+    if kind == gamedata.entity.PLAYER { return PLAYER_SEAT }
+    if is_zombie(kind) || gamedata.entity_tag.SKELETONS.contains(kind.id) || is_piglin(kind) {
+        return if kind == gamedata.entity.WITHER_SKELETON { 0.875 } else { 0.7 }
+    }
+    if gamedata.entity_tag.ILLAGER.contains(kind.id) { return 0.6 }
+    0.0
+}
+
+priv fn is_piglin(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.PIGLIN || kind == gamedata.entity.PIGLIN_BRUTE || kind == gamedata.entity.ZOMBIFIED_PIGLIN
+}
+
+/// Where someone comes to stand who got off `vehicle`.
+priv fn Game.place_to_stand(game: Game, rider: u32, vehicle: u32) -> world.Vec3 {
+    let (body, yaw) = if game.find_player(rider) is .Some(who) {
+        let kind = gamedata.entity.PLAYER
+        let Player { position, rotation, .. } = game.players[who]
+        (physics.Body.at(position, kind.width().to_f64(), kind.height().to_f64()), rotation.yaw)
+    } else if game.entities.place_of(rider) is .Some(at) {
+        (game.entities.list[at].body, game.entities.list[at].rotation.yaw)
+    } else {
+        return physics.ZERO
+    }
+    let .Some(from_) = game.entities.place_of(vehicle) else { return body.position }
+    let ridden = game.entities.list[from_].body
+    if game.entities.list[from_].gone {
+        return world.Vec3 { y: std.f64.max(body.position.y, ridden.position.y), ..body.position }
+    }
+    if game.entities.list[from_].what is .Cart(cart) {
+        let ahead = cart.heading(game.entities.list[from_].rotation.yaw)
+        if game.beside_cart(ridden.position.block(), body, ahead) is .Some(place) { return place }
+    }
+    game.beside(ridden, body, yaw) ?? world.Vec3 { y: ridden.position.y + ridden.height, ..ridden.position }
+}
+
+/// The free ground next to `ridden` on the side where the rider looks, unless that is water.
+priv fn Game.beside(game: Game, ridden: physics.Body, rider: physics.Body, yaw: f32) -> Option<world.Vec3> {
+    let turn = radians(yaw)
+    let x = -turn.sin()
+    let z = turn.cos()
+    let diagonal = (2.0 * ridden.width * ridden.width).sqrt()
+    let far = (diagonal + rider.width + 0.00001) / 2.0 / std.f64.max(x.abs(), z.abs())
+    let target = physics.add(ridden.position, world.Vec3 { x: x * far, y: ridden.height, z: z * far })
+    let level = target.block()
+    let under = level.neighbor(.Down)
+    if physics.fluid_at(game.chunks, under) is .Some(fluid) && !fluid.is_lava { return .None }
+    for height in [rider.height, std.f64.min(rider.height, CROUCHED)] {
+        for pos in [level, under] {
+            let .Some(floor) = game.floor_in(pos) else { continue }
+            let place = world.Vec3 { y: pos.y.to_f64() + floor, ..target }
+            if physics.is_free(game.chunks, physics.box_at(place, rider.width, height)) { return .Some(place) }
+        }
+    }
+    .None
+}
+
+/// The free ground around a cart that goes `ahead`: first to its sides, then behind it.
+priv fn Game.beside_cart(
+    game: Game, cart: world.BlockPos, rider: physics.Body, ahead: world.Face,
+) -> Option<world.Vec3> {
+    let right = ahead.clockwise()
+    let back = ahead.opposite()
+    let left = right.opposite()
+    let around = [
+        cart.neighbor(right), cart.neighbor(left),
+        cart.neighbor(back).neighbor(right), cart.neighbor(back).neighbor(left),
+        cart.neighbor(ahead).neighbor(right), cart.neighbor(ahead).neighbor(left),
+        cart.neighbor(back), cart.neighbor(ahead),
+    ]
+    for height in [rider.height, std.f64.min(rider.height, CROUCHED)] {
+        for up in [0i32, 1, -1] {
+            for beside in around {
+                let pos = world.BlockPos { y: beside.y + up, ..beside }
+                let .Some(floor) = game.floor_in(pos) else { continue }
+                let place = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: floor, z: 0.5 })
+                if physics.is_free(game.chunks, physics.box_at(place, rider.width, height)) { return .Some(place) }
+            }
+        }
+    }
+    .None
+}
+
+/// How high players are who crouch.
+priv const CROUCHED: f64 = 1.5
+
+/// How high above the bottom of a block someone can stand in it.
+priv fn Game.floor_in(game: Game, pos: world.BlockPos) -> Option<f64> {
+    let here = pathing.top_of(game.chunks.block(pos) ?? world.AIR)
+    if here > 0.0 { return if here < 1.0 { .Some(here) } else { .None } }
+    let below = pathing.top_of(game.chunks.block(pos.neighbor(.Down)) ?? world.AIR)
+    if below >= 1.0 { .Some(below - 1.0) } else { .None }
+}
