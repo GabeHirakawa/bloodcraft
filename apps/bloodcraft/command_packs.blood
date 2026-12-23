@@ -1,0 +1,138 @@
+/// `/datapack`: which data packs of the world count.
+namespace bloodcraft
+
+/// The pack with what vanilla itself comes with. It is part of this program.
+priv const BUILT_IN: str = "vanilla"
+
+/// Reads the packs again. They count once the disk task is done.
+pub fn Game.load_packs(mut game: Game) {
+    game.disk.push(.LoadPacks { enabled: game.level.enabled_packs.clone(), disabled: game.level.disabled_packs.clone() })
+}
+
+pub fn Game.command_data_pack(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    if stage.said("create") { return game.create_pack(source, stage)? }
+    if stage.said("list") {
+        let on = game.packs_that_are(true)
+        let off = game.packs_that_are(false)
+        let both = !stage.said("enabled") && !stage.said("available")
+        if both || stage.said("enabled") { game.list_packs(source, on, "enabled") }
+        if both || stage.said("available") { game.list_packs(source, off, "available") }
+        game.counted((if stage.said("available") { 0 } else { on.len() }) + (if stage.said("enabled") { 0 } else { off.len() }))
+        return
+    }
+    let enables = stage.said("enable")
+    let name = game.pack_named(stage, "name")?
+    if game.level.enabled_packs.contains(name) == enables {
+        fail Refusal.new("commands.datapack.${if enables { "enable" } else { "disable" }}.failed", [protocol.Text.literal(name)])
+    }
+    if !enables && name == BUILT_IN {
+        fail Refusal.new("The data of $BUILT_IN is part of this server and stays enabled")
+    }
+    let order = [other.clone() for other in game.level.enabled_packs if other != name]
+    if enables {
+        let place = if stage.said("first") { 0u64 } else { order.len() }
+        if stage.has("existing") {
+            let other = game.pack_named(stage, "existing")?
+            let .Some(at) = order.find_index({ each => each == other }) else {
+                fail Refusal.new("commands.datapack.disable.failed", [protocol.Text.literal(other)])
+            }
+            place = if stage.said("after") { at + 1 } else { at }
+        }
+        order.insert(place, name.clone()) catch { std.NotFound { .. } => return }
+    }
+    game.level.enabled_packs = order
+    let disabled = [other.clone() for other in game.level.disabled_packs if !other.starts_with("file/")]
+    for other in game.packs_that_are(false) { disabled.push(other.clone()) }
+    game.level.disabled_packs = disabled
+    game.counted(game.level.enabled_packs.len())
+    game.report(source, protocol.Text.translated(
+        "commands.datapack.modify.${if enables { "enable" } else { "disable" }}", [game.pack_text(name, true)],
+    ))
+    game.load_packs()
+}
+
+/// Those that count, or the others.
+priv fn Game.packs_that_are(game: Game, enabled: bool) -> Vec<str> {
+    if enabled { return game.level.enabled_packs.clone() }
+    [pack.name.clone() for pack in game.runs.library.packs if !game.level.enabled_packs.contains(pack.name)]
+}
+
+/// What clients complete, with quotes where they are needed.
+pub fn Game.pack_names(game: Game, enabled: bool) -> Vec<str> { [in_quotes(name) for name in game.packs_that_are(enabled)] }
+
+priv fn Game.pack_named(game: Game, stage: command.Stage, field: str) -> str fails { Refusal } {
+    let .Some(value) = stage.find(field) else { return BUILT_IN.clone() }
+    let .Text(name) = value else { return BUILT_IN.clone() }
+    if !game.level.enabled_packs.contains(name) && !game.runs.library.packs.any({ pack => pack.name == name }) {
+        fail Refusal.new("commands.datapack.unknown", [protocol.Text.literal(name.clone())])
+    }
+    name.clone()
+}
+
+priv fn Game.list_packs(mut game: Game, source: Source, names: [str], state: str) {
+    if names.is_empty() {
+        game.answer(source, protocol.Text.translated("commands.datapack.list.$state.none"))
+        return
+    }
+    let texts = [game.pack_text(name, state == "enabled") for name in names]
+    game.answer(source, protocol.Text.translated(
+        "commands.datapack.list.$state.success", [protocol.Text.literal("${names.len}"), listed(texts)],
+    ))
+}
+
+priv fn Game.pack_text(game: Game, name: str, enabled: bool) -> protocol.Text {
+    let is_built_in = !name.starts_with("file/")
+    let title = protocol.Text.literal(name.strip_prefix("file/") ?? name)
+    let description = protocol.Text.literal("")
+    if game.runs.library.packs.find_index({ pack => pack.name == name }) is .Some(at) {
+        description = protocol.Text.saved(game.runs.library.packs[at].description)
+    } else if name == BUILT_IN {
+        title = protocol.Text.translated("dataPack.vanilla.name")
+        description = protocol.Text.translated("dataPack.vanilla.description")
+    }
+    let origin = protocol.Text.translated("pack.source.${if is_built_in { "builtin" } else { "world" }}")
+    let shown = protocol.Text.translated("pack.nameAndSource", [protocol.Text.literal(name), origin]).with_color(.Gray)
+    protocol.Text.translated("chat.square_brackets", [shown])
+        .with_color(if enabled { .Green } else { .Red })
+        .with_hover(.ShowText(Box.new(
+            protocol.Text.literal("").then(title).then(protocol.Text.literal("\n")).then(description),
+        )))
+        .with_insertion(in_quotes(name))
+}
+
+/// As commands need it.
+priv fn in_quotes(name: str) -> str {
+    let is_plain = std.bytes.of_str(name).all({ b =>
+        b >= '0' && b <= '9' || (b | 0x20) >= 'a' && (b | 0x20) <= 'z' || b == '_' || b == '-' || b == '.' || b == '+'
+    })
+    if is_plain { name.clone() } else { "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+}
+
+priv fn Game.create_pack(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let .Some(value) = stage.find("id") else { return }
+    let .Text(name) = value else { return }
+    let text = protocol.Text.literal(name.clone())
+    if !may_be_folder(name) { fail Refusal.new("commands.datapack.create.invalid_name", [text]) }
+    if is_reserved(name) { fail Refusal.new("commands.datapack.create.invalid_full_name", [text]) }
+    if game.runs.library.taken.contains(name) { fail Refusal.new("commands.datapack.create.already_exists", [text]) }
+    let description = game.resolved_text(source, stage, "description")?
+    game.disk.push(.CreatePack { name: name.clone(), description: description.clone() })
+    game.runs.library.taken.push(name.clone())
+    game.runs.library.packs.push(KnownPack { name: "file/$name", description })
+    game.report(source, protocol.Text.translated("commands.datapack.create.success", [text]))
+}
+
+/// Never one that leads out of the folder of packs.
+priv fn may_be_folder(name: str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name != "." && name != ".." && std.bytes.of_str(name).all({ b =>
+        b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b == '_' || b == '-' || b == '.'
+    })
+}
+
+/// What Windows cannot have as a file.
+priv fn is_reserved(name: str) -> bool {
+    if name.ends_with(".") { return true }
+    let stem = name.split(".")[0]
+    if stem is "com" | "con" | "prn" | "aux" | "nul" { return true }
+    stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '1' && stem.byte(3) <= '9'
+}
