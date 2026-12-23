@@ -28,6 +28,8 @@ SUGGESTION_TYPES: dict[int, str] = {number: name for name, number in DATA["sugge
 AIR_STATES = frozenset(BLOCKS[name] for name in ("air", "cave_air", "void_air"))
 #: Full cubes that a scenario may build on.
 GROUND_STATES: frozenset[int] = frozenset(DATA["ground_states"])
+#: Those that doors stand on and that take up no water, so no leaves.
+FIRM_STATES: frozenset[int] = frozenset(DATA["firm_states"])
 #: Plants and snow that one creative click removes from on top of the ground.
 COVER_STATES: frozenset[int] = frozenset(DATA["cover_states"])
 

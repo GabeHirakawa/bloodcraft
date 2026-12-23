@@ -298,12 +298,12 @@ async def redstone_lamp(target: Target) -> None:
 async def doors(target: Target) -> None:
     """A door has two halves, which open and close together."""
     async with target.player("porter") as player:
-        ground = _building_site(player)
+        await _chunks_around(player)
+        ground = _clearing(player)
         lower = (ground[0], ground[1] + 1, ground[2])
         upper = (lower[0], lower[1] + 1, lower[2])
-        if player.block(lower) not in protocol.AIR_STATES:
-            player.dig(lower)
-            await player.wait_for(lambda: player.block(lower) == 0, f"the plant at {lower} to break")
+        # Above the door, since the ground may rise just outside the clearing.
+        await _fly_to(player, ground[0] + 0.5, ground[1] + 4, ground[2] + 0.5)
         player.hold(protocol.ITEMS["oak_door"])
         is_door = lambda is_open: (
             player.block(lower) in protocol.DOOR_STATES["lower", is_open]
@@ -324,10 +324,7 @@ async def flowing_water(target: Target) -> None:
     """Water from a bucket spreads, and dries up when the bucket takes it back."""
     air, source, flowing = (protocol.BLOCKS[name] for name in ("air", "water", "water[level=1]"))
     async with target.player("plumber") as player:
-        assert player.position is not None
-        cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
-        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
-        await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
+        await _chunks_around(player)
         x, ground, z = _clearing(player)
         await _fly_to(player, x + 0.5, ground + 3, z + 0.5)
         spot = (x, ground + 1, z)
@@ -335,7 +332,8 @@ async def flowing_water(target: Target) -> None:
         player.hold(protocol.ITEMS["water_bucket"])
         player.use(0, 90)
         await player.wait_for(lambda: player.block(spot) == source, f"water at {spot}")
-        await player.wait_for(lambda: all(player.block(pos) == flowing for pos in beside), "the water to spread")
+        # To every side on level ground, but only towards a drop if there is one nearby.
+        await player.wait_for(lambda: any(player.block(pos) == flowing for pos in beside), "the water to spread")
         player.hold(protocol.ITEMS["bucket"])
         player.use(0, 90)
         await player.wait_for(lambda: all(player.block(pos) == air for pos in (spot, *beside)), "the water to dry up", 20)
@@ -351,8 +349,16 @@ async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, f
     raise AssertionError(f"the entity still moves, at {entity.position}")
 
 
+async def _chunks_around(player: Player) -> None:
+    """Wait for as much of the world as `_clearing` looks at."""
+    assert player.position is not None
+    cx, cz = int(player.position[0] // 16), int(player.position[2] // 16)
+    around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+    await player.wait_for(lambda: all(pos in player.chunks for pos in around), "the chunks around", 30)
+
+
 def _clearing(player: Player) -> Position:
-    """The nearest three by three blocks of level ground under the open sky, out of reach of the
+    """The nearest three by three blocks of level, firm ground under the open sky, out of reach of the
     players who stand around."""
     assert player.position is not None
     px, _, pz = (int(part // 1) for part in player.position)
@@ -371,7 +377,7 @@ def _clearing(player: Player) -> Position:
     for x, z in sorted(columns, key=lambda at: (at[0] - px) ** 2 + (at[1] - pz) ** 2):
         y = top(x, z)
         around = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
-        if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.GROUND_STATES for at in around):
+        if y is not None and all(top(*at) == y and player.block((at[0], y, at[1])) in protocol.FIRM_STATES for at in around):
             return x, y, z
     raise AssertionError("no level ground near spawn")
 
@@ -421,10 +427,7 @@ async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
 async def dropped_items(target: Target) -> None:
     """A thrown stack falls and lies where everyone sees it, until someone comes for it."""
     async with target.player("catcher") as catcher, target.player("thrower") as thrower:
-        assert catcher.position is not None
-        cx, cz = int(catcher.position[0] // 16), int(catcher.position[2] // 16)
-        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
-        await catcher.wait_for(lambda: all(pos in catcher.chunks for pos in around), "the chunks around", 30)
+        await _chunks_around(catcher)
         x, ground, z = _clearing(catcher)
         await asyncio.gather(
             _fly_to(thrower, x + 0.5, ground + 7, z + 0.5), _fly_to(catcher, x + 0.5, ground + 12, z + 0.5)

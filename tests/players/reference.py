@@ -66,6 +66,8 @@ GROUND = [
     *("azalea_leaves", "flowering_azalea_leaves", "mangrove_roots", "muddy_mangrove_roots"),
     *("ice", "packed_ice", "blue_ice", "dirt_path"),
 ]
+#: The ground that doors stand on and that takes up no water.
+FIRM = [name for name in GROUND if not name.endswith(("_leaves", "mangrove_roots"))]
 #: What may lie on that ground and leaves plain air when it is broken.
 COVER = (
     "short_grass fern leaf_litter snow bush dead_bush short_dry_grass firefly_bush wildflowers pink_petals "
@@ -133,6 +135,7 @@ def extract(directory: Path) -> None:
             for is_open in ("false", "true")
         },
         "ground_states": states(GROUND),
+        "firm_states": states(FIRM),
         "cover_states": states(COVER),
         "items": {name: registry("item", name) for name in ITEMS},
         "components": {"damage": registry("data_component_type", "damage")},
