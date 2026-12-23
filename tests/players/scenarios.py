@@ -818,6 +818,11 @@ async def _face_off(attacker: Player, victim: Player) -> None:
     """Puts one player a block and a half in front of the other, on open ground."""
     await attacker.settle(1)
     x, ground, z = await _clearing(attacker)
+    if attacker.game_mode == 1:
+        # The way there may lead over a hill.
+        await asyncio.gather(
+            _fly_to(attacker, x + 0.5, ground + 1.5, z - 0.5), _fly_to(victim, x + 0.5, ground + 1.5, z + 1)
+        )
     await asyncio.gather(
         attacker.walk_to(x + 0.5, ground + 1, z - 0.5, lands=True), victim.walk_to(x + 0.5, ground + 1, z + 1, lands=True)
     )
