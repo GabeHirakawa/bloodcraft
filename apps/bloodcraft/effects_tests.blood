@@ -1,0 +1,255 @@
+/// Status effects in a game without sockets, threads or a clock.
+namespace bloodcraft
+
+/// Two players in survival mode. The first holds `item`.
+priv fn patients(move item: items.ItemStack) -> Game {
+    let game = two_players()
+    step(mut game, [says(2, .Loaded), says(3, .Loaded)])
+    for player in mut game.players { player.mode = .Survival }
+    game.players[0].inventory[menus.HOTBAR_START] = .Some(item)
+    step(mut game, [])
+    game.outbox.clear()
+    game
+}
+
+priv fn swallow(mut game: Game) {
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 1, rotation: world.Rotation { yaw: 0.0, pitch: 0.0 } })])
+    for _ in 0..45 { step(mut game, []) }
+}
+
+priv fn potion(id: u16) -> items.ItemStack {
+    let stack = items.ItemStack.new(gamedata.item.POTION)
+    stack.components.set(.Potion(items.PotionContents { potion: .Some(id) }))
+    stack
+}
+
+priv fn effect(id: u16, ticks: i32, amplifier: u8 = 0) -> items.Effect { items.Effect { id, amplifier, ticks } }
+
+priv fn level_of(game: Game, who: u64, id: u16) -> u32 { game.players[who].vitals.effects.level(id) }
+
+test "a potion of swiftness speeds up whoever drinks it" {
+    let game = patients(potion(gamedata.potion.SWIFTNESS))
+    swallow(mut game)
+    assert level_of(game, 0, gamedata.effect.SPEED) == 1
+    let speed = game.players[0].attribute(gamedata.attribute.MOVEMENT_SPEED, 0.1)
+    assert (speed - 0.12).abs() < 0.0001
+    assert game.players[0].item_in(.Main) is .Some(left) && left.item == gamedata.item.GLASS_BOTTLE
+    let told = sent_to(mut game, 2)
+    assert told.contains(number(.UpdateMobEffect)) && told.contains(number(.UpdateAttributes))
+    // Others only see the bubbles.
+    assert !sent_to(mut game, 3).contains(number(.UpdateMobEffect))
+}
+
+test "milk ends every effect" {
+    let game = patients(items.ItemStack.new(gamedata.item.MILK_BUCKET))
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.HASTE, 9999))
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.HEALTH_BOOST, 9999))
+    game.players[0].vitals.life.health = 24.0
+    swallow(mut game)
+    assert game.players[0].vitals.effects.active.is_empty()
+    assert game.players[0].vitals.life.health == 20.0
+    assert game.players[0].item_in(.Main) is .Some(left) && left.item == gamedata.item.BUCKET
+}
+
+test "golden apples give yellow hearts, which go first" {
+    let game = patients(items.ItemStack.new(gamedata.item.GOLDEN_APPLE))
+    swallow(mut game)
+    assert game.players[0].vitals.life.absorption == 4.0
+    assert game.hurt_player(0, Damage { kind: gamedata.damage.GENERIC, amount: 5.0 })
+    assert game.players[0].vitals.life.absorption == 0.0
+    step(mut game, [])
+    assert level_of(game, 0, gamedata.effect.ABSORPTION) == 0
+}
+
+test "chorus fruit takes its eater somewhere near" {
+    let game = patients(items.ItemStack.new(gamedata.item.CHORUS_FRUIT))
+    let was = game.players[0].position
+    swallow(mut game)
+    let now = game.players[0].position
+    // Vanilla lets them fall the last bit.
+    assert now != was && now.y >= was.y && now.y < was.y + 1.0
+    assert (now.x - was.x).abs() <= 8.0 && (now.z - was.z).abs() <= 8.0
+}
+
+test "poison leaves half a heart and wither does not" {
+    let game = patients(dirt(1))
+    game.rules.set_flag(.NaturalHealthRegeneration, false)
+    game.players[0].vitals.life.health = 3.0
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.POISON, 300))
+    for _ in 0..300 { step(mut game, []) }
+    assert game.players[0].vitals.life.health == 1.0
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.WITHER, 100))
+    for _ in 0..100 { step(mut game, []) }
+    assert game.players[0].vitals.life.is_dead()
+}
+
+test "fire resistance and resistance protect" {
+    let game = patients(dirt(1))
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.FIRE_RESISTANCE, 100))
+    assert !game.hurt_player(0, Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.RESISTANCE, 100, 1))
+    assert game.hurt_player(0, Damage { kind: gamedata.damage.GENERIC, amount: 10.0 })
+    assert game.players[0].vitals.life.health == 14.0
+}
+
+test "a totem saves from death, but not from the void" {
+    let game = patients(items.ItemStack.new(gamedata.item.TOTEM_OF_UNDYING))
+    assert game.hurt_player(0, Damage { kind: gamedata.damage.GENERIC, amount: 100.0 })
+    assert game.players[0].vitals.life.health == 1.0 && game.players[0].item_in(.Main) is .None
+    assert level_of(game, 0, gamedata.effect.REGENERATION) == 2
+    game.players[0].inventory[menus.HOTBAR_START] = .Some(items.ItemStack.new(gamedata.item.TOTEM_OF_UNDYING))
+    game.players[0].vitals.life.protection = 0
+    assert game.hurt_player(0, Damage { kind: gamedata.damage.OUT_OF_WORLD, amount: 100.0 })
+    assert game.players[0].vitals.life.is_dead()
+}
+
+test "harming heals a zombie, and poison does nothing to it" {
+    let game = patients(dirt(1))
+    let .Some(id) = game.spawn_mob(gamedata.entity.ZOMBIE, spot(4.5, -60.0, 4.5)) else { assert false }
+    let .Some(at) = game.entities.find(id) else { assert false }
+    let .Some(me) = game.mob_at(at) else { assert false }
+    let zombie = Patient.Mob(me)
+    game.entities.mobs[me.slot].life.health = 5.0
+    let _ = game.treat(zombie, effect(gamedata.effect.INSTANT_DAMAGE, 1))
+    assert game.entities.mobs[me.slot].life.health == 9.0
+    let _ = game.treat(zombie, effect(gamedata.effect.INSTANT_HEALTH, 1))
+    assert game.entities.mobs[me.slot].life.health < 5.0
+    assert !game.treat(zombie, effect(gamedata.effect.POISON, 100))
+}
+
+test "clients hear of armor, but not of attributes that nothing changes" {
+    let game = patients(dirt(1))
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.UpdateAttributes))
+    game.players[0].inventory[6] = .Some(items.ItemStack.new(gamedata.item.IRON_CHESTPLATE))
+    step(mut game, [])
+    assert sent_to(mut game, 2).contains(number(.UpdateAttributes))
+}
+
+test "sprinters keep their speed when the last effect on it ends" {
+    let game = patients(dirt(1))
+    game.players[0].posture.sprinting = true
+    let _ = game.add_effect(.Player(0), effect(gamedata.effect.SPEED, 100))
+    let speeds = game.players[0].news_of_attributes()
+    assert speeds.len() == 1 && speeds[0].modifiers.len() == 2
+    assert game.end_effect(.Player(0), gamedata.effect.SPEED)
+    let after = game.players[0].news_of_attributes()
+    assert after.len() == 1 && after[0].modifiers.len() == 1 && after[0].modifiers[0].id == "minecraft:sprinting"
+    assert game.players[0].news_of_attributes().is_empty()
+}
+
+test "effects survive saving, with those that wait behind them" {
+    let effects = combat.Effects.new()
+    let _ = effects.add(effect(gamedata.effect.SPEED, 1000))
+    let _ = effects.add(effect(gamedata.effect.SPEED, 500, 1))
+    let _ = effects.add(effect(gamedata.effect.SPEED, 100, 2))
+    let _ = effects.add(effect(gamedata.effect.LUCK, -1))
+    let saved = nbt.Compound.new()
+    saved.insert("active_effects", effects_to_nbt(effects))
+    let back = effects_from_nbt(saved)
+    assert back.active.len() == 2
+    assert back.active[0].now == effects.active[0].now && back.active[0].waiting == effects.active[0].waiting
+    assert back.active[0].waiting.len() == 2 && back.active[1].now.ticks == -1
+}
+
+/// Two players with a bottle in Alice's hand, who looks down so that it breaks at her feet.
+priv fn bottle(item: gamedata.Item, id: u16) -> Game {
+    let stack = potion(id)
+    stack.item = item
+    patients(stack)
+}
+
+/// The place in `mobs` of a mob that is there. No other place exists, so using that fails the test.
+priv fn slot_of_mob(game: Game, id: u32) -> u64 {
+    if game.patient(id) is .Some(.Mob(me)) { me.slot } else { 0xFFFF }
+}
+
+priv fn throw_down(mut game: Game) {
+    let rotation = world.Rotation { yaw: 0.0, pitch: 90.0 }
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 1, rotation })])
+    for _ in 0..12 { step(mut game, []) }
+}
+
+test "a splash potion reaches those who are near, and less of it those farther away" {
+    let game = bottle(gamedata.item.SPLASH_POTION, gamedata.potion.SWIFTNESS)
+    let at = game.players[0].position
+    let near = game.spawn_mob(gamedata.entity.COW, world.Vec3 { x: at.x + 3.0, ..at }) ?? 0
+    let far = game.spawn_mob(gamedata.entity.COW, world.Vec3 { x: at.x + 6.0, ..at }) ?? 0
+    throw_down(mut game)
+    assert game.entities.list.len() == 2
+    let mine = game.players[0].vitals.effects.find(gamedata.effect.SPEED)
+    assert mine is .Some(own) && own.ticks > 3000 && own.ticks <= 3600
+    let cow = slot_of_mob(game, near)
+    let its = game.entities.mobs[cow].effects.find(gamedata.effect.SPEED)
+    assert its is .Some(less) && less.ticks > 100 && less.ticks < 2500
+    assert !game.entities.mobs[slot_of_mob(game, far)].effects.has(gamedata.effect.SPEED)
+    assert sent_to(mut game, 2).contains(number(.LevelEvent))
+}
+
+test "a splash of harming hurts the living and heals the undead" {
+    let game = bottle(gamedata.item.SPLASH_POTION, gamedata.potion.HARMING)
+    let at = game.players[0].position
+    game.players[0].vitals.life.health = 20.0
+    let zombie = game.spawn_mob(gamedata.entity.ZOMBIE, at) ?? 0
+    let slot = slot_of_mob(game, zombie)
+    game.entities.mobs[slot].life.health = 10.0
+    throw_down(mut game)
+    assert game.players[0].vitals.life.health < 16.0
+    assert game.entities.mobs[slot].life.health > 12.0
+}
+
+test "a bottle of water puts out fire and burning mobs, and hurts endermen" {
+    let game = bottle(gamedata.item.SPLASH_POTION, gamedata.potion.WATER)
+    let at = game.players[0].position
+    let floor = world.Vec3 { y: at.y - 1.0, ..at }.block()
+    let beside = world.BlockPos { x: floor.x + 1, y: floor.y + 1, ..floor }
+    assert game.change_block(world.BlockPos { y: floor.y, ..beside }, gamedata.block.NETHERRACK.default_state())
+    assert game.change_block(beside, gamedata.block.FIRE.default_state())
+    let cow = game.spawn_mob(gamedata.entity.COW, world.Vec3 { x: at.x - 1.0, ..at }) ?? 0
+    let enderman = game.spawn_mob(gamedata.entity.ENDERMAN, world.Vec3 { z: at.z + 1.5, ..at }) ?? 0
+    game.set_alight(cow, 400)
+    let tall = slot_of_mob(game, enderman)
+    let low = slot_of_mob(game, cow)
+    let before = game.entities.mobs[tall].life.health
+    throw_down(mut game)
+    assert game.chunks.block(beside) == .Some(world.AIR)
+    assert game.entities.mobs[low].life.burning <= 0
+    assert game.entities.mobs[tall].life.health == before - 1.0
+}
+
+test "a lingering potion leaves a cloud that wears off with every touch" {
+    let game = bottle(gamedata.item.LINGERING_POTION, gamedata.potion.POISON)
+    throw_down(mut game)
+    assert game.entities.list.len() == 1 && game.entities.list[0].kind == gamedata.entity.AREA_EFFECT_CLOUD
+    let saved = nbt.Compound.new()
+    if game.entities.list[0].what is .Cloud(young) { young.add_fields(mut saved) }
+    let again = Cloud.from_nbt(saved)
+    // Each of the two players took half a block off it.
+    assert again.radius > 1.9 && again.radius < 2.0 && again.contents.potion == .Some(gamedata.potion.POISON) && again.scale == 0.25
+    for _ in 0..15 { step(mut game, []) }
+    let felt = game.players[0].vitals.effects.find(gamedata.effect.POISON)
+    // A quarter of the 900 ticks of a drink.
+    assert felt is .Some(dose) && dose.ticks > 200 && dose.ticks <= 225
+    for _ in 0..120 { step(mut game, []) }
+    assert game.entities.list.is_empty()
+}
+
+test "tipped and spectral arrows do what they carry" {
+    let game = patients(items.ItemStack.new(gamedata.item.BOW))
+    let tipped = items.ItemStack.new(gamedata.item.TIPPED_ARROW)
+    tipped.components.set(.Potion(items.PotionContents { potion: .Some(gamedata.potion.SLOWNESS) }))
+    move_to(mut game, 0, spot(8.5, -60.0, 8.5))
+    let above = world.Vec3 { y: game.players[1].position.y + 4.0, ..game.players[1].position }
+    let down = world.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    for stack in [tipped, items.ItemStack.new(gamedata.item.SPECTRAL_ARROW)] {
+        let shooter = Shooter { id: .None, is_past: true }
+        let kind = arrow_kind(stack)
+        let what = What.Arrow(Arrow { shooter, stack: stack.clone(), pickup: .Nobody, damage: 1.0, is_critical: false })
+        let _ = game.launch(kind, above, down, what)
+        // Nobody can be hurt twice within half a second.
+        for _ in 0..25 { step(mut game, []) }
+    }
+    let slow = game.players[1].vitals.effects.find(gamedata.effect.SLOWNESS)
+    assert slow is .Some(dose) && dose.ticks > 160 && dose.ticks <= 225
+    assert level_of(game, 1, gamedata.effect.GLOWING) == 1
+}

@@ -1,0 +1,223 @@
+/// Potions that break where they hit, and the clouds that some of them leave.
+namespace bloodcraft
+
+/// What a lingering potion leaves in the air. It shrinks until it is gone.
+pub struct Cloud {
+    owner: Option<u32>
+    contents: items.PotionContents
+    /// How long its effects last, compared to those from a drink.
+    scale: f32
+    radius: f32 = 3.0
+    /// How much smaller it gets each tick, and each time that it touches someone.
+    shrinks: f32 = 0.005
+    shrinks_on_use: f32 = 0.5
+    age: u32 = 0
+    lifetime: u32 = 600
+    /// Ticks until it has formed and starts to work.
+    forms_for: u32 = 10
+    /// Whom it touched, and the age at which it can do that again.
+    touched: Vec<(u32, u32)> = []
+}
+
+/// The particles and the noise of a breaking potion, as level events.
+pub const POTION_BREAKS: i32 = 2002
+pub const POTION_SOUND: i32 = 1053
+priv const INSTANT_POTION_BREAKS: i32 = 2007
+priv const INSTANT_POTION_SOUND: i32 = 1054
+/// How far a potion splashes.
+priv const SPLASH_REACH: f64 = 4.0
+/// Shorter effects than this are not worth it.
+priv const SHORTEST_SPLASH: i32 = 20
+priv const SMALLEST_CLOUD: f32 = 0.5
+priv const TOUCH_PAUSE: u32 = 20
+
+/// The living being with an entity id, as one that can have effects.
+pub fn Game.patient(game: Game, id: u32) -> Option<Patient> {
+    if game.being(id) is .None { return .None }
+    if game.find_player(id) is .Some(who) { return .Some(.Player(who)) }
+    let at = game.entities.find(id)?
+    .Some(.Mob(game.mob_at(at)?))
+}
+
+/// Breaks a potion that hit a being or a block.
+pub fn Game.smash_potion(mut game: Game, at: u64, thrown: Thrown, victim: Option<u32>, block: Option<physics.Hit>) {
+    let Entity { kind, body, .. } = game.entities.list[at]
+    let contents = items.PotionContents { potion: .None }
+    if thrown.stack.components.get_view(gamedata.component.POTION_CONTENTS) is .Some(.Potion(inside)) {
+        contents = inside.clone()
+    }
+    let potion = contents.potion
+    if victim is .None && block is .Some(hit) && has_potion_tag(potion, gamedata.potion_tag.DOUSES_FIRE) {
+        let by: Option<u64> = if thrown.shooter.id is .Some(id) { game.find_player(id) } else { .None }
+        let rules = game.chunks.lend_rules()
+        rules.splash(mut game, hit.pos, hit.face)
+        game.finish_rules(rules, by)
+    }
+    game.wet_those_near(at, thrown.shooter.id, potion)
+    let doses = contents.doses(thrown.stack.item.potion_scale())
+    let is_instant = potion is .Some(id) && gamedata.potion_doses(id).any { dose => gamedata.is_instant(dose.effect) }
+    let packets = game.packets()
+    let pos = body.position.block()
+    packets.level_event(if is_instant { INSTANT_POTION_BREAKS } else { POTION_BREAKS }, pos, contents.shown_color().to_i32())
+    packets.level_event(if is_instant { INSTANT_POTION_SOUND } else { POTION_SOUND }, pos, 0)
+    game.send_to_viewers(pos.chunk(), packets)
+    if doses.is_empty() { return }
+    if kind == gamedata.entity.SPLASH_POTION {
+        game.splash_doses(at, thrown.shooter.id, doses)
+        return
+    }
+    let center = body.position
+    if victim is .Some(id) && game.being(id) is .Some(being) { center = being.position }
+    let cloud = Cloud { owner: thrown.shooter.id, contents, scale: thrown.stack.item.potion_scale() }
+    let _ = game.add_entity(gamedata.entity.AREA_EFFECT_CLOUD, center, physics.ZERO, .Cloud(cloud))
+}
+
+priv fn has_potion_tag(potion: Option<u16>, tag: gamedata.Tag) -> bool {
+    potion is .Some(id) && tag.contains(id)
+}
+
+/// Water puts out those who burn, and hurts those who cannot stand it.
+priv fn Game.wet_those_near(mut game: Game, at: u64, thrower: Option<u32>, potion: Option<u16>) {
+    let hurts = has_potion_tag(potion, gamedata.potion_tag.HURTS_WATER_SENSITIVE_ENTITIES)
+    let cools = has_potion_tag(potion, gamedata.potion_tag.EXTINGUISHES_ENTITIES)
+    if !hurts && !cools { return }
+    let Entity { id: own, body, .. } = game.entities.list[at]
+    for id in game.entities_touching(splash_space(body)) {
+        let .Some(patient) = game.patient(id) else { continue }
+        let .Some(being) = game.being(id) else { continue }
+        if physics.distance_squared(being.position, body.position) >= SPLASH_REACH * SPLASH_REACH { continue }
+        if hurts && game.kind_of(id) is .Some(kind) && hates_water(kind) {
+            let _ = game.hurt(id, Damage {
+                kind: gamedata.damage.INDIRECT_MAGIC, amount: 1.0, cause: thrower, direct: .Some(own)
+            })
+        }
+        if cools { game.extinguish(patient) }
+    }
+}
+
+/// Puts out a burning body, which hisses.
+priv fn Game.extinguish(mut game: Game, patient: Patient) {
+    let life = game.life_of(patient)
+    if life.burning <= 0 { return }
+    life.cool(0)
+    game.set_life(patient, life)
+    let (at, source): (world.Vec3, protocol.SoundSource) = match patient {
+        .Player(who) => (game.players[who].position, .Players),
+        .Mob(me) => (game.entities.list[me.at].body.position, .Neutral),
+    }
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.ENTITY_GENERIC_EXTINGUISH_FIRE, source, at, volume: 0.7, pitch: 1.6
+    })
+}
+
+priv fn splash_space(body: physics.Body) -> gamedata.Box {
+    physics.inflated(body.bounds(), world.Vec3 { x: SPLASH_REACH, y: SPLASH_REACH / 2.0, z: SPLASH_REACH })
+}
+
+/// Gives the doses to all who are near. The closer they are, the more of it they get.
+priv fn Game.splash_doses(mut game: Game, at: u64, thrower: Option<u32>, doses: Vec<items.Effect>) {
+    let Entity { id: own, body, ticks, .. } = game.entities.list[at]
+    let box = body.bounds()
+    let margin = projectile_margin(ticks)
+    for id in game.entities_touching(splash_space(body)) {
+        let .Some(patient) = game.patient(id) else { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let wide = physics.inflated(being.box, world.Vec3 { x: margin, y: margin, z: margin })
+        let distance = physics.distance_squared_between(box, wide).sqrt()
+        if distance >= SPLASH_REACH { continue }
+        let share = 1.0 - distance / SPLASH_REACH
+        for dose in doses {
+            if !gamedata.is_instant(dose.id) && dose.ticks > 0 {
+                let ticks_ = (share * dose.ticks.to_f64() + 0.5).to_i32()
+                if ticks_ > SHORTEST_SPLASH { let _ = game.treat(patient, items.Effect { ticks: ticks_, ..dose }) }
+                continue
+            }
+            let _ = game.treat(patient, dose, Dosage { share, cause: thrower, direct: .Some(own) })
+        }
+    }
+}
+
+pub fn Game.tick_cloud(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Cloud(cloud) {
+        game.drift(at, mut cloud)
+        if cloud.radius < SMALLEST_CLOUD { game.entities.list[at].gone = true }
+        game.entities.list[at].body.width = cloud.radius.to_f64() * 2.0
+        game.entities.list[at].what = .Cloud(cloud)
+    }
+}
+
+/// A tick of a cloud. One that got too small is over.
+priv fn Game.drift(mut game: Game, at: u64, mut cloud: Cloud) {
+    cloud.age += 1
+    if cloud.age >= cloud.lifetime + cloud.forms_for {
+        cloud.radius = 0.0
+        return
+    }
+    if cloud.age < cloud.forms_for { return }
+    cloud.radius -= cloud.shrinks
+    game.entities.list[at].changed = true
+    if cloud.radius < SMALLEST_CLOUD || cloud.age % 5 != 0 { return }
+    let now = cloud.age
+    cloud.touched.retain { each => each.1 > now }
+    let doses = cloud.contents.doses(cloud.scale)
+    let Entity { id: own, body, .. } = game.entities.list[at]
+    for id in game.entities_touching(body.bounds()) {
+        if cloud.touched.any({ each => each.0 == id }) { continue }
+        let .Some(patient) = game.patient(id) else { continue }
+        let kind = game.kind_of(id) ?? gamedata.entity.PLAYER
+        if doses.all({ dose => combat.is_immune(kind, dose.id) }) { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let flat = physics.subtract(being.position, world.Vec3 { y: being.position.y, ..body.position })
+        if physics.length_squared(flat) > (cloud.radius * cloud.radius).to_f64() { continue }
+        cloud.touched.push((id, now + TOUCH_PAUSE))
+        for dose in doses {
+            let _ = game.treat(patient, dose, Dosage { share: 0.5, cause: cloud.owner, direct: .Some(own) })
+        }
+        cloud.radius -= cloud.shrinks_on_use
+        if cloud.radius < SMALLEST_CLOUD { return }
+    }
+}
+
+pub fn Cloud.data(cloud: Cloud) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: protocol.CLOUD_RADIUS, value: .Float(cloud.radius) },
+        protocol.EntityData { index: protocol.CLOUD_FORMS, value: .Bool(cloud.age < cloud.forms_for) },
+        protocol.EntityData {
+            index: protocol.CLOUD_PARTICLE
+            value: .Swirls(0xFF000000 | cloud.contents.shown_color())
+        },
+    ]
+}
+
+pub fn Cloud.add_fields(cloud: Cloud, mut out: nbt.Compound) {
+    out.insert("Age", .Int(cloud.age.to_i32()))
+    out.insert("Duration", .Int(cloud.lifetime.to_i32()))
+    out.insert("WaitTime", .Int(cloud.forms_for.to_i32()))
+    out.insert("ReapplicationDelay", .Int(TOUCH_PAUSE.to_i32()))
+    out.insert("DurationOnUse", .Int(0))
+    out.insert("RadiusOnUse", .Float(-cloud.shrinks_on_use))
+    out.insert("RadiusPerTick", .Float(-cloud.shrinks))
+    out.insert("Radius", .Float(cloud.radius))
+    out.insert("potion_contents", .Compound(cloud.contents.to_nbt()))
+    out.insert("potion_duration_scale", .Float(cloud.scale))
+}
+
+/// Who threw it is not known after a restart.
+pub fn Cloud.from_nbt(saved: nbt.Compound) -> Cloud {
+    let contents = items.PotionContents { potion: .None }
+    if saved.get_view("potion_contents") is .Some(tag) {
+        contents = items.PotionContents.from_nbt(tag) ?? items.PotionContents { potion: .None }
+    }
+    Cloud {
+        owner: .None
+        contents
+        scale: (saved_number(saved, "potion_duration_scale", 0.0, 1.0e3) ?? 1.0).to_f32()
+        radius: (saved_number(saved, "Radius", 0.0, 32.0) ?? 3.0).to_f32()
+        shrinks: -(saved_number(saved, "RadiusPerTick", -32.0, 0.0) ?? 0.0).to_f32()
+        shrinks_on_use: -(saved_number(saved, "RadiusOnUse", -32.0, 0.0) ?? 0.0).to_f32()
+        age: (saved_number(saved, "Age", 0.0, 1.0e9) ?? 0.0).to_u32()
+        lifetime: (saved_number(saved, "Duration", 0.0, 1.0e9) ?? 600.0).to_u32()
+        forms_for: (saved_number(saved, "WaitTime", 0.0, 1.0e9) ?? 20.0).to_u32()
+    }
+}

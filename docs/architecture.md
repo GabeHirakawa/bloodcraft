@@ -11,7 +11,7 @@ A package may depend only on packages above it in this table.
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, blasts | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
-| `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
+| `pkg/combat` | Health, hunger, damage, melee and status effects: what a blow, a fall or a potion does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/maps` | The maps that players draw: colors, markers, their form in saves | none | Add inventories and crafting |
@@ -307,6 +307,16 @@ health, absorption, air, fire, and the half second after a blow in which only a 
 - Clients move their own players. A push from the server waits in `Vitals.push` until the end of the
   tick and then goes to that player alone.
 
+## Status effects
+
+`combat.Effects` holds the effects on one body: how they stack, wear off and change its attributes.
+
+- `effects.blood` gives and ends them, for a player or a mob as a `Patient`: `Game.treat` for a dose of
+  anything, `Game.add_effect`, `Game.end_effect`, `Game.end_all_effects`.
+- Ask `Player.attribute` or `Game.mob_attribute` for a number that items or effects may change, never the
+  base value. `Game.show_attributes` tells players about theirs.
+- `splashes.blood` breaks splash and lingering potions, and has the clouds that those leave.
+
 ## Mobs
 
 A mob is an `Entity` whose `What` names a place in `game.entities.mobs`, where its health, legs and mind
@@ -418,6 +428,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Arrows, bows, thrown items | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
+| Status effects, potions | `effects.blood`, `splashes.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |

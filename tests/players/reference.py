@@ -61,11 +61,11 @@ ITEMS = (
     "grindstone smithing_table stonecutter loom iron_pickaxe netherite_sword netherite_ingot "
     "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye "
     "dispenser dropper crafter barrel lava_bucket bundle composter pumpkin_pie bone_meal "
-    "map filled_map paper glass_pane cartography_table"
+    "map filled_map paper glass_pane cartography_table golden_apple splash_potion lingering_potion"
 ).split()
 COMPONENTS = (
     *("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns"),
-    *("bundle_contents", "map_id", "map_post_processing"),
+    *("bundle_contents", "map_id", "map_post_processing", "potion_contents"),
 )
 MENUS = (
     *("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand", "enchantment", "anvil"),
@@ -154,9 +154,11 @@ def extract(directory: Path) -> None:
         "cover_states": states(COVER),
         "items": {name: registry("item", name) for name in ITEMS},
         "components": {name: registry("data_component_type", name) for name in COMPONENTS},
+        "effects": {name: registry("mob_effect", name) for name in ("speed", "regeneration", "absorption")},
+        "potions": {name: registry("potion", name) for name in ("swiftness", "harming")},
         "menus": {name: registry("menu", name) for name in MENUS},
         "block_entities": {"chest": registry("block_entity_type", "chest")},
-        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "tnt", "falling_block", "arrow", "ender_pearl")},
+        "entity_types": {name: registry("entity_type", name) for name in ("player", "item", "cow", "tnt", "falling_block", "arrow", "ender_pearl", "area_effect_cloud")},
         **{
             field: {
                 name.removeprefix("minecraft:"): entry["protocol_id"]

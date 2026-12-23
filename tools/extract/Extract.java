@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
@@ -41,8 +42,10 @@ import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.WorldLoader;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.tags.TagNetworkSerialization;
 import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
@@ -51,6 +54,7 @@ import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.StandingAndWallBlockItem;
+import net.minecraft.world.item.alchemy.Potion;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.biome.Biome;
@@ -101,6 +105,8 @@ public final class Extract {
         write(out, "synced_registries.json", syncedRegistries(registries));
         write(out, "tags.json", tags(registries));
         write(out, "spawns.json", spawns(registries));
+        write(out, "effects.json", effects());
+        write(out, "potions.json", potions());
         System.exit(0); // The loader's worker threads are not daemons.
     }
 
@@ -383,6 +389,52 @@ public final class Extract {
     }
 
     /** Which mobs appear by themselves in each biome. */
+    /** What code says about status effects, and what they change about a body at their first level. */
+    private static JsonArray effects() throws ReflectiveOperationException {
+        Field soundField = MobEffect.class.getDeclaredField("soundOnAdded");
+        soundField.setAccessible(true);
+        JsonArray all = new JsonArray();
+        for (MobEffect effect : BuiltInRegistries.MOB_EFFECT) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", BuiltInRegistries.MOB_EFFECT.getKey(effect).toString());
+            o.addProperty("color", effect.getColor() & 0xFFFFFF);
+            o.addProperty("instant", effect.isInstantaneous());
+            ((Optional<?>) soundField.get(effect)).ifPresent(
+                sound -> o.addProperty("sound", ((SoundEvent) sound).location().toString()));
+            JsonArray modifiers = new JsonArray();
+            effect.createModifiers(0, (attribute, modifier) -> {
+                JsonObject m = new JsonObject();
+                m.addProperty("attribute", attribute.getRegisteredName());
+                m.addProperty("id", modifier.id().toString());
+                m.addProperty("amount", modifier.amount());
+                m.addProperty("operation", modifier.operation().getSerializedName());
+                modifiers.add(m);
+            });
+            o.add("modifiers", modifiers);
+            all.add(o);
+        }
+        return all;
+    }
+
+    private static JsonArray potions() {
+        JsonArray all = new JsonArray();
+        for (Potion potion : BuiltInRegistries.POTION) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", BuiltInRegistries.POTION.getKey(potion).toString());
+            JsonArray doses = new JsonArray();
+            for (var dose : potion.getEffects()) {
+                JsonObject d = new JsonObject();
+                d.addProperty("id", dose.getEffect().getRegisteredName());
+                d.addProperty("duration", dose.getDuration());
+                d.addProperty("amplifier", dose.getAmplifier());
+                doses.add(d);
+            }
+            o.add("effects", doses);
+            all.add(o);
+        }
+        return all;
+    }
+
     private static JsonArray spawns(LayeredRegistryAccess<RegistryLayer> registries) {
         JsonArray biomes = new JsonArray();
         var registry = registries.compositeAccess().lookupOrThrow(Registries.BIOME);
