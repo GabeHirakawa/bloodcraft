@@ -54,7 +54,7 @@ BLOCKS = (
     *("respawn_anchor[charges=0]", "respawn_anchor[charges=1]"),
 )
 ITEMS = (
-    "stone dirt armor_stand name_tag ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
+    "stone dirt armor_stand name_tag ender_pearl oak_log oak_planks stick torch crafting_table wooden_pickaxe iron_helmet iron_boots "
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
     "beef cow_spawn_egg sheep_spawn_egg shears diamond_sword sand tnt flint_and_steel bow arrow "
     "lever redstone_lamp oak_door water_bucket "
