@@ -1,0 +1,549 @@
+/// Looking for the cheapest way, in the manner of vanilla's A*.
+namespace pathing
+
+/// Who looks for a way.
+@derive(Copy)
+pub struct Walker {
+    pub width: f64
+    pub height: f64
+    /// The highest ledge that it walks up without a jump.
+    pub step_height: f64
+    pub costs: Costs
+    /// It keeps to the surface of water instead of the bottom.
+    pub floats: bool
+    pub opens_doors: bool
+    pub passes_doors: bool
+    /// How many blocks it is ready to fall.
+    pub brave: i32
+}
+
+/// Where a search begins.
+@derive(Copy)
+pub struct Start {
+    pub feet: world.Vec3
+    pub on_ground: bool
+    pub in_water: bool
+}
+
+/// Limits of a search.
+@derive(Copy)
+pub struct Reach {
+    /// How many blocks from the target is close enough, counted along the axes.
+    pub close_enough: i32
+    pub longest: f32
+    /// How many places may be looked at.
+    pub visits: u32
+}
+
+/// Highest first step of a mob that jumps.
+priv const JUMP_HEIGHT: f64 = 1.125
+/// Makes the search prefer places nearer to the target over the shortest way of all.
+priv const EAGERNESS: f32 = 1.5
+priv const NOWHERE: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+priv struct Node {
+    pos: world.BlockPos
+    ground: Ground
+    cost: f32
+    /// The cost from the start until here, and the estimate of the rest.
+    spent: f32
+    ahead: f32
+    walked: f32
+    from_: u32
+    is_open: bool
+    is_closed: bool
+}
+
+/// A place to look at. The cheapest is the greatest, as `BinaryHeap` hands out the greatest.
+@derive(Copy, Eq, Ord)
+priv struct Candidate { closeness: u32, node: u32 }
+
+/// Finds ways, and keeps its memory from one search to the next.
+pub struct Finder {
+    priv grounds: Grounds
+    priv nodes: Vec<Node>
+    priv places: Map<world.BlockPos, u32>
+    /// What the walker of this search thinks of places.
+    priv seen: Map<world.BlockPos, Ground>
+    priv candidates: std.BinaryHeap<Candidate>
+}
+
+pub fn Finder.new() -> Finder {
+    Finder { grounds: Grounds.new(), nodes: [], places: [], seen: [], candidates: std.BinaryHeap.new() }
+}
+
+/// The way to `target`, or to the nearest place to it that the search came across.
+pub fn Finder.find<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    start: Start,
+    target: world.BlockPos,
+    reach: Reach,
+) -> Path {
+    finder.nodes.clear()
+    finder.places.clear()
+    finder.seen.clear()
+    finder.candidates.clear()
+    let first = finder.start_node(blocks, walker, start)
+    let from_ = finder.nodes[first.to_u64()].pos
+    finder.nodes[first.to_u64()].ahead = distance(from_, target)
+    finder.offer(first)
+    let best = first
+    let nearest = distance(from_, target)
+    let visited: u32 = 0
+    let reached = false
+    while finder.candidates.pop() is .Some(candidate) {
+        let at = candidate.node.to_u64()
+        // It was offered again for less since.
+        if finder.nodes[at].is_closed { continue }
+        visited += 1
+        if visited >= reach.visits { break }
+        finder.nodes[at].is_closed = true
+        finder.nodes[at].is_open = false
+        let node = finder.nodes[at]
+        if steps_between(node.pos, target) <= reach.close_enough {
+            best = candidate.node
+            reached = true
+            break
+        }
+        if distance(node.pos, from_) >= reach.longest { continue }
+        for next in finder.neighbors(blocks, walker, candidate.node) {
+            let i = next.to_u64()
+            let step = distance(node.pos, finder.nodes[i].pos)
+            let walked = node.walked + step
+            let spent = node.spent + step + finder.nodes[i].cost
+            finder.nodes[i].walked = walked
+            if walked >= reach.longest || finder.nodes[i].is_open && spent >= finder.nodes[i].spent { continue }
+            let left = distance(finder.nodes[i].pos, target)
+            if left < nearest {
+                nearest = left
+                best = next
+            }
+            finder.nodes[i].from_ = candidate.node
+            finder.nodes[i].spent = spent
+            finder.nodes[i].ahead = left * EAGERNESS
+            finder.offer(next)
+        }
+    }
+    finder.path_to(best, reached, target)
+}
+
+priv fn Finder.offer(mut finder: Finder, node: u32) {
+    let at = node.to_u64()
+    finder.nodes[at].is_open = true
+    let total = finder.nodes[at].spent + finder.nodes[at].ahead
+    // The bits of floats that are not negative sort like the floats.
+    finder.candidates.push(Candidate { closeness: ~total.to_bits(), node })
+}
+
+priv fn Finder.path_to(finder: Finder, last: u32, reached: bool, target: world.BlockPos) -> Path {
+    let stops: Vec<Stop> = []
+    let at = last
+    while at != NOWHERE {
+        let node = finder.nodes[at.to_u64()]
+        stops.push(Stop { pos: node.pos, ground: node.ground })
+        at = node.from_
+    }
+    stops.reverse()
+    Path { stops, next: 0, reached, target }
+}
+
+/// The place in `nodes` of the node at `pos`, which this makes if needed.
+priv fn Finder.node_at(mut finder: Finder, pos: world.BlockPos) -> u32 {
+    if finder.places.lookup(pos) is .Some(known) { return known }
+    let node = finder.nodes.len().to_u32()
+    finder.nodes.push(Node {
+        pos
+        ground: .Blocked
+        cost: 0.0
+        spent: 0.0
+        ahead: 0.0
+        walked: 0.0
+        from_: NOWHERE
+        is_open: false
+        is_closed: false
+    })
+    finder.places.insert(pos, node)
+    node
+}
+
+priv fn Finder.accept(mut finder: Finder, pos: world.BlockPos, ground: Ground, cost: f32) -> u32 {
+    let node = finder.node_at(pos)
+    finder.nodes[node.to_u64()].ground = ground
+    finder.nodes[node.to_u64()].cost = std.f32.max(finder.nodes[node.to_u64()].cost, cost)
+    node
+}
+
+priv fn Finder.refuse(mut finder: Finder, pos: world.BlockPos) -> u32 {
+    let node = finder.node_at(pos)
+    finder.nodes[node.to_u64()].ground = .Blocked
+    finder.nodes[node.to_u64()].cost = -1.0
+    node
+}
+
+priv fn Finder.start_node<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    start: Start,
+) -> u32 {
+    let pos = start.feet.block()
+    if walker.floats && start.in_water {
+        while finder.block_ground(blocks, pos) == .Water { pos.y += 1 }
+        pos.y -= 1
+    } else if start.on_ground {
+        pos.y = (start.feet.y + 0.5).floor().to_i32()
+    } else {
+        // In the air, plan from where it will land.
+        while pos.y > world.OVERWORLD_HEIGHT.min_y() {
+            let .Some(below) = blocks.state_at(world.BlockPos { y: pos.y - 1, ..pos }) else { break }
+            if !below.is_air() && !gamedata.facts(below).has(.WalkThrough) { break }
+            pos.y -= 1
+        }
+    }
+    if !finder.can_start(blocks, walker, pos) {
+        // It may stand on an edge, with its middle over nothing.
+        let half = walker.width / 2.0
+        for (x, z) in [(-half, -half), (-half, half), (half, -half), (half, half)] {
+            let corner = world.Vec3 { x: start.feet.x + x, y: pos.y.to_f64(), z: start.feet.z + z }.block()
+            if finder.can_start(blocks, walker, corner) {
+                pos = corner
+                break
+            }
+        }
+    }
+    let ground = finder.ground_for(blocks, walker, pos)
+    finder.accept(pos, ground, walker.costs.of(ground))
+}
+
+priv fn Finder.can_start<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    pos: world.BlockPos,
+) -> bool {
+    let ground = finder.ground_for(blocks, walker, pos)
+    ground != .Open && walker.costs.of(ground) >= 0.0
+}
+
+/// South, west, north, east: each is a quarter turn clockwise from the one before.
+priv const SIDES: [(i32, i32); 4] = [(0, 1), (-1, 0), (0, -1), (1, 0)]
+
+/// The places that one step leads to.
+priv fn Finder.neighbors<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    node: u32,
+) -> Vec<u32> {
+    let here = finder.nodes[node.to_u64()]
+    let above = finder.ground_for(blocks, walker, world.BlockPos { y: here.pos.y + 1, ..here.pos })
+    let ground = finder.ground_for(blocks, walker, here.pos)
+    let step = Step {
+        jumps: if walker.costs.of(above) >= 0.0 && ground != .Sticky {
+            std.f64.max(1.0, walker.step_height).to_i32()
+        } else {
+            0
+        }
+        floor: finder.floor(blocks, walker, here.pos)
+        from_: ground
+        x: 0
+        z: 0
+    }
+    let found: Vec<u32> = []
+    let sides: [Option<u32>; 4] = [.None, .None, .None, .None]
+    for i in 0..4u64 {
+        let (x, z) = SIDES[i]
+        let to = world.BlockPos { x: here.pos.x + x, y: here.pos.y, z: here.pos.z + z }
+        sides[i] = finder.step_to(blocks, walker, to, Step { x, z, ..step }, step.jumps)
+        if sides[i] is .Some(next) {
+            let beside = finder.nodes[next.to_u64()]
+            if !beside.is_closed && (beside.cost >= 0.0 || here.cost < 0.0) { found.push(next) }
+        }
+    }
+    for i in 0..4u64 {
+        let turned = (i + 1) % 4
+        let .Some(a) = sides[i] else { continue }
+        let .Some(b) = sides[turned] else { continue }
+        if !finder.can_pass_between(walker, here.pos, a, b) { continue }
+        let (x, z) = SIDES[i]
+        let (more_x, more_z) = SIDES[turned]
+        let to = world.BlockPos { x: here.pos.x + x + more_x, y: here.pos.y, z: here.pos.z + z + more_z }
+        let .Some(next) = finder.step_to(blocks, walker, to, Step { x, z, ..step }, step.jumps) else { continue }
+        let corner = finder.nodes[next.to_u64()]
+        if !corner.is_closed && corner.ground != .WalkableDoor && corner.cost >= 0.0 { found.push(next) }
+    }
+    found
+}
+
+/// Whether the walker may cut the corner between two neighbors.
+priv fn Finder.can_pass_between(finder: Finder, walker: Walker, here: world.BlockPos, a: u32, b: u32) -> bool {
+    let one = finder.nodes[a.to_u64()]
+    let other = finder.nodes[b.to_u64()]
+    if one.pos.y > here.y || other.pos.y > here.y { return false }
+    if one.ground == .WalkableDoor || other.ground == .WalkableDoor { return false }
+    if walker.width > 1.0 && (one.cost > 0.0 || other.cost > 0.0) { return false }
+    let fits_between_posts = one.ground == .Fence && other.ground == .Fence && walker.width < 0.5
+    (one.pos.y < here.y || one.cost >= 0.0 || fits_between_posts)
+        && (other.pos.y < here.y || other.cost >= 0.0 || fits_between_posts)
+}
+
+/// A step on its way: where it comes from and goes.
+@derive(Copy)
+priv struct Step {
+    jumps: i32
+    /// The height of the floor that it starts from.
+    floor: f64
+    from_: Ground
+    x: i32
+    z: i32
+}
+
+/// Where a step to `pos` ends: there, on top of it, or on the ground below it.
+priv fn Finder.step_to<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    pos: world.BlockPos,
+    step: Step,
+    jumps: i32,
+) -> Option<u32> {
+    if finder.floor(blocks, walker, pos) - step.floor > std.f64.max(JUMP_HEIGHT, walker.step_height) {
+        return .None
+    }
+    let ground = finder.ground_for(blocks, walker, pos)
+    let cost = walker.costs.of(ground)
+    let best: Option<u32> = if cost >= 0.0 { .Some(finder.accept(pos, ground, cost)) } else { .None }
+    // From beside a fence or a door, its other half may be in the way.
+    if best is .Some(node) && is_partial(step.from_) && finder.nodes[node.to_u64()].cost >= 0.0
+        && !is_way_free(blocks, walker, pos, step)
+    {
+        best = .None
+    }
+    if ground == .Walkable { return best }
+    let refused = if best is .Some(node) { finder.nodes[node.to_u64()].cost < 0.0 } else { true }
+    if refused && jumps > 0 && !(ground is .Fence | .ForeignRail | .DropDown | .PowderSnow) {
+        return finder.jump_on(blocks, walker, pos, step, jumps)
+    }
+    if ground == .Water && !walker.floats { return finder.sink(blocks, walker, pos, best) }
+    if ground == .Open { return .Some(finder.drop_to(blocks, walker, pos)) }
+    if is_partial(ground) && best is .None {
+        let node = finder.node_at(pos)
+        finder.nodes[node.to_u64()].is_closed = true
+        finder.nodes[node.to_u64()].ground = ground
+        finder.nodes[node.to_u64()].cost = -1.0
+        return .Some(node)
+    }
+    best
+}
+
+priv fn is_partial(ground: Ground) -> bool { ground is .Fence | .WoodenDoor | .IronDoor }
+
+/// Whether nothing solid is between the block a step starts from and the one it goes to.
+priv fn is_way_free<B: physics.Blocks>(blocks: B, walker: Walker, to: world.BlockPos, step: Step) -> bool {
+    let from_ = world.Vec3 {
+        x: (to.x - step.x).to_f64() + 0.5
+        y: step.floor
+        z: (to.z - step.z).to_f64() + 0.5
+    }
+    let way = world.Vec3 { x: step.x.to_f64(), y: 0.0, z: step.z.to_f64() }
+    let moved = physics.reach(blocks, physics.box_at(from_, walker.width, walker.height), way, 0.0, false)
+    moved == way
+}
+
+priv fn Finder.jump_on<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    pos: world.BlockPos,
+    step: Step,
+    jumps: i32,
+) -> Option<u32> {
+    let top = world.BlockPos { y: pos.y + 1, ..pos }
+    let node = finder.step_to(blocks, walker, top, step, jumps - 1)?
+    let landing = finder.nodes[node.to_u64()]
+    if walker.width >= 1.0 || !(landing.ground is .Open | .Walkable) { return .Some(node) }
+    // The head must not hit anything on the way up.
+    let from_ = world.BlockPos { x: pos.x - step.x, y: pos.y + 1, z: pos.z - step.z }
+    let low = finder.floor(blocks, walker, from_) + 0.001
+    let high = finder.floor(blocks, walker, landing.pos) + walker.height - 0.002
+    let half = walker.width / 2.0
+    let middle = world.Vec3 { x: from_.x.to_f64() + 0.5, y: low, z: from_.z.to_f64() + 0.5 }
+    let space = gamedata.Box {
+        min: world.Vec3 { x: middle.x - half, y: low, z: middle.z - half }
+        max: world.Vec3 { x: middle.x + half, y: high, z: middle.z + half }
+    }
+    if physics.is_free(blocks, space) { .Some(node) } else { .None }
+}
+
+/// The bottom of the water, for mobs that cannot swim.
+priv fn Finder.sink<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    pos: world.BlockPos,
+    best: Option<u32>,
+) -> Option<u32> {
+    let lowest = best
+    let y = pos.y - 1
+    while y > world.OVERWORLD_HEIGHT.min_y() {
+        let below = world.BlockPos { y, ..pos }
+        if finder.ground_for(blocks, walker, below) != .Water { break }
+        lowest = .Some(finder.accept(below, .Water, walker.costs.of(.Water)))
+        y -= 1
+    }
+    lowest
+}
+
+/// The ground under a ledge, unless it is too far down.
+priv fn Finder.drop_to<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    pos: world.BlockPos,
+) -> u32 {
+    let y = pos.y - 1
+    while y >= world.OVERWORLD_HEIGHT.min_y() {
+        let below = world.BlockPos { y, ..pos }
+        if pos.y - y > walker.brave { return finder.refuse(below) }
+        let ground = finder.ground_for(blocks, walker, below)
+        if ground != .Open {
+            let cost = walker.costs.of(ground)
+            return if cost >= 0.0 { finder.accept(below, ground, cost) } else { finder.refuse(below) }
+        }
+        y -= 1
+    }
+    finder.refuse(pos)
+}
+
+priv fn Finder.floor<B: physics.Blocks>(finder: Finder, blocks: B, walker: Walker, pos: world.BlockPos) -> f64 {
+    if walker.floats && finder.block_ground(blocks, pos) == .Water { return pos.y.to_f64() + 0.5 }
+    floor_height(blocks, pos)
+}
+
+/// What the walker makes of standing at `pos` with its whole body.
+priv fn Finder.ground_for<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    pos: world.BlockPos,
+) -> Ground {
+    if finder.seen.lookup(pos) is .Some(known) { return known }
+    let ground = finder.look(blocks, walker, pos)
+    finder.seen.insert(pos, ground)
+    ground
+}
+
+priv fn Finder.look<B: physics.Blocks>(finder: Finder, blocks: B, walker: Walker, pos: world.BlockPos) -> Ground {
+    let wide = (walker.width + 1.0).floor().to_i32()
+    let high = (walker.height + 1.0).floor().to_i32()
+    let worst: Ground = .Blocked
+    let worst_cost = walker.costs.of(.Blocked)
+    let has_fence = false
+    let has_rail = false
+    let refused: Option<Ground> = .None
+    let only: Option<Ground> = .None
+    let is_mixed = false
+    let here: Ground = .Open
+    for x in 0..wide {
+        for y in 0..high {
+            for z in 0..wide {
+                let at = world.BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+                let raw = finder.standing(blocks, at)
+                if x == 0 && y == 0 && z == 0 { here = raw }
+                let ground = match raw {
+                    .WoodenDoor if walker.opens_doors && walker.passes_doors => Ground.WalkableDoor,
+                    .OpenDoor if !walker.passes_doors => Ground.Blocked,
+                    other => other,
+                }
+                if only is .Some(first) { is_mixed = is_mixed || first != ground } else { only = .Some(ground) }
+                has_fence = has_fence || ground == .Fence
+                has_rail = has_rail || ground == .ForeignRail
+                let cost = walker.costs.of(ground)
+                // Among equals, the last in the list of grounds wins, and the first that is refused.
+                if cost < 0.0 {
+                    if refused is .Some(other) && comes_after(ground, other) { continue }
+                    refused = .Some(ground)
+                } else if cost > worst_cost || cost == worst_cost && comes_after(ground, worst) {
+                    worst_cost = cost
+                    worst = ground
+                }
+            }
+        }
+    }
+    if !is_mixed && only is .Some(ground) { return ground }
+    if has_fence { return .Fence }
+    if has_rail { return .ForeignRail }
+    if refused is .Some(ground) { return ground }
+    if wide > 1 {
+        let is_cheaper_here = walker.costs.of(here) < worst_cost
+        let near = walker.costs.of(.NearDangerForLarge)
+        return if is_cheaper_here && near < worst_cost { .NearDangerForLarge } else { worst }
+    }
+    if here == .Open && worst != .Open && worst_cost == 0.0 { .Open } else { worst }
+}
+
+priv fn comes_after(a: Ground, b: Ground) -> bool {
+    std.arena.Ordinal.index(a) > std.arena.Ordinal.index(b)
+}
+
+/// What standing in the block at `pos` is like, with regard to the blocks below and around it.
+priv fn Finder.standing<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.BlockPos) -> Ground {
+    let ground = finder.block_ground(blocks, pos)
+    if ground != .Open || pos.y <= world.OVERWORLD_HEIGHT.min_y() { return ground }
+    match finder.block_ground(blocks, world.BlockPos { y: pos.y - 1, ..pos }) {
+        .Open | .Water | .Lava | .Walkable => .Open,
+        .Fire => .Fire,
+        .Damaging => .Damaging,
+        .Sticky => .Sticky,
+        .PowderSnow => .OnPowderSnow,
+        .DamageCautious => .DamageCautious,
+        .DropDown => .OnDropDown,
+        _ => finder.beside(blocks, pos),
+    }
+}
+
+/// Solid ground, unless something bad is next to it.
+priv fn Finder.beside<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.BlockPos) -> Ground {
+    for x in -1..2i32 {
+        for y in -1..2i32 {
+            for z in -1..2i32 {
+                if x == 0 && z == 0 { continue }
+                match finder.block_ground(blocks, world.BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }) {
+                    .Damaging => return .NearDamage,
+                    .Fire | .Lava => return .NearFire,
+                    .Water => return .NearWater,
+                    .DamageCautious => return .DamageCautious,
+                    _ => (),
+                }
+            }
+        }
+    }
+    .Walkable
+}
+
+/// Mobs do not walk into chunks that are not there.
+priv fn Finder.block_ground<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.BlockPos) -> Ground {
+    match blocks.state_at(pos) {
+        .Some(state) => finder.grounds.by_state[state.id.to_u64()],
+        .None => .Blocked,
+    }
+}
+
+/// What standing at `pos` is like for anyone.
+pub fn Finder.ground_at<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.BlockPos) -> Ground {
+    finder.standing(blocks, pos)
+}
+
+priv fn distance(a: world.BlockPos, b: world.BlockPos) -> f32 {
+    let x = (a.x - b.x).to_f32()
+    let y = (a.y - b.y).to_f32()
+    let z = (a.z - b.z).to_f32()
+    (x * x + y * y + z * z).sqrt()
+}
+
+priv fn steps_between(a: world.BlockPos, b: world.BlockPos) -> i32 {
+    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()
+}
