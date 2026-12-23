@@ -140,19 +140,23 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `template.blood` puts buildings from the game's structure files into the land, `processor.blood` ages
   them and `turn.blood` turns and mirrors any block state.
 - Structures go through three steps. `structure_set.blood` tells in which chunks one may start, from the
-  seed alone. `jigsaw.blood` plans it there: which buildings connect to which, and where each stands.
+  seed alone. Strongholds go in rings around the middle of the world, each in a biome that it likes. As
+  finding that takes thousands of biomes, it waits until a player comes near.
+  `jigsaw.blood` plans a structure there: which buildings connect to which, and where each stands.
   `structure_start.blood` finds the plans that reach into a chunk, up to 8 chunks away, and places the
   chunk's own part of them, while `beard.blood` shapes the ground around them as the rock is filled in.
   The pool keeps plans, so the chunks of a village share one.
 - `landmark.blood` plans and places structures of one or a few buildings that vanilla's code puts
   together, such as igloos and shipwrecks. Their height comes from the land when they are placed, and
   `landmark_load.blood` names their buildings. `portal.blood` does the same for ruined portals, and
-  spreads netherrack around them.
+  spreads netherrack around them. `city.blood` grows end cities from such buildings.
 - `grown.blood` grows single features in a finished world, for saplings and bone meal. The caller gives
   it copies of 3x3 chunks and gets the changed blocks back, so nothing here touches the loaded world.
 - Structures that vanilla builds block by block share the tools of `site.blood`: places counted from a
-  room's entrance, boxes, and fences that connect once everything stands. `mineshaft.blood` is the
-  first. The others, such as strongholds, are missing (`Plan.Unknown`), and so are the villagers and what is in the chests.
+  room's entrance, boxes, and fences that connect once everything stands. `mineshaft.blood`,
+  `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
+  two in `stronghold_rooms.blood` and `fortress_rooms.blood`. Temples, swamp huts, ocean monuments and
+  mansions are missing (`Plan.Unknown`), and so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
