@@ -13,7 +13,11 @@ blood check && blood lint                       # before you push
 blood build bloodcraft.main -o /tmp/bloodcraft  # what CI builds
 ```
 
-- Branch from `main`, keep pull requests small, and squash-merge once CI is green.
+- Branch from `main` and keep pull requests small. Squash-merge once CI is green, Cursor Bugbot has
+  finished, and every review comment is fixed or answered and its thread resolved.
+- Commit as the project's owner, `Gabriel <gabriel@gkh.dev>`, with no co-author or tool lines.
+- Squash-merge through GitHub, with the pull request's title and an empty body. GitHub then signs the
+  commit on `main` as verified, with the owner as its author.
 - A package's owner merges changes to its public API; see [docs/architecture.md](docs/architecture.md).
   Update that file in the pull request that adds a package or moves a boundary.
 
