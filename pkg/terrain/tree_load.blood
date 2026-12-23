@@ -1,0 +1,207 @@
+/// Reads trees from a data pack.
+namespace terrain
+
+/// Reads a tree, or nothing if a part of it cannot be made yet.
+priv fn read_tree(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<Tree> fails { std.json.Bad, DataError } {
+    let .Some(decorators) = read_decorators(data, json.field("decorators")?, heights, depth)? else { return .None }
+    let roots: Vec<Roots> = []
+    if json.opt_field("root_placer")? is .Some(placer) { roots.push(read_roots(data, placer, heights)?) }
+    .Some(Tree {
+        trunk: read_trunk(json.field("trunk_placer")?)?
+        crown: read_crown(json.field("foliage_placer")?)?
+        roots
+        log: read_choice(data, json.field("trunk_provider")?, heights)?
+        leaf: read_choice(data, json.field("foliage_provider")?, heights)?
+        ground: read_choice(data, json.field("below_trunk_provider")?, heights)?
+        room: read_room(json.field("minimum_size")?)?
+        decorators
+        grows_through_vines: json.bool_or("ignore_vines", false)?
+        open: open_to_trees()
+    })
+}
+
+priv fn read_fallen_tree(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<FallenTree> fails { std.json.Bad, DataError } {
+    let .Some(on_stump) = read_decorators(data, json.field("stump_decorators")?, heights, depth)? else { return .None }
+    let .Some(on_log) = read_decorators(data, json.field("log_decorators")?, heights, depth)? else { return .None }
+    .Some(FallenTree {
+        log: read_choice(data, json.field("trunk_provider")?, heights)?, length: read_bounded(json, "log_length", 0, 16)?, on_stump, on_log
+    })
+}
+
+/// Reads a number to draw, which vanilla wants between two others.
+priv fn read_bounded(json: std.json.Cursor, field: str, low: i32, high: i32) -> IntProvider fails { std.json.Bad, DataError } {
+    let number = read_int_provider(json.field(field)?)?
+    number.min = clamp_i32(number.min, low, high)
+    number.max = clamp_i32(number.max, low, high)
+    number
+}
+
+priv fn read_ranged(json: std.json.Cursor, low: i32, high: i32) -> i32 fails { std.json.Bad, DataError } {
+    let value = json_i32(json)?
+    if value < low || value > high { fail unsupported("a number out of range") }
+    value
+}
+
+priv fn ranged_or(json: std.json.Cursor, field: str, low: i32, high: i32, other: i32) -> i32 fails { std.json.Bad, DataError } {
+    if json.opt_field(field)? is .Some(value) { read_ranged(value, low, high)? } else { other }
+}
+
+priv fn read_room(json: std.json.Cursor) -> Room fails { std.json.Bad, DataError } {
+    let least_height = ranged_or(json, "min_clipped_height", 0, 80, -1)?
+    let low_radius = ranged_or(json, "lower_size", 0, 16, 0)?
+    let high_radius = ranged_or(json, "upper_size", 0, 16, 1)?
+    let limit = ranged_or(json, "limit", 0, 81, 1)?
+    match local_name(json.field("type")?.as_str()?) {
+        "two_layers_feature_size" => Room { limit, top_limit: 0, low_radius, mid_radius: high_radius, high_radius, least_height }
+        "three_layers_feature_size" => Room {
+            limit, top_limit: ranged_or(json, "upper_limit", 0, 80, 1)?, low_radius
+            mid_radius: ranged_or(json, "middle_size", 0, 16, 1)?, high_radius, least_height
+        }
+        _ => fail unsupported("unknown minimum_size")
+    }
+}
+
+priv fn read_trunk(json: std.json.Cursor) -> Trunk fails { std.json.Bad, DataError } {
+    let open = open_to_trees()
+    let kind = local_name(json.field("type")?.as_str()?)
+    let shape: TrunkShape = match kind {
+        "straight_trunk_placer" => .Straight {
+            width: if json.opt_field("trunk_width")? is .Some(_) { read_bounded(json, "trunk_width", 1, 16)? } else { IntProvider { draw: .Constant { value: 1 } } }
+        }
+        "giant_trunk_placer" => .Giant
+        "mega_jungle_trunk_placer" => .MegaJungle
+        "dark_oak_trunk_placer" => .DarkOak
+        "forking_trunk_placer" => .Forking
+        "bending_trunk_placer" => .Bending { leaves_from: ranged_or(json, "min_height_for_leaves", 1, 80, 1)?, length: read_bounded(json, "bend_length", 1, 64)? }
+        "cherry_trunk_placer" => {
+            let start = json.field("branch_start_offset_from_top")?
+            let low = read_ranged(start.field("min_inclusive")?, -16, 0)?
+            let high = read_ranged(start.field("max_inclusive")?, -16, 0)?
+            if high <= low { fail unsupported("branch_start_offset_from_top needs two heights") }
+            .Cherry {
+                branches: read_bounded(json, "branch_count", 1, 3)?, length: read_bounded(json, "branch_horizontal_length", 2, 16)?
+                first: IntProvider { draw: .Uniform { low, high, rounds: 0 } }, second: IntProvider { draw: .Uniform { low, high: high - 1, rounds: 0 } }
+                end: read_bounded(json, "branch_end_offset_from_top", -16, 16)?
+            }
+        }
+        "fancy_trunk_placer" => .Fancy
+        "poplar_trunk_placer" => .Poplar {
+            above_branches: read_bounded(json, "trunk_height_above_branches", 0, 8)?, branches: read_bounded(json, "branch_amount", 1, 4)?
+        }
+        "upwards_branching_trunk_placer" => {
+            let more = read_block_set(json.field("can_grow_through")?)?
+            open.join(more)
+            .Upwards {
+                steps: read_bounded(json, "extra_branch_steps", 1, 80)?, chance: json_f32(json.field("place_branch_per_log_probability")?)?
+                length: read_bounded(json, "extra_branch_length", 0, 80)?
+            }
+        }
+        _ => fail unsupported("unknown trunk placer $kind")
+    }
+    let free = open.clone()
+    free.add_tag(gamedata.block_tag.LOGS)
+    Trunk {
+        base_height: read_ranged(json.field("base_height")?, 0, 32)?
+        random_height: read_ranged(json.field("height_rand_a")?, 0, 24)?
+        more_random_height: read_ranged(json.field("height_rand_b")?, 0, 24)?
+        shape, open, free
+    }
+}
+
+priv fn read_crown(json: std.json.Cursor) -> Crown fails { std.json.Bad, DataError } {
+    let kind = local_name(json.field("type")?.as_str()?)
+    let shape: CrownShape = match kind {
+        "acacia_foliage_placer" => .Acacia
+        "blob_foliage_placer" => .Blob { height: read_ranged(json.field("height")?, 0, 16)? }
+        "bush_foliage_placer" => .Bush { height: read_ranged(json.field("height")?, 0, 16)? }
+        "cherry_foliage_placer" => .Cherry {
+            height: read_bounded(json, "height", 4, 16)?
+            edge_hole: json_f32(json.field("wide_bottom_layer_hole_chance")?)?
+            corner_hole: json_f32(json.field("corner_hole_chance")?)?
+            hanging: json_f32(json.field("hanging_leaves_chance")?)?
+            longer: json_f32(json.field("hanging_leaves_extension_chance")?)?
+        }
+        "dark_oak_foliage_placer" => .DarkOak
+        "fancy_foliage_placer" => .Fancy { height: read_ranged(json.field("height")?, 0, 16)? }
+        "jungle_foliage_placer" => .MegaJungle { height: read_ranged(json.field("height")?, 0, 16)? }
+        "mega_pine_foliage_placer" => .MegaPine { height: read_bounded(json, "crown_height", 0, 24)? }
+        "pine_foliage_placer" => .Pine { height: read_bounded(json, "height", 0, 24)? }
+        "poplar_foliage_placer" => .Poplar { height: read_bounded(json, "height", 5, 16)?, side_hole: json_f32(json.field("side_hole_chance")?)? }
+        "random_spread_foliage_placer" => .Scattered {
+            height: read_bounded(json, "foliage_height", 1, 512)?, tries: read_ranged(json.field("leaf_placement_attempts")?, 0, 256)?
+        }
+        "spruce_foliage_placer" => .Spruce { trunk_height: read_bounded(json, "trunk_height", 0, 24)? }
+        _ => fail unsupported("unknown foliage placer $kind")
+    }
+    Crown { radius: read_bounded(json, "radius", 0, 16)?, offset: read_bounded(json, "offset", 0, 16)?, shape }
+}
+
+priv fn read_roots(data: WorldgenData, json: std.json.Cursor, heights: HeightRange) -> Roots fails { std.json.Bad, DataError } {
+    if local_name(json.field("type")?.as_str()?) != "mangrove_root_placer" { fail unsupported("unknown root placer") }
+    let above: Vec<(StateChoice, f32)> = []
+    if json.opt_field("above_root_placement")? is .Some(cover) {
+        above.push((read_choice(data, cover.field("above_root_provider")?, heights)?, json_f32(cover.field("above_root_placement_chance")?)?))
+    }
+    let how = json.field("mangrove_root_placement")?
+    let open = open_to_trees()
+    open.join(read_block_set(how.field("can_grow_through")?)?)
+    Roots {
+        trunk_offset: read_bounded(json, "trunk_offset_y", -64, 64)?
+        root: read_choice(data, json.field("root_provider")?, heights)?
+        above, open
+        muddy_in: read_block_set(how.field("muddy_roots_in")?)?
+        muddy: read_choice(data, how.field("muddy_roots_provider")?, heights)?
+        most_width: read_ranged(how.field("max_root_width")?, 1, 12)?
+        most_length: read_ranged(how.field("max_root_length")?, 1, 64)?
+        skew_chance: json_f32(how.field("random_skew_chance")?)?
+    }
+}
+
+priv fn read_decorators(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<Vec<TreeDecorator>> fails { std.json.Bad, DataError } {
+    let list: Vec<TreeDecorator> = []
+    let items = json
+    while items.next_elem()? is .Some(item) {
+        let kind = local_name(item.field("type")?.as_str()?)
+        list.push(match kind {
+            "alter_ground" => .Ground { block: read_choice(data, item.field("provider")?, heights)? }
+            "attached_to_leaves" => .OnLeaves {
+                chance: read_chance(item)?, block: read_choice(data, item.field("block_provider")?, heights)?, ways: read_faces(item)?
+                room: read_ranged(item.field("required_empty_blocks")?, 1, 16)?
+                apart: read_ranged(item.field("exclusion_radius_xz")?, 0, 16)?
+                apart_y: read_ranged(item.field("exclusion_radius_y")?, 0, 16)?
+            }
+            "attached_to_logs" => .OnLogs {
+                chance: read_chance(item)?, block: read_choice(data, item.field("block_provider")?, heights)?, ways: read_faces(item)?
+            }
+            "beehive" => .BeeNest { chance: read_chance(item)? }
+            "cocoa" => .Cocoa { chance: read_chance(item)? }
+            "creaking_heart" => .CreakingHeart { chance: read_chance(item)? }
+            "leave_vine" => .LeafVines { chance: read_chance(item)? }
+            "trunk_vine" => .TrunkVines
+            "shelf_mushroom" => .ShelfMushrooms { chance: read_chance(item)? }
+            "pale_moss" => {
+                let .Some(patch) = read_named_feature(data, "pale_moss_patch", heights, depth + 1)? else { return .None }
+                .PaleMoss {
+                    leaves: json_f32(item.field("leaves_probability")?)?, trunk: json_f32(item.field("trunk_probability")?)?
+                    ground: json_f32(item.field("ground_probability")?)?, patch: [patch]
+                }
+            }
+            "place_on_ground" => .Around {
+                tries: ranged_or(item, "tries", 1, 4096, 128)?, radius: ranged_or(item, "radius", 0, 16, 2)?, height: ranged_or(item, "height", 0, 16, 1)?
+                block: read_choice(data, item.field("block_state_provider")?, heights)?
+            }
+            _ => fail unsupported("unknown tree decorator $kind")
+        })
+    }
+    .Some(list)
+}
+
+priv fn read_chance(json: std.json.Cursor) -> f32 fails { std.json.Bad, DataError } { json_f32(json.field("probability")?)? }
+
+priv fn read_faces(json: std.json.Cursor) -> Vec<world.Face> fails { std.json.Bad, DataError } {
+    let faces: Vec<world.Face> = []
+    let items = json.field("directions")?
+    while items.next_elem()? is .Some(item) { faces.push(read_face(item)?) }
+    if faces.is_empty() { fail unsupported("directions is empty") }
+    faces
+}

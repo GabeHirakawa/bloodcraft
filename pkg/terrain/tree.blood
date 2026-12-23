@@ -1,0 +1,200 @@
+/// Trees: whether there is room for one, and putting its parts together.
+namespace terrain
+
+pub struct Tree {
+    trunk: Trunk
+    crown: Crown
+    /// At most one.
+    roots: Vec<Roots>
+    log: StateChoice
+    leaf: StateChoice
+    /// What the ground under the trunk becomes, if anything.
+    ground: StateChoice
+    room: Room
+    decorators: Vec<TreeDecorator>
+    grows_through_vines: bool
+    /// What a tree may replace.
+    open: StateSet
+}
+
+/// How far from the trunk there must be room, by height.
+@derive(Copy)
+priv struct Room {
+    /// Below this height it is `low_radius`.
+    limit: i32
+    /// This far below the top and higher it is `high_radius`.
+    top_limit: i32
+    low_radius: i32
+    mid_radius: i32
+    high_radius: i32
+    /// A tree without room for its whole height may shrink to this, but not if it is below 0.
+    least_height: i32
+}
+
+/// What there is of a tree so far.
+pub struct Growth {
+    roots: PosSet = PosSet {}
+    logs: PosSet = PosSet {}
+    leaves: PosSet = PosSet {}
+    decorations: Vec<world.BlockPos> = []
+}
+
+priv fn place_tree(t: Tree, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let g = Growth {}
+    if !grow(t, mut g, mut land, mut r, at) || (g.logs.is_empty() && g.leaves.is_empty()) { return false }
+    if !t.decorators.is_empty() {
+        let done = TreeParts { roots: g.roots.from_below(), logs: g.logs.from_below(), leaves: g.leaves.from_below() }
+        for d in t.decorators { decorate_tree(d, done, mut g.decorations, mut land, mut r) }
+    }
+    settle_tree(g, mut land)
+    true
+}
+
+priv fn grow(t: Tree, mut g: Growth, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let height = t.trunk.base_height + r.next_below(t.trunk.random_height + 1)
+    height += r.next_below(t.trunk.more_random_height + 1)
+    let crown_height = t.crown.draw_height(mut r, height)
+    let radius = t.crown.draw_radius(mut r, height - crown_height)
+    let foot = if t.roots.is_empty() { at } else { moved(at, 0, draw_int(t.roots[0].trunk_offset, mut r), 0) }
+    let lowest = std.num.min(at.y, foot.y)
+    let highest = std.num.max(at.y, foot.y) + height + 1
+    if lowest < land.height.min_y() + 1 || highest > land.height.end_y() { return false }
+    let free = free_height(t, land, height, foot)
+    if free < height && (t.room.least_height < 0 || free < t.room.least_height) { return false }
+    if !t.roots.is_empty() && !place_roots(t.roots[0], mut g, mut land, mut r, at, foot) { return false }
+    for tuft in place_trunk(t, mut g, mut land, mut r, free, foot) {
+        place_crown(t, mut g, mut land, mut r, tuft, crown_height, radius)
+    }
+    true
+}
+
+/// How high a tree of `height` can grow before something is in its way.
+priv fn free_height(t: Tree, land: Region, height: i32, foot: world.BlockPos) -> i32 {
+    for y in 0..height + 2 {
+        let radius = if y < t.room.limit { t.room.low_radius } else if y >= height - t.room.top_limit { t.room.high_radius } else { t.room.mid_radius }
+        for x in -radius..radius + 1 {
+            for z in -radius..radius + 1 {
+                let there = land.block(moved(foot, x, y, z))
+                if !t.trunk.goes_through(there) || (!t.grows_through_vines && is_vine(there)) { return y - 2 }
+            }
+        }
+    }
+    height
+}
+
+priv fn is_vine(state: u16) -> bool { gamedata.block_of(world.BlockState { id: state }) == gamedata.block.VINE }
+
+priv fn is_air(land: Region, at: world.BlockPos) -> bool { gamedata.facts(world.BlockState { id: land.block(at) }).has(.Air) }
+
+/// What a tree may grow through.
+priv fn open_to_trees() -> StateSet {
+    let set = states_with(.Air)
+    set.add_tag(gamedata.block_tag.REPLACEABLE_BY_TREES)
+    set
+}
+
+/// Tells the leaves how far they are from wood, and the blocks around the tree that it is there.
+priv fn settle_tree(g: Growth, mut land: Region) {
+    let .Some(shape) = TreeShape.around(g) else { return }
+    let edge = g.logs.in_order()
+    for at in edge { shape.add(at) }
+    for at in g.decorations { shape.add(at) }
+    for at in g.roots.in_order() { shape.add(at) }
+    let distance = 1
+    while !edge.is_empty() {
+        let next: Vec<world.BlockPos> = []
+        for from in edge {
+            for face in world.FACES {
+                let at = from.neighbor(face)
+                if !shape.is_inside(at) || shape.contains(at) { continue }
+                let state = world.BlockState { id: land.block(at) }
+                if !blocks.has_prop(state, .Distance) || blocks.number_of(state, .Distance) < distance { continue }
+                if gamedata.block_tag.PREVENTS_NEARBY_LEAF_DECAY.contains(gamedata.block_of(state).id) { continue }
+                land.set(at, blocks.with_number(state, .Distance, distance).id)
+                shape.add(at)
+                if distance + 1 < FAR_FROM_WOOD { next.push(at) }
+            }
+        }
+        edge = next
+        distance += 1
+    }
+    for at in g.leaves.in_order() { shape.add(at) }
+    settle_edges(shape, mut land)
+}
+
+/// Leaves this far from wood decay.
+const FAR_FROM_WOOD: i32 = 7
+
+/// Which places in a box are part of the tree.
+priv struct TreeShape {
+    min: world.BlockPos
+    width: i32
+    height: i32
+    depth: i32
+    full: Vec<bool>
+}
+
+priv fn TreeShape.around(g: Growth) -> Option<TreeShape> {
+    let all: Vec<world.BlockPos> = []
+    all.append_copy(g.roots.places)
+    all.append_copy(g.logs.places)
+    all.append_copy(g.leaves.places)
+    all.append_copy(g.decorations)
+    if all.is_empty() { return .None }
+    let (min, max) = (all[0], all[0])
+    for at in all {
+        min = world.BlockPos { x: std.num.min(min.x, at.x), y: std.num.min(min.y, at.y), z: std.num.min(min.z, at.z) }
+        max = world.BlockPos { x: std.num.max(max.x, at.x), y: std.num.max(max.y, at.y), z: std.num.max(max.z, at.z) }
+    }
+    let (width, height, depth) = (max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1)
+    .Some(TreeShape { min, width, height, depth, full: Vec.filled((width * height * depth).to_u64(), false) })
+}
+
+priv fn TreeShape.is_inside(s: TreeShape, at: world.BlockPos) -> bool {
+    let (x, y, z) = (at.x - s.min.x, at.y - s.min.y, at.z - s.min.z)
+    x >= 0 && x < s.width && y >= 0 && y < s.height && z >= 0 && z < s.depth
+}
+
+priv fn TreeShape.index(s: TreeShape, at: world.BlockPos) -> u64 {
+    (((at.x - s.min.x) * s.height + at.y - s.min.y) * s.depth + at.z - s.min.z).to_u64()
+}
+
+priv fn TreeShape.contains(s: TreeShape, at: world.BlockPos) -> bool { s.is_inside(at) && s.full[s.index(at)] }
+
+priv fn TreeShape.add(mut s: TreeShape, at: world.BlockPos) { s.full[s.index(at)] = true }
+
+/// Has the blocks on both sides of the tree's surface look at each other. The order is vanilla's: first
+/// all lines from north to south, then from the bottom up, then from west to east.
+priv fn settle_edges(shape: TreeShape, mut land: Region) {
+    // What it wants to schedule is of no use before the chunk is in a world.
+    let rules = blocks.Rules.new(blocks.Options {}, 0)
+    for x in 0..shape.width {
+        for y in 0..shape.height { settle_line(shape, mut rules, mut land, moved(shape.min, x, y, 0), .South, shape.depth) }
+    }
+    for z in 0..shape.depth {
+        for x in 0..shape.width { settle_line(shape, mut rules, mut land, moved(shape.min, x, 0, z), .Up, shape.height) }
+    }
+    for y in 0..shape.height {
+        for z in 0..shape.depth { settle_line(shape, mut rules, mut land, moved(shape.min, 0, y, z), .East, shape.width) }
+    }
+}
+
+priv fn settle_line(shape: TreeShape, mut rules: blocks.Rules, mut land: Region, start: world.BlockPos, way: world.Face, length: i32) {
+    let was_full = false
+    let at = start
+    let before = start
+    for _ in 0..length + 1 {
+        let is_full = shape.contains(at)
+        if is_full && !was_full { settle_face(mut rules, mut land, at, way.opposite()) }
+        if was_full && !is_full { settle_face(mut rules, mut land, before, way) }
+        was_full = is_full
+        before = at
+        at = at.neighbor(way)
+    }
+}
+
+priv fn settle_face(mut rules: blocks.Rules, mut land: Region, at: world.BlockPos, face: world.Face) {
+    let beside = at.neighbor(face)
+    land.set(at, rules.look_at(land, at, face).id)
+    land.set(beside, rules.look_at(land, beside, face.opposite()).id)
+}
