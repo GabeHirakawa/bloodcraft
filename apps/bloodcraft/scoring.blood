@@ -1,0 +1,203 @@
+/// Scores: what changes them besides commands, and which of them clients know about.
+namespace bloodcraft
+
+priv const MEASURES: u64 = 6
+priv const MEASURED: [str; 6] = ["health", "food", "air", "armor", "xp", "level"]
+priv const ARMOR_MEASURE: u64 = 3
+
+/// How a player was doing when the scores were last brought up to date.
+@derive(Copy)
+pub struct Measures { priv values: [i32; 6] = [-1, -1, std.i32.MIN, -1, -1, -1] }
+
+priv fn Player.measure(player: Player, armor: i32) -> [i32; 6] {
+    [
+        std.num.max(player.vitals.life.health, 0.0).ceil().to_i32()
+        player.vitals.hunger.food.to_i32()
+        player.vitals.life.air
+        armor
+        player.vitals.total_experience.to_i32()
+        player.vitals.level.to_i32()
+    ]
+}
+
+/// Brings the scores up to date that follow from how players are doing.
+pub fn Game.measure_players(mut game: Game) {
+    // Vanilla remembers how players did even without objectives, so that those only count from then on.
+    let counts_armor = !game.counting("armor").is_empty()
+    for who in 0..game.players.len() {
+        if game.players[who].leaving { continue }
+        // Adding up the armor takes a while.
+        let armor = game.players[who].measures.values[ARMOR_MEASURE]
+        if counts_armor { armor = game.players[who].attribute(gamedata.attribute.ARMOR, 0.0).floor().to_i32() }
+        let now = game.players[who].measure(armor)
+        let before = std.mem.replace(mut game.players[who].measures.values, now)
+        if now == before || game.scores.objectives.is_empty() { continue }
+        let name = game.players[who].profile.name.clone()
+        for i in 0..MEASURES {
+            if now[i] == before[i] { continue }
+            for at in game.counting(MEASURED[i]) { game.set_score(at, name, now[i]) }
+        }
+    }
+}
+
+/// The objectives that count something.
+priv fn Game.counting(game: Game, criterion: str) -> Vec<u64> {
+    [at for at in 0..game.scores.objectives.len() if game.scores.objectives[at].criterion == criterion]
+}
+
+priv fn Game.count_up(mut game: Game, criterion: str, holder: str) {
+    for at in game.counting(criterion) {
+        let before = game.scores.objectives[at].score(holder) ?? 0
+        game.set_score(at, holder, before.wrapping_add(1))
+    }
+}
+
+pub fn Game.count_death(mut game: Game, who: u64) {
+    if game.scores.objectives.is_empty() { return }
+    let name = game.players[who].profile.name.clone()
+    game.count_up("deathCount", name)
+}
+
+/// Counts a kill for the player to blame, if there is one. `victim` is the name of the dead, or their UUID.
+pub fn Game.count_kill(mut game: Game, blamed: Option<u32>, victim: str, is_player: bool) {
+    if game.scores.objectives.is_empty() { return }
+    let .Some(id) = blamed else { return }
+    let .Some(who) = game.players.find_index({ player => player.entity == id }) else { return }
+    let killer = game.players[who].profile.name.clone()
+    if killer == victim { return }
+    game.count_up("totalKillCount", killer)
+    if is_player { game.count_up("playerKillCount", killer) }
+    if game.team_color(victim) is .Some(color) { game.count_up("teamkill.${color.name()}", killer) }
+    if game.team_color(killer) is .Some(color) { game.count_up("killedByTeam.${color.name()}", victim) }
+}
+
+priv fn Game.team_color(game: Game, member: str) -> Option<protocol.Color> {
+    let at = game.teams.team_of(member)?
+    game.teams.list[at].color
+}
+
+/// The triggers that a player may use now.
+pub fn Game.enabled_triggers(game: Game, who: u64) -> Vec<str> {
+    let holder = game.players[who].profile.name
+    [game.scores.objectives[at].name.clone() for at in game.counting("trigger")
+        if game.scores.objectives[at].scores.get_view(holder) is .Some(score) && !score.locked]
+}
+
+/// Gives a holder a score, and tells clients if they can see it.
+pub fn Game.set_score(mut game: Game, at: u64, holder: str, value: i32) {
+    let old = game.scores.objectives[at].scores.get_cloned(holder)
+    let score = old.clone() ?? scores.Score {}
+    let is_news = old is .None || score.value != value
+    score.value = value
+    if game.scores.objectives[at].updates_names {
+        // Made-up names have nothing better to show.
+        let shown = game.holder_text(holder)
+        if shown is .Some(text) && score.shown != shown {
+            score.shown = .Some(text.clone())
+            is_news = true
+        }
+    }
+    if is_news { game.put_score(at, holder, score) }
+}
+
+/// Replaces a score and all that belongs to it.
+pub fn Game.put_score(mut game: Game, at: u64, holder: str, move score: scores.Score) {
+    let name = game.scores.objectives[at].name.clone()
+    if game.scores.is_shown(name) {
+        let packets = game.packets()
+        packets.score(holder, name, score.value, score.shown, score.format)
+        game.show_everyone(packets)
+    }
+    game.scores.objectives[at].scores.insert(holder.clone(), score)
+}
+
+/// Forgets a holder's score in one objective, or without `at`, in all.
+pub fn Game.reset_score(mut game: Game, at: Option<u64>, holder: str) {
+    let packets = game.packets()
+    if at is .Some(one) {
+        if game.scores.objectives[one].scores.remove(holder) is .None { return }
+        let name = game.scores.objectives[one].name.clone()
+        if !game.scores.has_scores(holder) {
+            packets.reset_score(holder, .None)
+        } else if game.scores.is_shown(name) {
+            packets.reset_score(holder, .Some(name))
+        }
+    } else {
+        if !game.scores.has_scores(holder) { return }
+        for objective in mut game.scores.objectives { let _ = objective.scores.remove(holder) }
+        packets.reset_score(holder, .None)
+    }
+    game.show_everyone(packets)
+}
+
+priv fn objective_look(objective: scores.Objective) -> protocol.ObjectiveLook {
+    protocol.ObjectiveLook {
+        title: objective.title.clone(), hearts: objective.hearts, format: objective.format.clone()
+    }
+}
+
+/// Tells clients that a title or the like changed.
+pub fn Game.refresh_objective(mut game: Game, at: u64) {
+    let objective = game.scores.objectives[at]
+    if !game.scores.is_shown(objective.name) { return }
+    let packets = game.packets()
+    packets.change_objective(objective.name, objective_look(objective))
+    game.show_everyone(packets)
+}
+
+pub fn Game.remove_objective(mut game: Game, at: u64) {
+    let name = game.scores.objectives[at].name.clone()
+    let was_shown = game.scores.is_shown(name)
+    game.scores.remove(at)
+    if !was_shown { return }
+    let packets = game.packets()
+    packets.remove_objective(name)
+    game.show_everyone(packets)
+}
+
+/// Shows an objective somewhere, or with `.None`, nothing. Clients only know the objectives that they show.
+pub fn Game.display(mut game: Game, slot: u64, at: Option<u64>) {
+    let new: Option<str> = if at is .Some(one) { .Some(game.scores.objectives[one].name.clone()) } else { .None }
+    let was_known = new is .Some(name) && game.scores.is_shown(name)
+    let old = std.mem.replace(mut game.scores.slots[slot], new.clone())
+    let packets = game.packets()
+    let is_gone = old is .Some(name) && !game.scores.is_shown(name)
+    if old is .Some(name) && is_gone { packets.remove_objective(name) }
+    if at is .Some(one) {
+        if was_known { packets.display_objective(slot.to_u32(), new) } else { game.introduce(one, mut packets) }
+    } else if !is_gone {
+        packets.display_objective(slot.to_u32(), .None)
+    }
+    game.show_everyone(packets)
+}
+
+/// All that clients need to show an objective.
+priv fn Game.introduce(game: Game, at: u64, mut out: protocol.Packets) {
+    let objective = game.scores.objectives[at]
+    out.add_objective(objective.name, objective_look(objective))
+    for slot in 0..scores.SLOTS {
+        if game.scores.slots[slot] is .Some(name) && name == objective.name {
+            out.display_objective(slot.to_u32(), .Some(name.clone()))
+        }
+    }
+    for (holder, score) in objective.scores.entries_cloned() {
+        out.score(holder, objective.name, score.value, score.shown, score.format)
+    }
+}
+
+/// All objectives that are shown, for a player who just came.
+pub fn Game.show_scores(game: Game, mut out: protocol.Packets) {
+    for at in 0..game.scores.objectives.len() {
+        if game.scores.is_shown(game.scores.objectives[at].name) { game.introduce(at, mut out) }
+    }
+}
+
+/// Whether `holder` has the scores that a selector asks for.
+pub fn Game.is_scored(game: Game, selector: command.Selector, holder: str) -> bool {
+    let .Some(wanted) = selector.scores else { return true }
+    wanted.all { each =>
+        let .Some(at) = game.scores.find(each.0) else { return false }
+        let .Some(value) = game.scores.objectives[at].score(holder) else { return false }
+        each.1.contains(value.to_f64())
+    }
+}

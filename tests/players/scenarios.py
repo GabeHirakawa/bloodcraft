@@ -272,6 +272,27 @@ async def operator_mobs(target: Target) -> None:
 
 
 @scenario
+async def operator_scores(target: Target) -> None:
+    """An operator puts a player on a team and shows their score."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        goal, team = f"g{bob.name}", f"t{bob.name}"
+        chief.command(f"team add {team}")
+        chief.command(f"team join {team} {bob.name}")
+        await bob.wait_for(lambda: bob.name in bob.teams.get(team, ()), "the team to form")
+        chief.command(f"scoreboard objectives add {goal} dummy")
+        chief.command(f"scoreboard players set {bob.name} {goal} 5")
+        chief.command(f"scoreboard objectives setdisplay sidebar {goal}")
+        await bob.wait_for(lambda: bob.displays.get(1) == goal and bob.scores.get((bob.name, goal)) == 5, "the score")
+        chief.command(f"scoreboard players add @a[team={team},scores={{{goal}=5}}] {goal} 2")
+        await bob.wait_for(lambda: bob.scores.get((bob.name, goal)) == 7, "the score to rise")
+        chief.command(f"scoreboard players reset {bob.name}")
+        await bob.wait_for(lambda: (bob.name, goal) not in bob.scores, "the score to go")
+        chief.command(f"scoreboard objectives remove {goal}")
+        chief.command(f"team remove {team}")
+        await bob.wait_for(lambda: team not in bob.teams, "the team to go")
+
+
+@scenario
 async def players_see_each_other(target: Target) -> None:
     """Joining, moving and leaving all show up for another player."""
     async with target.player("watcher") as watcher:
