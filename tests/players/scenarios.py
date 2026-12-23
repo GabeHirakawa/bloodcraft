@@ -678,8 +678,9 @@ async def _clearing(player: Player, suits: Callable[[Position], bool] = lambda _
     raise AssertionError("no level ground near spawn")
 
 
-def _open_side(player: Player, spot: Position, steps: int) -> tuple[int, int] | None:
-    """A side of `spot` where cattle can walk so far, and a player can fly above them."""
+def _open_side(player: Player, spot: Position, steps: int, climb: int = 1) -> tuple[int, int] | None:
+    """A side of `spot` where cattle can walk so far, and a player can fly above them. `climb` is how far
+    up or down it may lead."""
     x, ground, z = spot
 
     def top(x: int, z: int) -> int | None:
@@ -691,7 +692,7 @@ def _open_side(player: Player, spot: Position, steps: int) -> tuple[int, int] | 
         for wide in (-1, 0, 1):
             lane = [ground] + [top(x + dx * step + dz * wide, z + dz * step + dx * wide) for step in range(1, steps + 1)]
             # One block at a time, and never far up or down.
-            if any(b is None or abs(b - ground) > 1 or a is None or abs(b - a) > 1 for a, b in zip(lane, lane[1:])):
+            if any(b is None or abs(b - ground) > climb or a is None or abs(b - a) > climb for a, b in zip(lane, lane[1:])):
                 break
         else:
             return dx, dz
@@ -1166,6 +1167,80 @@ async def archery(target: Target) -> None:
             await _shoot(archer, *_aim(archer, (cow.position[0], cow.position[1] + 0.7, cow.position[2])))
             await archer.settle(0.5)
         expect(is_hit(), f"no arrow hit the cow, only {archer.hits}")
+
+
+@scenario
+async def boat_ride(target: Target) -> None:
+    """A player rows a boat for others to see, gets off and breaks it."""
+    async with target.player("rower") as rower, target.player("onlooker") as onlooker:
+        x, ground, z = await _workshop(rower)
+        await _fly_to(onlooker, x + 8.5, ground + 5, z + 0.5)
+        known = set(rower.entities)
+        rower.hold(protocol.ITEMS["oak_boat"])
+        await rower.settle(0.3)
+        rower.use(0, 85)
+        find = lambda: next((e for e in rower.entities.values() if e.kind == protocol.BOAT_ENTITY and e.id not in known), None)
+        boat = await rower.wait_for(find, "the boat")
+        rower.use_on_entity(boat.id)
+        await rower.wait_for(lambda: rower.riders.get(boat.id) == [rower.entity_id], "a seat")
+        await onlooker.wait_for(lambda: onlooker.riders.get(boat.id) == [rower.entity_id], "the other player to sit")
+        await rower.settle(0.3)
+        bx, by, bz = boat.position
+        for part in range(1, 6):
+            rower.steer(bx, by + part * 0.2, bz, 90.0)
+            await rower.settle(0.05)
+        seen = lambda: onlooker.entities[boat.id].position
+        await onlooker.wait_for(lambda: abs(seen()[1] - by - 1) < 0.01, "the boat to rise")
+        moves = rower.teleports
+        rower.sneak(True)
+        await rower.wait_for(lambda: rower.riders.get(boat.id) == [] and rower.teleports > moves, "to get off")
+        rower.sneak(False)
+        await onlooker.wait_for(lambda: onlooker.riders.get(boat.id) == [], "the seat to be empty")
+        await rower.wait_for(lambda: seen()[1] < by + 0.05, "the boat to fall")
+        rower.attack(boat.id)
+        await rower.wait_for(lambda: boat.id not in rower.entities, "the boat to break")
+
+
+@scenario
+async def minecart_ride(target: Target) -> None:
+    """Power sends a minecart with its rider to the end of the rails and a little further."""
+    async with target.player("driver") as driver, target.player("onlooker") as onlooker:
+        await _workshop(driver)
+        x, ground, z = await _clearing(driver, lambda spot: _open_side(driver, spot, 8, 0) is not None)
+        dx, dz = _open_side(driver, (x, ground, z), 8, 0) or (0, 0)
+        await _fly_to(driver, x + 0.5 + 2 * dx, ground + 3, z + 0.5 + 2 * dz)
+        await _fly_to(onlooker, x + 0.5 + 3 * dx, ground + 7, z + 0.5 + 3 * dz)
+        driver.look(math.degrees(math.atan2(-dx, dz)), 90)
+        line = ["stone", "powered_rail", "rail", "rail", "rail"]
+        for nth, block in enumerate(line):
+            driver.hold(protocol.ITEMS[block])
+            driver.place_on((x + nth * dx, ground, z + nth * dz))
+        await driver.settle(0.3)
+        known = set(driver.entities)
+        driver.hold(protocol.ITEMS["minecart"])
+        driver.place_on((x + dx, ground + 1, z + dz))
+        find = lambda: next((e for e in driver.entities.values() if e.kind == protocol.CART_ENTITY and e.id not in known), None)
+        cart = await driver.wait_for(find, "the minecart")
+        expect(math.dist(cart.first, (x + 0.5 + dx, ground + 1.0625, z + 0.5 + dz)) < 0.001, f"it is at {cart.first}")
+        driver.use_on_entity(cart.id)
+        await onlooker.wait_for(lambda: onlooker.riders.get(cart.id) == [driver.entity_id], "the driver to sit")
+        await driver.settle(0.3)
+        driver.hold(protocol.ITEMS["redstone_block"])
+        driver.place_on((x + dx + dz, ground, z + dz + dx))
+
+        def way() -> float:
+            px, _, pz = onlooker.entities[cart.id].position
+            return abs(px - cart.first[0]) + abs(pz - cart.first[2])
+
+        await onlooker.wait_for(lambda: way() > 3, "the minecart to leave")
+        await onlooker.settle(3)
+        expect(4.17 < way() < 4.19, f"the minecart came {way()} blocks far")
+        moves = driver.teleports
+        driver.sneak(True)
+        await driver.wait_for(lambda: driver.riders.get(cart.id) == [] and driver.teleports > moves, "to get off")
+        driver.sneak(False)
+        driver.attack(cart.id)
+        await driver.wait_for(lambda: cart.id not in driver.entities, "the minecart to break")
 
 
 @scenario
@@ -1689,6 +1764,43 @@ async def hoppers(target: Target) -> None:
         player.throw(protocol.ITEMS["cobblestone"], 5)
         await _open(player, below, "generic_9x3")
         await player.wait_for(lambda: shown(1) == stack("cobblestone", 5), "the stones that fell into the hopper")
+
+
+@scenario
+async def chest_cart(target: Target) -> None:
+    """A minecart with a chest opens at a click, and a hopper under its rail empties it."""
+    async with target.player("miner") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 1.5, ground + 2, z + 0.5)
+        hopper = await _put(player, "hopper", (x, ground, z))
+        # Without sneaking, the click would open the hopper.
+        player.sneak(True)
+        rail = await _put(player, "rail", hopper)
+        player.sneak(False)
+        known = set(player.entities)
+        player.hold(protocol.ITEMS["chest_minecart"])
+        player.place_on(rail)
+        find = lambda: next((e for e in player.entities.values() if e.kind == protocol.CHEST_CART_ENTITY and e.id not in known), None)
+        cart = await player.wait_for(find, "the minecart")
+
+        async def look_inside() -> None:
+            player.use_on_entity(cart.id)
+            kind = protocol.MENUS["generic_9x3"]
+            await player.wait_for(lambda: player.window_kind == kind and player.window in player.windows, "the chest to open")
+
+        player.set_creative(36, protocol.ITEMS["stone"], 3)
+        await look_inside()
+        player.click(54, 0, QUICK_MOVE)
+        await player.wait_for(lambda: not any(player.windows[player.window][:27]), "the chest to empty itself")
+        player.close_window()
+        await _open(player, hopper, "hopper")
+        await player.wait_for(lambda: player.windows[player.window][0] == stack("stone", 3), "three stones to arrive")
+        player.close_window()
+        await look_inside()
+        player.attack(cart.id)
+        await player.wait_for(lambda: player.window_kind is None, "the window to close with the cart")
+        await player.wait_for(lambda: cart.id not in player.entities, "the minecart to break")
 
 
 @scenario

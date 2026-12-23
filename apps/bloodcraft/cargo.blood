@@ -1,0 +1,140 @@
+/// Boats and minecarts that carry items: chests to look into, and hoppers that roll along.
+namespace bloodcraft
+
+/// How far above and around a hopper cart items fall in, besides its funnel.
+priv const CART_CATCHES: world.Vec3 = world.Vec3 { x: 0.25, y: 0.0, z: 0.25 }
+
+/// How many slots a vehicle has.
+pub fn cargo_size(kind: gamedata.EntityType) -> u64 {
+    if kind == gamedata.entity.HOPPER_MINECART { return machines.HOPPER_SLOTS }
+    if kind == gamedata.entity.CHEST_MINECART || is_chest_boat(kind) { CHEST_SLOTS } else { 0 }
+}
+
+/// Takes the items out of the save of a vehicle that has just been made from it.
+pub fn Entity.load_cargo(mut entity: Entity) {
+    let size = cargo_size(entity.kind)
+    if size == 0 { return }
+    entity.cargo = load_slots(entity.rest, "Items", size)
+    let _ = entity.rest.remove("Items")
+}
+
+/// The place of the vehicle in `Entities.list`, if it still stands.
+priv fn Game.cargo_of(game: Game, id: u32) -> Option<u64> {
+    let at = game.entities.find(id)?
+    if game.entities.list[at].cargo.is_empty() { .None } else { .Some(at) }
+}
+
+/// Fills a vehicle that still has a loot table, as in mineshafts. `who` opened it, if a player did.
+priv fn Game.unpack_cargo(mut game: Game, at: u64, who: Option<u64> = .None) {
+    let .Some(roll) = game.roll_table(game.entities.list[at].rest, who) else { return }
+    let Roll { stacks, random } = move roll
+    fill_slots(mut game.entities.list[at].cargo, stacks, mut random)
+    forget_table(mut game.entities.list[at].rest)
+}
+
+/// Shows a player what is in a vehicle.
+pub fn Game.open_cargo(mut game: Game, who: u64, at: u64) {
+    let Entity { id, kind, .. } = game.entities.list[at]
+    // Looking would decide what is in it.
+    if game.players[who].mode is .Spectator && game.entities.list[at].rest.contains("LootTable") { return }
+    game.unpack_cargo(at, .Some(who))
+    let window = if kind == gamedata.entity.HOPPER_MINECART { gamedata.menu.HOPPER } else { gamedata.menu.GENERIC_9X3 }
+    let title = game.entities.list[at].bare_name().to_nbt()
+    game.open_window(who, .Storage(cargo_size(kind).to_u8()), window, title, .Vehicle(id))
+}
+
+/// A player who sits in a boat with a chest opens it with the key for the inventory.
+pub fn Game.open_ridden(mut game: Game, who: u64) {
+    if game.players[who].vehicle is .Some(id) && game.cargo_of(id) is .Some(at) { game.open_cargo(who, at) }
+}
+
+/// Whether a player is still near enough to look into a vehicle.
+pub fn Game.is_cargo_near(game: Game, who: u64, id: u32) -> bool {
+    game.cargo_of(id) is .Some(at) && game.players[who].can_hit(game.entities.list[at].body.bounds(), WINDOW_LEEWAY)
+}
+
+/// Exchanges the slots of a player's window with those of a vehicle.
+pub fn Game.swap_cargo(mut game: Game, who: u64, id: u32) {
+    let .Some(at) = game.cargo_of(id) else { return }
+    std.mem.swap(mut game.players[who].window.menu.slots, mut game.entities.list[at].cargo)
+}
+
+/// Everything falls out of a vehicle that is no more.
+pub fn Game.spill_cargo(mut game: Game, at: u64) {
+    if game.entities.list[at].cargo.is_empty() { return }
+    let id = game.entities.list[at].id
+    for i in 0..game.players.len() {
+        if game.players[i].window.source == .Vehicle(id) { game.dismiss_window(i) }
+    }
+    game.unpack_cargo(at)
+    let slots: Vec<Option<items.ItemStack>> = []
+    std.mem.swap(mut slots, mut game.entities.list[at].cargo)
+    // The corner of the block that `spill` scatters over, so that they fall around the vehicle.
+    let corner = game.entities.list[at].body.position
+    for slot in mut slots {
+        if slot.take() is .Some(stack) { game.spill_over(corner, stack) }
+    }
+}
+
+/// How full a vehicle is, as comparators tell.
+pub fn Game.cargo_signal(game: Game, at: u64) -> u8 {
+    signal_of(stacks_in(game.entities.list[at].cargo), game.entities.list[at].cargo.len())
+}
+
+/// How full the first vehicle on a detector rail is, or `.None` if none has room for items.
+pub fn Game.signal_on_rail(game: Game, pos: world.BlockPos) -> Option<u8> {
+    let area = gamedata.Box { min: world.Vec3 { x: 0.2, y: 0.0, z: 0.2 }, max: world.Vec3 { x: 0.8, y: 0.8, z: 0.8 } }
+    for at in game.entities.touching(physics.shifted(area, physics.corner(pos))) {
+        let entity = game.entities.list[at]
+        if entity.what is .Cart(_) && !entity.gone && !entity.cargo.is_empty() { return .Some(game.cargo_signal(at)) }
+    }
+    .None
+}
+
+/// One of the vehicles with items in the block around `middle`, which hoppers use like a chest there.
+pub fn Game.cargo_around(mut game: Game, middle: world.Vec3) -> Option<u64> {
+    let half = world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    let space = gamedata.Box { min: physics.subtract(middle, half), max: physics.add(middle, half) }
+    let found: Vec<u64> = []
+    for at in game.entities.touching(space) {
+        if !game.entities.list[at].gone && !game.entities.list[at].cargo.is_empty() { found.push(at) }
+    }
+    if found.is_empty() { return .None }
+    let at = found[game.entities.random.below(found.len())]
+    game.unpack_cargo(at)
+    .Some(at)
+}
+
+/// Puts a single item into a vehicle, if it fits.
+pub fn Game.load_onto(mut game: Game, at: u64, one: items.ItemStack) -> bool {
+    let plain: machines.Shape = .Plain
+    plain.insert(mut game.entities.list[at].cargo, one.clone(), .Above) is .None
+}
+
+/// Moves one item from a vehicle into the slots of a hopper.
+pub fn Game.unload_one(mut game: Game, at: u64, mut slots: Vec<Option<items.ItemStack>>) -> bool {
+    take_one(.Plain, mut game.entities.list[at].cargo, mut slots)
+}
+
+/// A hopper on wheels takes an item from the container above it, or a stack that lies around. Unlike
+/// the block, it does so in every tick.
+pub fn Game.collect_cargo(mut game: Game, at: u64) {
+    if game.entities.list[at].gone { return }
+    let body = game.entities.list[at].body
+    game.unpack_cargo(at)
+    let slots: Vec<Option<items.ItemStack>> = []
+    std.mem.swap(mut slots, mut game.entities.list[at].cargo)
+    if machines.has_space(slots) {
+        let above = physics.add(body.position, world.Vec3 { x: 0.0, y: 1.5, z: 0.0 })
+        if !(game.pull_from(above, mut slots) is .Some(true)) {
+            let funnel = physics.subtract(body.position, world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+            let _ = game.catch_items(funnel_at(funnel), mut slots)
+                || game.catch_items(physics.inflated(body.bounds(), CART_CATCHES), mut slots)
+        }
+    }
+    std.mem.swap(mut slots, mut game.entities.list[at].cargo)
+}
+
+priv fn center_of(pos: world.BlockPos) -> world.Vec3 {
+    physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+}
