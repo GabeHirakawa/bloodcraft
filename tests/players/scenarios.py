@@ -2243,7 +2243,7 @@ async def shaped_entities(target: Target) -> None:
 
         async def use(item: str, name: str, kind: int) -> Entity:
             chief.command(f"give {player.name} {item}")
-            await player.wait_for(lambda: player.windows[0][36] == stack(name), item)
+            await player.wait_for(lambda: (held := player.windows[0][36]) and held.item == protocol.ITEMS[name], item)
             player.touch((x, ground, z), 1, 0.5, 1.0, 0.5)
             near = lambda e: e.kind == kind and math.dist(e.position, (x + 0.5, ground + 1, z + 0.5)) < 1
             made = await player.wait_for(lambda: next(filter(near, player.entities.values()), None), f"what {item} makes")
@@ -2254,6 +2254,11 @@ async def shaped_entities(target: Target) -> None:
         await player.wait_for(lambda: stand.looks.get(15) == 5, "a small stand with arms")
         player.attack(stand.id)
         await player.wait_for(lambda: stand.id not in player.entities, "the stand to break")
+        red = {"text": "Guard", "color": "red"}
+        guard = await use('armor_stand[custom_name={text:"Guard",color:"red"}]', "armor_stand", protocol.STAND_ENTITY)
+        await player.wait_for(lambda: guard.looks.get(2) == red, "a red name")
+        player.attack(guard.id)
+        await player.wait_for(lambda: guard.id not in player.entities, "the named stand to break")
         # The egg of a cow, but what it says goes.
         sheep = await use('cow_spawn_egg[entity_data={id:"sheep",NoAI:1b}]', "cow_spawn_egg", protocol.SHEEP_ENTITY)
         chief.command(f"tp @e[type=sheep,x={x},y={ground},z={z},distance=..4] ~ -200 ~")
