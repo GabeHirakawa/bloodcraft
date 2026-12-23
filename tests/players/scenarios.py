@@ -254,6 +254,24 @@ async def operator_blocks(target: Target) -> None:
 
 
 @scenario
+async def operator_mobs(target: Target) -> None:
+    """An operator makes a cow, moves it and takes it away."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        assert bob.position is not None
+        x, y, z = (math.floor(v) for v in bob.position)
+        known = set(bob.entities)
+        # High up, away from other cows. It falls, so only its way across counts.
+        chief.command(f"tp @s {bob.name}")
+        chief.command(f"summon cow {x + 0.5} {y + 40} {z + 0.5}")
+        find = lambda: next((e for e in bob.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+        cow = await bob.wait_for(find, "the cow to appear")
+        chief.command(f"tp {cow.uuid} {x + 6.5} {y + 40} {z + 0.5}")
+        await bob.wait_for(lambda: abs(cow.position[0] - x - 6.5) < 1, "the cow to move")
+        chief.command(f"kill {cow.uuid}")
+        await bob.wait_for(lambda: cow.id not in bob.entities, "the cow to vanish")
+
+
+@scenario
 async def players_see_each_other(target: Target) -> None:
     """Joining, moving and leaving all show up for another player."""
     async with target.player("watcher") as watcher:
@@ -1335,6 +1353,39 @@ async def dispensers(target: Target) -> None:
         player.close_window()
         await _open(player, barrel, "generic_9x3")
         await player.wait_for(lambda: shown() == stack("stone"), "the stone in the barrel")
+
+
+@scenario
+async def recipe_books(target: Target) -> None:
+    """Items unlock recipes, a click on one fills the grid, and the book is there after coming back."""
+    item = protocol.ITEMS
+    player = target.player("reader")
+    async with player:
+        await _clear(player)
+        await player.wait_for(lambda: player.recipe_for(item["crafting_table"]), "the recipe that everyone knows")
+        expect(player.recipe_for(item["oak_planks"]) is None, "the planks are unlocked already")
+        player.set_creative(9, item["oak_log"], 3)
+        planks = await player.wait_for(lambda: player.recipe_for(item["oak_planks"]), "the recipe for planks")
+        expect(planks.announced and planks.highlighted, f"the new recipe came as {planks}")
+        shown = lambda slot: player.windows[0][slot]
+        player.place_recipe(planks)
+        await player.wait_for(lambda: shown(1) == stack("oak_log") and shown(0) == stack("oak_planks", 4), "a log in the grid")
+        player.place_recipe(planks, everything=True)
+        await player.wait_for(lambda: shown(1) == stack("oak_log", 3) and shown(9) is None, "all logs in the grid")
+        table = player.recipe_for(item["crafting_table"])
+        assert table is not None
+        player.place_recipe(table)
+        await player.wait_for(lambda: player.ghost == item["crafting_table"], "what a crafting table takes")
+        await player.wait_for(lambda: shown(1) is None and shown(0) is None, "the grid to be empty")
+        await player.wait_for(lambda: shown(36) == stack("oak_log", 3), "the logs in the hotbar")
+        player.see_recipe(planks)
+        player.leave_book(1, True, False)
+        await player.settle(0.2)
+    again = Player(player.host, player.port, player.name)
+    async with again:
+        found = await again.wait_for(lambda: again.recipe_for(item["oak_planks"]), "the recipe for planks again")
+        expect(not found.announced and not found.highlighted, f"the old recipe came as {found}")
+        expect(again.book_settings == [(False, False), (True, False), (False, False), (False, False)], f"the books are {again.book_settings}")
 
 
 @scenario

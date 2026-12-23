@@ -1,0 +1,251 @@
+/// Filling a crafting grid or a furnace from the recipe book.
+namespace menus
+
+/// What came of placing a recipe.
+pub struct Placing {
+    /// The player lacks something, so that the window should show what it takes.
+    pub is_missing: bool
+    /// What found no room in the inventory and falls on the ground.
+    pub fallen: Vec<items.ItemStack>
+}
+
+/// Items of one kind in reach.
+priv struct Supply { item: u16, count: u32 }
+
+/// Moves what a recipe takes into the window's grid: enough for one more than there is, or, with
+/// `all`, as much as there is. `inventory` is the player's. Does nothing in a window that cannot make it.
+pub fn Menu.place_recipe(
+    mut menu: Menu,
+    mut inventory: Vec<Option<items.ItemStack>>,
+    recipe: gamedata.Recipe,
+    all: bool,
+    owner: Owner,
+) -> Placing
+    requires inventory.len() == INVENTORY_SLOTS && owner.selected < 9 && recipe.display_count() > 0
+{
+    let nothing = Placing { is_missing: false, fallen: [] }
+    let width: u64 = match menu.kind {
+        .Inventory => 2,
+        .Crafting => 3,
+        .Furnace(_) => 1,
+        _ => return nothing,
+    }
+    let needs = recipe.needs()
+    let .Some(cells) = cells_for(menu.kind, recipe, needs.len(), width) else { return nothing }
+    let grid: Vec<Option<items.ItemStack>> = match menu.kind {
+        .Inventory => inventory.view_of()[GRID_START..GRID_END].to_vec(),
+        .Crafting => menu.slots.view_of()[1..10].to_vec(),
+        _ => [menu.slots[0].clone()],
+    }
+    if !owner.creative && !can_clear(grid, inventory, owner.selected) { return nothing }
+
+    let supplies: Vec<Supply> = []
+    for at in 0..36u64 {
+        if inventory[storage_slot(at)] is .Some(stack) && is_plain(stack) { count_in(mut supplies, stack) }
+    }
+    if menu.kind is .Furnace(_) {
+        // Vanilla counts the fuel and the result too.
+        for slot in menu.slots { if slot is .Some(stack) { count_in(mut supplies, stack) } }
+    } else {
+        for slot in grid { if slot is .Some(stack) && is_plain(stack) { count_in(mut supplies, stack) } }
+    }
+
+    let is_missing = share_out(needs, supplies, 1) is .None
+    let chosen: Vec<u16> = []
+    let rounds: u32 = 0
+    if !is_missing {
+        let most = most_rounds(needs, supplies)
+        let is_placed = fits(recipe, grid, width)
+        if is_placed {
+            for slot in grid {
+                if slot is .Some(stack) && std.num.min(most, stack.max_stack().to_u32()) <= stack.count.to_u32() {
+                    return nothing
+                }
+            }
+        }
+        rounds = if all { most } else if is_placed { fewest(grid) + 1 } else { 1 }
+        let .Some(first) = share_out(needs, supplies, rounds) else { return nothing }
+        let stacked = rounds
+        for item in first { stacked = std.num.min(stacked, items.ItemStack.new(gamedata.Item { id: item }).max_stack().to_u32()) }
+        rounds = stacked
+        // Smaller stacks may be had from other items.
+        let .Some(second) = share_out(needs, supplies, rounds) else { return nothing }
+        chosen = second
+    }
+
+    let fallen: Vec<items.ItemStack> = []
+    for slot in mut grid {
+        if slot.take() is .Some(stack) && add(mut inventory, stack, owner.selected) is .Some(rest) { fallen.push(rest) }
+    }
+    if menu.kind is .Furnace(_) {
+        if menu.slots[2].take() is .Some(stack) && add(mut inventory, stack, owner.selected) is .Some(rest) { fallen.push(rest) }
+    }
+    if !is_missing {
+        for i in 0..cells.len() { grid[cells[i]] = take_plain(mut inventory, chosen[i], rounds) }
+    }
+    match menu.kind {
+        .Inventory => { for i in 0..grid.len() { inventory[GRID_START + i] = grid[i].take() } }
+        .Crafting => { for i in 0..grid.len() { menu.slots[1 + i] = grid[i].take() } }
+        _ => { menu.slots[0] = grid[0].take() }
+    }
+    menu.update_result(mut inventory)
+    Placing { is_missing, fallen }
+}
+
+/// The cell of the grid for each thing that the recipe needs, or `.None` if this window cannot make it.
+priv fn cells_for(kind: MenuKind, recipe: gamedata.Recipe, needed: u64, width: u64) -> Option<Vec<u64>> {
+    match recipe.kind() {
+        .Smelting | .Blasting | .Smoking => {
+            if kind != (MenuKind.Furnace { recipes: recipe.kind() }) { return .None }
+            return .Some([0])
+        }
+        .CampfireCooking | .Stonecutting | .SmithingTransform | .SmithingTrim => { return .None }
+        _ => { if kind is .Furnace(_) { return .None } }
+    }
+    if !(recipe.kind() is .CraftingShaped) {
+        if needed > width * width { return .None }
+        return .Some([i for i in 0..needed])
+    }
+    let across = recipe.width().to_u64()
+    let down = recipe.ingredient_count().to_u64() / across
+    if across > width || down > width { return .None }
+    // A thin recipe goes in the middle.
+    let left: u64 = if across * 2 < width { (width - across) / 2 } else { 0 }
+    let top: u64 = if down * 2 < width { (width - down) / 2 } else { 0 }
+    let cells: Vec<u64> = []
+    for i in 0..across * down {
+        if recipe.ingredient_at(i.to_u8()) is .Nothing { continue }
+        cells.push((top + i / across) * width + left + i % across)
+    }
+    .Some(cells)
+}
+
+/// Whether the grid holds the recipe already.
+priv fn fits(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>], width: u64) -> bool {
+    if width == 1 { return grid[0] is .Some(stack) && recipe.ingredient_at(0).matches(stack.item.id) }
+    let .Some(bounds) = bounds_of(grid, width) else { return false }
+    let filled: Vec<u16> = []
+    for slot in grid { if slot is .Some(stack) { filled.push(stack.item.id) } }
+    may_match(recipe, filled, bounds) && assemble(recipe, grid, width, bounds) is .Some(_)
+}
+
+/// The size of the smallest stack.
+priv fn fewest(grid: [Option<items.ItemStack>]) -> u32 {
+    let least: u32 = 255
+    for slot in grid { if slot is .Some(stack) { least = std.num.min(least, stack.count.to_u32()) } }
+    least
+}
+
+/// Whether what lies in the grid could go back to the player. Counts as vanilla does: a stack that
+/// could join another one counts as having room, however little there is.
+priv fn can_clear(grid: [Option<items.ItemStack>], inventory: [Option<items.ItemStack>], selected: u8) -> bool {
+    let free: u64 = 0
+    for nth in 0..36u64 { if inventory[storage_slot(nth)] is .None { free += 1 } }
+    let moved: Vec<items.ItemStack> = []
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if next_slot(inventory, stack, selected) is .Some(at) && inventory[at] is .Some(_) { continue }
+        let joined = false
+        for other in mut moved {
+            if joined || other.item != stack.item || other.count + stack.count > other.max_stack() { continue }
+            other.count += stack.count
+            joined = true
+        }
+        if joined { continue }
+        if moved.len() >= free { return false }
+        moved.push(stack.clone())
+    }
+    true
+}
+
+/// Whether the book uses this stack. It leaves alone what a player may want to keep.
+priv fn is_plain(stack: items.ItemStack) -> bool {
+    stack.damage() == 0 && stack.enchantments().is_empty()
+        && stack.components.get_view(gamedata.component.CUSTOM_NAME) is .None
+}
+
+priv fn count_in(mut supplies: Vec<Supply>, stack: items.ItemStack) {
+    let count = std.num.min(stack.count, stack.max_stack()).to_u32()
+    for supply in mut supplies {
+        if supply.item == stack.item.id {
+            supply.count += count
+            return
+        }
+    }
+    supplies.push(Supply { item: stack.item.id, count })
+}
+
+/// Picks an item for each need, so that there is enough for this many rounds, or `.None`.
+priv fn share_out(needs: [gamedata.Matcher], supplies: [Supply], rounds: u32) -> Option<Vec<u16>>
+    requires rounds > 0 && supplies.len <= 64
+{
+    // How many needs each item can still serve, and the item for each need so far.
+    let left = [supply.count / rounds for supply in supplies]
+    let given: Vec<u64> = []
+    for need in 0..needs.len {
+        let tried: u64 = 0
+        given.push(0)
+        if !supply_need(needs, supplies, need, mut left, mut given, mut tried) { return .None }
+    }
+    .Some([supplies[at].item for at in given])
+}
+
+/// Gives a need an item, moving earlier needs to other items where that helps.
+priv fn supply_need(
+    needs: [gamedata.Matcher], supplies: [Supply], need: u64, mut left: Vec<u32>, mut given: Vec<u64>, mut tried: u64,
+) -> bool {
+    for at in 0..supplies.len {
+        if tried & (1 << at) != 0 || !needs[need].matches(supplies[at].item) { continue }
+        tried |= 1 << at
+        if left[at] > 0 {
+            left[at] -= 1
+            given[need] = at
+            return true
+        }
+        for other in 0..need {
+            if given[other] != at { continue }
+            if supply_need(needs, supplies, other, mut left, mut given, mut tried) {
+                given[need] = at
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// How many rounds there is enough for.
+priv fn most_rounds(needs: [gamedata.Matcher], supplies: [Supply]) -> u32 {
+    let enough: u32 = 0
+    let too_many: u32 = 1
+    for supply in supplies { too_many = std.num.max(too_many, supply.count + 1) }
+    while too_many - enough > 1 {
+        let middle = (enough + too_many) / 2
+        if share_out(needs, supplies, middle) is .Some(_) { enough = middle } else { too_many = middle }
+    }
+    enough
+}
+
+/// Takes items of one kind from a player's slots, all of which stack with each other.
+priv fn take_plain(mut inventory: Vec<Option<items.ItemStack>>, item: u16, count: u32) -> Option<items.ItemStack> {
+    let taken = Option<items.ItemStack>.None
+    let missing = count
+    for nth in 0..36u64 {
+        if missing == 0 { break }
+        let at = storage_slot(nth)
+        let suits = match inventory[at] {
+            .Some(stack) => stack.item.id == item && is_plain(stack) && stacks_with(taken, stack),
+            .None => false,
+        }
+        if !suits { continue }
+        let here = match inventory[at] { .Some(stack) => stack.count, .None => 0 }
+        let .Some(more) = items.take_from(mut inventory[at], std.num.min(missing, here.to_u32()).to_u8()) else { continue }
+        missing -= more.count.to_u32()
+        let before = match taken { .Some(stack) => stack.count, .None => 0 }
+        taken = .Some(items.ItemStack { count: before + more.count, ..more })
+    }
+    taken
+}
+
+priv fn stacks_with(slot: Option<items.ItemStack>, more: items.ItemStack) -> bool {
+    match slot { .Some(stack) => items.can_stack(stack, more), .None => true }
+}
