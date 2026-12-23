@@ -1,0 +1,281 @@
+/// The seeded random number generators that terrain generation draws from.
+/// Every draw is bit-for-bit the one vanilla makes for the same seed.
+namespace terrain
+
+const LEGACY_MULTIPLIER: u64 = 25_214_903_917
+const LEGACY_INCREMENT: u64 = 11
+const LEGACY_MASK: u64 = 0xffff_ffff_ffff
+const GOLDEN_RATIO: u64 = 0x9e37_79b9_7f4a_7c15
+const SILVER_RATIO: u64 = 0x6a09_e667_f3bc_c909
+const FLOAT_UNIT: f32 = 1.0 / 16_777_216.0
+const DOUBLE_UNIT: f64 = 1.0 / 9_007_199_254_740_992.0
+
+/// Which generator a `Random` runs, and how it turns state into numbers.
+@derive(Copy, Eq)
+pub enum RandomKind {
+    /// The 48-bit linear congruential generator of `java.util.Random`.
+    Legacy
+    /// Xoroshiro128++, drawing whole words.
+    Xoroshiro
+    /// Xoroshiro128++ read through the legacy bit-at-a-time interface,
+    /// which is how vanilla decorates chunks.
+    XoroshiroBits
+}
+
+/// A deterministic random number generator.
+pub struct Random {
+    priv kind: RandomKind
+    priv lo: u64
+    priv hi: u64 = 0
+    priv spare_gaussian: Option<f64> = .None
+}
+
+pub fn Random.legacy(seed: i64) -> Random {
+    Random { kind: .Legacy, lo: legacy_scramble(seed) }
+}
+
+pub fn Random.xoroshiro(seed: i64) -> Random {
+    let (lo, hi) = upgrade_seed(seed)
+    Random.from_state(lo, hi)
+}
+
+/// Xoroshiro128++ behind the legacy bit interface, for decoration.
+pub fn Random.xoroshiro_bits(seed: i64) -> Random {
+    let (lo, hi) = upgrade_seed(seed)
+    Random { kind: .XoroshiroBits, lo, hi }
+}
+
+/// Xoroshiro128++ from its raw state. The all-zero state is a fixed point, so it is replaced.
+pub fn Random.from_state(lo: u64, hi: u64) -> Random {
+    if lo | hi == 0 {
+        Random { kind: .Xoroshiro, lo: GOLDEN_RATIO, hi: SILVER_RATIO }
+    } else {
+        Random { kind: .Xoroshiro, lo, hi }
+    }
+}
+
+/// Restarts from `seed`. The spare gaussian is dropped, except behind the legacy
+/// bit interface, where vanilla keeps it.
+pub fn Random.set_seed(mut r: Random, seed: i64) {
+    match r.kind {
+        .Legacy => {
+            r.lo = legacy_scramble(seed)
+            r.spare_gaussian = .None
+        }
+        .Xoroshiro | .XoroshiroBits => {
+            let (lo, hi) = upgrade_seed(seed)
+            r.lo = lo
+            r.hi = hi
+            if r.kind == .Xoroshiro { r.spare_gaussian = .None }
+        }
+    }
+}
+
+/// The top `bits` (1 to 32) of the next step, sign-extended when `bits` is 32.
+@overflow(wrap)
+priv fn next_bits(mut r: Random, bits: u64) -> i32 {
+    if r.kind == .Legacy {
+        r.lo = (r.lo * LEGACY_MULTIPLIER + LEGACY_INCREMENT) & LEGACY_MASK
+        (r.lo >> (48 - bits)).to_i32()
+    } else {
+        (next_word(mut r) >> (64 - bits)).to_i32()
+    }
+}
+
+/// One step of xoroshiro128++.
+@inline @overflow(wrap)
+priv fn next_word(mut r: Random) -> u64 {
+    let lo = r.lo
+    let hi = r.hi ^ r.lo
+    let word = (lo + r.hi).rotate_left(17) + lo
+    r.lo = lo.rotate_left(49) ^ hi ^ (hi << 21)
+    r.hi = hi.rotate_left(28)
+    word
+}
+
+pub fn Random.next_i32(mut r: Random) -> i32 {
+    if r.kind == .Xoroshiro { next_word(mut r).to_i32() } else { next_bits(mut r, 32) }
+}
+
+/// A uniform integer in `0..bound`.
+@overflow(wrap)
+pub fn Random.next_below(mut r: Random, bound: i32) -> i32 requires bound > 0 {
+    if r.kind == .Xoroshiro {
+        let range = bound.to_u32().to_u64()
+        let product = next_word(mut r).to_u32().to_u64() * range
+        if (product & 0xffff_ffff) < range {
+            let threshold = (0x1_0000_0000 - range) % range
+            while (product & 0xffff_ffff) < threshold {
+                product = next_word(mut r).to_u32().to_u64() * range
+            }
+        }
+        (product >> 32).to_i32()
+    } else if bound & (bound - 1) == 0 {
+        ((bound.to_i64() * next_bits(mut r, 31).to_i64()) >> 31).to_i32()
+    } else {
+        loop {
+            let bits = next_bits(mut r, 31)
+            let value = bits % bound
+            if bits - value + (bound - 1) >= 0 { break value }
+        }
+    }
+}
+
+/// A uniform integer in `lowest..=highest`.
+pub fn Random.next_between(mut r: Random, lowest: i32, highest: i32) -> i32 {
+    r.next_below(highest - lowest + 1) + lowest
+}
+
+@overflow(wrap)
+pub fn Random.next_i64(mut r: Random) -> i64 {
+    if r.kind == .Xoroshiro { return next_word(mut r).to_i64() }
+    let high = next_bits(mut r, 32).to_i64()
+    let low = next_bits(mut r, 32).to_i64()
+    (high << 32) + low
+}
+
+pub fn Random.next_bool(mut r: Random) -> bool {
+    if r.kind == .Xoroshiro { next_word(mut r) & 1 != 0 } else { next_bits(mut r, 1) != 0 }
+}
+
+/// A uniform float in `[0, 1)`.
+pub fn Random.next_f32(mut r: Random) -> f32 {
+    next_bits(mut r, 24).to_f32() * FLOAT_UNIT
+}
+
+/// A uniform double in `[0, 1)`.
+pub fn Random.next_f64(mut r: Random) -> f64 {
+    if r.kind == .Xoroshiro { return (next_word(mut r) >> 11).to_f64() * DOUBLE_UNIT }
+    let high = next_bits(mut r, 26).to_i64()
+    let low = next_bits(mut r, 27).to_i64()
+    ((high << 27) + low).to_f64() * DOUBLE_UNIT
+}
+
+/// A normally distributed double, by Marsaglia's polar method, which makes two at a time.
+pub fn Random.next_gaussian(mut r: Random) -> f64 {
+    if r.spare_gaussian is .Some(spare) {
+        r.spare_gaussian = .None
+        return spare
+    }
+    loop {
+        let x = 2.0 * r.next_f64() - 1.0
+        let y = 2.0 * r.next_f64() - 1.0
+        let radius = x * x + y * y
+        if radius < 1.0 && radius != 0.0 {
+            let scale = std.f64.sqrt(-2.0 * std.f64.ln(radius) / radius)
+            r.spare_gaussian = .Some(y * scale)
+            break x * scale
+        }
+    }
+}
+
+/// Triangular distribution around `mean`.
+pub fn Random.triangle(mut r: Random, mean: f64, spread: f64) -> f64 {
+    let first = r.next_f64()
+    mean + spread * (first - r.next_f64())
+}
+
+/// Throws away `count` draws.
+pub fn Random.skip(mut r: Random, count: u64) {
+    for _ in 0..count { let _ = r.next_i32() }
+}
+
+/// Splits off an independent generator of the same kind.
+pub fn Random.fork(mut r: Random) -> Random {
+    if r.kind == .Legacy { return Random.legacy(r.next_i64()) }
+    let lo = next_word(mut r)
+    Random.from_state(lo, next_word(mut r))
+}
+
+/// Splits off a source of generators keyed by position or name.
+pub fn Random.fork_positional(mut r: Random) -> PositionalRandom {
+    if r.kind == .Legacy { return PositionalRandom { legacy: true, lo: r.next_i64().to_u64(), hi: 0 } }
+    let lo = next_word(mut r)
+    PositionalRandom { legacy: false, lo, hi: next_word(mut r) }
+}
+
+/// Seeds the decoration of the chunk whose lowest corner is `block_x`, `block_z`,
+/// and answers the seed that each feature step derives from.
+@overflow(wrap)
+pub fn Random.set_decoration_seed(mut r: Random, seed: i64, block_x: i32, block_z: i32) -> i64 {
+    r.set_seed(seed)
+    let x_scale = r.next_i64() | 1
+    let z_scale = r.next_i64() | 1
+    let chunk_seed = (block_x.to_i64() * x_scale + block_z.to_i64() * z_scale) ^ seed
+    r.set_seed(chunk_seed)
+    chunk_seed
+}
+
+@overflow(wrap)
+pub fn Random.set_feature_seed(mut r: Random, decoration_seed: i64, index: i32, step: i32) {
+    r.set_seed(decoration_seed + index.to_i64() + (10_000 * step).to_i64())
+}
+
+/// Seeds carvers and structures that start in chunk `chunk_x`, `chunk_z`.
+@overflow(wrap)
+pub fn Random.set_large_feature_seed(mut r: Random, seed: i64, chunk_x: i32, chunk_z: i32) {
+    r.set_seed(seed)
+    let x_scale = r.next_i64()
+    let z_scale = r.next_i64()
+    r.set_seed((chunk_x.to_i64() * x_scale) ^ (chunk_z.to_i64() * z_scale) ^ seed)
+}
+
+/// Seeds the placement of a structure set within its grid cell.
+@overflow(wrap)
+pub fn Random.set_structure_seed(mut r: Random, seed: i64, cell_x: i32, cell_z: i32, salt: i32) {
+    r.set_seed(cell_x.to_i64() * 341_873_128_712 + cell_z.to_i64() * 132_897_987_541 + seed + salt.to_i64())
+}
+
+/// Hands out generators that depend only on a position or a name, not on draw order.
+@derive(Copy)
+pub struct PositionalRandom {
+    priv legacy: bool
+    priv lo: u64
+    priv hi: u64
+}
+
+pub fn PositionalRandom.at(p: PositionalRandom, x: i32, y: i32, z: i32) -> Random {
+    let seed = position_seed(x, y, z).to_u64() ^ p.lo
+    if p.legacy { Random.legacy(seed.to_i64()) } else { Random.from_state(seed, p.hi) }
+}
+
+/// The generator named `name`, such as `minecraft:offset`.
+pub fn PositionalRandom.named(p: PositionalRandom, name: str) -> Random {
+    if p.legacy { return Random.legacy(java_string_hash(name).to_i64() ^ p.lo.to_i64()) }
+    let digest = std.crypto.md5(name)
+    Random.from_state(std.bytes.load_u64_be(digest, 0) ^ p.lo, std.bytes.load_u64_be(digest, 8) ^ p.hi)
+}
+
+/// Mixes a block position into a seed.
+@overflow(wrap)
+pub fn position_seed(x: i32, y: i32, z: i32) -> i64 {
+    let mixed = (x * 3_129_871).to_i64() ^ (z.to_i64() * 116_129_781) ^ y.to_i64()
+    (mixed * mixed * 42_317_861 + mixed * 11) >> 16
+}
+
+/// `String.hashCode` for ASCII names, which is all that resource names contain.
+@overflow(wrap)
+priv fn java_string_hash(name: str) -> i32 {
+    let hash: i32 = 0
+    let bytes: [u8] = name
+    for byte in bytes { hash = hash * 31 + byte.to_i32() }
+    hash
+}
+
+priv fn legacy_scramble(seed: i64) -> u64 {
+    (seed.to_u64() ^ LEGACY_MULTIPLIER) & LEGACY_MASK
+}
+
+/// Stretches a 64-bit seed over xoroshiro's 128-bit state.
+@overflow(wrap)
+priv fn upgrade_seed(seed: i64) -> (u64, u64) {
+    let lo = seed.to_u64() ^ SILVER_RATIO
+    (mix_stafford13(lo), mix_stafford13(lo + GOLDEN_RATIO))
+}
+
+@overflow(wrap)
+priv fn mix_stafford13(seed: u64) -> u64 {
+    let a = (seed ^ (seed >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
