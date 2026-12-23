@@ -9,6 +9,7 @@
 	import Sky from '#lib/sections/Sky.svelte';
 	import Ticks from '#lib/sections/Ticks.svelte';
 	import Works from '#lib/sections/Works.svelte';
+	import { source } from '#lib/numbers.ts';
 
 	const title = 'Bloodcraft: a Minecraft server written in Blood';
 	const description = 'A Minecraft server written from scratch in Blood. Play with its block rules in your browser.';
@@ -34,11 +35,12 @@
 	<header id="top">
 		<Sky />
 		<div class="content">
-			<nav aria-label="On this page">
+			<nav aria-label="Main">
 				<a href="#crowd">Speed</a>
 				<a href="#same">Same world</a>
 				<a href="#works">What works</a>
 				<a href="#run">Run it</a>
+				<a href={source}>GitHub</a>
 			</nav>
 			<h1><Wordmark /></h1>
 			<p>
@@ -105,10 +107,10 @@
 	}
 	@media (max-width: 560px) {
 		nav {
-			gap: 0 16px;
+			gap: 0 12px;
 		}
 		nav a {
-			font-size: 21px;
+			font-size: 18px;
 		}
 	}
 </style>
