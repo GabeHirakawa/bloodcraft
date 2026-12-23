@@ -15,6 +15,18 @@ pub struct Template {
     marks: Vec<TemplateMark> = []
     /// What jigsaw blocks become once the building stands, if they were loaded with `Joints.Last`.
     finals: Vec<TemplateBlock> = []
+    /// What some of its blocks hold.
+    contents: Vec<nbt.Compound> = []
+}
+
+/// Where to look up what a block holds.
+@derive(Copy, Eq)
+pub enum Holds {
+    Nothing
+    /// In the `contents` of the building.
+    Saved { index: u32 }
+    /// A processor put it there.
+    Found { index: u32 }
 }
 
 /// What to do with the jigsaw blocks of a structure file.
@@ -52,8 +64,7 @@ pub struct TemplateBlock {
     /// Seen from the building's corner.
     at: world.BlockPos
     state: u16
-    /// Whether the file has more to say about it, such as what a chest holds.
-    has_data: bool
+    holds: Holds
 }
 
 /// More than the largest structure file unpacks to.
@@ -88,15 +99,27 @@ priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataE
     let joints: Vec<Vec<TemplateJoint>> = []
     let marks: Vec<TemplateMark> = []
     let finals: Vec<TemplateBlock> = []
+    let contents: Vec<nbt.Compound> = []
+    // For each of the blocks, because all palettes share them.
+    let holds: Vec<Holds> = []
+    for tag in blocks {
+        let .Some(block) = tag.as_compound_view() else { fail unsupported("a block is not a compound") }
+        let .Some(data) = block.get_compound_view("nbt") else {
+            holds.push(.Nothing)
+            continue
+        }
+        holds.push(.Saved { index: contents.len().to_u32() })
+        contents.push(tidy_contents(data))
+    }
     for palette in palettes {
         let found: Vec<TemplateJoint> = []
         let groups: [Vec<TemplateBlock>; 3] = [[], [], []]
-        for tag in blocks {
-            let .Some(block) = tag.as_compound_view() else { fail unsupported("a block is not a compound") }
+        for i in 0..blocks.len {
+            let .Some(block) = blocks[i].as_compound_view() else { fail unsupported("a block is not a compound") }
             let (x, y, z) = read_place(block, "pos")?
             let index = block.get_i64("state") ?? 0
             let state = if index >= 0 && index.to_u64() < palette.len() { palette[index.to_u64()] } else { AIR }
-            let has_data = block.contains("nbt")
+            let has_data = holds[i] != .Nothing
             if use != .Keep && has_data {
                 let kind = gamedata.block_of(world.BlockState { id: state })
                 if kind == gamedata.block.STRUCTURE_BLOCK {
@@ -110,7 +133,7 @@ priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataE
                 if kind == gamedata.block.JIGSAW && use == .Last {
                     let .Some(joint) = block.get_compound_view("nbt") else { fail unsupported("a jigsaw block without data") }
                     let after = read_state_text(joint.get_str_view("final_state") ?? "minecraft:air") ?? AIR
-                    if sorted.is_empty() { finals.push(TemplateBlock { at: world.BlockPos { x, y, z }, state: after, has_data: false }) }
+                    if sorted.is_empty() { finals.push(TemplateBlock { at: world.BlockPos { x, y, z }, state: after, holds: .Nothing }) }
                 } else if kind == gamedata.block.JIGSAW {
                     let .Some(joint) = block.get_compound_view("nbt") else { fail unsupported("a jigsaw block without data") }
                     found.push(read_joint(joint, world.BlockPos { x, y, z }, world.BlockState { id: state })?)
@@ -118,12 +141,12 @@ priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataE
                     let after = read_state_text(joint.get_str_view("final_state") ?? "minecraft:air") ?? { continue }
                     if gamedata.block_of(world.BlockState { id: after }) == gamedata.block.STRUCTURE_VOID { continue }
                     // It stays in its place among the blocks with data.
-                    groups[2].push(TemplateBlock { at: world.BlockPos { x, y, z }, state: after, has_data: false })
+                    groups[2].push(TemplateBlock { at: world.BlockPos { x, y, z }, state: after, holds: .Nothing })
                     continue
                 }
             }
             let group: u64 = if has_data { 2 } else if is_laid_first(state) { 0 } else { 1 }
-            groups[group].push(TemplateBlock { at: world.BlockPos { x, y, z }, state, has_data })
+            groups[group].push(TemplateBlock { at: world.BlockPos { x, y, z }, state, holds: holds[i] })
         }
         let all: Vec<TemplateBlock> = []
         for i in 0..groups.len {
@@ -135,7 +158,19 @@ priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataE
         joints.push(found)
     }
     marks.sort_by_key { m => (m.at.y, m.at.x, m.at.z) }
-    Template { width, height, depth, palettes: sorted, joints, marks, finals }
+    Template { width, height, depth, palettes: sorted, joints, marks, finals, contents }
+}
+
+/// Leaves out what is empty and what depends on where the block goes.
+priv fn tidy_contents(data: nbt.Compound) -> nbt.Compound {
+    let kept = nbt.Compound.new()
+    for entry in data.entries_view() {
+        if entry.name == "id" { continue }
+        if entry.tag.as_list_view() is .Some(list) && list.is_empty() { continue }
+        if entry.tag.as_compound_view() is .Some(compound) && compound.is_empty() { continue }
+        kept.push(entry.name.clone(), entry.tag.clone())
+    }
+    kept
 }
 
 priv fn read_joint(data: nbt.Compound, at: world.BlockPos, state: world.BlockState) -> TemplateJoint fails { DataError } {
@@ -264,7 +299,8 @@ pub fn place_template(
     } else { r.next_below(t.palettes.len().to_i32()) }
     let blocks = t.palettes[palette.to_u64()]
     if blocks.is_empty() || t.width < 1 || t.height < 1 || t.depth < 1 { return false }
-    let kept = process_all(blocks, how, processors, land, mut r, at)
+    let finds: Vec<Find> = []
+    let kept = process_all(blocks, how, processors, land, mut r, at, mut finds)
     let takes_fluid = if how.piece is .Some(p) { p.takes_water } else { true }
     let placed: Vec<world.BlockPos> = []
     let dry: Vec<world.BlockPos> = []
@@ -275,7 +311,7 @@ pub fn place_template(
         let old = land.block(block.at)
         land.set(block.at, state)
         placed.push(block.at)
-        if block.has_data && draws_loot(state) { let _ = r.next_i64() }
+        if block.holds != .Nothing { fill_from(t, finds, block, mut land, mut r) }
         if !takes_fluid {
             continue
         } else if is_source(state) {
@@ -288,6 +324,24 @@ pub fn place_template(
     soak(mut land, move dry, sources)
     if !(how.piece is .Some(p) && p.keeps_shape) { settle_blocks(placed, mut land) }
     true
+}
+
+/// Puts into a block what the building or a processor has for it.
+priv fn fill_from(t: Template, finds: Vec<Find>, block: TemplateBlock, mut land: Region, mut r: Random) {
+    let seed: Option<i64> = if draws_loot(land.block(block.at)) { .Some(r.next_i64()) } else { .None }
+    match block.holds {
+        .Nothing => {}
+        .Saved { index } => {
+            let data = t.contents[index.to_u64()].clone()
+            if data.is_empty() { return }
+            if seed is .Some(own) && data.contains("LootTable") { data.insert("LootTableSeed", .Long(own)) }
+            land.fill_block(block.at, data)
+        }
+        .Found { index } => {
+            let found = finds[index.to_u64()]
+            land.hide_loot(block.at, found.table, seed ?? found.seed)
+        }
+    }
 }
 
 /// Puts what jigsaw blocks stand for in their places, whatever became of those. As in vanilla, it does
@@ -303,6 +357,7 @@ priv fn place_finals(t: Template, how: Placing, mut land: Region, at: world.Bloc
 /// The blocks of a building at their places in the world, as the processors leave them.
 priv fn process_all(
     blocks: Vec<TemplateBlock>, how: Placing, processors: Vec<Processor>, land: Region, mut r: Random, at: world.BlockPos,
+    mut finds: Vec<Find>,
 ) -> Vec<TemplateBlock> {
     let kept: Vec<TemplateBlock> = []
     let middle: Option<world.BlockPos> = if how.piece is .Some(p) { .Some(p.middle) } else { .None }
@@ -312,7 +367,7 @@ priv fn process_all(
         let place = how.stance.move_place(block.at)
         let start = TemplateBlock { at: moved(at, place.x, place.y, place.z), ..block }
         if !needs_all && !how.holds(start.at) { continue }
-        let .Some(result) = process_block(processors, land, mut r, middle, start) else { continue }
+        let .Some(result) = process_block(processors, land, mut r, middle, start, mut finds) else { continue }
         if how.piece is .Some(p) {
             if p.follows_ground { result.at.y = land.height_of(.Before { map: .WorldSurface }, result.at.x, result.at.z) - 1 + block.at.y }
             if p.skips_air && result.state == AIR { continue }
@@ -324,7 +379,7 @@ priv fn process_all(
         let .Capped { rules, limit } = processor else { continue }
         let source = Random.legacy(land.seed)
         let own = source.fork_positional().at(at.x, at.y, at.z)
-        process_capped(rules, limit, land, mut own, middle, mut kept)
+        process_capped(rules, limit, land, mut own, middle, mut kept, mut finds)
     }
     kept
 }

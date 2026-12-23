@@ -20,7 +20,7 @@ A package may depend only on packages above it in this table.
 | `pkg/machines` | Furnaces and brewing stands: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
-| `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
+| `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
@@ -159,8 +159,10 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
   two in `stronghold_rooms.blood` and `fortress_rooms.blood`. `temple.blood` places what is a single
   building: desert pyramids, jungle temples and swamp huts. `monument.blood` lays out the maze in an ocean
-  monument, and `monument_rooms.blood` has its parts. Those who live in structures and what is in the
-  chests are missing.
+  monument, and `monument_rooms.blood` has its parts. Those who live in structures are missing.
+- `generate` also answers what the chunk's chests, spawners, bee nests and the like hold, in the format of
+  saves, from `contents.blood`. The app takes it in like the block entities of a chunk that was saved. A
+  chest has the name of a loot table and vanilla's seed for it, so it gives the same items as there.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
