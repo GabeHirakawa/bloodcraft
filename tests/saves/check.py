@@ -3,10 +3,11 @@
     python3 tests/saves/check.py WORK_DIR SAVECHECK --accept-eula
 
 1. The official server generates a world, builds a few things in it and saves it.
-2. `savecheck read` loads that world, and compares its light and heightmaps with ours.
-3. `savecheck copy` saves it again as this server does.
-4. The official server opens the copy, answers questions about it and saves it.
+2. `savecheck read` loads that world, and compares its heightmaps with ours.
+3. `savecheck copy` saves it again as this server does, but leaves the light out of every other chunk.
+4. The official server opens the copy, lights those chunks, answers questions and saves the world.
 5. `savecheck compare` checks that the blocks and biomes are still the same.
+6. `savecheck light` compares the light, both the official server's and what it kept of ours.
 
 The jar is downloaded into WORK_DIR from Mojang and must not be committed. Needs Java 25, from
 $JAVA_HOME or the PATH.
@@ -159,6 +160,7 @@ def main() -> int:
             print("the official server had trouble with our save:", line.rstrip())
             checks.append(1)
     checks.append(subprocess.run([options.savecheck.resolve(), "compare", original, copy]).returncode)
+    checks.append(subprocess.run([options.savecheck.resolve(), "light", copy]).returncode)
     return max(checks)
 
 
