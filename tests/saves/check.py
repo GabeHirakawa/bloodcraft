@@ -161,7 +161,7 @@ def play_on_bloodcraft(binary: Path, world: Path, scenarios: list[str]) -> None:
     only = [part for name in scenarios for part in ("--only", name)]
     try:
         subprocess.run(
-            [sys.executable, "-m", "tests.players", "--wait", "30", *only, address],
+            [sys.executable, "-m", "tests.players", "--wait", "30", "--no-tidying", *only, address],
             cwd=Path(__file__).parents[2], timeout=TIMEOUT, check=True,
         )
     finally:
