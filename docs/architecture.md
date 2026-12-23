@@ -551,6 +551,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
+| Moving, steps | `moves.blood`, `physics.reach` and `physics.enters_more` | `Move` in `Game.handle`. Clients move themselves; a move into or through blocks sends them back, with vanilla's two checks |
+| Crowds | `crowds.blood` | `Game.push_players` in step 2; mobs push players with `Game.drift_player`. Players' own clients work a push out, so only those who see them hear of it |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
