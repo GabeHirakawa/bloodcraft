@@ -1,0 +1,68 @@
+/// Asking Mojang whether players own the accounts they join as.
+namespace bloodcraft
+
+/// A profile with its signed skin takes about 2 KiB.
+priv const MAX_PROFILE: u64 = 0x1_0000
+
+/// Answers claims until the channel closes. Each question can take seconds, so run a few of these.
+pub fn run_accounts(
+    claims: std.sync.Channel<Claim>,
+    move answers: std.sync.Sink<ToNetwork>,
+    waker: std.sys.Waker,
+    session_server: str,
+) needs { http.Client, std.sys.Stdio } {
+    defer std.sync.Sink.release(move answers)
+    loop {
+        let claim = claims.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let verdict = judge(claim, session_server)
+        let _ = answers.try_send(.Verdict { who: claim.connection, verdict })
+        waker.wake()
+    }
+}
+
+/// Asks the session server about one claim.
+priv fn judge(claim: Claim, session_server: str) -> Verdict needs { http.Client, std.sys.Stdio } {
+    // Both values are letters, digits and underscores, so they need no escaping.
+    let url = "$session_server/session/minecraft/hasJoined?username=${claim.name}&serverId=${claim.server_id}"
+    let request = http.ClientRequest.get(url).with_max_response_bytes(MAX_PROFILE)
+    let reply = http.Client.execute(request) catch {
+        problem => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot ask about ${claim.name}'s account: $problem")
+            return .Unknown
+        }
+    }
+    if reply.status == 204 { return .Denied }
+    if reply.status != 200 { return .Unknown }
+    let profile = read_profile(reply.bytes()) catch {
+        std.json.Bad { .. } | std.Malformed { .. } => return .Unknown
+    }
+    .Confirmed(profile)
+}
+
+@derive(std.Json)
+priv struct AccountReply { id: str, name: str, properties: Vec<AccountProperty> }
+
+@derive(std.Json)
+priv struct AccountProperty { name: str, value: str, signature: Option<str> }
+
+priv fn read_profile(reply: [u8]) -> protocol.Profile fails { std.json.Bad, std.Malformed } {
+    let account: AccountReply = std.json.decode_bytes(reply)?
+    let properties: Vec<protocol.Property> = []
+    for property in move account.properties {
+        properties.push(protocol.Property {
+            name: property.name.clone()
+            value: property.value.clone()
+            signature: property.signature.clone()
+        })
+    }
+    protocol.Profile { id: read_id(account.id)?, name: account.name, properties }
+}
+
+/// Mojang writes ids without dashes, which `std.Uuid.parse` insists on.
+priv fn read_id(text: str) -> std.Uuid fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    let count = bytes.push_hex_decoded(text)?
+    if count != 16 { fail std.Malformed { at: count } }
+    let r = std.bytes.Reader.new(bytes)
+    std.Uuid { hi: r.u64_be() ?? 0, lo: r.u64_be() ?? 0 }
+}

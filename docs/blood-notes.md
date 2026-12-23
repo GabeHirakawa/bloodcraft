@@ -13,3 +13,7 @@ entry when the pinned compiler no longer needs it.
   Titles with spaces avoid this.
 - A `priv` method can only be called with a dot in the file that defines it (`dot_call`). Methods that
   several files of a package share are `pub`, as `LootWriter`'s are in `apps/datagen`.
+- `std.crypto` has no AES block or stream cipher, only AES-GCM, and the intrinsic behind it is for the
+  standard library alone. `pkg/protocol/cipher.blood` has the AES-CFB8 that Minecraft needs, at about
+  25 MB/s on one core.
+- A pattern cannot bind a mutable view into an `Option`. `take` the value, change it and put it back.
