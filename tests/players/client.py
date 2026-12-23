@@ -204,6 +204,8 @@ class Stack:
     enchantments: tuple[tuple[int, int], ...] = ()
     #: Pairs of a pattern and a dye, from the bottom of a banner.
     layers: tuple[tuple[int, int], ...] = ()
+    #: What is in a bundle, the newest first.
+    contents: tuple["Stack", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -770,9 +772,10 @@ class Player:
 
     def _item(self, r: Reader) -> Stack | None:
         count = r.varint()
-        if count == 0:
-            return None
-        item, added, removed = r.varint(), r.varint(), r.varint()
+        return None if count == 0 else self._stack(r, r.varint(), count)
+
+    def _stack(self, r: Reader, item: int, count: int) -> Stack:
+        added, removed = r.varint(), r.varint()
         known = protocol.COMPONENTS
         stack = Stack(item, count)
         for _ in range(added):
@@ -788,6 +791,8 @@ class Player:
             elif component == known["banner_patterns"]:
                 # Patterns count from 1, because 0 would be one that is described in full.
                 stack = replace(stack, layers=tuple(r.many(lambda: (r.varint() - 1, r.varint()))))
+            elif component == known["bundle_contents"]:
+                stack = replace(stack, contents=tuple(r.many(lambda: self._stack(r, r.varint(), r.varint()))))
             else:
                 raise WireError(f"test players cannot read component {component}")
         for _ in range(removed):
@@ -860,6 +865,15 @@ class Player:
     def press(self, button: int) -> None:
         """Press a button of the open window that is no slot."""
         self.connection.send("container_button_click", Writer().varint(self.window).varint(button))
+
+    def point_in_bundle(self, slot: int, index: int) -> None:
+        """Scroll to an item in the bundle in a slot, or to none with -1."""
+        self.connection.send("bundle_item_selected", Writer().varint(slot).varint(index & 0xFFFFFFFF))
+
+    def switch_cell(self, slot: int, opened: bool) -> None:
+        """Open or shut a cell of a crafter."""
+        body = Writer().varint(slot).varint(self.window).boolean(opened)
+        self.connection.send("container_slot_state_changed", body)
 
     def rename(self, name: str) -> None:
         """Type into the name field of an anvil."""

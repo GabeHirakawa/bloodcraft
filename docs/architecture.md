@@ -146,6 +146,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `landmark.blood` plans and places structures of one or a few buildings that vanilla's code puts
   together, such as igloos and shipwrecks. Their height comes from the land when they are placed, and
   `landmark_load.blood` names their buildings.
+- `grown.blood` grows single features in a finished world, for saplings and bone meal. The caller gives
+  it copies of 3x3 chunks and gets the changed blocks back, so nothing here touches the loaded world.
 - Structures that vanilla builds block by block, such as strongholds and mineshafts, are missing
   (`Plan.Unknown`), and so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
@@ -237,6 +239,10 @@ ender chest shows `player.ender_chest`.
 - Hoppers (`hoppers.blood`) are always awake, from the moment that `ChunkStore.set_block` puts one in the
   world. They work in the order in which they came, as in vanilla, because that decides how fast rows of
   them are.
+- Dispensers do in front of them what a player would do with the item. `Game.send_out` in
+  `dispensers.blood` picks what that is; an item that has nothing to do is thrown.
+- What a crafter would make is no slot: `Menu.preview` holds it, and packets number it after the player's
+  slots. The cells that players shut are in `machines.Crafter`.
 - `container_saves.blood` takes `block_entities` out of a loaded chunk and gives them back when it is
   saved. Those that no system here knows, and unknown fields of the others, stay as they were.
 - A chest with a loot table fills up in `Game.unpack_loot`, when a player opens it or it breaks.
@@ -387,7 +393,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |

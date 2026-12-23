@@ -1291,6 +1291,111 @@ async def full_chests_give_a_signal(target: Target) -> None:
 
 
 @scenario
+async def dispensers(target: Target) -> None:
+    """A dispenser pours its bucket out and fills it again, and a dropper fills a barrel."""
+    async with target.player("engineer") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 5, z + 1.5)
+        # Blocks like these face whoever places them. Sneaking uses items on them instead of opening them.
+        player.look(0, 90)
+        player.sneak(True)
+        await player.settle(0.1)
+        dispenser = await _put(player, "dispenser", (x, ground, z))
+        lever = await _put(player, "lever", (x - 1, ground, z))
+        player.sneak(False)
+        # Water would wash the lever away before the bucket is full again.
+        player.set_creative(36, protocol.ITEMS["lava_bucket"], 1)
+        await _open(player, dispenser, "generic_3x3")
+        shown = lambda: player.windows[player.window][0]
+        player.click(36, 0, QUICK_MOVE)
+        front = (x, ground + 2, z)
+        lava = protocol.BLOCKS["lava"]
+        for wanted, item in ((True, "bucket"), (False, "lava_bucket")):
+            for _ in range(1 if wanted else 2):
+                player.place_on(lever)
+                await player.settle(0.3)
+            await player.wait_for(lambda: (player.block(front) == lava) == wanted, "the lava to change")
+            await player.wait_for(lambda: shown() == stack(item), f"a {item} in the dispenser")
+        player.close_window()
+
+        player.look(0, -90)
+        player.sneak(True)
+        await player.settle(0.1)
+        barrel = await _put(player, "barrel", (x + 1, ground, z))
+        dropper = await _put(player, "dropper", barrel)
+        lever = await _put(player, "lever", dropper)
+        player.sneak(False)
+        player.set_creative(36, protocol.ITEMS["stone"], 1)
+        await _open(player, dropper, "generic_3x3")
+        player.click(36, 0, QUICK_MOVE)
+        await player.wait_for(lambda: shown() == stack("stone"), "a stone in the dropper")
+        player.place_on(lever)
+        await player.wait_for(lambda: shown() is None, "the stone to leave")
+        player.close_window()
+        await _open(player, barrel, "generic_9x3")
+        await player.wait_for(lambda: shown() == stack("stone"), "the stone in the barrel")
+
+
+@scenario
+async def crafters(target: Target) -> None:
+    """A crafter with a cell shut turns a log into planks, and puts them in a barrel."""
+    async with target.player("engineer") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 5, z + 1.5)
+        # It points at whoever places it.
+        player.look(0, 90)
+        player.sneak(True)
+        await player.settle(0.1)
+        crafter = await _put(player, "crafter", (x, ground, z))
+        barrel = await _put(player, "barrel", crafter)
+        lever = await _put(player, "lever", (x - 1, ground, z))
+        player.sneak(False)
+        player.set_creative(36, protocol.ITEMS["oak_log"], 1)
+        await _open(player, crafter, "crafter_3x3")
+        shown = lambda slot: player.windows[player.window][slot]
+        player.switch_cell(0, False)
+        await player.wait_for(lambda: player.numbers.get(0) == 1, "the first cell to shut")
+        player.click(36, 0, QUICK_MOVE)
+        # What it would make comes after the player's own slots.
+        await player.wait_for(lambda: shown(45) == stack("oak_planks", 4), "planks in the preview")
+        expect(shown(0) is None and shown(1) == stack("oak_log"), "the log is not in the second cell")
+        player.click(45)
+        player.place_on(lever)
+        await player.wait_for(lambda: shown(1) is None and shown(45) is None, "the log to be used up")
+        expect(player.carried is None, "the preview went to the cursor")
+        await player.wait_for(lambda: player.numbers.get(9) == 1, "the sign that it has power")
+        player.close_window()
+        await _open(player, barrel, "generic_9x3")
+        await player.wait_for(lambda: shown(0) == stack("oak_planks", 4), "the planks in the barrel")
+
+
+@scenario
+async def bundles(target: Target) -> None:
+    """A bundle takes in stacks up to one stack's worth, and gives back the one that the player points at."""
+    async with target.player("packer") as player:
+        await _clear(player)
+        for slot, name, count in ((36, "bundle", 1), (37, "stone", 40), (38, "dirt", 40)):
+            player.set_creative(slot, protocol.ITEMS[name], count)
+        shown = lambda slot: player.windows[0][slot]
+        full = replace(stack("bundle"), contents=(stack("dirt", 24), stack("stone", 40)))
+        player.click(36)
+        player.click(37)
+        player.click(38)
+        await player.wait_for(lambda: shown(38) == stack("dirt", 16) and shown(37) is None, "the bundle to fill up")
+        await player.wait_for(lambda: player.carried == full, "the full bundle on the cursor")
+        player.click(36)
+        await player.wait_for(lambda: shown(36) == full, "the bundle back in its slot")
+        player.point_in_bundle(36, 1)
+        player.click(36, 1)
+        await player.wait_for(lambda: player.carried == stack("stone", 40), "the stone on the cursor")
+        player.click(37)
+        await player.wait_for(lambda: shown(37) == stack("stone", 40), "the stone back in its slot")
+        expect(shown(36) == replace(full, contents=(stack("dirt", 24),)), f"the bundle holds {shown(36)}")
+
+
+@scenario
 async def brewing_stands(target: Target) -> None:
     """A brewing stand takes blaze powder and shows its bottles."""
     async with target.player("brewer") as player:
