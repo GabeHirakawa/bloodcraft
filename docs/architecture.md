@@ -111,9 +111,10 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed.
-- Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
-  chunks and biomes nearby, so a worker is fastest on chunks next to each other. `generate_terrain`
-  leaves out what decorates the land, and needs no other chunks.
+- Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. All workers
+  on a dimension also share one pool from `new_chunk_pool`, which holds the unfinished chunks around
+  the ones being made. Making chunks next to each other is fastest. `generate_terrain` leaves out
+  what decorates the land, and needs neither the pool nor other chunks.
 - Decoration differs from vanilla in one way, on purpose. Vanilla lets each chunk decorate on top of
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A

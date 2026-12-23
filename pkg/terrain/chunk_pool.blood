@@ -1,0 +1,124 @@
+/// Finished chunks, and the unfinished ones around them that workers share.
+namespace terrain
+
+/// One thing that all workers share while they make chunks of the same dimension: a pool is a list of
+/// these. Undecorated chunks have the first half of it and decorations the second, each at a place that
+/// depends on its position.
+///
+/// A slot stays locked while what belongs in it is made, and whoever needs it too waits for that.
+/// A decoration takes locks of undecorated chunks, which take none, so no two workers wait for each other.
+pub enum PoolSlot {
+    Empty
+    Bare { bare: BareChunk }
+    Decorated { decoration: Decoration }
+}
+
+/// A plain list, because the compiler does not let threads share a struct that holds locks.
+pub fn new_chunk_pool() -> Vec<std.sync.Mutex<PoolSlot>> {
+    let pool: Vec<std.sync.Mutex<PoolSlot>> = Vec.new_linear()
+    for _ in 0..CHUNK_SLOTS * CHUNK_SLOTS * 2 { pool.push_linear(std.sync.Mutex.new(.Empty)) }
+    pool
+}
+
+pub fn release_chunk_pool(move pool: Vec<std.sync.Mutex<PoolSlot>>) {
+    pool.drain_with { move slot => { let _ = std.sync.Mutex.into_inner(move slot) } }
+}
+
+/// The chunk at `pos` with everything in it: so far that is terrain and ores, but no plants and no
+/// structures yet. It looks at the 5x5 chunks around it, so making chunks next to each other in a row
+/// is much faster than making them far apart. `pool` and `s` have to be this generator's.
+pub fn WorldGenerator.generate(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
+    prepare_terrain(t, pool, mut s, pos)
+    let bare = get_bare(t, pool, mut s, pos)
+    let chunk = bare.chunk.clone()
+    for changes in get_changes(t, pool, mut s, pos) {
+        for change in changes {
+            let (x, y, z) = (change.x.to_i32(), change.y.to_i32(), change.z.to_i32())
+            // Where two chunks place something, the first one stays.
+            if chunk.block(x, y, z) != bare.chunk.block(x, y, z) { continue }
+            let _ = chunk.set_block(x, y, z, world.BlockState { id: change.state })
+        }
+    }
+    chunk
+}
+
+/// Makes the undecorated chunks that the one at `pos` needs, except those that another worker is making.
+/// Without this, workers on neighboring chunks would wait for each other's decorations with work left to do.
+priv fn prepare_terrain(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) {
+    for x in -2..3i32 {
+        for z in -2..3i32 {
+            let at = world.ChunkPos { x: pos.x + x, z: pos.z + z }
+            let _ = pool[chunk_slot(at)].try_with { mut slot => {
+                if slot is .Bare { bare } { if bare.chunk.pos == at { return () } }
+                slot = .Bare { bare: make_bare(t, mut s, at) }
+            } }
+        }
+    }
+}
+
+/// What the 3x3 chunks around the one at `pos` put into it, by x, then z.
+priv fn get_changes(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> Vec<Vec<Change>> {
+    let all: Vec<Vec<Change>> = []
+    for x in 0..REGION_CHUNKS {
+        for z in 0..REGION_CHUNKS {
+            let from = world.ChunkPos { x: pos.x + x - 1, z: pos.z + z - 1 }
+            let ours = ((2 - x) * REGION_CHUNKS + 2 - z).to_u64()
+            all.push(pool[(CHUNK_SLOTS * CHUNK_SLOTS).to_u64() + chunk_slot(from)].with { mut slot => {
+                if slot is .Decorated { decoration } { if decoration.pos == from { return decoration.changes[ours].clone() } }
+                let made = make_decoration(t, pool, mut s, from)
+                let changes = made.changes[ours].clone()
+                slot = .Decorated { decoration: move made }
+                changes
+            } })
+        }
+    }
+    all
+}
+
+priv fn make_decoration(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> Decoration {
+    let corner = world.ChunkPos { x: pos.x - 1, z: pos.z - 1 }
+    let chunks: Vec<BareChunk> = []
+    for x in 0..REGION_CHUNKS {
+        for z in 0..REGION_CHUNKS { chunks.push(get_bare(t, pool, mut s, world.ChunkPos { x: corner.x + x, z: corner.z + z })) }
+    }
+    let land = Region { corner, height: t.height, chunks }
+    decorate(t.decorations, t.seed, mut land)
+}
+
+/// The undecorated chunk at `pos`.
+priv fn get_bare(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolSlot>>, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
+    pool[chunk_slot(pos)].with { mut slot => {
+        if slot is .Bare { bare } { if bare.chunk.pos == pos { return bare.clone() } }
+        let made = make_bare(t, mut s, pos)
+        slot = .Bare { bare: made.clone() }
+        made
+    } }
+}
+
+priv fn make_bare(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> BareChunk {
+    let chunk = t.generate_terrain(mut s, pos)
+    let heights = world.Heightmaps.from_chunk(chunk, stops_heightmap)
+    let biomes = chunk_biomes(chunk)
+    BareChunk { chunk, heights, biomes }
+}
+
+/// The ids of the biomes in a chunk, each once.
+priv fn chunk_biomes(chunk: world.Chunk) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for section in chunk.sections() {
+        let cells = section.biomes()
+        if cells.uniform_id() is .Some(id) {
+            if !found.contains(id) { found.push(id) }
+            continue
+        }
+        let last: Option<u16> = .None
+        for i in 0..cells.len() {
+            let id = cells.at(i)
+            if last == .Some(id) { continue }
+            last = .Some(id)
+            if !found.contains(id) { found.push(id) }
+        }
+    }
+    found
+}
+

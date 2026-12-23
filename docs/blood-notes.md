@@ -27,3 +27,6 @@ entry when the pinned compiler no longer needs it.
 - Two traits in the workspace with a method of the same name make a dot call on a generic value ambiguous
   (`dot_call`), even in a package that does not depend on both. Give trait methods names of their own:
   `blocks.Level.get_block`, `light.World.block` and `physics.Blocks.state_at` read the same thing.
+- A `fork` cannot capture a struct that holds a `Mutex` (`worker_violation`), not even with an
+  `impl std.Shareable`. It can capture the `Mutex` itself or a `Vec` of them, so the pool of
+  `pkg/terrain` is a plain `Vec<std.sync.Mutex<PoolSlot>>`.
