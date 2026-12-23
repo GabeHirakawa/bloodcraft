@@ -379,7 +379,7 @@ async def a_cows_life(target: Target) -> None:
         cx, cz = int(farmer.position[0] // 16), int(farmer.position[2] // 16)
         around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
         await farmer.wait_for(lambda: all(pos in farmer.chunks for pos in around), "the chunks around", 30)
-        x, ground, z = _clearing(farmer)
+        x, ground, z = await _clearing(farmer)
         await _fly_to(farmer, x + 0.5, ground + 4, z + 0.5)
         # Others may live here already.
         known = set(farmer.entities)
