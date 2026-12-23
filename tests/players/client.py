@@ -309,6 +309,8 @@ class Player:
         #: Each explosion: where, its power and how many blocks it reached.
         self.explosions: list[tuple[tuple[float, float, float], float, int]] = []
         #: The messages on the player's own death screens.
+        #: What game event packets were about, by number: 0 for a lost respawn point, 4 for the credits.
+        self.game_events: list[int] = []
         self.deaths: list[str] = []
         self.levels = 0
         #: Our own status effects: the amplifier and the ticks that each had left when we heard of it.
@@ -534,6 +536,7 @@ class Player:
 
     def _play_game_event(self, r: Reader) -> None:
         event, value = r.u8(), r.f32()
+        self.game_events.append(event)
         if event == 3:
             self.game_mode = int(value)
 
@@ -1117,7 +1120,11 @@ class Player:
         teleports = self.teleports
         self.connection.send("client_command", Writer().varint(0))
         await self.wait_for(lambda: self.teleports != teleports, "a position after respawning")
-        await self.wait_for(lambda: self._own_chunk() is not None, "the chunk at the spawn position", 30)
+        await self.finish_loading()
+
+    async def finish_loading(self) -> None:
+        """Wait for the land after coming into a world. Until the server hears of it, nothing hurts the player."""
+        await self.wait_for(lambda: self._own_chunk() is not None, "the chunk at the new position", 30)
         self.connection.send("player_loaded")
 
     def fly(self) -> None:
