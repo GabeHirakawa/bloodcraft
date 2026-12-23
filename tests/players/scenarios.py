@@ -1944,6 +1944,65 @@ async def displays(target: Target) -> None:
 
 
 @scenario
+async def frames_and_paintings(target: Target) -> None:
+    """Frames hold items, turn them and show maps, paintings hang on walls, and both come off again."""
+    async with target.player("curator") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 2, z - 0.5)
+        player.look(0, 0)
+        await player.settle(0.1)
+        await _put(player, "stone", (x, ground, z))
+        player.select(0)
+        wall, front = (x, ground + 1, z), (x, ground + 1, z - 1)
+        there = lambda kind: next((e for e in player.entities.values() if e.kind == kind and e.position == front), None)
+
+        async def hang(item: str, kind: int) -> Entity:
+            player.hold(protocol.ITEMS[item])
+            player.touch(wall, 2, 0.5, 0.5, 0.0)
+            return await player.wait_for(lambda: there(kind), f"the {item} on the wall")
+
+        painting = await hang("painting", protocol.PAINTING_ENTITY)
+        expect(painting.data == 2, f"the painting looks to side {painting.data}, not to the north")
+        await player.wait_for(lambda: painting.looks.get(8) == 2 and painting.looks.get(9, 0) > 0, "the motif")
+        player.attack(painting.id)
+        await player.wait_for(lambda: there(protocol.PAINTING_ENTITY) is None, "the painting to come off")
+
+        frame = await hang("item_frame", protocol.FRAME_ENTITY)
+        expect(frame.data == 2, f"the frame looks to side {frame.data}, not to the north")
+        player.hold(protocol.ITEMS["diamond"])
+        player.use_on_entity(frame.id)
+        await player.wait_for(lambda: frame.looks.get(9) == stack("diamond"), "the diamond in the frame")
+        for turn in (1, 2):
+            player.use_on_entity(frame.id)
+            await player.wait_for(lambda: frame.looks.get(10) == turn, f"the diamond to be turned {turn} times")
+        player.attack(frame.id)
+        await player.wait_for(lambda: frame.looks.get(9) is None, "the diamond to come out")
+        player.set_creative(36, 0, 0)
+        player.pick_entity(frame.id)
+        await player.wait_for(lambda: player.windows[0][36] == stack("item_frame"), "a frame in the hand")
+
+        player.set_creative(36, 0, 0)
+        player.set_creative(37, protocol.ITEMS["map"], 1)
+        player.select(1)
+        player.use(0, -90)
+        in_hand = lambda: player.windows[0][36] and player.windows[0][36].map
+        await player.wait_for(lambda: in_hand() is not None, "a map in the inventory")
+        number = in_hand()
+        player.select(0)
+        await player.settle(0.2)
+        player.use_on_entity(frame.id)
+        await player.wait_for(lambda: frame.looks.get(9) == replace(stack("filled_map"), map=number), "the map in the frame")
+        marked = lambda: number in player.maps and any(kind == 1 for kind, _, _ in player.maps[number].marks)
+        await player.wait_for(marked, "the mark of the frame on the map")
+        for _ in range(2):
+            player.attack(frame.id)
+        await player.wait_for(lambda: there(protocol.FRAME_ENTITY) is None, "the frame to come off")
+        player.dig(wall)
+        await player.wait_for(lambda: player.block(wall) in protocol.AIR_STATES, "the wall to go")
+
+
+@scenario
 async def brewing_stands(target: Target) -> None:
     """A brewing stand takes blaze powder and shows its bottles."""
     async with target.player("brewer") as player:
