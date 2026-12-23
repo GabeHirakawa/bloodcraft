@@ -1031,6 +1031,10 @@ class Player:
         self.connection.send("attack", Writer().varint(entity))
         self.connection.send("punch")
 
+    def use_on_entity(self, entity: int) -> None:
+        """Right clicks an entity at its feet with the main hand."""
+        self.connection.send("interact", Writer().varint(entity).varint(0).u8(0).boolean(False))
+
     async def respawn(self) -> None:
         """Leave the death screen and wait for the world."""
         teleports = self.teleports

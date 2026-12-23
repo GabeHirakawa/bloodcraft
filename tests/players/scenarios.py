@@ -636,6 +636,44 @@ async def a_cows_life(target: Target) -> None:
         await farmer.wait_for(lambda: any(e.stack and e.stack[1] == beef for e in farmer.entities.values()), "the beef")
 
 
+@scenario
+async def farm_animals(target: Target) -> None:
+    """Two cows that are fed have a calf, and a sheep gives its wool only once."""
+    async with target.player("farmer") as farmer:
+        assert farmer.position is not None
+        x, ground, z = await _workshop(farmer)
+        known = set(farmer.entities)
+
+        def born(kind: int) -> list[Entity]:
+            return [e for e in farmer.entities.values() if e.kind == kind and e.id not in known]
+
+        def wool() -> int:
+            return sum(e.stack[0] for e in born(protocol.ITEM_ENTITY) if e.stack is not None)
+
+        farmer.hold(protocol.ITEMS["cow_spawn_egg"])
+        for count in (1, 2):
+            farmer.place_on((x, ground, z))
+            await farmer.wait_for(lambda: len(born(protocol.COW_ENTITY)) == count, f"cow {count}")
+        farmer.hold(protocol.ITEMS["wheat"])
+        for cow in born(protocol.COW_ENTITY):
+            farmer.use_on_entity(cow.id)
+        await farmer.wait_for(lambda: len(born(protocol.COW_ENTITY)) == 3, "the calf", 20)
+
+        farmer.hold(protocol.ITEMS["sheep_spawn_egg"])
+        farmer.place_on((x, ground, z))
+        sheep = (await farmer.wait_for(lambda: born(protocol.SHEEP_ENTITY), "the sheep"))[0]
+        farmer.hold(protocol.ITEMS["shears"])
+        farmer.use_on_entity(sheep.id)
+        await farmer.wait_for(wool, "the wool")
+        await farmer.settle(0.3)
+        shorn = wool()
+        expect(1 <= shorn <= 3, f"the sheep gave {shorn} wool")
+        farmer.use_on_entity(sheep.id)
+        await farmer.settle(0.5)
+        # Stacks that lie together become one in the meantime.
+        expect(wool() <= shorn, "the sheep gave wool twice")
+
+
 async def _workshop(player: Player) -> Position:
     """Hovers over level ground that is far enough from where the others are to leave holes in it."""
     assert player.position is not None
