@@ -1,0 +1,488 @@
+/// Item stacks as packets carry them.
+namespace protocol
+
+/// Bundles and boxes may hold each other, but a client cannot make us follow them forever.
+priv const MAX_ITEM_DEPTH: u32 = 16
+priv const MAX_COMPONENTS: u64 = 256
+priv const MAX_NESTED_ITEMS: u64 = 256
+priv const MAX_ENCHANTMENTS: u64 = 256
+priv const MAX_LORE: u64 = 256
+priv const MAX_EFFECTS: u64 = 256
+priv const MAX_EXPLOSIONS: u64 = 256
+priv const MAX_COLORS: u64 = 256
+priv const MAX_BANNER_LAYERS: u64 = 64
+priv const MAX_BOOK_PAGES: u64 = 100
+priv const MAX_BOOK_PAGE: u64 = 1024
+priv const MAX_NAME: u64 = 32767
+
+priv fn push_item(mut out: Vec<u8>, slot: Option<items.ItemStack>) {
+    let .Some(stack) = slot else {
+        push_var(mut out, 0)
+        return
+    }
+    push_var(mut out, stack.count.to_u32())
+    push_var(mut out, stack.item.id.to_u32())
+    push_components(mut out, stack.components)
+}
+
+/// A stack where the format has no room for an empty one: the kind comes first.
+priv fn push_solid_item(mut out: Vec<u8>, stack: items.ItemStack) {
+    push_var(mut out, stack.item.id.to_u32())
+    push_var(mut out, stack.count.to_u32())
+    push_components(mut out, stack.components)
+}
+
+priv fn push_optional_item(mut out: Vec<u8>, slot: Option<items.ItemStack>) {
+    push_bool(mut out, slot is .Some(_))
+    if slot is .Some(stack) { push_solid_item(mut out, stack) }
+}
+
+priv fn push_components(mut out: Vec<u8>, components: items.Components) {
+    let known: u32 = 0
+    for component in components.changed_view() { if !(component is .Other { .. }) { known += 1 } }
+    push_var(mut out, known)
+    push_length(mut out, components.removed_view().len)
+    for component in components.changed_view() {
+        if component is .Other { .. } { continue }
+        push_var(mut out, component.id().to_u32())
+        push_component(mut out, component)
+    }
+    for id_ in components.removed_view() { push_var(mut out, id_.to_u32()) }
+}
+
+/// The id of a registry entry where the format could also define one on the spot, marked by 0.
+priv fn push_holder(mut out: Vec<u8>, id_: u16) { push_var(mut out, id_.to_u32() + 1) }
+
+/// Traps on text over 64 KiB. `read_text` and saves keep it below that.
+priv fn push_tag(mut out: Vec<u8>, tag: nbt.Tag) {
+    nbt.encode_network_tag_into(tag, mut out) catch {
+        _ => assert false
+    }
+}
+
+priv fn push_dye(mut out: Vec<u8>, dye: items.Dye) {
+    push_var(mut out, std.arena.Ordinal.index(dye).to_u32())
+}
+
+priv fn push_component(mut out: Vec<u8>, component: items.Component) {
+    match component {
+        .MaxStackSize(size) => push_var(mut out, size.to_u32()),
+        .MaxDamage(limit) => push_var(mut out, limit),
+        .Damage(points) => push_var(mut out, points),
+        .Unbreakable => (),
+        .CustomName(text) | .ItemName(text) => push_tag(mut out, text),
+        .Lore(lines) => {
+            push_length(mut out, lines.len())
+            for line in lines { push_tag(mut out, line) }
+        }
+        .Enchantments(list) | .StoredEnchantments(list) => {
+            push_length(mut out, list.len())
+            for each in list {
+                push_var(mut out, each.id.to_u32())
+                push_var(mut out, each.level.to_u32())
+            }
+        }
+        .RepairCost(levels) => push_var(mut out, levels),
+        .GlintOverride(shines) => push_bool(mut out, shines),
+        .DyedColor(rgb) => out.push_u32_be(rgb),
+        .MapId(map) => push_var(mut out, map),
+        .ChargedProjectiles(stacks) | .BundleContents(stacks) => {
+            push_length(mut out, stacks.len())
+            for stack in stacks { push_solid_item(mut out, stack) }
+        }
+        .Potion(contents) => push_potion(mut out, contents),
+        .StewEffects(effects) => {
+            push_length(mut out, effects.len())
+            for effect in effects {
+                push_var(mut out, effect.id.to_u32())
+                push_var(mut out, effect.ticks)
+            }
+        }
+        .WritableBook(pages) => {
+            push_length(mut out, pages.len())
+            for page in pages {
+                push_text(mut out, page)
+                push_bool(mut out, false)
+            }
+        }
+        .WrittenBook(book) => {
+            push_text(mut out, book.title)
+            push_bool(mut out, false)
+            push_text(mut out, book.author)
+            push_var(mut out, book.generation.to_u32())
+            push_length(mut out, book.pages.len())
+            for page in book.pages {
+                push_tag(mut out, page)
+                push_bool(mut out, false)
+            }
+            push_bool(mut out, book.resolved)
+        }
+        .Trim(trim) => {
+            push_holder(mut out, trim.material)
+            push_holder(mut out, trim.pattern)
+        }
+        .Instrument(instrument) => push_holder(mut out, instrument),
+        .OminousBottle(amplifier) => push_var(mut out, amplifier.to_u32()),
+        .FireworkStar(explosion) => push_explosion(mut out, explosion),
+        .Fireworks(rocket) => {
+            push_var(mut out, rocket.flight.to_u32())
+            push_length(mut out, rocket.explosions.len())
+            for explosion in rocket.explosions { push_explosion(mut out, explosion) }
+        }
+        .BannerLayers(layers) => {
+            push_length(mut out, layers.len())
+            for layer in layers {
+                push_holder(mut out, layer.pattern)
+                push_dye(mut out, layer.dye)
+            }
+        }
+        .BaseColor(dye) => push_dye(mut out, dye),
+        .PotDecorations(sides) => {
+            push_optional_item(mut out, sides.back)
+            push_optional_item(mut out, sides.left)
+            push_optional_item(mut out, sides.right)
+            push_optional_item(mut out, sides.front)
+        }
+        .Container(slots) => {
+            push_length(mut out, slots.len())
+            for slot in slots { push_optional_item(mut out, slot) }
+        }
+        .BlockState(properties) => {
+            push_length(mut out, properties.len())
+            for (name, value) in properties {
+                push_text(mut out, name)
+                push_text(mut out, value)
+            }
+        }
+        .Painting(variant) => push_holder(mut out, variant),
+        // `push_components` leaves these out.
+        .Other { .. } => (),
+    }
+}
+
+priv fn push_potion(mut out: Vec<u8>, contents: items.PotionContents) {
+    push_bool(mut out, contents.potion is .Some(_))
+    if contents.potion is .Some(potion) { push_var(mut out, potion.to_u32()) }
+    push_bool(mut out, contents.color is .Some(_))
+    if contents.color is .Some(color) { out.push_u32_be(color) }
+    push_length(mut out, contents.effects.len())
+    for effect in contents.effects {
+        push_var(mut out, effect.id.to_u32())
+        push_var(mut out, effect.amplifier.to_u32())
+        push_var(mut out, effect.ticks.to_u32())
+        push_bool(mut out, effect.ambient)
+        push_bool(mut out, effect.particles)
+        push_bool(mut out, effect.icon)
+        let has_hidden_effect = false
+        push_bool(mut out, has_hidden_effect)
+    }
+    push_bool(mut out, contents.name is .Some(_))
+    if contents.name is .Some(name) { push_text(mut out, name) }
+}
+
+priv fn push_explosion(mut out: Vec<u8>, explosion: items.Explosion) {
+    push_var(mut out, std.arena.Ordinal.index(explosion.shape).to_u32())
+    push_length(mut out, explosion.colors.len())
+    for rgb in explosion.colors { out.push_u32_be(rgb) }
+    push_length(mut out, explosion.fade.len())
+    for rgb in explosion.fade { out.push_u32_be(rgb) }
+    push_bool(mut out, explosion.trail)
+    push_bool(mut out, explosion.twinkle)
+}
+
+/// A stack that a creative player made. Components come with their length here, so those that the
+/// server does not understand, or would not dare to show to others, are left out.
+priv fn read_creative_item(mut d: wire.Decoder) -> Option<items.ItemStack> fails { Error } {
+    let count = d.var_i32()?
+    if count <= 0 { return .None }
+    if count > items.MAX_COUNT.to_i32() { fail .BadValue }
+    let item = read_id(mut d, gamedata.registry.ITEM)?
+    let added = d.length(MAX_COMPONENTS)?
+    let removed = d.length(MAX_COMPONENTS)?
+    let components = items.Components.new()
+    for _ in 0..added {
+        let id_ = read_id(mut d, gamedata.registry.DATA_COMPONENT_TYPE)?
+        let len = d.length(MAX_FRAME)?
+        let value = wire.Decoder.new(d.take(len)?)
+        let component = try {
+            let found = read_component(mut value, id_, 0)?
+            value.finish()?
+            found
+        } catch {
+            // Only this component is unreadable: its length says where the next one starts.
+            _ => .None
+        }
+        if component is .Some(good) { components.set(good.clone()) }
+    }
+    for _ in 0..removed { components.remove(read_id(mut d, gamedata.registry.DATA_COMPONENT_TYPE)?) }
+    if item == gamedata.item.AIR.id { return .None }
+    .Some(items.ItemStack { item: gamedata.Item { id: item }, count: count.to_u8(), components })
+}
+
+/// The id of an entry that the registry has.
+priv fn read_id(mut d: wire.Decoder, registry: gamedata.Registry) -> u16 fails { Error } {
+    let v = d.var_u32()?
+    if v >= registry.len().to_u32() { fail .BadValue }
+    v.to_u16()
+}
+
+/// Reads what `push_holder` writes. Entries defined on the spot are refused.
+priv fn read_holder(mut d: wire.Decoder, registry: gamedata.Registry) -> u16 fails { Error } {
+    let v = d.var_u32()?
+    if v == 0 || v > registry.len().to_u32() { fail .BadValue }
+    (v - 1).to_u16()
+}
+
+/// A stack inside a component. Nothing says how long its components are, so one that the server
+/// does not understand makes the whole stack unreadable.
+priv fn read_solid_item(mut d: wire.Decoder, depth: u32) -> items.ItemStack fails { Error } {
+    if depth >= MAX_ITEM_DEPTH { fail .BadValue }
+    let item = read_id(mut d, gamedata.registry.ITEM)?
+    let count = d.var_u32()?
+    if item == gamedata.item.AIR.id || count == 0 || count > items.MAX_COUNT.to_u32() { fail .BadValue }
+    let added = d.length(MAX_COMPONENTS)?
+    let removed = d.length(MAX_COMPONENTS)?
+    let components = items.Components.new()
+    for _ in 0..added {
+        let id_ = read_id(mut d, gamedata.registry.DATA_COMPONENT_TYPE)?
+        let .Some(component) = read_component(mut d, id_, depth + 1)? else { fail .BadValue }
+        components.set(component)
+    }
+    for _ in 0..removed { components.remove(read_id(mut d, gamedata.registry.DATA_COMPONENT_TYPE)?) }
+    items.ItemStack { item: gamedata.Item { id: item }, count: count.to_u8(), components }
+}
+
+priv fn read_optional_item(mut d: wire.Decoder, depth: u32) -> Option<items.ItemStack> fails { Error } {
+    if !d.boolean()? { return .None }
+    .Some(read_solid_item(mut d, depth)?)
+}
+
+/// The component's value, or `.None` for a kind that the server does not understand.
+priv fn read_component(
+    mut d: wire.Decoder, id_: u16, depth: u32,
+) -> Option<items.Component> fails { Error } {
+    match id_ {
+        gamedata.component.MAX_STACK_SIZE => {
+            .Some(.MaxStackSize(read_number(mut d, 1, items.MAX_COUNT.to_u32())?.to_u8()))
+        }
+        gamedata.component.MAX_DAMAGE => .Some(.MaxDamage(read_number(mut d, 1, MAX_INT)?)),
+        gamedata.component.DAMAGE => .Some(.Damage(read_number(mut d, 0, MAX_INT)?)),
+        gamedata.component.UNBREAKABLE => .Some(.Unbreakable),
+        gamedata.component.CUSTOM_NAME => .Some(.CustomName(read_text(mut d)?)),
+        gamedata.component.ITEM_NAME => .Some(.ItemName(read_text(mut d)?)),
+        gamedata.component.LORE => {
+            let lines: Vec<nbt.Tag> = []
+            for _ in 0..d.length(MAX_LORE)? { lines.push(read_text(mut d)?) }
+            .Some(.Lore(lines))
+        }
+        gamedata.component.ENCHANTMENTS => .Some(.Enchantments(read_enchantments(mut d)?)),
+        gamedata.component.STORED_ENCHANTMENTS => .Some(.StoredEnchantments(read_enchantments(mut d)?)),
+        gamedata.component.REPAIR_COST => .Some(.RepairCost(read_number(mut d, 0, MAX_INT)?)),
+        gamedata.component.ENCHANTMENT_GLINT_OVERRIDE => .Some(.GlintOverride(d.boolean()?)),
+        gamedata.component.DYED_COLOR => .Some(.DyedColor(d.uint()? & 0xFF_FFFF)),
+        gamedata.component.MAP_ID => .Some(.MapId(read_number(mut d, 0, MAX_INT)?)),
+        gamedata.component.CHARGED_PROJECTILES => .Some(.ChargedProjectiles(read_solid_items(mut d, depth)?)),
+        gamedata.component.BUNDLE_CONTENTS => .Some(.BundleContents(read_solid_items(mut d, depth)?)),
+        gamedata.component.POTION_CONTENTS => .Some(.Potion(read_potion(mut d)?)),
+        gamedata.component.SUSPICIOUS_STEW_EFFECTS => {
+            let effects: Vec<items.StewEffect> = []
+            for _ in 0..d.length(MAX_EFFECTS)? {
+                let effect = read_id(mut d, gamedata.registry.MOB_EFFECT)?
+                effects.push(items.StewEffect { id: effect, ticks: read_number(mut d, 0, MAX_INT)? })
+            }
+            .Some(.StewEffects(effects))
+        }
+        gamedata.component.WRITABLE_BOOK_CONTENT => {
+            let pages: Vec<str> = []
+            for _ in 0..d.length(MAX_BOOK_PAGES)? {
+                pages.push(d.text(MAX_BOOK_PAGE)?)
+                if d.boolean()? { let _ = d.text(MAX_BOOK_PAGE)? }
+            }
+            .Some(.WritableBook(pages))
+        }
+        gamedata.component.WRITTEN_BOOK_CONTENT => {
+            let title = d.text(32)?
+            if d.boolean()? { let _ = d.text(32)? }
+            let author = d.text(MAX_NAME)?
+            let generation = read_number(mut d, 0, 3)?.to_u8()
+            let pages: Vec<nbt.Tag> = []
+            for _ in 0..d.length(MAX_BOOK_PAGES)? {
+                pages.push(read_text(mut d)?)
+                if d.boolean()? { let _ = read_text(mut d)? }
+            }
+            .Some(.WrittenBook(items.WrittenBook { title, author, generation, pages, resolved: d.boolean()? }))
+        }
+        gamedata.component.TRIM => {
+            let material = read_holder(mut d, gamedata.registry.TRIM_MATERIAL)?
+            let pattern = read_holder(mut d, gamedata.registry.TRIM_PATTERN)?
+            .Some(.Trim(items.Trim { material, pattern }))
+        }
+        gamedata.component.INSTRUMENT => .Some(.Instrument(read_holder(mut d, gamedata.registry.INSTRUMENT)?)),
+        gamedata.component.OMINOUS_BOTTLE_AMPLIFIER => {
+            .Some(.OminousBottle(read_number(mut d, 0, 4)?.to_u8()))
+        }
+        gamedata.component.FIREWORK_EXPLOSION => .Some(.FireworkStar(read_explosion(mut d)?)),
+        gamedata.component.FIREWORKS => {
+            let flight = read_number(mut d, 0, 255)?.to_u8()
+            let explosions: Vec<items.Explosion> = []
+            for _ in 0..d.length(MAX_EXPLOSIONS)? { explosions.push(read_explosion(mut d)?) }
+            .Some(.Fireworks(items.Fireworks { flight, explosions }))
+        }
+        gamedata.component.BANNER_PATTERNS => {
+            let layers: Vec<items.BannerLayer> = []
+            for _ in 0..d.length(MAX_BANNER_LAYERS)? {
+                let pattern = read_holder(mut d, gamedata.registry.BANNER_PATTERN)?
+                layers.push(items.BannerLayer { pattern, dye: read_dye(mut d)? })
+            }
+            .Some(.BannerLayers(layers))
+        }
+        gamedata.component.BASE_COLOR => .Some(.BaseColor(read_dye(mut d)?)),
+        gamedata.component.POT_DECORATIONS => {
+            let back = read_optional_item(mut d, depth)?
+            let left = read_optional_item(mut d, depth)?
+            let right = read_optional_item(mut d, depth)?
+            let front = read_optional_item(mut d, depth)?
+            .Some(.PotDecorations(items.PotDecorations { back, left, right, front }))
+        }
+        gamedata.component.CONTAINER => {
+            let slots: Vec<Option<items.ItemStack>> = []
+            for _ in 0..d.length(MAX_NESTED_ITEMS)? { slots.push(read_optional_item(mut d, depth)?) }
+            .Some(.Container(slots))
+        }
+        gamedata.component.BLOCK_STATE => {
+            let properties: Vec<(str, str)> = []
+            for _ in 0..d.length(32)? {
+                let name = d.text(64)?
+                properties.push((name, d.text(64)?))
+            }
+            .Some(.BlockState(properties))
+        }
+        gamedata.component.PAINTING_VARIANT => {
+            .Some(.Painting(read_holder(mut d, gamedata.registry.PAINTING_VARIANT)?))
+        }
+        _ => .None,
+    }
+}
+
+/// The largest number that Minecraft's signed 32-bit fields hold.
+priv const MAX_INT: u32 = 0x7FFF_FFFF
+
+priv fn read_number(mut d: wire.Decoder, least: u32, most: u32) -> u32 fails { Error } {
+    let v = d.var_u32()?
+    if v < least || v > most { fail .BadValue }
+    v
+}
+
+priv fn read_dye(mut d: wire.Decoder) -> items.Dye fails { Error } {
+    std.arena.Ordinal.of(read_number(mut d, 0, items.DYE_COUNT - 1)?.to_u64())
+}
+
+priv fn read_enchantments(mut d: wire.Decoder) -> Vec<items.Enchantment> fails { Error } {
+    let list: Vec<items.Enchantment> = []
+    for _ in 0..d.length(MAX_ENCHANTMENTS)? {
+        let enchantment = read_id(mut d, gamedata.registry.ENCHANTMENT)?
+        list.push(items.Enchantment { id: enchantment, level: read_number(mut d, 1, 255)?.to_u8() })
+    }
+    items.in_order(move list)
+}
+
+priv fn read_solid_items(mut d: wire.Decoder, depth: u32) -> Vec<items.ItemStack> fails { Error } {
+    let stacks: Vec<items.ItemStack> = []
+    for _ in 0..d.length(MAX_NESTED_ITEMS)? { stacks.push(read_solid_item(mut d, depth)?) }
+    stacks
+}
+
+priv fn read_potion(mut d: wire.Decoder) -> items.PotionContents fails { Error } {
+    let potion: Option<u16> = if d.boolean()? {
+        .Some(read_id(mut d, gamedata.registry.POTION)?)
+    } else {
+        .None
+    }
+    let color: Option<u32> = if d.boolean()? { .Some(d.uint()?) } else { .None }
+    let effects: Vec<items.Effect> = []
+    for _ in 0..d.length(MAX_EFFECTS)? {
+        let effect = read_id(mut d, gamedata.registry.MOB_EFFECT)?
+        let amplifier = read_number(mut d, 0, 255)?.to_u8()
+        let ticks = d.var_i32()?
+        let ambient = d.boolean()?
+        let particles = d.boolean()?
+        let icon = d.boolean()?
+        let has_hidden_effect = d.boolean()?
+        if has_hidden_effect { fail .BadValue }
+        effects.push(items.Effect { id: effect, amplifier, ticks, ambient, particles, icon })
+    }
+    let name: Option<str> = if d.boolean()? { .Some(d.text(MAX_NAME)?) } else { .None }
+    items.PotionContents { potion, color, effects, name }
+}
+
+priv fn read_explosion(mut d: wire.Decoder) -> items.Explosion fails { Error } {
+    let shape: items.ExplosionShape = std.arena.Ordinal.of(read_number(mut d, 0, 4)?.to_u64())
+    let colors = read_colors(mut d)?
+    let fade = read_colors(mut d)?
+    let trail = d.boolean()?
+    items.Explosion { shape, colors, fade, trail, twinkle: d.boolean()? }
+}
+
+priv fn read_colors(mut d: wire.Decoder) -> Vec<u32> fails { Error } {
+    let colors: Vec<u32> = []
+    for _ in 0..d.length(MAX_COLORS)? { colors.push(d.uint()?) }
+    colors
+}
+
+/// Rich text from a client. Other clients leave the game over text that they cannot read, so this
+/// lets through only what all of them can.
+priv fn read_text(mut d: wire.Decoder) -> nbt.Tag fails { Error } {
+    let tag = d.nbt()?
+    if !is_plain_text(tag, 0) { fail .BadValue }
+    tag
+}
+
+priv const MAX_TEXT_DEPTH: u32 = 8
+
+/// Whether the text has no more than words, translations and their style.
+priv fn is_plain_text(tag: nbt.Tag, depth: u32) -> bool {
+    if depth > MAX_TEXT_DEPTH { return false }
+    if tag is .String(_) { return true }
+    let .Compound(text) = tag else { return false }
+    let contents: u32 = 0
+    for entry in text.entries_view() {
+        let good = match entry.name {
+            "text" | "translate" => {
+                contents += 1
+                entry.tag is .String(_)
+            }
+            "fallback" => entry.tag is .String(_),
+            "color" => entry.tag is .String(name) && is_color(name),
+            "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated" => entry.tag is .Byte(_),
+            "extra" | "with" => is_text_list(entry.tag, depth + 1),
+            _ => false,
+        }
+        if !good { return false }
+    }
+    contents == 1
+}
+
+priv fn is_text_list(tag: nbt.Tag, depth: u32) -> bool {
+    let .List(parts) = tag else { return false }
+    if parts.is_empty() { return false }
+    for part in parts { if !is_plain_text(part, depth) { return false } }
+    true
+}
+
+priv const LAST_COLOR: u64 = 15
+
+/// A color's name, or six hexadecimal digits after a `#`.
+priv fn is_color(name: str) -> bool {
+    if name.starts_with("#") {
+        if name.len() != 7 { return false }
+        for b in std.bytes.of_str(name[1..]) {
+            if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') { return false }
+        }
+        return true
+    }
+    for i in 0..=LAST_COLOR {
+        let color: Color = std.arena.Ordinal.of(i)
+        if color.name() == name { return true }
+    }
+    false
+}

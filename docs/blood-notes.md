@@ -13,3 +13,6 @@ entry when the pinned compiler no longer needs it.
   Titles with spaces avoid this.
 - A `priv` method can only be called with a dot in the file that defines it (`dot_call`). Methods that
   several files of a package share are `pub`, as `LootWriter`'s are in `apps/datagen`.
+- `if c { name.clone() } else { "..." }` with a `str` parameter `name` counts as borrowing `name`
+  (`view_escapes` at a caller). Start from an owned `str` and `push`, as `with_namespace` in
+  `pkg/items` does.

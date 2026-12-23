@@ -10,6 +10,7 @@ A package may depend only on packages above it in this table.
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/light` | Sky and block light of a chunk | none | Let players join the server |
+| `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
@@ -90,6 +91,18 @@ server and the official one. Older or newer saves are refused with `WrongVersion
   players and the files in `data`.
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
+
+## Item stacks
+
+`items.ItemStack` is the one type for items in slots, hands, chests and on the ground. A slot is an
+`Option<ItemStack>`; a stack is never empty. `gamedata.Item` knows what a plain stack of a kind does,
+and `ItemStack` answers for this stack: `max_stack`, `max_damage`, `enchantment_level`.
+
+- `components` holds what differs from the item's defaults, so plain stacks carry nothing. Set a
+  value back to its default with `reset`, or the stack will not merge with plain ones.
+- `to_nbt` and `from_nbt` are Minecraft's save format. A component that `items` does not know stays in
+  the stack as `Component.Other` and is saved again, but clients are not told of it.
+- `pkg/protocol/item.blood` puts stacks in packets. What a creative client made up is checked there.
 
 ## Loot
 
