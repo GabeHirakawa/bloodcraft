@@ -21,6 +21,12 @@ pub struct Arrow {
     pub age: u32 = 0
     /// Ticks for which it still shakes from the impact. Nobody can take it until then.
     pub shake: u32 = 0
+    /// Whose trident it is, also after a restart. Only they can take it while they are here.
+    pub owner: Option<std.Uuid> = .None
+    /// A trident that hit someone or something, and hurts nobody any more.
+    pub is_spent: bool = false
+    /// A trident on its way back to its owner, through everything.
+    pub returns: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -65,6 +71,8 @@ priv fn Game.fly(mut game: Game, at: u64, mut arrow: Arrow) {
     let body = game.entities.list[at].body
     let way = body.velocity
     let is_wet = game.is_wet(body)
+    let is_trident = game.entities.list[at].kind == gamedata.entity.TRIDENT
+    if is_trident && game.call_back(at, mut arrow) { return }
     if arrow.shake > 0 { arrow.shake -= 1 }
     if arrow.burns && (is_wet || game.is_rained_on(body)) {
         arrow.burns = false
@@ -79,17 +87,30 @@ priv fn Game.fly(mut game: Game, at: u64, mut arrow: Arrow) {
         return
     }
     arrow.age = 0
-    if is_wet { game.entities.list[at].body.velocity = physics.scale(way, ARROW_DRAG_IN_WATER) }
+    if is_wet {
+        let drag = if is_trident { ARROW_DRAG } else { ARROW_DRAG_IN_WATER }
+        game.entities.list[at].body.velocity = physics.scale(way, drag)
+    }
     game.entities.list[at].turn_along(way)
     game.leave_shooter(at, mut arrow.shooter)
 
     let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
     let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
     let stopped = false
-    for victim in game.in_the_way(at, arrow.shooter, physics.subtract(end, body.position)) {
+    let victims: Vec<InTheWay> = if arrow.is_spent {
+        []
+    } else {
+        game.in_the_way(at, arrow.shooter, physics.subtract(end, body.position))
+    }
+    for victim in victims {
         if arrow.pierced.contains(victim.id) { continue }
         game.entities.list[at].body.position = victim.at
-        stopped = game.pierce(at, mut arrow, victim.id)
+        if is_trident {
+            game.impale(at, mut arrow, victim.id)
+            stopped = true
+        } else {
+            stopped = game.pierce(at, mut arrow, victim.id)
+        }
         game.entities.list[at].needs_sync = true
         if stopped { break }
     }
@@ -98,7 +119,7 @@ priv fn Game.fly(mut game: Game, at: u64, mut arrow: Arrow) {
         game.entities.list[at].body.position = end
         if hit is .Some(met) {
             game.shoot_block(met, arrow.shooter, true, arrow.burns)
-            game.play_hit(at)
+            if is_trident { game.rattle(at, arrow, met) } else { game.play_hit(at) }
             let back = world.Vec3 { x: way.x.signum(), y: way.y.signum(), z: way.z.signum() }
             game.entities.list[at].body.position = physics.subtract(end, physics.scale(back, STICKS_OUT))
             game.get_stuck(at, mut arrow)
@@ -150,6 +171,8 @@ priv fn Game.stay_stuck(mut game: Game, at: u64, mut arrow: Arrow) {
         return
     }
     arrow.age += 1
+    // Loyal ones wait for their owner.
+    if arrow.loyalty() > 0 && arrow.pickup is .Anyone { arrow.age = std.num.min(arrow.age, ARROW_LIFETIME - 1) }
     if arrow.age == TIP_LASTS && arrow.stack.components.get_view(gamedata.component.POTION_CONTENTS) is .Some(_) {
         arrow.stack = items.ItemStack.new(gamedata.item.ARROW)
         game.entities.list[at].changed = true
@@ -246,7 +269,8 @@ priv fn Game.punch(mut game: Game, victim: u32, along: world.Vec3, level: u8) {
 /// Lets a player take an arrow that they touch.
 pub fn Game.pick_arrow_up(mut game: Game, who: u64, at: u64) {
     let .Arrow(arrow) = game.entities.list[at].what else { return }
-    if !arrow.is_stuck || arrow.shake > 0 { return }
+    if !arrow.is_stuck && !arrow.returns || arrow.shake > 0 { return }
+    if arrow.owner != .Some(game.players[who].profile.id) && game.with_uuid(arrow.owner) is .Some(_) { return }
     let is_creative = game.players[who].mode is .Creative
     match arrow.pickup {
         .Nobody => return,
@@ -263,12 +287,16 @@ pub fn Game.pick_arrow_up(mut game: Game, who: u64, at: u64) {
 pub fn Arrow.data(arrow: Arrow, kind: gamedata.EntityType) -> Vec<protocol.EntityData> {
     let data: Vec<protocol.EntityData> = [
         protocol.EntityData { index: 0, value: .Byte(if arrow.burns { 1 } else { 0 }) },
-        protocol.EntityData { index: protocol.ARROW_FLAGS, value: .Byte(if arrow.is_critical { 1 } else { 0 }) },
+        protocol.EntityData { index: protocol.ARROW_FLAGS, value: .Byte((if arrow.is_critical { 1u8 } else { 0 }) | (if arrow.returns { 2u8 } else { 0 })) },
         protocol.EntityData { index: protocol.ARROW_PIERCES, value: .Byte(arrow.pierces) },
         protocol.EntityData { index: protocol.ARROW_STUCK, value: .Bool(arrow.is_stuck) },
     ]
     if kind == gamedata.entity.ARROW {
         data.push(protocol.EntityData { index: protocol.ARROW_COLOR, value: .Int(arrow_color(arrow.stack)) })
+    } else if kind == gamedata.entity.TRIDENT {
+        data.push(protocol.EntityData { index: protocol.TRIDENT_LOYALTY, value: .Byte(arrow.loyalty()) })
+        let glints = !arrow.stack.enchantments().is_empty()
+        data.push(protocol.EntityData { index: protocol.TRIDENT_GLINTS, value: .Bool(glints) })
     }
     data
 }
@@ -292,14 +320,16 @@ pub fn Arrow.add_fields(arrow: Arrow, mut out: nbt.Compound) {
     out.insert("life", .Short(arrow.age.to_i16()))
     out.insert("shake", .Byte(arrow.shake.to_i8()))
     out.insert("Fire", .Short(if arrow.burns { 2000 } else { 0 }))
+    if arrow.stack.item == gamedata.item.TRIDENT { out.insert("DealtDamage", nbt.Tag.from_bool(arrow.is_spent)) }
+    if arrow.owner is .Some(owner) { out.insert("Owner", anvil.uuid_tag(owner)) }
     add_shooter_fields(mut out)
 }
 
-pub fn Arrow.from_nbt(saved: nbt.Compound) -> Arrow {
+pub fn Arrow.from_nbt(saved: nbt.Compound, kind: gamedata.EntityType) -> Arrow {
     let known = items.ItemStack.from_nbt(saved.get_compound_view("item") ?? nbt.Compound.new())
     Arrow {
         shooter: Shooter { id: .None, is_past: true }
-        stack: known ?? items.ItemStack.new(gamedata.item.ARROW)
+        stack: known ?? items.ItemStack.new(if kind == gamedata.entity.TRIDENT { gamedata.item.TRIDENT } else { gamedata.item.ARROW })
         pickup: match saved.get_i64("pickup") ?? 0 { 1 => .Anyone, 2 => .Creative, _ => .Nobody }
         weapon: match saved.get_compound_view("weapon") {
             .Some(weapon) => items.ItemStack.from_nbt(weapon),
@@ -312,6 +342,8 @@ pub fn Arrow.from_nbt(saved: nbt.Compound) -> Arrow {
         is_stuck: saved.get_bool("inGround") ?? false
         age: (saved_number(saved, "life", 0.0, 32767.0) ?? 0.0).to_u32()
         shake: (saved_number(saved, "shake", 0.0, 127.0) ?? 0.0).to_u32()
+        owner: if kind == gamedata.entity.TRIDENT { saved_uuid(saved, "Owner") } else { .None }
+        is_spent: saved.get_bool("DealtDamage") ?? false
     }
 }
 

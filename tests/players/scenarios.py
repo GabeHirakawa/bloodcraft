@@ -896,6 +896,73 @@ async def _click_until(owner: Player, animal: Entity, done: Callable[[], bool], 
 
 
 @scenario
+async def wind_charge(target: Target) -> None:
+    """The wind that bursts out of a wind charge pulls a lever."""
+    async with target.player("breezy") as player:
+        x, ground, z = await _workshop(player)
+        lever = (x, ground + 1, z)
+        player.hold(protocol.ITEMS["lever"])
+        player.place_on((x, ground, z))
+        await player.wait_for(lambda: player.block(lever) not in protocol.AIR_STATES, "the lever")
+        before = player.block(lever)
+        player.hold(protocol.ITEMS["wind_charge"])
+        await player.settle(0.2)
+        player.use(0, 90)
+        await player.wait_for(lambda: player.block(lever) != before, "the wind to pull the lever")
+        expect(player.block(lever) not in protocol.AIR_STATES, "the wind broke the lever")
+        expect(len(player.explosions) == 1, f"there were {len(player.explosions)} bursts")
+
+
+@scenario
+async def trident_storm(target: Target) -> None:
+    """In a thunderstorm, a trident calls lightning onto a pig and returns."""
+    async with target.operator() as fisher:
+        # Servers only tell of thunder that changes, and it may be there without rain.
+        fisher.command("weather clear")
+        await fisher.settle(1)
+        fisher.command("weather thunder")
+        try:
+            x, ground, z = await _workshop(fisher)
+            known = set(fisher.entities)
+            new = lambda kind: next((e for e in fisher.entities.values() if e.kind == kind and e.id not in known), None)
+            # Before digging, since a trident left in hand breaks no blocks in creative mode.
+            fisher.hold(protocol.ITEMS["pig_spawn_egg"])
+            # In a pit, for a pig that wanders off may hide behind a hill.
+            await fisher.walk_to(x + 0.5, ground + 2, z + 0.5)
+            for depth in range(2):
+                pit = (x, ground - depth, z)
+                fisher.dig(pit)
+                await fisher.wait_for(lambda: fisher.block(pit) in protocol.AIR_STATES, "the pit")
+            fisher.place_on((x, ground - 2, z))
+            # Pigs of the world may come into view just now.
+            in_pit = lambda pig: math.dist(pig.position, (x + 0.5, ground - 1, z + 0.5)) < 1.5
+            pigs = lambda: [e for e in fisher.entities.values() if e.kind == protocol.PIG_ENTITY and e.id not in known and in_pit(e)]
+            pig = (await fisher.wait_for(pigs, "the pig"))[0]
+            fisher.hold_enchanted(protocol.ITEMS["trident"], loyalty=3, channeling=1)
+            # Lightning only answers a trident once the storm has come up, which takes five seconds or more.
+            await fisher.wait_for(lambda: fisher.rain * fisher.thunder > 0.95, "the thunder", 30)
+            struck = False
+            is_hit = lambda: (pig.id, "trident", fisher.entity_id) in fisher.hits
+            for _ in range(8):
+                if is_hit():
+                    break
+                await _shoot(fisher, *_aim(fisher, (pig.position[0], pig.position[1] + 0.5, pig.position[2])))
+                # The bolt stays for a few ticks only.
+                for _ in range(20):
+                    # Not those that strike somewhere by chance.
+                    near = lambda e: e.kind == protocol.LIGHTNING_ENTITY and e.id not in known and math.dist(e.position, pig.position) < 2
+                    struck = struck or is_hit() and any(near(e) for e in fisher.entities.values())
+                    await fisher.settle(0.05)
+            expect(is_hit(), f"no trident hit the pig at {pig.position} from {fisher.position}, only {fisher.hits}")
+            expect(struck, "no lightning struck the pig")
+            await fisher.wait_for(lambda: not new(protocol.TRIDENT_ENTITY), "the trident to come back")
+        finally:
+            # Later scenarios want no rain.
+            fisher.command("weather clear")
+            await fisher.settle(0.2)
+
+
+@scenario
 async def wolves(target: Target) -> None:
     """Bones tame a wolf. It sits when its owner says so, and wears a collar that they can dye."""
     async with target.player("shepherd") as owner:
