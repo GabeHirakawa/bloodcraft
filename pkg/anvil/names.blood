@@ -1,0 +1,121 @@
+/// Blocks and biomes by name, which is how saves refer to them, and the palettes made of those names.
+namespace anvil
+
+/// Cells in stored form: every distinct value once, and a packed index for each cell unless there is
+/// only one value.
+priv fn encode_cells(cells: world.Cells, min_bits: u64, name_of: u16 -> nbt.Tag) -> nbt.Compound {
+    let packed = cells.to_palette()
+    let out = nbt.Compound.new()
+    out.push("palette", .List([name_of(id) for id in packed.palette]))
+    if packed.palette.len() > 1 {
+        let bits = std.num.max(min_bits, world.bits_for(packed.palette.len()))
+        out.push("data", .LongArray(world.pack_bits(packed.indexes, bits)))
+    }
+    out
+}
+
+/// The names in the palette of `stored`, which is the field `field` of a section.
+priv fn palette_names(stored: nbt.Compound, field: str) -> [nbt.Tag] from { stored } fails { Error } {
+    let .Some(names) = stored.get_list_view("palette") else { fail .BadField { name: field.clone() } }
+    if names.len == 0 || names.len > world.SECTION_CELLS { fail .BadField { name: field.clone() } }
+    names
+}
+
+/// The cells of `stored`, whose palette stands for the ids in `palette`.
+priv fn decode_cells(
+    stored: nbt.Compound, field: str, min_bits: u64, palette: Vec<u16>,
+) -> world.Cells fails { Error } {
+    if palette.len() == 1 { return world.Cells.filled(world.SECTION_CELLS, palette[0]) }
+    let .Some(words) = stored.get_longs_view("data") else { fail .BadField { name: field.clone() } }
+    let bits = std.num.max(min_bits, world.bits_for(palette.len()))
+    let .Some(ids) = world.unpack_bits(words, world.SECTION_CELLS, bits) else {
+        fail .BadField { name: field.clone() }
+    }
+    for i in 0..ids.len() {
+        let index = ids[i].to_u64()
+        if index >= palette.len() { fail .BadField { name: field.clone() } }
+        ids[i] = palette[index]
+    }
+    world.Cells.from_ids(move ids)
+}
+
+priv fn take_blocks(mut section: nbt.Compound) -> world.Cells fails { Error } {
+    let .Some(tag) = section.remove("block_states") else {
+        return world.Cells.filled(world.SECTION_CELLS, world.AIR.id)
+    }
+    let .Some(stored) = tag.as_compound_view() else { fail .BadField { name: "block_states" } }
+    let palette: Vec<u16> = []
+    for name in palette_names(stored, "block_states")? { palette.push(block_state_from_tag(name)?) }
+    decode_cells(stored, "block_states", BLOCK_MIN_BITS, palette)?
+}
+
+priv fn take_biomes(mut section: nbt.Compound) -> world.Cells fails { Error } {
+    let .Some(tag) = section.remove("biomes") else {
+        return world.Cells.filled(world.SECTION_CELLS, gamedata.biome.PLAINS.id)
+    }
+    let .Some(stored) = tag.as_compound_view() else { fail .BadField { name: "biomes" } }
+    let palette: Vec<u16> = []
+    for name in palette_names(stored, "biomes")? { palette.push(biome_from_tag(name)?) }
+    decode_cells(stored, "biomes", BIOME_MIN_BITS, palette)?
+}
+
+/// A block in its default state is just its name. Others list every property as text.
+priv fn block_state_tag(id: u16) -> nbt.Tag {
+    let state = world.BlockState { id }
+    let block = gamedata.block_of(state)
+    if block.default_state() == state { return .String(block.name().clone()) }
+    let properties = nbt.Compound.new()
+    for i in 0..block.property_count() {
+        let name = block.property_at(i).name()
+        if gamedata.property(state, name) is .Some(value) {
+            properties.push(name.clone(), .String(value.clone()))
+        }
+    }
+    let out = nbt.Compound.new()
+    out.push("id", .String(block.name().clone()))
+    out.push("properties", .Compound(move properties))
+    .Compound(move out)
+}
+
+/// The state that `tag` names. Properties that it leaves out have their default. A block or value that
+/// this version does not have is an error, so that saving the chunk again cannot destroy it.
+priv fn block_state_from_tag(tag: nbt.Tag) -> u16 fails { Error } {
+    if tag is .String(name) { return default_state_of(name)?.id }
+    let .Some(stored) = tag.as_compound_view() else { fail .BadField { name: "block_states" } }
+    let .Some(id) = stored.get_str_view("id") else { fail .BadField { name: "block_states" } }
+    let name = id.to_owned()
+    let state = default_state_of(name)?
+    if stored.get_compound_view("properties") is .Some(properties) {
+        for entry in properties.entries_view() {
+            let .Some(value) = entry.tag.as_str_view() else { fail .BadField { name: "properties" } }
+            let .Some(next) = gamedata.with_property(state, entry.name, value) else {
+                fail .UnknownName { name: "$name[${entry.name}=$value]" }
+            }
+            state = next
+        }
+    }
+    state.id
+}
+
+priv fn default_state_of(name: str) -> world.BlockState fails { Error } {
+    let .Some(block) = gamedata.Block.from_name(name) else { fail .UnknownName { name: name.clone() } }
+    block.default_state()
+}
+
+priv fn biome_tag(id: u16) -> nbt.Tag { .String(gamedata.registry.BIOME.entry_name(id).clone()) }
+
+priv fn biome_from_tag(tag: nbt.Tag) -> u16 fails { Error } {
+    let .Some(name) = tag.as_str_view() else { fail .BadField { name: "biomes" } }
+    let .Some(id) = gamedata.registry.BIOME.id_of(name) else { fail .UnknownName { name: name.to_owned() } }
+    id
+}
+
+/// Whether a kind of heightmap stops at `state`.
+pub fn stops_heightmap(state: world.BlockState, kind: world.HeightmapKind) -> bool {
+    match kind {
+        .WorldSurface => !gamedata.facts(state).has(.Air)
+        .OceanFloor => gamedata.facts(state).has(.OceanFloor)
+        .MotionBlocking => gamedata.facts(state).has(.MotionBlocking)
+        .MotionBlockingNoLeaves => gamedata.facts(state).has(.MotionBlockingNoLeaves)
+    }
+}

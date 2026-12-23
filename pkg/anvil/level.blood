@@ -1,0 +1,145 @@
+/// `level.dat`: what a world is called, where players start, and how it is played.
+namespace anvil
+
+priv const OVERWORLD: str = "minecraft:overworld"
+priv const VERSION_NAME: str = "26.4.1"
+/// The version of the region file layout, which has not changed since 2012.
+priv const REGION_VERSION: i32 = 19133
+
+/// A place to appear in the world.
+pub struct Spawn {
+    /// The dimension's name, such as `minecraft:overworld`.
+    pub dimension: str
+    pub pos: world.BlockPos
+    pub rotation: world.Rotation
+}
+
+pub struct Level {
+    pub name: str
+    pub spawn: Spawn
+    /// Ticks that the world has run. The time of day is a clock; see `Clock`.
+    pub game_time: i64 = 0
+    pub game_mode: world.GameMode = .Survival
+    pub difficulty: world.Difficulty = .Normal
+    pub difficulty_locked: bool = false
+    pub hardcore: bool = false
+    pub allow_commands: bool = false
+    /// Whether the spawn point was chosen, so that a new world does this once.
+    pub initialized: bool = false
+    /// Every other field, which is saved as it was loaded.
+    pub rest: nbt.Compound = nbt.Compound.new()
+}
+
+/// The level of the world in `world_dir`, or `.None` if there is no world there. If the file is
+/// damaged, this is the level as it was saved before.
+pub fn read_level(world_dir: str) -> Option<Level> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(root) = read_tag_file_or_old(level_path(world_dir))? else { return .None }
+    let .Some(.Compound(data)) = root.remove("Data") else { fail .BadField { name: "Data" } }
+    .Some(level_from_tag(move data)?)
+}
+
+/// Saves `level`. `epoch_millis` is shown in the list of worlds as when it was last played.
+pub fn write_level(world_dir: str, level: Level, epoch_millis: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError, nbt.Error }
+{
+    let root = nbt.Compound.new()
+    root.push("Data", .Compound(level_tag(level, epoch_millis)))
+    write_tag_file_keep_old(level_path(world_dir), root)?
+}
+
+priv fn level_path(world_dir: str) -> str { std.path.join(world_dir, "level.dat") }
+
+priv fn level_from_tag(move data: nbt.Compound) -> Level fails { Error } {
+    check_version(data)?
+    let .Some(name) = data.get_str_view("LevelName") else { fail .BadField { name: "LevelName" } }
+    let .Some(mode) = world.GameMode.from_id(data.get_i64("GameType") ?? 0) else { fail .BadField { name: "GameType" } }
+    let level = Level {
+        name: name.to_owned(),
+        spawn: spawn_from_tag(data)?,
+        game_time: data.get_i64("Time") ?? 0,
+        game_mode: mode,
+        allow_commands: data.get_bool("allowCommands") ?? false,
+        initialized: data.get_bool("initialized") ?? true,
+    }
+    if data.get_compound_view("difficulty_settings") is .Some(settings) {
+        let stored = settings.get_str_view("difficulty") ?? ""
+        let .Some(difficulty) = world.Difficulty.from_name(stored) else { fail .BadField { name: "difficulty" } }
+        level.difficulty = difficulty
+        level.difficulty_locked = settings.get_bool("locked") ?? false
+        level.hardcore = settings.get_bool("hardcore") ?? false
+    }
+    level.rest = data
+    level
+}
+
+priv fn spawn_from_tag(data: nbt.Compound) -> Spawn fails { Error } {
+    let .Some(tag) = data.get_compound_view("spawn") else {
+        // Minecraft's own default, for a world that has not chosen one yet.
+        return Spawn {
+            dimension: OVERWORLD.clone(),
+            pos: world.BlockPos { x: 0, y: 0, z: 0 },
+            rotation: world.Rotation { yaw: 0.0, pitch: 0.0 },
+        }
+    }
+    let pos = tag.get_ints_view("pos") ?? []
+    if pos.len != 3 { fail .BadField { name: "spawn" } }
+    Spawn {
+        dimension: (tag.get_str_view("dimension") ?? OVERWORLD).to_owned(),
+        pos: world.BlockPos { x: pos[0], y: pos[1], z: pos[2] },
+        rotation: world.Rotation {
+            yaw: (tag.get_f64("yaw") ?? 0.0).to_f32(),
+            pitch: (tag.get_f64("pitch") ?? 0.0).to_f32(),
+        },
+    }
+}
+
+priv fn level_tag(level: Level, epoch_millis: i64) -> nbt.Compound {
+    let data = level.rest.clone()
+    data.insert("DataVersion", .Int(DATA_VERSION))
+    data.insert("Version", .Compound(version_tag()))
+    data.insert("version", .Int(REGION_VERSION))
+    data.insert("LevelName", .String(level.name.clone()))
+    data.insert("GameType", .Int(level.game_mode.id().to_i32()))
+    data.insert("Time", .Long(level.game_time))
+    data.insert("LastPlayed", .Long(epoch_millis))
+    data.insert("allowCommands", nbt.Tag.from_bool(level.allow_commands))
+    data.insert("initialized", nbt.Tag.from_bool(level.initialized))
+
+    let settings = nbt.Compound.new()
+    settings.push("difficulty", .String(level.difficulty.name()))
+    settings.push("hardcore", nbt.Tag.from_bool(level.hardcore))
+    settings.push("locked", nbt.Tag.from_bool(level.difficulty_locked))
+    data.insert("difficulty_settings", .Compound(move settings))
+
+    let spawn = nbt.Compound.new()
+    spawn.push("dimension", .String(level.spawn.dimension.clone()))
+    let pos = level.spawn.pos
+    spawn.push("pos", .IntArray([pos.x, pos.y, pos.z]))
+    spawn.push("yaw", .Float(level.spawn.rotation.yaw))
+    spawn.push("pitch", .Float(level.spawn.rotation.pitch))
+    data.insert("spawn", .Compound(move spawn))
+
+    // The single-player game warns about a world that a modified server has saved.
+    data.insert("WasModded", nbt.Tag.from_bool(true))
+    let brands: Vec<nbt.Tag> = [.String("bloodcraft")]
+    for tag in data.get_list_view("ServerBrands") ?? [] {
+        if tag.as_str_view() != .Some("bloodcraft") { brands.push(tag.clone()) }
+    }
+    data.insert("ServerBrands", .List(move brands))
+    data
+}
+
+priv fn version_tag() -> nbt.Compound {
+    let tag = nbt.Compound.new()
+    tag.push("Name", .String(VERSION_NAME.clone()))
+    tag.push("Id", .Int(DATA_VERSION))
+    tag.push("Snapshot", nbt.Tag.from_bool(false))
+    tag.push("Series", .String("main"))
+    tag
+}
+
+/// Only Minecraft can bring an older save up to date, and a newer one may mean something else.
+priv fn check_version(root: nbt.Compound) fails { Error } {
+    let version = (root.get_i64("DataVersion") ?? 0).to_i32()
+    if version != DATA_VERSION { fail .WrongVersion { data_version: version } }
+}

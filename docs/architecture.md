@@ -62,6 +62,20 @@ do not allocate.
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
 and rerun it.
 
+## Saves
+
+`pkg/anvil` reads and writes the directory layout of Minecraft 26.4, so a world can move between this
+server and the official one. Older or newer saves are refused with `WrongVersion`.
+
+- `lock_world` keeps a second server out, the official one included. Hold its result while the world is
+  open.
+- `decode_chunk` and `encode_chunk` turn NBT into a `SavedChunk` and back; `read_region_chunk` and
+  `write_region_chunk` store those bytes. One worker does all writes to a dimension's region files.
+- `read_level`, `read_player`, `read_data` and their `write_` partners do the same for `level.dat`,
+  players and the files in `data`.
+- What this server does not understand is kept in a `rest` field and written back. A system that
+  starts to understand a field takes it out of `rest`.
+
 ## Loot
 
 `loot.Table.roll(event, random)` says what drops. The caller describes what happened in an

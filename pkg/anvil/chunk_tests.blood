@@ -1,0 +1,138 @@
+namespace anvil
+
+priv const POS: world.ChunkPos = world.ChunkPos { x: -3, z: 7 }
+
+priv fn block(name: str) -> world.BlockState {
+    let .Some(found) = gamedata.Block.from_name(name) else { return world.AIR }
+    found.default_state()
+}
+
+/// A slab of stone with a block in a state that is not its default, and light over it.
+priv fn sample() -> SavedChunk {
+    let chunk = world.Chunk.empty(POS, world.OVERWORLD_HEIGHT, gamedata.biome.PLAINS)
+    for column in 0..256i32 { let _ = chunk.set_block(column & 15, -64, column >> 4, block("minecraft:stone")) }
+    let log = gamedata.with_property(block("minecraft:oak_log"), "axis", "x") ?? world.AIR
+    let _ = chunk.set_block(1, 100, 2, log)
+    chunk.set_biome(1, 100, 2, gamedata.biome.DESERT)
+    let maps = world.Heightmaps.from_chunk(chunk, stops_heightmap)
+    let sky = [world.LightCells.filled(if i < 1 { 0 } else { 15 }) for i in 0..26u64]
+    let dark = [world.LightCells.filled(0) for _ in 0..26u64]
+    let _ = sky[11].set(5, 14)
+    SavedChunk.from_generated(move chunk, move maps, .Some(world.ChunkLight.from_sections(move sky, move dark)))
+}
+
+priv fn encoded_root(saved: SavedChunk) -> nbt.Compound fails { nbt.Error } {
+    let decoded = nbt.decode_named(encode_chunk(saved, 99)?)?
+    decoded.value
+}
+
+test "a chunk reads back as it was saved" {
+    let saved = sample()
+    let .Some(back) = decode_chunk(encode_chunk(saved, 0)?, POS, world.OVERWORLD_HEIGHT)? else { assert false; return }
+    for y in -64..320i32 {
+        for column in 0..256i32 {
+            let (x, z) = (column & 15, column >> 4)
+            assert back.chunk.block(x, y, z) == saved.chunk.block(x, y, z)
+            assert back.chunk.biome(x, y, z) == saved.chunk.biome(x, y, z)
+        }
+    }
+    assert back.light == saved.light
+    for kind in world.HEIGHTMAP_KINDS { assert back.heightmaps.packed(kind) == saved.heightmaps.packed(kind) }
+}
+
+test "saved fields have the names and types that Minecraft 26.4 reads" {
+    let root = encoded_root(sample())?
+    assert root.get_i64("DataVersion") == .Some(5141)
+    assert root.get_i64("xPos") == .Some(-3) && root.get_i64("yPos") == .Some(-4) && root.get_i64("zPos") == .Some(7)
+    assert root.get_str_view("status") == .Some("minecraft:full")
+    assert root.get_i64("LastUpdate") == .Some(99)
+    let .Some(sections) = root.get_list_view("sections") else { assert false; return }
+
+    // Section y 6 holds the log at y 100: a default state is a string, and others list properties.
+    let .Some(section) = section_at(sections, 6) else { assert false; return }
+    let .Some(states) = section.get_compound_view("block_states") else { assert false; return }
+    let .Some(palette) = states.get_list_view("palette") else { assert false; return }
+    let axis = nbt.Compound.new()
+    axis.insert("axis", .String("x"))
+    let log = nbt.Compound.new()
+    log.insert("id", .String("minecraft:oak_log"))
+    log.insert("properties", .Compound(move axis))
+    assert palette.len == 2 && palette[0] == .String("minecraft:air") && palette[1] == .Compound(move log)
+    let .Some(data) = states.get_longs_view("data") else { assert false; return }
+    // 4 bits a block; the log is cell 4 * 256 + 2 * 16 + 1.
+    assert data.len == 256 && data[(4 * 256 + 2 * 16) / 16] == 1 << 4
+
+    let .Some(biomes) = section.get_compound_view("biomes") else { assert false; return }
+    let .Some(biome_data) = biomes.get_longs_view("data") else { assert false; return }
+    // 1 bit a block, for all 4,096 blocks.
+    assert biome_data.len == 64
+}
+
+priv fn section_at(sections: [nbt.Tag], y: i64) -> Option<nbt.Compound> {
+    for tag in sections {
+        if tag.as_compound_view() is .Some(section) {
+            if section.get_i64("Y") == .Some(y) { return .Some(section.to_owned()) }
+        }
+    }
+    .None
+}
+
+test "fields this server does not know survive loading and saving" {
+    let saved = sample()
+    let entity = nbt.Compound.new()
+    entity.insert("id", .String("minecraft:chest"))
+    saved.rest.insert("block_entities", .List([.Compound(move entity)]))
+    saved.rest.insert("InhabitedTime", .Long(123))
+    saved.section_rest[3].insert("noise_biomes", .Compound(nbt.Compound.new()))
+    let .Some(back) = decode_chunk(encode_chunk(saved, 0)?, POS, world.OVERWORLD_HEIGHT)? else { assert false; return }
+    let again = encoded_root(back)?
+    assert again.get_i64("InhabitedTime") == .Some(123)
+    let .Some(entities) = again.get_list_view("block_entities") else { assert false; return }
+    assert entities.len == 1
+    assert back.section_rest[3].contains("noise_biomes")
+}
+
+priv fn decode_changed(name: str, move tag: nbt.Tag) -> Result<bool, Error> fails { nbt.Error } {
+    let root = encoded_root(sample())?
+    root.insert(name.clone(), move tag)
+    let raw: Vec<u8> = []
+    nbt.encode_named_into(root, mut raw)?
+    let result = try decode_chunk(raw, POS, world.OVERWORLD_HEIGHT)
+    if result is .Err(e) { return .Err(e.clone()) }
+    .Ok(result is .Ok(.Some(_)))
+}
+
+test "unfinished, misplaced and foreign chunks are told apart" {
+    assert decode_changed("status", .String("minecraft:noise"))? == .Ok(false)
+    assert decode_changed("xPos", .Int(4))? == .Err(.BadField { name: "xPos" })
+    assert decode_changed("DataVersion", .Int(3465))? == .Err(.WrongVersion { data_version: 3465 })
+    assert decode_changed("sections", .Int(1))? == .Err(.BadField { name: "sections" })
+}
+
+priv fn section_with_palette(name: str) -> nbt.Tag {
+    let states = nbt.Compound.new()
+    states.insert("palette", .List([.String(name.clone())]))
+    let section = nbt.Compound.new()
+    section.insert("Y", .Byte(0))
+    section.insert("block_states", .Compound(move states))
+    .List([.Compound(move section)])
+}
+
+test "a block that this version does not have is an error, not air" {
+    let got = decode_changed("sections", section_with_palette("mod:gear"))?
+    assert got == .Err(.UnknownName { name: "mod:gear" })
+}
+
+test "missing sky light is dark under blocks and copies the layer above in empty sections" {
+    let saved = sample()
+    let sky: Vec<Option<world.LightCells>> = [.None for _ in 0..26u64]
+    let lit = world.LightCells.filled(15)
+    lit.set(7, 2)
+    sky[11] = .Some(move lit)
+    let filled = fill_sky(sky, saved.chunk)
+    assert filled[25] == world.LightCells.filled(15)
+    // Section index 10 is empty, so it repeats the bottom layer of section index 11.
+    assert filled[10].at(7) == 2 && filled[10].at(7 + 256 * 15) == 2 && filled[10].at(8) == 15
+    // Section index 1 holds the stone.
+    assert filled[1] == world.LightCells.filled(0)
+}
