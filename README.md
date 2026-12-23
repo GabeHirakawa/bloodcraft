@@ -26,7 +26,7 @@ players carry is not saved yet. Stop the server with Ctrl-C or SIGTERM, so that 
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
-is only read, never run. The same seed gives the same land and caves as in vanilla; ores, plants and
+is only read, never run. The same seed gives the same land, caves and ores as in vanilla. Plants and
 structures are still to come.
 
 ```sh
