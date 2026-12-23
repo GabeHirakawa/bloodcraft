@@ -868,45 +868,72 @@ async def farm_animals(target: Target) -> None:
         expect(wool() <= shorn, "the sheep gave wool twice")
 
 
+async def _hatch(owner: Player, egg: str, kind: int) -> Entity:
+    """A new animal next to a player."""
+    x, ground, z = await _workshop(owner)
+    known = set(owner.entities)
+    owner.hold(protocol.ITEMS[egg])
+    owner.place_on((x, ground, z))
+    return (await owner.wait_for(
+        lambda: [e for e in owner.entities.values() if e.kind == kind and e.id not in known], f"what comes out of a {egg}"
+    ))[0]
+
+
+async def _click_until(owner: Player, animal: Entity, done: Callable[[], bool], what: str) -> None:
+    """Follows an animal and clicks it with what the player holds."""
+    for _ in range(40):
+        # Downhill it may walk out of reach, or under a tree for a while.
+        try:
+            await owner.walk_to(animal.position[0], animal.position[1] + 3, animal.position[2])
+        except WireError:
+            await owner.settle(1)
+            continue
+        owner.use_on_entity(animal.id)
+        await owner.settle(0.5)
+        if done():
+            return
+    raise AssertionError(what)
+
+
 @scenario
 async def wolves(target: Target) -> None:
     """Bones tame a wolf. It sits when its owner says so, and wears a collar that they can dye."""
     async with target.player("shepherd") as owner:
-        x, ground, z = await _workshop(owner)
-        known = set(owner.entities)
-        owner.hold(protocol.ITEMS["wolf_spawn_egg"])
-        owner.place_on((x, ground, z))
-        wolf = (await owner.wait_for(
-            lambda: [e for e in owner.entities.values() if e.kind == protocol.WOLF_ENTITY and e.id not in known], "the wolf"
-        ))[0]
-
-        async def click_until(done: Callable[[], bool], what: str) -> None:
-            for _ in range(40):
-                # Downhill it may walk out of reach, or under a tree for a while.
-                try:
-                    await owner.walk_to(wolf.position[0], wolf.position[1] + 3, wolf.position[2])
-                except WireError:
-                    await owner.settle(1)
-                    continue
-                owner.use_on_entity(wolf.id)
-                await owner.settle(0.5)
-                if done():
-                    return
-            raise AssertionError(what)
-
+        wolf = await _hatch(owner, "wolf_spawn_egg", protocol.WOLF_ENTITY)
         flags = lambda: wolf.looks.get(18, 0)
         expect(wolf.looks.get(19) is None, "a wild wolf has an owner")
         owner.hold(protocol.ITEMS["bone"])
-        await click_until(lambda: flags() & 4 != 0, "no bone tamed the wolf")
+        await _click_until(owner, wolf, lambda: flags() & 4 != 0, "no bone tamed the wolf")
         expect(wolf.looks[19] == owner.uuid, f"the wolf belongs to {wolf.looks[19]}")
         expect(wolf.looks[9] == 40, f"the tame wolf has {wolf.looks[9]} health")
         await owner.wait_for(lambda: flags() == 5, "the wolf to sit")
         owner.hold(protocol.ITEMS["blue_dye"])
-        await click_until(lambda: wolf.looks.get(21) == 11, "the collar is not blue")
+        await _click_until(owner, wolf, lambda: wolf.looks.get(21) == 11, "the collar is not blue")
         expect(flags() == 5, "the wolf got up for a dye")
         owner.set_creative(36, 0, 0)
         owner.use_on_entity(wolf.id)
         await owner.wait_for(lambda: flags() == 4, "the wolf to get up")
+
+
+@scenario
+async def cats(target: Target) -> None:
+    """Fish tames a cat, which sits and wears a collar."""
+    async with target.player("cat_lady") as owner:
+        cat = await _hatch(owner, "cat_spawn_egg", protocol.CAT_ENTITY)
+        flags = lambda: cat.looks.get(18, 0)
+        expect(cat.looks.get(19) is None, "a stray has an owner")
+        expect(cat.looks.get(20, 1) in range(11), f"the cat has the unknown look {cat.looks.get(20)}")
+        expect(cat.looks.get(24, 0) in range(2), f"the cat has the unknown voice {cat.looks.get(24)}")
+        owner.hold(protocol.ITEMS["cod"])
+        await _click_until(owner, cat, lambda: flags() & 4 != 0, "no fish tamed the cat")
+        expect(cat.looks[19] == owner.uuid, f"the cat belongs to {cat.looks[19]}")
+        expect(cat.looks.get(9) == 10, f"the tame cat has {cat.looks.get(9)} health")
+        await owner.wait_for(lambda: flags() == 5, "the cat to sit")
+        owner.hold(protocol.ITEMS["blue_dye"])
+        await _click_until(owner, cat, lambda: cat.looks.get(23) == 11, "the collar is not blue")
+        owner.set_creative(36, 0, 0)
+        owner.use_on_entity(cat.id)
+        await owner.wait_for(lambda: flags() == 4, "the cat to get up")
 
 
 @scenario
@@ -1860,6 +1887,38 @@ async def dispensers(target: Target) -> None:
         player.close_window()
         await _open(player, barrel, "generic_9x3")
         await player.wait_for(lambda: shown() == stack("stone"), "the stone in the barrel")
+
+
+@scenario
+async def limited_crafting(target: Target) -> None:
+    """With the rule on, the grid makes only what the player's recipe book has."""
+    item = protocol.ITEMS
+    async with target.operator() as chief, target.player("crafter") as player:
+        await _clear(player)
+        shown = lambda slot: player.windows[0][slot]
+        chief.command("gamerule limited_crafting true")
+        try:
+            await player.wait_for(lambda: player.has_limited_crafting, "word of the rule")
+            # Having a stone pickaxe unlocks torches, not having what they are made of.
+            player.set_creative(1, item["coal"], 2)
+            player.set_creative(3, item["stick"], 2)
+            await player.settle(0.5)
+            expect(shown(0) is None, f"the grid makes {shown(0)}")
+            chief.command(f"recipe give {player.name} torch")
+            await player.wait_for(lambda: player.recipe_for(item["torch"]), "the recipe for torches")
+            player.set_creative(3, item["stick"], 1)
+            await player.wait_for(lambda: shown(0) == stack("torch", 4), "torches")
+            chief.command(f"recipe take {player.name} torch")
+            await player.wait_for(lambda: player.recipe_for(item["torch"]) is None, "the recipe to go")
+            player.set_creative(3, item["stick"], 2)
+            await player.wait_for(lambda: shown(0) is None, "the torches to go")
+        finally:
+            chief.command("gamerule limited_crafting false")
+            await player.wait_for(lambda: not player.has_limited_crafting, "word that the rule is off")
+        player.set_creative(3, item["stick"], 1)
+        await player.wait_for(lambda: shown(0) == stack("torch", 4), "torches without the recipe")
+        player.set_creative(1, 0, 0)
+        player.set_creative(3, 0, 0)
 
 
 @scenario

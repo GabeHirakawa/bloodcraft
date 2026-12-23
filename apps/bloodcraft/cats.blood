@@ -1,0 +1,487 @@
+/// Cats and ocelots: how shy they are, where they like to lie, and what they bring in the morning.
+namespace bloodcraft
+
+/// What only cats and ocelots keep.
+@derive(Copy)
+pub struct Feline {
+    /// Lies down, or is about to, with its head up.
+    pub lies: bool
+    pub relaxes: bool
+    /// An ocelot that players won over. They cannot own it.
+    pub trusts: bool
+    pub gait: Gait
+    lure: Lure
+    /// The block that it sits or lies on, or wants to.
+    spot: world.BlockPos
+    /// Counts up while it is on the way there and down while it is there, until `-patience`.
+    tries: i32
+    patience: i32
+    /// Looks until it searches for something to lie on, or to sit on.
+    bed_wait: u32
+    seat_wait: u32
+    /// Looks for which it has been with its sleeping owner.
+    cuddled: u32
+}
+
+/// How it walks. Clients show that they creep or run.
+@derive(Copy, Eq)
+pub enum Gait { Walks, Creeps, Runs }
+
+/// What it remembers of the player who tempts it. Any quick move scares it away.
+@derive(Copy)
+priv struct Lure { place: world.Vec3, turn: world.Rotation, trusted: Option<u32> }
+
+/// The parts of it that clients see.
+@derive(Copy, Eq)
+pub struct FelineSeen { lies: bool, relaxes: bool, trusts: bool, gait: Gait }
+
+/// What scares a mob.
+@derive(Copy, Eq, Show)
+pub enum Scare { Players, Cats }
+
+/// What a cat makes itself comfortable on.
+@derive(Copy, Eq, Show)
+pub enum Perch { Bed, Seat }
+
+/// The paces that make it creep and run.
+pub const CREEPING: f64 = 0.6
+pub const RUNNING: f64 = 1.33
+/// The square of how near a scary being has to be for a mob to run from it.
+priv const RUNS_WITHIN: f64 = 49.0
+/// How far above and below itself a mob notices what scares it.
+priv const SCARE_HEIGHT: f64 = 3.0
+/// The square of how near a player has to be to scare it by a move.
+priv const SCARED_WITHIN: f64 = 36.0
+/// How far players may turn their head in two ticks without scaring it, in degrees.
+priv const SCARY_TURN: f32 = 5.0
+/// Odds, at each look, that it stops or starts to fear whoever tempts it.
+priv const TRUSTS_IN: u64 = 300
+priv const DOUBTS_IN: u64 = 250
+/// Ticks between its calls for food.
+priv const BEGS_EVERY: u32 = 100
+priv const PURRS_EVERY: u32 = 5
+/// Ticks after which a stray may vanish.
+priv const STRAYS_FOR: u32 = 2400
+/// How far away it finds a place to lie or sit.
+priv const PERCH_RANGE: i32 = 8
+/// Ticks after which it gives up on a place that it cannot reach.
+priv const PERCH_TRIES: i32 = 1200
+/// The square of how far away it notices that its owner sleeps, and of how near it lies down.
+priv const HEARS_SNORES: f64 = 100.0
+priv const CUDDLES_WITHIN: f64 = 2.5
+/// Looks until it lies down with its owner.
+priv const CUDDLES_AFTER: u32 = 8
+/// Ticks that its owner has to sleep for a gift.
+priv const GOOD_NIGHT: u32 = 100
+priv const GIFT_CHANCE: f64 = 0.7
+
+pub fn Feline.new() -> Feline {
+    Feline {
+        lies: false
+        relaxes: false
+        trusts: false
+        gait: .Walks
+        lure: Lure { place: physics.ZERO, turn: world.Rotation { yaw: 0.0, pitch: 0.0 }, trusted: .None }
+        spot: world.BlockPos { x: 0, y: 0, z: 0 }
+        tries: 0
+        patience: 0
+        bed_wait: 0
+        seat_wait: 0
+        cuddled: 0
+    }
+}
+
+pub fn is_feline(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.CAT || kind == gamedata.entity.OCELOT
+}
+
+pub fn Feline.seen(feline: Feline) -> FelineSeen {
+    let Feline { lies, relaxes, trusts, gait, .. } = feline
+    FelineSeen { lies, relaxes, trusts, gait }
+}
+
+/// Gives a cat that comes into the world any fur and voice. Black ones are more common at full moon.
+pub fn Game.dress_cat(mut game: Game, me: Me) {
+    let is_full_moon = game.day_time() / DAY % 8 == 0
+    let night = gamedata.registry.CAT_VARIANT.id_of("minecraft:all_black") ?? 0
+    let looks = [id for id in 0..gamedata.registry.CAT_VARIANT.len() if id != night || is_full_moon]
+    let voices = gamedata.registry.CAT_SOUND_VARIANT.len().to_u64()
+    game.entities.mobs[me.slot].pet.variant = looks[game.entities.random.below(looks.len())]
+    game.entities.mobs[me.slot].pet.voice = game.entities.random.below(voices).to_u16()
+}
+
+/// What the sounds of this cat are called after. All kittens sound alike.
+pub fn Mob.cat_voice(mob: Mob) -> str {
+    if mob.youth > 0 { return "baby_cat" }
+    let name = gamedata.registry.CAT_SOUND_VARIANT.entry_name(mob.pet.voice)
+    let voice = name["minecraft:".len()..name.len()]
+    if voice == "classic" { "cat" } else { "cat_$voice" }
+}
+
+/// What a cat says now and then. Only pets meow.
+pub fn Game.cat_sound(mut game: Game, me: Me) -> Option<u16> {
+    let voice = game.entities.mobs[me.slot].cat_voice()
+    if game.entities.mobs[me.slot].pet.owner is .None { return sound_of(voice, "stray_ambient") }
+    if game.entities.mobs[me.slot].love > 0 { return sound_of(voice, "purr") }
+    sound_of(voice, if game.entities.random.below(4) == 0 { "purreow" } else { "ambient" })
+}
+
+/// A sound of a cat that always has the same pitch.
+pub fn Game.cat_noise(mut game: Game, me: Me, what: str, volume: f32 = 1.0) {
+    let .Some(sound) = sound_of(game.entities.mobs[me.slot].cat_voice(), what) else { return }
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[me.at].body.position, volume })
+}
+
+pub fn Game.tick_feline(mut game: Game, me: Me) {
+    let Entity { kind, ticks, .. } = game.entities.list[me.at]
+    let gait: Gait = match game.entities.mobs[me.slot].legs.pace_now() {
+        .Some(pace) => if pace == CREEPING { .Creeps } else if pace == RUNNING { .Runs } else { .Walks },
+        .None => .Walks,
+    }
+    game.entities.mobs[me.slot].pet.feline.gait = gait
+    if kind != gamedata.entity.CAT { return }
+    let pet = game.entities.mobs[me.slot].pet
+    if pet.owner is .None && ticks % BEGS_EVERY == 0 && game.is_tempted(me) { game.cat_noise(me, "beg_for_food") }
+    if (pet.feline.lies || pet.feline.relaxes) && ticks % PURRS_EVERY == 0 {
+        let volume = 0.6 + 0.4 * (game.entities.random.unit_f32() - game.entities.random.unit_f32())
+        game.cat_noise(me, "purr", volume)
+    }
+}
+
+/// Whether a mob never vanishes for being far from players. Strays and ocelots do after a while.
+pub fn Game.is_at_home(game: Game, me: Me) -> bool {
+    let Entity { kind, ticks, .. } = game.entities.list[me.at]
+    if !is_feline(kind) { return game.traits(me).stays }
+    let pet = game.entities.mobs[me.slot].pet
+    pet.owner is .Some(_) || pet.feline.trusts || ticks <= STRAYS_FOR
+}
+
+/// Food for an ocelot that comes near wins its trust, in one try of three. Answers whether it took any.
+pub fn Game.befriend_ocelot(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let Entity { id, kind, .. } = game.entities.list[me.at]
+    if kind != gamedata.entity.OCELOT || game.entities.mobs[me.slot].pet.feline.trusts || !game.is_tempted(me) { return false }
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    if !gamedata.item_tag.OCELOT_FOOD.contains(held.item.id) { return false }
+    if !(game.gap(me, game.players[who].entity) is .Some(gap) && gap < 9.0) { return false }
+    game.take_held(who, hand)
+    let wins = game.entities.random.below(3) == 0
+    if wins { game.entities.mobs[me.slot].pet.feline.trusts = true }
+    let packets = game.packets()
+    packets.entity_event(id, if wins { .Trusts } else { .Distrusts })
+    game.send_to_watchers(id, packets)
+    true
+}
+
+/// Notes the nearest being that scares a mob, and a place away from it. Answers whether it should run.
+pub fn Game.wants_away(mut game: Game, me: Me, scare: Scare, range: f64) -> bool {
+    if game.has_no_fear(me, scare) { return false }
+    let .Some(being) = game.scary_being(me, scare, range) else { return false }
+    let from_ = game.entities.list[me.at].body.position
+    let .Some(place) = game.random_place(me, 16, 7, .Some(physics.subtract(from_, being.position))) else { return false }
+    let gap = physics.distance_squared(being.position, from_)
+    if physics.distance_squared(being.position, physics.add(physics.corner(place), HALF_A_BLOCK)) < gap { return false }
+    game.entities.mobs[me.slot].mind.wish = place
+    true
+}
+
+/// From the corner of a block to the middle of its floor.
+priv const HALF_A_BLOCK: world.Vec3 = world.Vec3 { x: 0.5, y: 0.0, z: 0.5 }
+
+/// Cats do not fear people once they have an owner, nor do ocelots who trust them.
+pub fn Game.has_no_fear(game: Game, me: Me, scare: Scare) -> bool {
+    let pet = game.entities.mobs[me.slot].pet
+    scare is .Players && (pet.owner is .Some(_) || pet.feline.trusts)
+}
+
+/// The nearest being that scares a mob, which it sees. Remembers it too.
+priv fn Game.scary_being(mut game: Game, me: Me, scare: Scare, range: f64) -> Option<Being> {
+    let body = game.entities.list[me.at].body
+    let around = physics.inflated(body.bounds(), world.Vec3 { x: range, y: SCARE_HEIGHT, z: range })
+    let nearest = range * range
+    let found: Option<Being> = .None
+    if scare is .Cats {
+        for at in game.entities.touching(around) {
+            if !is_feline(game.entities.list[at].kind) { continue }
+            let id = game.entities.list[at].id
+            let .Some(being) = game.being(id) else { continue }
+            let gap = physics.distance_squared(being.position, body.position)
+            if gap >= nearest || !game.sees_being(me, being) { continue }
+            nearest = gap
+            game.entities.mobs[me.slot].mind.scared_of = .Some(id)
+            found = .Some(being)
+        }
+        return found
+    }
+    for player in game.players {
+        if !player.is_here || !physics.overlaps(player.bounds(), around) || !game.is_fair_game(player.entity) { continue }
+        let gap = physics.distance_squared(player.position, body.position)
+        let noticed = std.f64.max(range * player.visibility(), 2.0)
+        if gap >= nearest || gap > noticed * noticed { continue }
+        let .Some(being) = game.being(player.entity) else { continue }
+        if !game.sees_being(me, being) { continue }
+        nearest = gap
+        game.entities.mobs[me.slot].mind.scared_of = .Some(player.entity)
+        found = .Some(being)
+    }
+    found
+}
+
+/// Runs from what scares it, faster when that is near.
+pub fn Game.keep_away(mut game: Game, me: Me, pace: f64, hurry: f64) {
+    let .Some(id) = game.entities.mobs[me.slot].mind.scared_of else { return }
+    let is_near = game.gap(me, id) is .Some(gap) && gap < RUNS_WITHIN
+    game.entities.mobs[me.slot].legs.change_pace(if is_near { hurry } else { pace })
+}
+
+/// Whether it likes to be tempted at all. A pet cat gets its food anyway.
+pub fn Game.may_be_tempted(game: Game, me: Me) -> bool {
+    game.entities.list[me.at].kind != gamedata.entity.CAT || game.entities.mobs[me.slot].pet.owner is .None
+}
+
+/// Notes where the player who tempts it stands.
+pub fn Game.eye_tempter(mut game: Game, me: Me) {
+    let .Some(id) = game.entities.mobs[me.slot].mind.tempter else { return }
+    let .Some(who) = game.find_player(id) else { return }
+    game.entities.mobs[me.slot].pet.feline.lure.place = game.players[who].position
+}
+
+/// Whether the player who tempts it just moved or turned too fast for its taste.
+pub fn Game.is_startled(mut game: Game, me: Me) -> bool {
+    let Feline { lure, trusts, .. } = game.entities.mobs[me.slot].pet.feline
+    let .Some(id) = game.entities.mobs[me.slot].mind.tempter else { return false }
+    if trusts || lure.trusted == .Some(id) { return false }
+    let .Some(who) = game.find_player(id) else { return false }
+    let Player { position, rotation, .. } = game.players[who]
+    if physics.distance_squared(position, game.entities.list[me.at].body.position) < SCARED_WITHIN {
+        if physics.distance_squared(position, lure.place) > 0.01 { return true }
+        // As in vanilla, whoever starts out near it has to look where the last one did.
+        if (rotation.pitch - lure.turn.pitch).abs() > SCARY_TURN || (rotation.yaw - lure.turn.yaw).abs() > SCARY_TURN {
+            return true
+        }
+    } else {
+        game.entities.mobs[me.slot].pet.feline.lure.place = position
+    }
+    game.entities.mobs[me.slot].pet.feline.lure.turn = rotation
+    false
+}
+
+/// Now and then a stray stops to fear the player who tempts it, for a while.
+pub fn Game.warm_to_tempter(mut game: Game, me: Me) {
+    if game.entities.list[me.at].kind != gamedata.entity.CAT { return }
+    if game.entities.mobs[me.slot].pet.feline.lure.trusted is .None && game.entities.random.below(TRUSTS_IN) == 0 {
+        game.entities.mobs[me.slot].pet.feline.lure.trusted = game.entities.mobs[me.slot].mind.tempter
+    } else if game.entities.random.below(DOUBTS_IN) == 0 {
+        game.entities.mobs[me.slot].pet.feline.lure.trusted = .None
+    }
+}
+
+/// Settles whom a cat or an ocelot hunts.
+pub fn Game.choose_small_prey(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].target is .Some(_) {
+        if game.stays_angry(me) { return }
+        game.end_quarrel(me)
+    }
+    if game.entities.mobs[me.slot].pet.owner is .Some(_) || game.entities.random.below(5) != 0 { return }
+    // Ocelots remember what they cannot see, unlike cats.
+    let why: Quarrel = if game.entities.list[me.at].kind == gamedata.entity.CAT { .Prey } else { .Foe }
+    if game.nearest_quarry(me, why) is .Some(id) { game.pick_quarrel(me, id, why) }
+}
+
+/// Creeps up on its prey, and runs for the last steps.
+pub fn Game.stalk(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let body = game.entities.list[me.at].body
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, FIGHT_TURN)
+    let reach = 4.0 * body.width * body.width
+    let gap = physics.distance_squared(being.position, body.position)
+    let pace = if gap > reach && gap < 16.0 { RUNNING } else if gap < 225.0 { CREEPING } else { 0.8 }
+    let _ = game.go_to(me, being.position.block(), 1, pace)
+    if game.is_ready_to_hit(me) && gap <= reach { game.hit_again(me, target) }
+}
+
+/// Whether a pet cat goes to look for a bed or a seat now, which it notes.
+pub fn Game.finds_perch(mut game: Game, me: Me, perch: Perch) -> bool {
+    let Pet { owner, stays, feline, .. } = game.entities.mobs[me.slot].pet
+    if owner is .None || stays || perch is .Bed && feline.lies { return false }
+    let wait = if perch is .Bed { feline.bed_wait } else { feline.seat_wait }
+    let is_time = wait == 0
+    wait = if !is_time { wait - 1 } else if perch is .Bed { 40 } else { 100 + game.entities.random.below(100).to_u32() }
+    if perch is .Bed {
+        game.entities.mobs[me.slot].pet.feline.bed_wait = wait
+    } else {
+        game.entities.mobs[me.slot].pet.feline.seat_wait = wait
+    }
+    if !is_time { return false }
+    let .Some(spot) = game.nearest_perch(me, perch) else { return false }
+    game.entities.mobs[me.slot].pet.feline.spot = spot
+    true
+}
+
+/// Searches in vanilla's order, so that cats choose the same places: layer by layer, in growing squares.
+priv fn Game.nearest_perch(game: Game, me: Me, perch: Perch) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    // Vanilla skips the layers in between for beds, even the one that the cat stands on.
+    let layers: Vec<i32> = if perch is .Bed { [-3, 2, -4, 3, -5, 4, -6, 5, -7] } else { [-1, 0, -2] }
+    for dy in layers {
+        for ring in 0i32..PERCH_RANGE {
+            for step in 0i32..2 * ring + 1 {
+                let dx = alternating(step)
+                let is_edge = dx.abs() == ring
+                for other in 0i32..2 * ring + 1 {
+                    let dz = alternating(other)
+                    if !is_edge && dz.abs() != ring { continue }
+                    let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+                    if game.is_perch(pos, perch) { return .Some(pos) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// 0, 1, -1, 2, -2 and so on.
+priv fn alternating(step: i32) -> i32 { if step % 2 == 1 { (step + 1) / 2 } else { -step / 2 } }
+
+priv fn Game.is_perch(game: Game, pos: world.BlockPos, perch: Perch) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    let block = gamedata.block_of(state)
+    let tag = if perch is .Bed { gamedata.block_tag.CATS_CAN_LIE_ON } else { gamedata.block_tag.CATS_CAN_SIT_ON }
+    if !tag.contains(block.id) || !(game.chunks.block(pos.neighbor(.Up)) ?? world.AIR).is_air() { return false }
+    if perch is .Bed { return true }
+    if block == gamedata.block.CHEST { return game.viewers_of(pos) == 0 }
+    if block == gamedata.block.FURNACE { return gamedata.property(state, "lit") == .Some("true") }
+    gamedata.property(state, "part") != .Some("head")
+}
+
+pub fn Game.goes_on_perching(game: Game, me: Me, perch: Perch) -> bool {
+    let Feline { spot, tries, patience, .. } = game.entities.mobs[me.slot].pet.feline
+    tries >= -patience && tries <= PERCH_TRIES && game.is_perch(spot, perch)
+}
+
+pub fn Game.start_perching(mut game: Game, me: Me, pace: f64) {
+    let longer = game.entities.random.below(PERCH_TRIES.to_u64()) + PERCH_TRIES.to_u64()
+    game.entities.mobs[me.slot].pet.feline.patience = game.entities.random.below(longer).to_i32() + PERCH_TRIES
+    game.entities.mobs[me.slot].pet.feline.tries = 0
+    game.entities.mobs[me.slot].pet.sits = false
+    let _ = game.go_to(me, game.entities.mobs[me.slot].pet.feline.spot.neighbor(.Up), 1, pace)
+}
+
+/// Goes to the place that it found, and makes itself comfortable there.
+pub fn Game.perch(mut game: Game, me: Me, perch: Perch, pace: f64) {
+    let above = game.entities.mobs[me.slot].pet.feline.spot.neighbor(.Up)
+    let middle = physics.add(physics.corner(above), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let is_there = physics.distance_squared(middle, game.entities.list[me.at].body.position) < 1.0
+    if is_there {
+        game.entities.mobs[me.slot].pet.feline.tries -= 1
+    } else {
+        game.entities.mobs[me.slot].pet.feline.tries += 1
+        if game.entities.mobs[me.slot].pet.feline.tries % 40 == 0 { let _ = game.go_to(me, above, 1, pace) }
+    }
+    if perch is .Bed {
+        game.entities.mobs[me.slot].pet.sits = false
+        game.entities.mobs[me.slot].pet.feline.lies = is_there
+    } else {
+        game.entities.mobs[me.slot].pet.sits = is_there
+    }
+}
+
+pub fn Game.stop_perching(mut game: Game, me: Me, perch: Perch) {
+    if perch is .Bed {
+        game.entities.mobs[me.slot].pet.feline.lies = false
+    } else {
+        game.entities.mobs[me.slot].pet.sits = false
+    }
+}
+
+/// Whether a cat should join its sleeping owner. Notes where.
+pub fn Game.wants_to_cuddle(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].pet.stays { return false }
+    let .Some(who) = game.owner_around(me) else { return false }
+    let .Some(head) = game.players[who].posture.bed else { return false }
+    if physics.distance_squared(game.players[who].position, game.entities.list[me.at].body.position) > HEARS_SNORES { return false }
+    let bed = game.chunks.block(head) ?? world.AIR
+    if !gamedata.block_tag.CATS_CAN_LIE_ON.contains(gamedata.block_of(bed).id) { return false }
+    let foot = head.neighbor(blocks.facing_of(bed).opposite())
+    if game.is_taken(me, foot) { return false }
+    game.entities.mobs[me.slot].pet.feline.spot = foot
+    true
+}
+
+/// Whether another cat already lies there.
+priv fn Game.is_taken(game: Game, me: Me, pos: world.BlockPos) -> bool {
+    let corner = physics.corner(pos)
+    let block = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    for at in game.entities.touching(physics.inflated(block, world.Vec3 { x: 2.0, y: 2.0, z: 2.0 })) {
+        if at == me.at || game.entities.list[at].kind != gamedata.entity.CAT { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        let Feline { lies, relaxes, .. } = game.entities.mobs[other.slot].pet.feline
+        if lies || relaxes { return true }
+    }
+    false
+}
+
+pub fn Game.goes_on_cuddling(game: Game, me: Me) -> bool {
+    let Pet { stays, feline, .. } = game.entities.mobs[me.slot].pet
+    let .Some(who) = game.owner_around(me) else { return false }
+    !stays && game.players[who].posture.bed is .Some(_) && !game.is_taken(me, feline.spot)
+}
+
+/// Climbs onto the bed of its owner, and lies down after a moment.
+pub fn Game.cuddle(mut game: Game, me: Me) {
+    let .Some(who) = game.owner_around(me) else { return }
+    game.entities.mobs[me.slot].pet.sits = false
+    let _ = game.go_to(me, game.entities.mobs[me.slot].pet.feline.spot, 1, 1.1)
+    let gap = physics.distance_squared(game.players[who].position, game.entities.list[me.at].body.position)
+    if gap >= CUDDLES_WITHIN {
+        game.entities.mobs[me.slot].pet.feline.lies = false
+        return
+    }
+    game.entities.mobs[me.slot].pet.feline.cuddled += 1
+    let is_long = game.entities.mobs[me.slot].pet.feline.cuddled > CUDDLES_AFTER
+    game.entities.mobs[me.slot].pet.feline.lies = is_long
+    game.entities.mobs[me.slot].pet.feline.relaxes = !is_long
+}
+
+/// Gets up, and often brings something if its owner slept until the morning.
+pub fn Game.stop_cuddling(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].pet.feline.lies = false
+    game.entities.mobs[me.slot].pet.feline.relaxes = false
+    game.entities.mobs[me.slot].pet.feline.cuddled = 0
+    game.entities.mobs[me.slot].legs.rest()
+    let .Some(who) = game.owner_around(me) else { return }
+    let time = game.day_time() % DAY
+    let is_morning = time < 362 || time >= 23667
+    if game.players[who].vitals.asleep_for < GOOD_NIGHT || !is_morning { return }
+    if game.entities.random.unit() < GIFT_CHANCE { game.bring_gift(me) }
+}
+
+/// Goes out for a moment and leaves a gift where it comes back.
+priv fn Game.bring_gift(mut game: Game, me: Me) {
+    let feet = game.entities.list[me.at].body.position.block()
+    let to = world.BlockPos {
+        x: feet.x + game.entities.random.below(11).to_i32() - 5
+        y: feet.y + game.entities.random.below(5).to_i32() - 2
+        z: feet.z + game.entities.random.below(11).to_i32() - 5
+    }
+    let body = game.entities.list[me.at].body
+    if game.ground_below(physics.corner(to), body.width, body.height) is .Some(ground) && !game.is_bad_landing(ground) {
+        game.entities.list[me.at].body.position = ground
+        game.entities.list[me.at].needs_sync = true
+        game.entities.mobs[me.slot].life.fallen = 0.0
+    }
+    let yaw = radians(game.entities.mobs[me.slot].legs.chest)
+    let corner = physics.corner(game.entities.list[me.at].body.position.block())
+    let before = world.Vec3 { x: corner.x - yaw.sin(), y: corner.y, z: corner.z + yaw.cos() }
+    for stack in move game.gifts(me, "minecraft:gameplay/cat_morning_gift") {
+        let velocity = game.scatter()
+        let _ = game.drop_item(before, velocity, stack, 0)
+    }
+}
+
+/// Whether a cat with a gift would not want to land there.
+priv fn Game.is_bad_landing(game: Game, at: world.Vec3) -> bool {
+    [at.block(), below(at)].any { pos =>
+        gamedata.block_tag.CAT_DOES_NOT_TELEPORT_TO.contains(gamedata.block_of(game.chunks.block(pos) ?? world.AIR).id)
+    }
+}
