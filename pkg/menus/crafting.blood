@@ -1,0 +1,561 @@
+/// Matching a crafting grid against the recipes, and making what they say.
+namespace menus
+
+/// The most cells in a grid.
+pub const MAX_GRID: u64 = 9
+priv const MAX_PATTERNS: u64 = 6
+
+/// The mix that dyes give leather and other items, by `items.Dye`.
+priv const DYE_COLORS: [u32; 16] = [
+    0xF9FFFE, 0xF9801D, 0xC74EBD, 0x3AB3DA, 0xFED83D, 0x80C71F, 0xF38BAA, 0x474F52, 0x9D9D97, 0x169C9C,
+    0x8932B8, 0x3C44AA, 0x835432, 0x5E7C16, 0xB02E26, 0x1D1D21,
+]
+
+/// The light that dyes give fireworks, by `items.Dye`.
+priv const FIREWORK_COLORS: [u32; 16] = [
+    15790320, 15435844, 12801229, 6719955, 14602026, 4312372, 14188952, 4408131, 11250603, 2651799,
+    8073150, 2437522, 5320730, 3887386, 11743532, 1973019,
+]
+
+/// What a grid makes.
+@derive(Eq)
+pub struct Crafted {
+    pub recipe: gamedata.Recipe
+    pub result: items.ItemStack
+}
+
+/// The smallest part of a grid that holds all its items. Patterns match wherever they lie.
+@derive(Copy)
+priv struct Bounds {
+    left: u64
+    top: u64
+    width: u64
+    height: u64
+    /// Cells with an item.
+    filled: u64
+}
+
+/// What the grid makes, or `.None`. The grid lists its rows from the top, `width` cells to a row.
+pub fn craft(grid: [Option<items.ItemStack>], width: u64) -> Option<Crafted>
+    requires width > 0 && grid.len <= MAX_GRID && grid.len % width == 0
+{
+    let .Some(bounds) = bounds_of(grid, width) else { return .None }
+    let filled: Vec<u16> = []
+    for slot in grid {
+        if slot is .Some(stack) { filled.push(stack.item.id) }
+    }
+    for index in 0..gamedata.recipe_count() {
+        let recipe = gamedata.Recipe { index }
+        if !may_match(recipe, filled, bounds) { continue }
+        if assemble(recipe, grid, width, bounds) is .Some(result) { return .Some(Crafted { recipe, result }) }
+    }
+    .None
+}
+
+/// Uses up one round of ingredients. Gives back what they leave behind, such as empty buckets,
+/// when it does not fit in their place.
+pub fn use_ingredients(
+    mut grid: [Option<items.ItemStack>],
+    recipe: gamedata.Recipe,
+) -> Vec<items.ItemStack> {
+    let over: Vec<items.ItemStack> = []
+    let kept_book = false
+    for i in 0..grid.len {
+        let left_behind: Option<items.ItemStack> = .None
+        if grid[i] is .Some(stack) {
+            if stack.item.crafting_remainder() is .Some(item) {
+                left_behind = .Some(items.ItemStack.new(item))
+            } else if !kept_book && is_copied_from(recipe, stack) {
+                left_behind = .Some(items.ItemStack { count: 1, ..stack.clone() })
+                kept_book = true
+            }
+        } else {
+            continue
+        }
+        let _ = items.take_from(mut grid[i], 1)
+        let .Some(back) = left_behind else { continue }
+        if grid[i] is .Some(rest) {
+            if items.can_stack(rest, back) && rest.count < rest.max_stack() {
+                grid[i] = .Some(items.ItemStack { count: rest.count + 1, ..back })
+            } else {
+                over.push(back)
+            }
+        } else {
+            grid[i] = .Some(back)
+        }
+    }
+    over
+}
+
+/// Whether the recipe copies this ingredient and so gives it back.
+priv fn is_copied_from(recipe: gamedata.Recipe, stack: items.ItemStack) -> bool {
+    match recipe.kind() {
+        .CraftingSpecialBookcloning => written_book(stack) is .Some(_),
+        .CraftingSpecialBannerduplicate => banner_layers(stack) > 0,
+        _ => false,
+    }
+}
+
+priv fn bounds_of(grid: [Option<items.ItemStack>], width: u64) -> Option<Bounds> {
+    let left = width
+    let right: u64 = 0
+    let top = grid.len
+    let bottom: u64 = 0
+    let filled: u64 = 0
+    for i in 0..grid.len {
+        if grid[i] is .None { continue }
+        filled += 1
+        left = std.num.min(left, i % width)
+        right = std.num.max(right, i % width)
+        top = std.num.min(top, i / width)
+        bottom = std.num.max(bottom, i / width)
+    }
+    if filled == 0 { return .None }
+    .Some(Bounds { left, top, width: right - left + 1, height: bottom - top + 1, filled })
+}
+
+/// Rules out most recipes by the number of items alone.
+priv fn may_match(recipe: gamedata.Recipe, filled: [u16], bounds: Bounds) -> bool {
+    match recipe.kind() {
+        .CraftingShaped => {
+            recipe.width().to_u64() == bounds.width
+                && recipe.ingredient_count().to_u64() == bounds.width * bounds.height
+        }
+        .CraftingShapeless => recipe.ingredient_count().to_u64() == filled.len && pairs_up(recipe, filled),
+        .CraftingTransmute | .CraftingDye | .CraftingSpecialBookcloning | .CraftingSpecialFireworkRocket
+            | .CraftingSpecialFireworkStar | .CraftingSpecialFireworkStarFade => filled.len >= 2,
+        .CraftingSpecialRepairitem | .CraftingSpecialBannerduplicate | .CraftingSpecialShielddecoration => {
+            filled.len == 2
+        }
+        .CraftingImbue => bounds.width == 3 && bounds.height == 3 && filled.len == 9,
+        .CraftingDecoratedPot => bounds.width == 3 && bounds.height == 3 && filled.len == 4,
+        // Needs the map's own data, which the server does not have yet.
+        .CraftingSpecialMapextending => false,
+        .Smelting | .Blasting | .Smoking | .CampfireCooking | .Stonecutting | .SmithingTransform
+            | .SmithingTrim => false,
+    }
+}
+
+/// Whether each ingredient can have an item of its own.
+priv fn pairs_up(recipe: gamedata.Recipe, filled: [u16]) -> bool {
+    // The ingredient that has each item so far.
+    let owners: Vec<Option<u8>> = Vec.filled(filled.len, .None)
+    for ingredient in 0..recipe.ingredient_count() {
+        let tried: u64 = 0
+        if !find_item(recipe, filled, ingredient, mut owners, mut tried) { return false }
+    }
+    true
+}
+
+/// Gives an ingredient an item, moving earlier ingredients to other items where that helps.
+priv fn find_item(
+    recipe: gamedata.Recipe,
+    filled: [u16],
+    ingredient: u8,
+    mut owners: Vec<Option<u8>>,
+    mut tried: u64,
+) -> bool {
+    let wanted = recipe.ingredient_at(ingredient)
+    for i in 0..filled.len {
+        if tried & (1 << i) != 0 || !wanted.matches(filled[i]) { continue }
+        tried |= 1 << i
+        let free = match owners[i] {
+            .None => true,
+            .Some(owner) => find_item(recipe, filled, owner, mut owners, mut tried),
+        }
+        if free {
+            owners[i] = .Some(ingredient)
+            return true
+        }
+    }
+    false
+}
+
+/// Makes the recipe's result if the grid really matches it.
+priv fn assemble(
+    recipe: gamedata.Recipe,
+    grid: [Option<items.ItemStack>],
+    width: u64,
+    bounds: Bounds,
+) -> Option<items.ItemStack> {
+    match recipe.kind() {
+        .CraftingShaped => {
+            let fits = fits_pattern(recipe, grid, width, bounds, true)
+                || fits_pattern(recipe, grid, width, bounds, false)
+            if fits { plain_result(recipe) } else { .None }
+        }
+        .CraftingShapeless => plain_result(recipe),
+        .CraftingTransmute => transmute(recipe, grid),
+        .CraftingDye => dye(recipe, grid),
+        .CraftingImbue => imbue(recipe, grid),
+        .CraftingDecoratedPot => decorate_pot(recipe, grid),
+        .CraftingSpecialRepairitem => repair(grid),
+        .CraftingSpecialBookcloning => copy_book(recipe, grid),
+        .CraftingSpecialBannerduplicate => copy_banner(recipe, grid),
+        .CraftingSpecialShielddecoration => decorate_shield(recipe, grid),
+        .CraftingSpecialFireworkRocket => make_rocket(recipe, grid),
+        .CraftingSpecialFireworkStar => make_star(recipe, grid),
+        .CraftingSpecialFireworkStarFade => fade_star(recipe, grid),
+        _ => .None,
+    }
+}
+
+priv fn fits_pattern(
+    recipe: gamedata.Recipe,
+    grid: [Option<items.ItemStack>],
+    width: u64,
+    bounds: Bounds,
+    mirrored: bool,
+) -> bool {
+    for y in 0..bounds.height {
+        for x in 0..bounds.width {
+            let column = if mirrored { bounds.width - 1 - x } else { x }
+            let wanted = recipe.ingredient_at((column + y * bounds.width).to_u8())
+            let fits = match grid[bounds.left + x + (bounds.top + y) * width] {
+                .Some(stack) => wanted.matches(stack.item.id),
+                .None => wanted is .Nothing,
+            }
+            if !fits { return false }
+        }
+    }
+    true
+}
+
+priv fn plain_result(recipe: gamedata.Recipe) -> Option<items.ItemStack> {
+    let .Some(item) = recipe.result() else { return .None }
+    let made = items.ItemStack.new(item, recipe.result_count())
+    if recipe.stew_effect() is .Some(effect) {
+        made.components.set(.StewEffects([
+            items.StewEffect { id: effect.effect, ticks: effect.ticks.to_u32() },
+        ]))
+    }
+    .Some(made)
+}
+
+/// The recipe's result with an ingredient's components. Without an item of its own, the recipe
+/// makes more of the ingredient.
+priv fn result_from(recipe: gamedata.Recipe, source: items.ItemStack, count: u8) -> items.ItemStack {
+    items.ItemStack { item: recipe.result() ?? source.item, count, components: source.components.clone() }
+}
+
+priv fn transmute(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let input = recipe.ingredient_at(0)
+    let material = recipe.ingredient_at(1)
+    let source: Option<items.ItemStack> = .None
+    let used: u8 = 0
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if input.matches(stack.item.id) {
+            if source is .Some(_) { return .None }
+            source = .Some(stack.clone())
+        } else if material.matches(stack.item.id) {
+            used += 1
+        } else {
+            return .None
+        }
+    }
+    let .Some(from_) = source else { return .None }
+    if used == 0 || used > recipe.max_material() { return .None }
+    let count = if recipe.max_material() > 1 { recipe.result_count() + used } else { recipe.result_count() }
+    let made = result_from(recipe, from_, count)
+    // Dyeing something the color that it has already does nothing.
+    if count == 1 && items.can_stack(made, from_) { return .None }
+    .Some(made)
+}
+
+priv fn dye(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let target = recipe.ingredient_at(0)
+    let source: Option<items.ItemStack> = .None
+    let colors: Vec<u32> = []
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if target.matches(stack.item.id) {
+            if source is .Some(_) { return .None }
+            source = .Some(stack.clone())
+            if stack.components.get_view(gamedata.component.DYED_COLOR) is .Some(found)
+                && found is .DyedColor(rgb)
+            {
+                colors.push(rgb)
+            }
+        } else if recipe.ingredient_at(1).matches(stack.item.id) && dye_of(stack.item) is .Some(dye) {
+            colors.push(DYE_COLORS[std.arena.Ordinal.index(dye)])
+        } else {
+            return .None
+        }
+    }
+    let .Some(from_) = source else { return .None }
+    let made = result_from(recipe, from_, recipe.result_count())
+    made.components.set(.DyedColor(mix(colors)))
+    .Some(made)
+}
+
+/// Averages colors, but keeps them as bright as they were on average. The rounding is vanilla's.
+priv fn mix(colors: [u32]) -> u32
+    requires colors.len > 0
+{
+    let red: u32 = 0
+    let green: u32 = 0
+    let blue: u32 = 0
+    let brightness: u32 = 0
+    for rgb in colors {
+        let r = rgb >> 16 & 0xFF
+        let g = rgb >> 8 & 0xFF
+        let b = rgb & 0xFF
+        red += r
+        green += g
+        blue += b
+        brightness += std.num.max(r, std.num.max(g, b))
+    }
+    let count = colors.len.to_u32()
+    red /= count
+    green /= count
+    blue /= count
+    let brightest = std.num.max(red, std.num.max(green, blue)).to_f32()
+    // Black mixed with black.
+    if brightest == 0.0 { return 0 }
+    let average = brightness.to_f32() / count.to_f32()
+    let r = (red.to_f32() * average / brightest).to_u32()
+    let g = (green.to_f32() * average / brightest).to_u32()
+    let b = (blue.to_f32() * average / brightest).to_u32()
+    r << 16 | g << 8 | b
+}
+
+priv fn imbue(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let made = plain_result(recipe)?
+    for i in 0..grid.len {
+        let .Some(stack) = grid[i] else { return .None }
+        let wanted = if i == 4 { recipe.ingredient_at(0) } else { recipe.ingredient_at(1) }
+        if !wanted.matches(stack.item.id) { return .None }
+        if i == 4 && stack.components.get_view(gamedata.component.POTION_CONTENTS) is .Some(potion) {
+            made.components.set(potion.to_owned())
+        }
+    }
+    .Some(made)
+}
+
+priv fn decorate_pot(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let sides: Vec<Option<items.ItemStack>> = []
+    for cell in [1u64, 3, 5, 7] {
+        let .Some(stack) = grid[cell] else { return .None }
+        if !recipe.ingredient_at(sides.len().to_u8()).matches(stack.item.id) { return .None }
+        sides.push(.Some(items.ItemStack { count: 1, ..stack.clone() }))
+    }
+    let made = plain_result(recipe)?
+    made.components.set(.PotDecorations(items.PotDecorations {
+        back: sides[0].clone()
+        left: sides[1].clone()
+        right: sides[2].clone()
+        front: sides[3].clone()
+    }))
+    .Some(made)
+}
+
+/// Joins two worn items of a kind. They lose their enchantments, except for curses.
+priv fn repair(grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let found: Vec<items.ItemStack> = []
+    for slot in grid {
+        if slot is .Some(stack) { found.push(stack.clone()) }
+    }
+    if found.len() != 2 || found[0].item != found[1].item { return .None }
+    if found[0].count != 1 || found[1].count != 1 { return .None }
+    let .Some(first) = found[0].max_damage() else { return .None }
+    let .Some(second) = found[1].max_damage() else { return .None }
+    let limit = std.num.max(first, second).to_u64()
+    let left = first.to_u64() - found[0].damage().to_u64() + second.to_u64() - found[1].damage().to_u64()
+        + limit * 5 / 100
+    let made = items.ItemStack.new(found[0].item)
+    if made.max_damage() != .Some(limit.to_u32()) { made.components.set(.MaxDamage(limit.to_u32())) }
+    made.set_damage((limit - std.num.min(limit, left)).to_u32())
+    let curses: Vec<items.Enchantment> = []
+    for stack in found {
+        for each in stack.enchantments() {
+            if gamedata.enchantment_tag.CURSE.contains(each.id) { curses.push(each) }
+        }
+    }
+    made.set_enchantments(curses)
+    .Some(made)
+}
+
+priv fn written_book(stack: items.ItemStack) -> Option<items.WrittenBook> {
+    if stack.components.get_view(gamedata.component.WRITTEN_BOOK_CONTENT) is .Some(found)
+        && found is .WrittenBook(book)
+    {
+        return .Some(book.clone())
+    }
+    .None
+}
+
+priv fn copy_book(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let source: Option<items.ItemStack> = .None
+    let copies: u8 = 0
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if recipe.ingredient_at(0).matches(stack.item.id) {
+            if source is .Some(_) { return .None }
+            source = .Some(stack.clone())
+        } else if recipe.ingredient_at(1).matches(stack.item.id) {
+            copies += 1
+        } else {
+            return .None
+        }
+    }
+    let .Some(from_) = source else { return .None }
+    let .Some(book) = written_book(from_) else { return .None }
+    // A copy of a copy cannot be copied.
+    if copies == 0 || book.generation > 1 { return .None }
+    let made = result_from(recipe, from_, copies)
+    book.generation += 1
+    made.components.set(.WrittenBook(book))
+    .Some(made)
+}
+
+/// How many patterns a banner has.
+priv fn banner_layers(stack: items.ItemStack) -> u64 {
+    if stack.components.get_view(gamedata.component.BANNER_PATTERNS) is .Some(found)
+        && found is .BannerLayers(layers)
+    {
+        return layers.len()
+    }
+    0
+}
+
+priv fn copy_banner(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let source: Option<items.ItemStack> = .None
+    let has_blank = false
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if !recipe.ingredient_at(0).matches(stack.item.id) { return .None }
+        let layers = banner_layers(stack)
+        if layers > MAX_PATTERNS { return .None }
+        if layers == 0 { has_blank = true } else { source = .Some(stack.clone()) }
+    }
+    // Of two banners, one is blank and the other is not.
+    let .Some(from_) = source else { return .None }
+    if has_blank { .Some(result_from(recipe, from_, recipe.result_count())) } else { .None }
+}
+
+priv fn decorate_shield(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let banner: Option<items.ItemStack> = .None
+    let shield: Option<items.ItemStack> = .None
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if recipe.ingredient_at(0).matches(stack.item.id) {
+            banner = .Some(stack.clone())
+        } else if recipe.ingredient_at(1).matches(stack.item.id) && banner_layers(stack) == 0 {
+            shield = .Some(stack.clone())
+        } else {
+            return .None
+        }
+    }
+    let .Some(flag) = banner else { return .None }
+    let .Some(target) = shield else { return .None }
+    let .Some(base) = color_in_name(flag.item, "_banner") else { return .None }
+    let made = result_from(recipe, target, recipe.result_count())
+    if flag.components.get_view(gamedata.component.BANNER_PATTERNS) is .Some(layers) {
+        made.components.set(layers.to_owned())
+    }
+    made.components.set(.BaseColor(base))
+    .Some(made)
+}
+
+priv fn make_rocket(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let shells: u8 = 0
+    let flight: u8 = 0
+    let explosions: Vec<items.Explosion> = []
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if recipe.ingredient_at(0).matches(stack.item.id) {
+            shells += 1
+        } else if recipe.ingredient_at(1).matches(stack.item.id) {
+            flight += 1
+        } else if recipe.ingredient_at(2).matches(stack.item.id) {
+            if star_of(stack) is .Some(explosion) { explosions.push(explosion) }
+        } else {
+            return .None
+        }
+    }
+    if shells != 1 || flight == 0 || flight > 3 { return .None }
+    let made = plain_result(recipe)?
+    made.components.set(.Fireworks(items.Fireworks { flight, explosions }))
+    .Some(made)
+}
+
+priv fn star_of(stack: items.ItemStack) -> Option<items.Explosion> {
+    if stack.components.get_view(gamedata.component.FIREWORK_EXPLOSION) is .Some(found)
+        && found is .FireworkStar(explosion)
+    {
+        return .Some(explosion.clone())
+    }
+    .None
+}
+
+priv fn make_star(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let star = items.Explosion {}
+    let has_fuel = false
+    let has_shape = false
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        let id = stack.item.id
+        if recipe.ingredient_at(3).matches(id) {
+            if star.twinkle { return .None }
+            star.twinkle = true
+        } else if recipe.ingredient_at(2).matches(id) {
+            if star.trail { return .None }
+            star.trail = true
+        } else if recipe.ingredient_at(0).matches(id) {
+            if has_fuel { return .None }
+            has_fuel = true
+        } else if recipe.ingredient_at(1).matches(id) && dye_of(stack.item) is .Some(dye) {
+            star.colors.push(FIREWORK_COLORS[std.arena.Ordinal.index(dye)])
+        } else {
+            let .Some(shape) = star_shape(recipe, id) else { return .None }
+            if has_shape { return .None }
+            has_shape = true
+            star.shape = shape
+        }
+    }
+    if !has_fuel || star.colors.is_empty() { return .None }
+    let made = plain_result(recipe)?
+    made.components.set(.FireworkStar(star))
+    .Some(made)
+}
+
+priv fn star_shape(recipe: gamedata.Recipe, id: u16) -> Option<items.ExplosionShape> {
+    if recipe.ingredient_at(4).matches(id) { return .Some(.LargeBall) }
+    if recipe.ingredient_at(5).matches(id) { return .Some(.Star) }
+    if recipe.ingredient_at(6).matches(id) { return .Some(.Creeper) }
+    if recipe.ingredient_at(7).matches(id) { return .Some(.Burst) }
+    .None
+}
+
+priv fn fade_star(recipe: gamedata.Recipe, grid: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    let source: Option<items.ItemStack> = .None
+    let fade: Vec<u32> = []
+    for slot in grid {
+        let .Some(stack) = slot else { continue }
+        if recipe.ingredient_at(1).matches(stack.item.id) && dye_of(stack.item) is .Some(dye) {
+            fade.push(FIREWORK_COLORS[std.arena.Ordinal.index(dye)])
+        } else if recipe.ingredient_at(0).matches(stack.item.id) && source is .None {
+            source = .Some(stack.clone())
+        } else {
+            return .None
+        }
+    }
+    let .Some(from_) = source else { return .None }
+    if fade.is_empty() { return .None }
+    let made = result_from(recipe, from_, recipe.result_count())
+    let star = star_of(from_) ?? items.Explosion {}
+    star.fade = fade
+    made.components.set(.FireworkStar(star))
+    .Some(made)
+}
+
+priv fn dye_of(item: gamedata.Item) -> Option<items.Dye> { color_in_name(item, "_dye") }
+
+/// The color of `minecraft:lime_banner` and the like.
+priv fn color_in_name(item: gamedata.Item, ending: str) -> Option<items.Dye> {
+    let name = item.name()
+    let plain = name.strip_prefix("minecraft:") catch { std.NotFound { .. } => return .None }
+    let color = plain.strip_suffix(ending) catch { std.NotFound { .. } => return .None }
+    items.Dye.from_name(color)
+}
