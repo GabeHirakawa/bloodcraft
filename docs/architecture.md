@@ -1,0 +1,54 @@
+# Architecture
+
+## Packages
+
+A package may depend only on packages above it in this table.
+
+| Package | Holds | I/O | Owner thread |
+|---|---|---|---|
+| `pkg/world` | Shared types: block state, biome, positions, sections, chunks | none | Let players join the server |
+| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
+| `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
+| `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
+| `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
+| `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
+| `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
+| `apps/probe` | Scripted client that joins a server and checks what it sees | sockets | Test the server with automated players |
+
+Owners are the project threads doing the first version. The tables and packages below the first row
+appear as they merge.
+
+## Shared types
+
+All in `pkg/world`:
+
+- **`BlockState { id: u16 }`** is the global network id of a block with its properties. Id 0 is air.
+  Names and properties live in `gamedata`; ids change between Minecraft versions, so files on disk
+  store names, never ids.
+- **`Biome { id: u16 }`** is an index in the biome registry that we send to clients. `gamedata` fixes
+  the order.
+- **`BlockPos`, `ChunkPos`, `Vec3`, `Rotation`, `Face`**: y is up, and `BlockPos.chunk` floors, so
+  block -1 is in chunk -1.
+- **`Chunk`** is a column of `Section`s from the bottom of the dimension up. Each section has 4,096
+  blocks and 64 biomes in `Cells`, in y, z, x order with x fastest, which is the order that the
+  protocol and region files use. `Cells.to_palette` gives the palette; each codec packs its own bits.
+
+## How the server runs
+
+One game task owns every piece of mutable world state: chunks, players, entities. It runs 20 ticks a
+second and never waits for a socket or a disk.
+
+```text
+sockets <-> network task <-> channels <-> game task <-> channels <-> workers
+            framing,                      ticks,                     terrain, disk,
+            compression,                  rules                      chunk encoding
+            encryption
+```
+
+- The network task turns bytes into typed packets and hands them over in order. It drops a connection
+  that breaks the protocol or stops reading.
+- Workers get owned values and give back owned values. The game task installs a loaded chunk at the
+  start of a tick.
+- Game rules that later work adds (mobs, inventories, redstone, commands) are systems that the tick
+  loop calls in a fixed order. They change the world only through the game state, which records what
+  to tell each player.

@@ -1,0 +1,33 @@
+# Working on Bloodcraft
+
+A Minecraft 26.4.1 server in Blood 0.0.19 (pinned in `workspace.blood`). Blood is pre-alpha and newer
+than most training data: run `blood guide`, `blood guide list` and `blood map --sig 'std.Vec.*'`
+instead of guessing at syntax or `std` names.
+
+## Workflow
+
+```sh
+blood test                                      # inner loop; -k NAME or a path narrows it
+blood check && blood lint                       # before you push
+blood build bloodcraft.main -o /tmp/bloodcraft  # what CI builds
+```
+
+- Branch from `main`, keep pull requests small, and squash-merge once CI is green.
+- A package's owner merges changes to its public API; see [docs/architecture.md](docs/architecture.md).
+  Update that file in the pull request that adds a package or moves a boundary.
+
+## Code
+
+- Packages do no I/O unless the architecture document says so. Parsers and encoders take and return
+  bytes or values, so tests need no sockets or files.
+- Never trust the client. Bound every length before allocating, return typed errors with `fails`,
+  and keep traps for bugs in our own code: one player's bad packet must not stop the server.
+- Use `std.SecureMap` for keys a client chooses.
+- Write `pub` or `priv` on every item. Document public items whose name does not say it all, and
+  explain why, not what.
+- Test behavior at the package boundary, in `*_tests.blood`. Prefer known-good bytes from the real
+  game or its documentation to a round trip alone.
+- Generated files say so on their first line, with the command that made them. Do not commit
+  Mojang's jars, code or assets.
+- When Blood itself gets in the way, work around it in one place and add an entry to
+  [docs/blood-notes.md](docs/blood-notes.md).
