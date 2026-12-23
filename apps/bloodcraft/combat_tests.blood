@@ -1,0 +1,182 @@
+/// Health, hunger, fights and death in a game without sockets, threads or a clock.
+namespace bloodcraft
+
+/// Alice (2) and Bob (3) in survival mode, done loading, Bob two blocks in front of Alice.
+priv fn duel() -> Game {
+    let game = two_players()
+    step(mut game, [says(2, .Loaded), says(3, .Loaded)])
+    for player in mut game.players { player.mode = .Survival }
+    move_to(mut game, 1, spot(0.5, -60.0, 2.5))
+    move_to(mut game, 0, spot(0.5, -60.0, 0.5))
+    game.outbox.clear()
+    game
+}
+
+priv fn move_to(mut game: Game, who: u64, to: world.Vec3) {
+    game.players[who].position = to
+    game.players[who].on_ground = true
+}
+
+priv fn walk(id: u64, to: world.Vec3, on_ground: bool) -> ToGame {
+    says(id, .Move(protocol.Movement { position: .Some(to), rotation: .None, on_ground }))
+}
+
+priv fn health(game: Game, who: u64) -> f32 { game.players[who].vitals.life.health }
+
+priv fn rest(mut game: Game) { for _ in 0..25 { step(mut game, []) } }
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }
+
+test "a rested sword hits hard and a hasty one barely" {
+    let game = duel()
+    game.players[0].inventory[HOTBAR_START] = .Some(items.ItemStack.new(gamedata.item.DIAMOND_SWORD))
+    rest(mut game)
+    let bob = game.players[1].entity
+    step(mut game, [says(2, .Attack(bob)), says(2, .Swing)])
+    assert near(health(game, 1), 13.0)
+    // Weaker than the blow that Bob still reels from.
+    step(mut game, [says(2, .Attack(bob)), says(2, .Swing)])
+    assert near(health(game, 1), 13.0)
+    let told = sent_to(mut game, 3)
+    assert told.contains(number(.DamageEvent)) && told.contains(number(.SetHealth))
+    assert told.contains(number(.SetEntityMotion)) && told.contains(number(.HurtAnimation))
+}
+
+test "armor softens blows" {
+    let game = duel()
+    game.players[0].inventory[HOTBAR_START] = .Some(items.ItemStack.new(gamedata.item.DIAMOND_SWORD))
+    let suit = [
+        gamedata.item.IRON_HELMET, gamedata.item.IRON_CHESTPLATE, gamedata.item.IRON_LEGGINGS, gamedata.item.IRON_BOOTS,
+    ]
+    for i in 0..suit.len() { game.players[1].inventory[5 + i] = .Some(items.ItemStack.new(suit[i])) }
+    rest(mut game)
+    let bob = game.players[1].entity
+    step(mut game, [says(2, .Attack(bob))])
+    assert near(health(game, 1), 20.0 - 3.78)
+}
+
+test "nobody hits far away, creative or loading players" {
+    let game = duel()
+    let bob = game.players[1].entity
+    move_to(mut game, 1, spot(0.5, -60.0, 8.0))
+    rest(mut game)
+    step(mut game, [says(2, .Attack(bob))])
+    move_to(mut game, 1, spot(0.5, -60.0, 2.5))
+    game.players[1].mode = .Creative
+    step(mut game, [says(2, .Attack(bob))])
+    game.players[1].mode = .Survival
+    game.players[1].vitals.loading = 5
+    step(mut game, [says(2, .Attack(bob))])
+    game.players[1].vitals.loading = 0
+    game.rules.set_flag(.Pvp, false)
+    step(mut game, [says(2, .Attack(bob))])
+    assert near(health(game, 1), 20.0)
+    // Attacking what no client offers to attack ends the game for a cheater.
+    let id = game.drop_item(spot(0.5, -60.0, 1.5), physics.ZERO, dirt(1), NEVER)
+    step(mut game, [says(2, .Attack(id))])
+    assert game.players[0].leaving && !game.players[1].leaving
+}
+
+test "falls hurt, except into water" {
+    let game = duel()
+    step(mut game, [walk(2, spot(0.5, -55.0, 0.5), false)])
+    step(mut game, [walk(2, spot(0.5, -50.0, 0.5), false)])
+    step(mut game, [walk(2, spot(0.5, -55.0, 0.5), false)])
+    step(mut game, [walk(2, spot(0.5, -60.0, 0.5), true)])
+    assert near(health(game, 0), 13.0)
+    let _ = game.chunks.set_block(world.BlockPos { x: 0, y: -60, z: 2 }, gamedata.state.WATER)
+    step(mut game, [walk(3, spot(0.5, -50.0, 2.5), false)])
+    step(mut game, [walk(3, spot(0.5, -60.0, 2.5), true)])
+    assert near(health(game, 1), 20.0)
+}
+
+test "lava burns, and water puts the fire out" {
+    let game = duel()
+    let feet = world.BlockPos { x: 0, y: -60, z: 0 }
+    let _ = game.chunks.set_block(feet, gamedata.state.LAVA)
+    step(mut game, [])
+    assert near(health(game, 0), 16.0) && game.players[0].stance().burning
+    let _ = game.chunks.set_block(feet, gamedata.state.WATER)
+    step(mut game, [])
+    assert !game.players[0].stance().burning
+}
+
+test "the dead drop everything and come back whole" {
+    let game = duel()
+    game.players[1].inventory[12] = .Some(dirt(7))
+    game.players[1].vitals.add_points(200)
+    let level = game.players[1].vitals.level
+    let died_at = game.players[1].position
+    assert game.hurt_player(1, Damage { kind: gamedata.damage.GENERIC_KILL, amount: 1000.0 })
+    step(mut game, [])
+    let told = sent_to(mut game, 3)
+    assert told.contains(number(.PlayerCombatKill)) && told.contains(number(.EntityEvent))
+    assert game.players[1].inventory[12] is .None
+    let points: u32 = 0
+    for entity in game.entities.list {
+        if entity.what is .Experience(orb) { points += orb.value * orb.count }
+    }
+    assert points == level * 7
+    // Others see the body for a second.
+    let bob = game.players[1].entity
+    assert game.players[0].sees.contains(bob)
+    for _ in 0..21 { step(mut game, []) }
+    assert !game.players[0].sees.contains(bob)
+
+    step(mut game, [says(3, .Respawn)])
+    let back = sent_to(mut game, 3)
+    assert back.contains(number(.Respawn)) && back.contains(number(.PlayerPosition))
+    assert near(health(game, 1), 20.0) && game.players[1].vitals.level == 0
+    assert game.players[1].vitals.died_at == .Some(died_at.block())
+    for _ in 0..5 { step(mut game, []) }
+    assert game.players[0].sees.contains(bob)
+    // The living have nothing to respawn from.
+    game.outbox.clear()
+    step(mut game, [says(3, .Respawn)])
+    assert !sent_to(mut game, 3).contains(number(.Respawn))
+}
+
+test "players keep everything if the game rule says so" {
+    let game = duel()
+    game.rules.set_flag(.KeepInventory, true)
+    game.players[1].inventory[12] = .Some(dirt(7))
+    game.players[1].vitals.add_points(200)
+    let level = game.players[1].vitals.level
+    let _ = game.hurt_player(1, Damage { kind: gamedata.damage.GENERIC_KILL, amount: 1000.0 })
+    step(mut game, [says(3, .Respawn)])
+    assert game.players[1].inventory[12] is .Some(_) && game.players[1].vitals.level == level
+    assert game.entities.list.is_empty()
+}
+
+test "eating takes time and fills the stomach" {
+    let game = duel()
+    game.players[0].inventory[HOTBAR_START] = .Some(items.ItemStack.new(gamedata.item.BREAD, 2))
+    let look = world.Rotation { yaw: 0.0, pitch: 0.0 }
+    // A full player does not start.
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 1, rotation: look })])
+    assert game.players[0].vitals.using is .None
+    game.players[0].vitals.hunger.food = 10
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 2, rotation: look })])
+    for _ in 0..20 { step(mut game, []) }
+    assert game.players[0].vitals.hunger.food == 10
+    for _ in 0..15 { step(mut game, []) }
+    assert game.players[0].vitals.hunger.food == 15
+    assert game.players[0].held() is .Some(stack) && stack.count == 1
+    // Letting go stops it.
+    step(mut game, [says(2, .UseItem { hand: .Main, sequence: 3, rotation: look })])
+    step(mut game, [says(2, .ReleaseItem)])
+    for _ in 0..40 { step(mut game, []) }
+    assert game.players[0].vitals.hunger.food == 15
+}
+
+test "sprinting players grow hungry and creative ones do not" {
+    let game = duel()
+    game.players[1].mode = .Creative
+    for who in [2u64, 3] { step(mut game, [says(who, .SetSprinting(true))]) }
+    for i in 0..100 {
+        let x = 0.5 + i.to_f64() * 0.28
+        step(mut game, [walk(2, spot(x, -60.0, 0.5), true), walk(3, spot(x, -60.0, 2.5), true)])
+    }
+    assert game.players[0].vitals.hunger.exhaustion > 2.7
+    assert game.players[1].vitals.hunger.exhaustion == 0.0
+}

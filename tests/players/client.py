@@ -210,6 +210,15 @@ class Player:
         self._sequence = 0
         self._threshold = 0  # What a real client uses if the server names none.
         self._route: list[tuple[float, float, float]] = []
+        self._lands = False
+        #: What the server said about the player's own body: health, food and saturation.
+        self.vitals: list[tuple[float, int, float]] = []
+        #: Each hit that the client saw: the victim, the kind of damage and who dealt it.
+        self.hits: list[tuple[int, str, int | None]] = []
+        #: Each push of the player's own body.
+        self.pushes: list[tuple[float, float, float]] = []
+        #: The messages on the player's own death screens.
+        self.deaths: list[str] = []
         self._changed = asyncio.Condition()
         self._failure: BaseException | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -259,7 +268,8 @@ class Player:
             await asyncio.sleep(TICK)
             if self._route:
                 self.position = self._route.pop(0)
-                self.connection.send("move_player_pos", _position(self.position).u8(0))
+                on_ground = self._lands and not self._route
+                self.connection.send("move_player_pos", _position(self.position).u8(on_ground))
             self.connection.send("client_tick_end")
             async with self._changed:
                 self._changed.notify_all()
@@ -412,18 +422,21 @@ class Player:
         self.view_distance = r.varint()
         r.varint()  # Simulation distance.
         r.boolean(), r.boolean(), r.boolean()
+        self._read_arrival(r)
+        if self.dimension not in worlds:
+            raise WireError(f"spawned in {self.dimension}, which is not in the world list")
+        r.boolean(), r.boolean()  # Online mode, secure chat.
+
+    def _read_arrival(self, r: Reader) -> None:
         kind = r.varint()  # Index in the dimension type registry.
         if not 0 <= kind < len(self.registries.get("minecraft:dimension_type", [])):
             raise WireError(f"dimension type {kind} is not in the registry")
         self.dimension = r.string()
-        if self.dimension not in worlds:
-            raise WireError(f"spawned in {self.dimension}, which is not in the world list")
         self.game_mode = r.varint()
         r.varint()  # Previous game mode, 0 for none.
         r.boolean()  # Flat world.
         r.optional(lambda: (r.string(), r.block_pos()))
         r.varint(), r.varint()  # Portal cooldown, sea level.
-        r.boolean(), r.boolean()  # Online mode, secure chat.
 
     def _play_player_position(self, r: Reader) -> None:
         teleport = r.varint()
@@ -539,6 +552,30 @@ class Player:
             r.raw(r.remaining)  # The item's components, and what follows.
             return
 
+    def _play_set_health(self, r: Reader) -> None:
+        self.vitals.append((r.f32(), r.varint(), r.f32()))
+
+    def _play_damage_event(self, r: Reader) -> None:
+        victim, kind, cause = r.varint(), r.varint(), r.varint() - 1
+        r.varint(), r.optional(r.vec3)
+        name, _ = self.registries["minecraft:damage_type"][kind]
+        self.hits.append((victim, name.removeprefix("minecraft:"), None if cause < 0 else cause))
+
+    def _play_set_entity_motion(self, r: Reader) -> None:
+        entity, velocity = r.varint(), r.packed_velocity()
+        if entity == self.entity_id:
+            self.pushes.append(velocity)
+
+    def _play_player_combat_kill(self, r: Reader) -> None:
+        r.varint()
+        self.deaths.append(plain_text(r.nbt()))
+
+    def _play_respawn(self, r: Reader) -> None:
+        self._read_arrival(r)
+        r.u8()  # What the client keeps.
+        self.chunks.clear()
+        self.entities.clear()
+
     def _play_take_item_entity(self, r: Reader) -> None:
         self.pickups.append((r.varint(), r.varint(), r.varint()))
 
@@ -631,9 +668,11 @@ class Player:
 
     # Acting
 
-    async def walk_to(self, x: float, y: float, z: float, step: float = 0.4) -> None:
-        """Move in a straight line at a speed that servers accept."""
+    async def walk_to(self, x: float, y: float, z: float, step: float = 0.4, lands: bool = False) -> None:
+        """Move in a straight line at a speed that servers accept. `lands` claims that the way
+        ends on the ground."""
         assert self.position is not None
+        self._lands = lands
         start = self.position
         target = (x, y, z)
         distance = max(abs(a - b) for a, b in zip(start, target))
@@ -650,6 +689,18 @@ class Player:
 
     def look(self, yaw: float, pitch: float) -> None:
         self.connection.send("move_player_rot", Writer().f32(yaw).f32(pitch).u8(0))
+
+    def attack(self, entity: int) -> None:
+        self.connection.send("attack", Writer().varint(entity))
+        self.connection.send("punch")
+
+    async def respawn(self) -> None:
+        """Leave the death screen and wait for the world."""
+        teleports = self.teleports
+        self.connection.send("client_command", Writer().varint(0))
+        await self.wait_for(lambda: self.teleports != teleports, "a position after respawning")
+        await self.wait_for(lambda: self._own_chunk() is not None, "the chunk at the spawn position", 30)
+        self.connection.send("player_loaded")
 
     def fly(self) -> None:
         self.connection.send("player_abilities", Writer().u8(2))

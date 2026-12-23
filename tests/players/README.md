@@ -16,6 +16,9 @@ python3 -m tests.players --only join --only chunks 127.0.0.1:25565
 python3 -m tests.players --list
 ```
 
+`--mode survival` runs the scenarios about health and combat, which need a server that puts new
+players in survival (`bloodcraft --survival`).
+
 Against Mojang's own server, which checks the players themselves. It downloads the server into the
 directory you name (keep that outside the repository), and needs Java 25 and your acceptance of the
 [Minecraft EULA](https://aka.ms/MinecraftEULA):
@@ -24,7 +27,7 @@ directory you name (keep that outside the repository), and needs Java 25 and you
 python3 -m tests.players.reference /tmp/reference run --accept-eula
 ```
 
-Add `--world normal` for natural terrain, whose mixed blocks and biomes a flat world never sends. CI
+Add `--mode survival` as above, or `--world normal` for natural terrain, whose mixed blocks and biomes a flat world never sends. CI
 runs both whenever `tests/players` changes. **A new or changed scenario must pass on Mojang's
 server before it may fail Bloodcraft.**
 

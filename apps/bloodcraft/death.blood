@@ -1,0 +1,106 @@
+/// How players die and come back.
+namespace bloodcraft
+
+/// Ticks that the dead lie around before they vanish.
+pub const DYING_TIME: u32 = 20
+/// The most experience that a dead player leaves behind.
+priv const MOST_LEFT_BEHIND: u32 = 100
+
+/// Has a player whose health ran out die. `damage` is what did it.
+pub fn Game.kill_player(mut game: Game, who: u64, damage: Damage) {
+    let entity = game.players[who].entity
+    let message = game.death_message(who, damage)
+    let is_shown = game.rules.on(.ShowDeathMessages)
+    game.players[who].out.skip_death_screen(game.rules.on(.ImmediateRespawn))
+    let own = if is_shown { message.clone() } else { protocol.Text.literal("") }
+    game.players[who].out.death(entity, own)
+    if is_shown { game.announce(message) }
+    if !game.rules.on(.KeepInventory) {
+        for stack in move game.empty_inventory(who) { game.scatter_from(who, move stack) }
+        let left = std.num.min(game.players[who].vitals.level * 7, MOST_LEFT_BEHIND)
+        game.spawn_experience(game.players[who].position, left)
+    }
+    let packets = game.packets()
+    packets.entity_event(entity, .Death)
+    game.show_to_all(who, packets)
+    game.players[who].vitals.life.cool(FIRE_RESISTANCE_TICKS)
+    game.players[who].vitals.push = .None
+    game.players[who].vitals.using = .None
+    game.players[who].vitals.died_at = .Some(game.players[who].position.block())
+}
+
+/// Throws a stack out of a dead player's pockets, in any direction.
+priv fn Game.scatter_from(mut game: Game, who: u64, move stack: items.ItemStack) {
+    let angle = game.entities.random.range_f64(0.0, std.f64.TAU)
+    let speed = game.entities.random.range_f64(0.0, 0.5)
+    let velocity = world.Vec3 { x: -angle.sin() * speed, y: 0.2, z: angle.cos() * speed }
+    let Player { position, .. } = game.players[who]
+    let hands = world.Vec3 { y: position.y + HAND_HEIGHT, ..position }
+    let _ = game.drop_item(hands, velocity, stack, THROWN_PICKUP_DELAY)
+}
+
+priv fn Game.death_message(game: Game, who: u64, damage: Damage) -> protocol.Text {
+    let earlier: Option<u32> = match game.players[who].vitals.attacker {
+        .Some((id, at)) if game.age - at <= BLAME_TIME => .Some(id),
+        _ => .None,
+    }
+    let blamed = if damage.cause is .Some(_) { damage.cause } else { earlier }
+    let name: Option<protocol.Text> = if blamed is .Some(id) { game.name_of(id) } else { .None }
+    let blame: combat.Blame = if name is .None {
+        .Nobody
+    } else if damage.cause is .Some(_) {
+        .Attacker
+    } else {
+        .EarlierAttacker
+    }
+    let args: Vec<protocol.Text> = [protocol.Text.literal(game.players[who].profile.name)]
+    if move name is .Some(text) { args.push(text) }
+    protocol.Text.translated(combat.death_message(damage.kind, game.players[who].vitals.life.fallen, blame), args)
+}
+
+/// What messages call a player or an entity that is still around.
+priv fn Game.name_of(game: Game, entity: u32) -> Option<protocol.Text> {
+    let .Some(who) = game.find_player(entity) else { return .None }
+    .Some(protocol.Text.literal(game.players[who].profile.name))
+}
+
+/// Brings a dead player back, at their own spawn point or the world's.
+pub fn Game.respawn(mut game: Game, who: u64) {
+    if !game.players[who].vitals.life.is_dead() { return }
+    let keeps = game.rules.on(.KeepInventory)
+    let fresh = Vitals { died_at: game.players[who].vitals.died_at, ..Vitals.new() }
+    if keeps {
+        fresh.level = game.players[who].vitals.level
+        fresh.progress = game.players[who].vitals.progress
+        fresh.total_experience = game.players[who].vitals.total_experience
+    }
+    game.players[who].vitals = fresh
+    game.vanish(who)
+
+    let to = game.players[who].respawn ?? game.spawn
+    let arrival = game.arrival(game.players[who])
+    game.players[who].out.respawn(arrival)
+    game.players[who].flying = false
+    game.players[who].posture = protocol.Posture { sneaking: false, sprinting: false, burning: false }
+    game.players[who].teleport_to(to)
+    game.players[who].shown.position = to
+    game.write_surroundings(mut game.players[who])
+    game.players[who].view.restart(to.block().chunk())
+    game.players[who].out.view_center(to.block().chunk())
+    for slot in 0..game.players[who].inventory.len() {
+        if game.players[who].inventory[slot] is .Some(_) { game.players[who].show_slot(slot) }
+    }
+}
+
+/// Takes a player out of everyone's sight, and everything out of theirs. The next tick shows them
+/// what is around their new place.
+priv fn Game.vanish(mut game: Game, who: u64) {
+    let entity = game.players[who].entity
+    let packets = game.packets()
+    packets.remove_entities([entity])
+    game.send_to_watchers(entity, packets)
+    for player in mut game.players { let _ = player.sees.remove(entity) }
+    let seen = game.players[who].sees.items()
+    if !seen.is_empty() { game.players[who].out.remove_entities(seen) }
+    game.players[who].sees = []
+}

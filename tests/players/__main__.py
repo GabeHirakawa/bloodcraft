@@ -8,7 +8,7 @@ import sys
 import time
 
 from .client import wait_until_ready
-from .scenarios import BACKGROUND, SCENARIOS, Target, run_one
+from .scenarios import BACKGROUND, MODES, Scenario, Target, run_one
 
 
 def parse_address(text: str) -> Target:
@@ -17,7 +17,7 @@ def parse_address(text: str) -> Target:
     return Target(host.removeprefix("[").removesuffix("]") or "127.0.0.1", int(port))
 
 
-async def run(names: list[str], target: Target, wait: float) -> int:
+async def run(names: list[str], scenarios: dict[str, Scenario], target: Target, wait: float) -> int:
     failures = 0
     if wait and not await wait_until_ready(target.host, target.port, wait):
         print(f"FAIL the server did not answer within {wait:g} s")
@@ -26,7 +26,7 @@ async def run(names: list[str], target: Target, wait: float) -> int:
     async def report(name: str) -> None:
         nonlocal failures
         started = time.monotonic()
-        error = await run_one(name, target)
+        error = await run_one(scenarios[name], target)
         took = f"{time.monotonic() - started:.1f} s"
         if error is None:
             print(f"PASS {name} ({took})", flush=True)
@@ -46,15 +46,19 @@ async def run(names: list[str], target: Target, wait: float) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python3 -m tests.players", description=__doc__)
     parser.add_argument("server", nargs="?", default="127.0.0.1:25565", help="HOST:PORT (default: %(default)s)")
-    parser.add_argument("--only", action="append", choices=sorted(SCENARIOS), help="run one scenario; repeat for more")
+    parser.add_argument("--only", action="append", choices=sorted(name for scenarios in MODES.values() for name in scenarios), help="run one scenario; repeat for more")
+    parser.add_argument(
+        "--mode", choices=sorted(MODES), default="creative", help="the server's game mode, which decides what can be tested"
+    )
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
     parser.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="give the server time to start")
     options = parser.parse_args()
+    scenarios = MODES[options.mode]
     if options.list:
-        for name, check in SCENARIOS.items():
+        for name, check in scenarios.items():
             print(f"{name:24} {(check.__doc__ or '').splitlines()[0]}")
         return 0
-    return asyncio.run(run(options.only or list(SCENARIOS), parse_address(options.server), options.wait))
+    return asyncio.run(run(options.only or list(scenarios), scenarios, parse_address(options.server), options.wait))
 
 
 if __name__ == "__main__":

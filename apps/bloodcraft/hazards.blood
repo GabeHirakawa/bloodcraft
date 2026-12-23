@@ -1,0 +1,180 @@
+/// Places and blocks that hurt players: fire, water, walls, great depths and hard landings.
+namespace bloodcraft
+
+/// Boxes that only just touch a block are not in it.
+priv const TOUCH: f64 = 0.00001
+/// How long lava sets things on fire, in ticks.
+priv const LAVA_BURNS: i32 = 300
+
+/// What the blocks around a player do to them this tick.
+pub fn Game.meet_hazards(mut game: Game, who: u64) {
+    let position = game.players[who].position
+    if position.y < world.OVERWORLD_HEIGHT.min_y().to_f64() - 64.0 {
+        let _ = game.hurt_player(who, Damage { kind: gamedata.damage.OUT_OF_WORLD, amount: 4.0 })
+        return
+    }
+    if !(game.players[who].mode is .Survival | .Adventure) {
+        game.players[who].vitals.life.cool(FIRE_RESISTANCE_TICKS)
+        return
+    }
+    let kind = gamedata.entity.PLAYER
+    let body = physics.Body.at(position, kind.width().to_f64(), kind.height().to_f64())
+    let depth = body.depth(game.chunks, EYE_HEIGHT)
+    if game.is_in_wall(position) {
+        let _ = game.hurt_player(who, Damage { kind: gamedata.damage.IN_WALL, amount: 1.0 })
+    }
+    if game.players[who].vitals.life.breathe(depth.eyes_in_water) {
+        let packets = game.packets()
+        packets.entity_event(game.players[who].entity, .DrownParticles)
+        game.show_to_all(who, packets)
+        let _ = game.hurt_player(who, Damage { kind: gamedata.damage.DROWN, amount: 2.0 })
+    }
+    if depth.lava == 0.0 {
+        if game.players[who].vitals.life.burn() {
+            let _ = game.hurt_player(who, Damage { kind: gamedata.damage.ON_FIRE, amount: 1.0 })
+        }
+    } else {
+        game.players[who].vitals.life.ignite(LAVA_BURNS)
+        let _ = game.hurt_player(who, Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+    }
+    let in_flames = game.touch_blocks(who, body)
+    let burning = game.players[who].vitals.life.burning
+    if depth.water > 0.0 && depth.lava == 0.0 {
+        if burning > 0 {
+            game.play_sound(protocol.Sound {
+                sound: gamedata.sound.ENTITY_GENERIC_EXTINGUISH_FIRE
+                source: .Players
+                at: position
+                volume: 0.7
+                pitch: 1.6
+            })
+        }
+        game.players[who].vitals.life.cool(FIRE_RESISTANCE_TICKS)
+    } else if !in_flames && burning <= 0 {
+        game.players[who].vitals.life.cool(FIRE_RESISTANCE_TICKS)
+    }
+}
+
+/// Hurts the player with the blocks that they stand in or on. Answers whether there is fire.
+priv fn Game.touch_blocks(mut game: Game, who: u64, body: physics.Body) -> bool {
+    let box = physics.inflated(body.bounds(), world.Vec3 { x: -TOUCH, y: -TOUCH, z: -TOUCH })
+    let low = box.min.block()
+    let high = box.max.block()
+    let in_flames = false
+    for y in low.y..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let state = game.chunks.block(world.BlockPos { x, y, z }) ?? world.AIR
+                if state == world.AIR { continue }
+                let block = gamedata.block_of(state)
+                if block == gamedata.block.FIRE || block == gamedata.block.SOUL_FIRE { in_flames = true }
+                if harm_of(block, state) is .Some(damage) { let _ = game.hurt_player(who, damage) }
+            }
+        }
+    }
+    if in_flames { game.players[who].vitals.life.touch_fire() }
+    if game.players[who].on_ground && !game.players[who].posture.sneaking {
+        let floor = game.chunks.block(below(body.position)) ?? world.AIR
+        if gamedata.block_of(floor) == gamedata.block.MAGMA_BLOCK {
+            let _ = game.hurt_player(who, Damage { kind: gamedata.damage.HOT_FLOOR, amount: 1.0 })
+        }
+    }
+    in_flames
+}
+
+priv fn harm(kind: u16, amount: f32) -> Option<Damage> { .Some(Damage { kind, amount }) }
+
+/// What being inside a block does.
+priv fn harm_of(block: gamedata.Block, state: world.BlockState) -> Option<Damage> {
+    if block == gamedata.block.FIRE { return harm(gamedata.damage.IN_FIRE, 1.0) }
+    if block == gamedata.block.SOUL_FIRE { return harm(gamedata.damage.IN_FIRE, 2.0) }
+    if block == gamedata.block.CACTUS { return harm(gamedata.damage.CACTUS, 1.0) }
+    let is_soul = block == gamedata.block.SOUL_CAMPFIRE
+    if is_soul || block == gamedata.block.CAMPFIRE {
+        let is_lit = gamedata.property(state, "lit") == .Some("true")
+        return if is_lit { harm(gamedata.damage.CAMPFIRE, if is_soul { 2.0 } else { 1.0 }) } else { .None }
+    }
+    .None
+}
+
+/// The block that holds a body up, which may be a fence that reaches a little higher.
+priv fn below(feet: world.Vec3) -> world.BlockPos { world.Vec3 { y: feet.y - 0.2, ..feet }.block() }
+
+/// Whether the player's eyes are inside something solid.
+priv fn Game.is_in_wall(game: Game, position: world.Vec3) -> bool {
+    let eyes = world.Vec3 { y: position.y + EYE_HEIGHT, ..position }
+    let box = physics.box_at(eyes, gamedata.entity.PLAYER.width().to_f64() * 0.8, 0.000001)
+    let low = box.min.block()
+    let high = box.max.block()
+    for z in low.z..high.z + 1 {
+        for x in low.x..high.x + 1 {
+            let pos = world.BlockPos { x, y: low.y, z }
+            let facts = gamedata.facts(game.chunks.block(pos) ?? world.AIR)
+            if !facts.has(.Suffocates) { continue }
+            for i in 0..facts.collision.len() {
+                let part = physics.shifted(facts.collision.box_at(i), physics.corner(pos))
+                if physics.overlaps(part, box) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Counts how far a player fell and hurts them when they land. `moved` is the way of their last
+/// move, which ended where they are now.
+pub fn Game.fall(mut game: Game, who: u64, moved: world.Vec3) {
+    if moved.y < 0.0 { game.players[who].vitals.life.fallen -= moved.y }
+    let fallen = game.players[who].vitals.life.fallen
+    if fallen == 0.0 { return }
+    let position = game.players[who].position
+    let kind = gamedata.entity.PLAYER
+    let depth = physics.Body.at(position, kind.width().to_f64(), kind.height().to_f64())
+        .depth(game.chunks, EYE_HEIGHT)
+    let inside = gamedata.block_of(game.chunks.block(position.block()) ?? world.AIR)
+    if depth.water > 0.0 || gamedata.block_tag.FALL_DAMAGE_RESETTING.contains(inside.id) {
+        fallen = 0.0
+    } else if depth.lava > 0.0 {
+        fallen *= 0.5
+    }
+    game.players[who].vitals.life.fallen = fallen
+    if game.players[who].on_ground {
+        if fallen > 0.0 { game.land(who, fallen) }
+        fallen = 0.0
+    }
+    game.players[who].vitals.life.fallen = if moved.y > 0.0 { 0.0 } else { fallen }
+}
+
+priv fn Game.land(mut game: Game, who: u64, fallen: f64) {
+    if !(game.players[who].mode is .Survival | .Adventure) { return }
+    let floor = game.chunks.block(below(game.players[who].position)) ?? world.AIR
+    let block = gamedata.block_of(floor)
+    let is_spike = block == gamedata.block.POINTED_DRIPSTONE
+        && gamedata.property(floor, "vertical_direction") == .Some("up")
+        && gamedata.property(floor, "thickness") == .Some("tip")
+    let amount = if is_spike {
+        combat.fall_damage(fallen + 2.5, 2.0)
+    } else if gamedata.block_tag.BEDS.contains(block.id) {
+        combat.fall_damage(fallen * 0.5, 1.0)
+    } else {
+        combat.fall_damage(fallen, fall_share(block))
+    }
+    if amount == 0.0 { return }
+    game.play_sound(protocol.Sound {
+        sound: if amount > 4.0 { gamedata.sound.ENTITY_PLAYER_BIG_FALL } else { gamedata.sound.ENTITY_PLAYER_SMALL_FALL }
+        source: .Players
+        at: game.players[who].position
+    })
+    let kind = if is_spike { gamedata.damage.STALAGMITE } else { gamedata.damage.FALL }
+    let _ = game.hurt_player(who, Damage { kind, amount })
+}
+
+/// How much of a fall's damage a block lets through.
+priv fn fall_share(block: gamedata.Block) -> f64 {
+    if block == gamedata.block.SLIME_BLOCK || block == gamedata.block.POWDER_SNOW {
+        0.0
+    } else if block == gamedata.block.HAY_BLOCK || block == gamedata.block.HONEY_BLOCK {
+        0.2
+    } else {
+        1.0
+    }
+}

@@ -10,6 +10,7 @@ A package may depend only on packages above it in this table.
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
+| `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
@@ -145,6 +146,18 @@ by chunk, without a look at them all. `Entity` has what all kinds share; `What` 
 - `track_entities` sends moves at the pace that vanilla has for the kind. Set `needs_sync` when an
   entity changes course in a way that clients cannot guess, and `changed` when its data did.
 
+## Health and combat
+
+`pkg/combat` has the numbers and `apps/bloodcraft` applies them. `Life` is a body that can be hurt:
+health, absorption, air, fire, and the half second after a blow in which only a harder one counts.
+
+- Hurt a player with `Game.hurt_player(who, damage)`. It scales by difficulty, takes off armor and
+  enchantments, tires, pushes, tells everyone and kills. `Damage.kind` is one of `gamedata.damage`,
+  whose tags say what it passes through, so new dangers need no rules of their own.
+- `hazards.blood` finds what hurts on its own: falls, fire, lava, drowning, walls, the void.
+- Clients move their own players. A push from the server waits in `Vitals.push` until the end of the
+  tick and then goes to that player alone.
+
 ## Commands
 
 `pkg/command` reads a line and says what was typed; `apps/bloodcraft` acts on it. A `Tree` is built
@@ -200,7 +213,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
-| Mobs, items on the ground, combat | `entities.blood`, `dropped.blood`, `vitals.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in

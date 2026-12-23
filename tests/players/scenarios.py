@@ -23,11 +23,18 @@ class Target:
 
 
 Scenario = Callable[[Target], Awaitable[None]]
-SCENARIOS: dict[str, Scenario] = {}
+#: By the game mode that the server must give new players.
+MODES: dict[str, dict[str, Scenario]] = {"creative": {}, "survival": {}}
+SCENARIOS = MODES["creative"]
 
 
 def scenario(run: Scenario) -> Scenario:
     SCENARIOS[run.__name__] = run
+    return run
+
+
+def survival_scenario(run: Scenario) -> Scenario:
+    MODES["survival"][run.__name__] = run
     return run
 
 
@@ -303,13 +310,77 @@ async def stays_connected(target: Target) -> None:
         expect(player.received["play/keep_alive"] >= 2, f"{player.received['play/keep_alive']} keep-alives in 35 s")
 
 
+async def _face_off(attacker: Player, victim: Player) -> None:
+    """Puts one player a block and a half in front of the other, on open ground."""
+    await attacker.settle(1)
+    x, ground, z = _clearing(attacker)
+    await asyncio.gather(
+        attacker.walk_to(x + 0.5, ground + 1, z - 0.5, lands=True), victim.walk_to(x + 0.5, ground + 1, z + 1, lands=True)
+    )
+    # This client reads chunks slowly, and what happens in a fight waits behind them.
+    seen = -1
+    while seen != (seen := len(attacker.chunks) + len(victim.chunks)):
+        await victim.settle(1)
+
+
+@survival_scenario
+async def fist_fight(target: Target) -> None:
+    """A punch costs half a heart and pushes its victim; one right after it does nothing."""
+    async with target.player("fighter") as fighter, target.player("victim") as victim:
+        await _face_off(fighter, victim)
+        assert fighter.entity_id is not None and victim.entity_id is not None
+        await victim.wait_for(lambda: victim.vitals, "the first health")
+        expect(victim.vitals[-1][:2] == (20, 20), f"players start with {victim.vitals[-1]}")
+        victim.vitals.clear()
+        fighter.attack(victim.entity_id)
+        await victim.wait_for(lambda: victim.vitals, "the damage")
+        expect(victim.vitals[0][0] == 19, f"a punch left {victim.vitals[0][0]} health")
+        await victim.wait_for(lambda: victim.pushes, "the push")
+        x, y, z = victim.pushes[0]
+        expect(abs(x) < 0.001 and abs(y - 0.3608) < 0.001 and abs(z - 0.4) < 0.001, f"the push is {victim.pushes[0]}")
+        hit = (victim.entity_id, "player_attack", fighter.entity_id)
+        for player in (fighter, victim):
+            await player.wait_for(lambda: hit in player.hits, f"the hit; saw {player.hits}")
+        await victim.settle(0.1)
+        fighter.attack(victim.entity_id)
+        await victim.settle(0.3)
+        expect(victim.hits.count(hit) == 1, f"the hasty second punch counted: {victim.hits}")
+        await victim.wait_for(lambda: victim.vitals[-1][0] == 20, "a full stomach to heal the wound")
+        print(f"  health, food and saturation went {victim.vitals}")
+
+
+@survival_scenario
+async def death_and_return(target: Target) -> None:
+    """A long fall kills, everyone reads why, and the player comes back whole."""
+    async with target.player("watcher") as watcher, target.player("jumper") as jumper:
+        await _face_off(watcher, jumper)
+        find = lambda: next((e for e in watcher.entities.values() if e.uuid == jumper.uuid), None)
+        await watcher.wait_for(find, "the other player to appear")
+        assert jumper.position is not None
+        x, y, z = jumper.position
+        await jumper.walk_to(x, y + 9, z)
+        await jumper.walk_to(x, y, z, lands=True)
+        await jumper.wait_for(lambda: jumper.vitals[-1][0] == 14, f"a nine block fall to cost six health; got {jumper.vitals}")
+        await jumper.walk_to(x, y + 30, z, step=0.9)
+        await jumper.walk_to(x, y, z, step=0.9, lands=True)
+        await jumper.wait_for(lambda: jumper.deaths, "the death screen")
+        expect(jumper.vitals[-1][0] == 0, f"died with {jumper.vitals[-1]}")
+        expect(jumper.name in jumper.deaths[0], f"the death screen says {jumper.deaths}")
+        print(f"  the death screen says {jumper.deaths[0]!r}")
+        await watcher.wait_for(lambda: any(line.text == jumper.deaths[0] for line in watcher.chat), "the news of the death")
+        await watcher.wait_for(lambda: find() is None, "the body to vanish")
+        await jumper.respawn()
+        await jumper.wait_for(lambda: jumper.vitals[-1][:2] == (20, 20), "full health")
+        await watcher.wait_for(find, "the player to come back")
+
+
 #: Runs beside the others, since it mostly waits.
 BACKGROUND = {"stays_connected"}
 
 
-async def run_one(name: str, target: Target) -> BaseException | None:
+async def run_one(run: Scenario, target: Target) -> BaseException | None:
     try:
-        await asyncio.wait_for(SCENARIOS[name](target), 120)
+        await asyncio.wait_for(run(target), 120)
     except Exception as error:
         return error
     return None

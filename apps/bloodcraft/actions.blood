@@ -17,16 +17,16 @@ pub fn Game.handle(mut game: Game, who: u64, move packet: protocol.PlayPacket, n
         .Move(move_) => game.move_player(who, move_),
         .Input(input) => game.set_posture(who, protocol.Posture {
             sneaking: input.sneaking()
-            sprinting: game.players[who].posture.sprinting
+            ..game.players[who].posture
         }),
-        .SetSprinting(sprinting) => game.set_posture(who, protocol.Posture {
-            sneaking: game.players[who].posture.sneaking
-            sprinting
-        }),
+        .SetSprinting(sprinting) => {
+            game.set_posture(who, protocol.Posture { sprinting, ..game.players[who].posture })
+        }
         .SetFlying(flying) => {
             game.players[who].flying = flying && game.players[who].mode is .Creative | .Spectator
         }
         .Swing => {
+            game.players[who].vitals.rested = 0
             let packets = game.packets()
             packets.swing(game.players[who].entity, .Main)
             game.send_to_watchers(game.players[who].entity, packets)
@@ -46,22 +46,36 @@ pub fn Game.handle(mut game: Game, who: u64, move packet: protocol.PlayPacket, n
         .ChunkBatchReceived(rate) => game.players[who].view.answered(rate),
         .Settings(settings) => game.change_settings(who, move settings),
         .SelectSlot(slot) => {
-            game.players[who].slot = slot
+            if slot != game.players[who].slot {
+                game.players[who].slot = slot
+                game.players[who].vitals.rested = 0
+                game.stop_using(who)
+            }
             game.show_held_item(who)
         }
         .SetCreativeSlot { slot, item } => game.set_creative_slot(who, slot, item),
         .BlockAction { action, pos, sequence, .. } => game.break_block(who, action, pos, sequence),
         .UseItemOn(use_) => game.use_item_on(who, use_),
-        // Nothing to do yet: these need health, items on the ground or item use.
-        .Attack(_) | .DropItem(_) | .ReleaseItem | .SwapHands | .UseItem { .. } | .Respawn
-            | .Loaded | .Ignored(_) => (),
+        .Attack(entity) => game.attack(who, entity),
+        .UseItem { hand, sequence, rotation } => {
+            game.players[who].block_sequence = .Some(sequence)
+            game.players[who].rotation = rotation
+            game.use_item(who, hand)
+        }
+        .ReleaseItem => game.stop_using(who),
+        .Respawn => game.respawn(who),
+        .Loaded => game.players[who].vitals.loading = 0,
+        // Nothing to do yet.
+        .DropItem(_) | .SwapHands | .Ignored(_) => (),
     }
 }
 
 /// Clients move themselves, so this only refuses what no honest client does.
 priv fn Game.move_player(mut game: Game, who: u64, move_: protocol.Movement) {
     // What it sent before it heard of the teleport.
-    if game.players[who].teleport is .Some(_) { return }
+    if game.players[who].teleport is .Some(_) || game.players[who].vitals.life.is_dead() { return }
+    let was_on_ground = game.players[who].on_ground
+    game.players[who].on_ground = move_.on_ground
     if move_.position is .Some(asked) {
         let to = world.Vec3 {
             x: std.num.clamp(asked.x, -MAX_HORIZONTAL, MAX_HORIZONTAL)
@@ -76,16 +90,32 @@ priv fn Game.move_player(mut game: Game, who: u64, move_: protocol.Movement) {
             game.players[who].teleport_to(from_)
             return
         }
-        // Below the world there is nothing to land on.
-        if to.y < world.OVERWORLD_HEIGHT.min_y().to_f64() - 64.0 {
-            game.players[who].teleport_to(game.players[who].respawn ?? game.spawn)
-        } else {
-            game.players[who].position = to
-        }
+        game.players[who].position = to
+        game.players[who].moved = world.Vec3 { x, y, z }
+        game.players[who].moved_at = game.age
+        game.tire(who, was_on_ground)
+        game.fall(who, world.Vec3 { x, y, z })
     }
     if move_.rotation is .Some(rotation) { game.players[who].rotation = rotation }
-    game.players[who].on_ground = move_.on_ground
     game.update_view(who)
+}
+
+/// The hunger that the last move costs.
+priv fn Game.tire(mut game: Game, who: u64, was_on_ground: bool) {
+    let moved = game.players[who].moved
+    let sprints = game.players[who].posture.sprinting
+    if was_on_ground && !game.players[who].on_ground && moved.y > 0.0 {
+        // A jump.
+        game.players[who].vitals.rise = 0.42
+        game.players[who].exhaust(if sprints { 0.2 } else { 0.05 })
+    }
+    let distance = (moved.x * moved.x + moved.z * moved.z).sqrt().to_f32()
+    let inside = game.chunks.block(game.players[who].position.block()) ?? world.AIR
+    if gamedata.block_of(inside) == gamedata.block.WATER {
+        game.players[who].exhaust(distance * 0.01)
+    } else if game.players[who].on_ground && sprints {
+        game.players[who].exhaust(distance * 0.1)
+    }
 }
 
 priv fn Game.update_view(mut game: Game, who: u64) {
@@ -94,12 +124,12 @@ priv fn Game.update_view(mut game: Game, who: u64) {
     game.players[who].change_view(center, radius)
 }
 
-priv fn Game.set_posture(mut game: Game, who: u64, posture: protocol.Posture) {
+pub fn Game.set_posture(mut game: Game, who: u64, posture: protocol.Posture) {
     if game.players[who].posture == posture { return }
     game.players[who].posture = posture
     let entity = game.players[who].entity
     let packets = game.packets()
-    packets.posture(entity, posture)
+    packets.posture(entity, game.players[who].stance())
     game.send_to_watchers(entity, packets)
 }
 
