@@ -36,7 +36,8 @@ New players start in creative mode, or in survival with `--survival`.
 
 Mojang's session server confirms every player's account, and connections are encrypted. `--offline`
 turns both off and lets anyone join under any name, so use it only for tests and trusted networks.
-`--session-server URL` asks another server. Blood's cryptography has had no security audit yet.
+`--session-server URL` asks another server. `--max-players N` changes how many can play at once, 100
+unless you say otherwise. Blood's cryptography has had no security audit yet.
 
 ## Contributing
 

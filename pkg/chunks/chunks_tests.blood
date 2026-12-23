@@ -1,0 +1,297 @@
+namespace chunks
+
+priv const LOW: world.Height = world.Height { min_section: 0, sections: 4 }
+
+priv fn at(x: i32, z: i32) -> world.ChunkPos { .{ x, z } }
+
+/// Stone up to y 20.
+priv fn flat(pos: world.ChunkPos) -> Prepared {
+    let chunk = world.Chunk.empty(pos, LOW, gamedata.biome.PLAINS)
+    for y in 0..20i32 { for z in 0..16i32 { for x in 0..16i32 {
+        let _ = chunk.set_block(x, y, z, gamedata.state.STONE)
+    } } }
+    Prepared.from_generated(move chunk)
+}
+
+/// How many items the chests of each chunk hold.
+priv struct Chests { items: Map<world.ChunkPos, i32> }
+
+impl LiveData for Chests {
+    fn add_fields(data: Chests, pos: world.ChunkPos, mut fields: nbt.Compound) {
+        if data.items.get_cloned(pos) is .Some(count) { fields.insert("block_entities", .Int(count)) }
+    }
+    fn unloaded(mut data: Chests, pos: world.ChunkPos) { let _ = data.items.remove(pos) }
+}
+
+/// Does every job, as a worker would, with `disk` for the region files.
+priv fn work(mut map: ChunkMap, mut disk: Map<world.ChunkPos, anvil.SavedChunk>) {
+    while map.next_job() is .Some(job) {
+        match move job {
+            .Load { pos } => {
+                if disk.get_cloned(pos) is .Some(saved) {
+                    map.install(Prepared.from_saved(saved.clone()))
+                } else {
+                    map.install(flat(pos))
+                }
+            }
+            .Save { chunk } => {
+                let pos = chunk.chunk.pos
+                disk.insert(pos, move chunk)
+                map.saved(pos)
+            }
+        }
+    }
+}
+
+priv fn light_at(map: ChunkMap, kind: world.LightKind, pos: world.BlockPos) -> u8 {
+    let .Some(chunk) = map.get_view(pos.chunk()) else { return 99 }
+    chunk.light.at(kind, ((pos.y >> 4) + 1).to_u64(), world.cell_index(pos.x, pos.y, pos.z))
+}
+
+test "wanting a chunk loads its neighbors, and only it becomes ready" {
+    let map = ChunkMap.new(LOW)
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    assert map.loaded_count() == 9
+    assert map.take_ready() == [at(0, 0)]
+    assert map.is_ready(at(0, 0)) && !map.is_ready(at(1, 0))
+
+    map.want(at(1, 0))
+    work(mut map, mut disk)
+    assert map.loaded_count() == 12
+    assert map.take_ready() == [at(1, 0)]
+}
+
+test "chunks are kept while anyone needs them, and saved when they go" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    map.release(at(0, 0))
+    map.unload_unused(mut data)
+    assert map.loaded_count() == 9
+
+    map.release(at(0, 0))
+    map.unload_unused(mut data)
+    assert map.loaded_count() == 0
+    // They were just generated, so no save has them.
+    assert map.saves_left() == 9
+    work(mut map, mut disk)
+    assert map.saves_left() == 0 && disk.len() == 9
+
+    // Loaded again and not changed: there is nothing to save.
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    map.release(at(0, 0))
+    map.unload_unused(mut data)
+    assert map.saves_left() == 0
+}
+
+test "a chunk that is still being saved is loaded only after that" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    let pos = world.BlockPos { x: 3, y: 30, z: 3 }
+    let _ = map.set_block(pos, gamedata.state.DIRT)
+    map.release(at(0, 0))
+    map.unload_unused(mut data)
+    map.want(at(0, 0))
+    let first = map.next_job()
+    assert first is .Some(.Save { .. })
+    match move first {
+        .Some(.Save { chunk }) => {
+            let saved_pos = chunk.chunk.pos
+            disk.insert(saved_pos, move chunk)
+            map.saved(saved_pos)
+        }
+        _ => {}
+    }
+    work(mut map, mut disk)
+    assert map.block_at(pos) == .Some(gamedata.state.DIRT)
+}
+
+test "a request that nobody needs any more is dropped" {
+    let map = ChunkMap.new(LOW)
+    map.want(at(5, 5))
+    map.release(at(5, 5))
+    assert map.next_job() is .None
+    map.want(at(5, 5))
+    assert map.next_job() is .Some(.Load { .. })
+}
+
+test "a failed save is tried again and loses nothing" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    map.release(at(0, 0))
+    map.unload_unused(mut data)
+    let first = map.next_job()
+    match move first {
+        .Some(.Save { chunk }) => map.save_failed(move chunk)
+        _ => { assert false }
+    }
+    assert map.saves_left() == 8 && map.unsaved_left() == 1
+    work(mut map, mut disk)
+    assert disk.len() == 8
+    map.retry()
+    work(mut map, mut disk)
+    assert disk.len() == 9 && map.unsaved_left() == 0
+}
+
+test "a failed save does not come back after a newer one" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    let pos = at(0, 0)
+    map.want(pos)
+    work(mut map, mut disk)
+    data.items.insert(pos, 1)
+    map.save_next(9, data)
+    data.items.insert(pos, 2)
+    map.mark_unsaved(pos)
+    map.release(pos)
+    map.unload_unused(mut data)
+    // The first save of the chunk fails, and the second works.
+    let failed = false
+    while map.next_job() is .Some(job) {
+        let .Save { chunk } = move job else { continue }
+        let which = chunk.chunk.pos
+        if which == pos && !failed {
+            failed = true
+            map.save_failed(move chunk)
+        } else {
+            disk.insert(which, move chunk)
+            map.saved(which)
+        }
+    }
+    map.retry()
+    work(mut map, mut disk)
+    assert map.saves_left() == 0 && map.unsaved_left() == 0
+    let .Some(saved) = disk.get_cloned(pos) else { assert false; return }
+    assert saved.rest.get_view("block_entities") is .Some(.Int(count)) && count == 2
+}
+
+test "changing a block updates light over a border, the heightmap and the list of changes" {
+    let map = ChunkMap.new(LOW)
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    let _ = map.take_changes()
+    let before = map.get_view(at(1, 0)).is_some()
+    assert before
+
+    // In the wall between two chunks.
+    let lamp = world.BlockPos { x: 15, y: 20, z: 8 }
+    assert map.set_block(lamp, gamedata.state.GLOWSTONE) == .Some(world.AIR)
+    assert light_at(map, .Block, lamp) == 15
+    assert light_at(map, .Block, .{ x: 18, y: 20, z: 8 }) == 12
+    let .Some(chunk) = map.get_view(at(0, 0)) else { assert false; return }
+    assert chunk.heightmaps.at(.WorldSurface, 15, 8) == 21
+    assert chunk.version > 0
+
+    let changes = map.take_changes()
+    for pos in [at(0, 0), at(1, 0)] {
+        // The lamp lights sections 1 and 2, which are 2 and 3 when the one below the world counts.
+        assert changes.any { c => c.pos == pos && c.block_light & 0b1100 == 0b1100 }
+    }
+    for change in changes { assert change.blocks.len() == (if change.pos == at(0, 0) { 1 } else { 0 }) }
+    assert map.take_changes().is_empty()
+
+    assert map.set_block(lamp, world.AIR) == .Some(gamedata.state.GLOWSTONE)
+    assert light_at(map, .Block, .{ x: 18, y: 20, z: 8 }) == 0
+}
+
+test "blocks outside the dimension or the loaded chunks do not change" {
+    let map = ChunkMap.new(LOW)
+    assert map.set_block(.{ x: 0, y: 5, z: 0 }, gamedata.state.STONE) is .None
+    assert map.block_at(.{ x: 0, y: 5, z: 0 }) is .None
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    assert map.set_block(.{ x: 0, y: 64, z: 0 }, gamedata.state.STONE) is .None
+    assert map.set_block(.{ x: 0, y: -1, z: 0 }, gamedata.state.STONE) is .None
+    assert map.block_at(.{ x: 0, y: 64, z: 0 }) == .Some(world.AIR)
+    // Its light could reach chunks that are not loaded.
+    assert map.set_block(.{ x: 16, y: 5, z: 0 }, gamedata.state.DIRT) is .None
+    assert map.block_at(.{ x: 16, y: 5, z: 0 }) == .Some(gamedata.state.STONE)
+}
+
+test "saving now and then takes only changed chunks, and only once" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    map.save_next(4, data)
+    assert map.saves_left() == 4
+    map.save_next(100, data)
+    assert map.saves_left() == 9
+    map.save_next(100, data)
+    assert map.saves_left() == 9
+    work(mut map, mut disk)
+    let _ = map.set_block(.{ x: 1, y: 40, z: 1 }, gamedata.state.STONE)
+    map.save_next(100, data)
+    assert map.saves_left() == 1
+}
+
+test "data that the game keeps is saved as it was, and dropped with its chunk" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    let pos = at(0, 0)
+    map.want(pos)
+    work(mut map, mut disk)
+    data.items.insert(pos, 5)
+    map.save_next(100, data)
+    // Too late for the save above, so it has to be marked.
+    data.items.insert(pos, 6)
+    map.mark_unsaved(pos)
+    map.release(pos)
+    map.unload_unused(mut data)
+    assert data.items.len() == 0
+
+    map.want(pos)
+    work(mut map, mut disk)
+    assert map.take_field(pos, "block_entities") == .Some(.Int(6))
+    assert map.take_field(pos, "block_entities") is .None
+}
+
+test "a chunk that always changes does not keep the others from being saved" {
+    let map = ChunkMap.new(LOW)
+    let data = Chests { items: Map.new() }
+    let disk: Map<world.ChunkPos, anvil.SavedChunk> = Map.new()
+    map.want(at(0, 0))
+    work(mut map, mut disk)
+    for _ in 0..9 {
+        map.save_next(1, data)
+        for z in -1..=1i32 { for x in -1..=1i32 {
+            if disk.is_empty() { map.mark_unsaved(at(x, z)) }
+        } }
+    }
+    work(mut map, mut disk)
+    assert disk.len() == 9
+}
+
+test "a chunk that could not be read is asked for again, but only while someone needs it" {
+    let map = ChunkMap.new(LOW)
+    map.want(at(0, 0))
+    let first = map.next_job()
+    assert first is .Some(.Load { .. })
+    for _ in 0..8 { let _ = map.next_job() }
+    assert map.next_job() is .None
+    map.load_failed(at(1, 1))
+    assert map.next_job() is .None
+    map.retry()
+    assert map.next_job() is .Some(.Load { pos }) && pos == at(1, 1)
+    map.release(at(0, 0))
+    map.load_failed(at(1, 1))
+    map.retry()
+    assert map.next_job() is .None
+}

@@ -1,0 +1,75 @@
+/// LZ4 as Java's `LZ4BlockOutputStream` writes it, which servers with `region-file-compression=lz4` use.
+///
+/// The stream is a row of blocks. Each has a header of 21 bytes: "LZ4Block", a byte for the method, and
+/// the packed size, the unpacked size and a checksum as little-endian `u32`. An empty block ends it.
+namespace anvil
+
+priv const LZ4_HEADER: u64 = 21
+priv const LZ4_MAGIC: [u8; 8] = [76, 90, 52, 66, 108, 111, 99, 107]
+priv const LZ4_STORED: u8 = 0x10
+priv const LZ4_PACKED: u8 = 0x20
+
+/// Unpacks up to `max_out` bytes. The checksum is not checked, since the NBT inside is.
+priv fn unpack_lz4(data: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    // A stream that was cut off after a whole block has no empty block at its end.
+    while at < data.len {
+        if data.len - at < LZ4_HEADER || data[at..at + 8] != LZ4_MAGIC { fail .BadCompression }
+        let method = data[at + 8] & 0xF0
+        let packed = std.bytes.load_u32_le(data, at + 9).to_u64()
+        let unpacked = std.bytes.load_u32_le(data, at + 13).to_u64()
+        at += LZ4_HEADER
+        if unpacked == 0 { break }
+        if packed > data.len - at || unpacked > max_out - out.len() { fail .BadCompression }
+        let block = data[at..at + packed]
+        let end = out.len() + unpacked
+        match method {
+            LZ4_STORED => out.push_bytes(block)
+            LZ4_PACKED => unpack_lz4_block(block, end, mut out)?
+            _ => fail .BadCompression
+        }
+        if out.len() != end { fail .BadCompression }
+        at += packed
+    }
+    out
+}
+
+/// Unpacks one block onto the end of `out`, which must not grow past `end`. A match may reach back
+/// only into this block.
+priv fn unpack_lz4_block(data: [u8], end: u64, mut out: Vec<u8>) fails { Error } {
+    let start = out.len()
+    let at: u64 = 0
+    while at < data.len {
+        let token = data[at].to_u64()
+        at += 1
+        let literals = lz4_length(data, token >> 4, mut at)?
+        if literals > data.len - at || literals > end - out.len() { fail .BadCompression }
+        out.push_bytes(data[at..at + literals])
+        at += literals
+        // The last sequence has no match.
+        if at == data.len { return }
+
+        if data.len - at < 2 { fail .BadCompression }
+        let back = std.bytes.load_u16_le(data, at).to_u64()
+        at += 2
+        let length = lz4_length(data, token & 15, mut at)? + 4
+        if back == 0 || back > out.len() - start || length > end - out.len() { fail .BadCompression }
+        // The match may overlap what it writes, so this goes byte by byte.
+        let from = out.len() - back
+        for i in 0..length { out.push(out[from + i]) }
+    }
+}
+
+/// A length that goes on in more bytes when its four bits are full.
+priv fn lz4_length(data: [u8], bits: u64, mut at: u64) -> u64 fails { Error } {
+    let length = bits
+    if bits < 15 { return length }
+    loop {
+        if at >= data.len { fail .BadCompression }
+        let more = data[at]
+        at += 1
+        length += more.to_u64()
+        if more != 255 { return length }
+    }
+}

@@ -135,8 +135,12 @@ async def movement(target: Target) -> None:
         x, y, z = player.position
         old_center = player.chunk_center
         player.fly()
-        await player.walk_to(x, y + 40, z)
-        await player.walk_to(x + 33, y + 40, z, step=0.8)
+        columns = [(int((x + dx) // 1), int((z + dz) // 1)) for dx in range(-1, 36) for dz in (-1, 0, 1)]
+        await player.wait_for(lambda: all((cx >> 4, cz >> 4) in player.chunks for cx, cz in columns), "the way's chunks", 30)
+        # Spawn may lie at the foot of a mountain.
+        height = max(player.chunks[cx >> 4, cz >> 4].top(cx, cz) for cx, cz in columns) + 5
+        await player.walk_to(x, height, z, step=0.8)
+        await player.walk_to(x + 33, height, z, step=0.8)
         assert old_center is not None
         expected = (int((x + 33) // 16), old_center[1])
         await player.wait_for(lambda: player.chunk_center == expected, f"the view to centre on {expected}")
