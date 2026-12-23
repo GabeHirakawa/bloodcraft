@@ -1,0 +1,169 @@
+/// How fast the server runs: its tick rate, and time that stands still, goes in steps or races.
+namespace bloodcraft
+
+/// Ticks that `/tick query` looks back on.
+priv const REMEMBERED: u64 = 100
+priv const SECOND_NS: f64 = 1_000_000_000.0
+priv const MILLISECOND_NS: f64 = 1_000_000.0
+
+/// A race that `/tick sprint` started.
+@derive(Copy)
+priv struct Sprint {
+    ticks: u64
+    left: u64
+    spent_ns: u64
+    /// False for the tick in which the command ran, which is not one of them.
+    begun: bool
+    /// Whether time stood still before.
+    was_frozen: bool
+}
+
+pub struct Pace {
+    /// Ticks a second.
+    rate: f32
+    frozen: bool
+    /// Ticks that the world still does while it is frozen.
+    steps: u32
+    sprint: Option<Sprint>
+    /// How long the last ticks took, the newest at `next`, less one.
+    took: Vec<u64>
+    next: u64
+}
+
+pub fn Pace.new() -> Pace {
+    Pace {
+        rate: TICKS_PER_SECOND.to_f32(), frozen: false, steps: 0, sprint: .None
+        took: Vec.filled(REMEMBERED, 0u64), next: 0
+    }
+}
+
+/// From the start of a tick to the start of the next.
+pub fn Pace.tick_ns(pace: Pace) -> u64 { (SECOND_NS / pace.rate.to_f64()).to_u64() }
+
+/// Whether the next tick comes as soon as this one is done.
+pub fn Pace.is_racing(pace: Pace) -> bool { pace.sprint is .Some(_) }
+
+/// Whether the world does something in this tick. Players can always move.
+pub fn Pace.take_step(mut pace: Pace) -> bool {
+    let moves = !pace.frozen || pace.steps > 0
+    // Also in a race, or the rest of the steps would come after it.
+    if pace.steps > 0 { pace.steps -= 1 }
+    moves
+}
+
+/// Remembers how long a tick took. Ends a race after its last one.
+pub fn Game.finish_tick(mut game: Game, took_ns: u64) {
+    game.pace.took[game.pace.next] = took_ns
+    game.pace.next = (game.pace.next + 1) % REMEMBERED
+    let .Some(sprint) = game.pace.sprint else { return }
+    if !sprint.begun {
+        game.pace.sprint = .Some(Sprint { begun: true, ..sprint })
+        return
+    }
+    game.pace.sprint = .Some(Sprint { left: sprint.left - 1, spent_ns: sprint.spent_ns + took_ns, ..sprint })
+    if sprint.left == 1 { let _ = game.end_sprint(game.console_source()) }
+}
+
+/// Answers whether there was a race.
+priv fn Game.end_sprint(mut game: Game, source: Source) -> bool {
+    let .Some(sprint) = game.pace.sprint.take() else { return false }
+    let done = sprint.ticks - sprint.left
+    let spent_ms = std.f64.max(sprint.spent_ns.to_f64(), 1.0) / MILLISECOND_NS
+    let each = if done == 0 { game.pace.tick_ns().to_f64() / MILLISECOND_NS } else { spent_ms / done.to_f64() }
+    let rate = std.f64.min(done.to_f64() * 1000.0 / spent_ms, std.i32.MAX.to_f64()).to_i32()
+    game.report(source, protocol.Text.translated("commands.tick.sprint.report", [
+        protocol.Text.literal("$rate"), decimal(each, 2),
+    ]))
+    game.freeze(sprint.was_frozen)
+    true
+}
+
+priv fn Game.freeze(mut game: Game, frozen: bool) {
+    game.pace.frozen = frozen
+    let packets = game.packets()
+    packets.tick_rate(game.pace.rate, frozen)
+    for player in mut game.players { player.out.append(packets) }
+}
+
+priv fn Game.set_steps(mut game: Game, steps: u32) {
+    game.pace.steps = steps
+    let packets = game.packets()
+    packets.tick_steps(steps)
+    for player in mut game.players { player.out.append(packets) }
+}
+
+/// The pace for a player who just came.
+pub fn Pace.show(pace: Pace, mut out: protocol.Packets) {
+    out.tick_rate(pace.rate, pace.frozen)
+    out.tick_steps(pace.steps)
+}
+
+pub fn Game.command_tick(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let ticks: u32 = if stage.find("time") is .Some(value) && value is .Integer(chosen) { chosen.to_u32() } else { 1 }
+    if stage.said("query") {
+        game.tell_pace(source)
+    } else if stage.said("rate") {
+        game.pace.rate = fraction(stage, "rate", 20.0).to_f32()
+        game.freeze(game.pace.frozen)
+        game.report(source, protocol.Text.translated("commands.tick.rate.success", [decimal(game.pace.rate.to_f64(), 1)]))
+    } else if stage.said("step") && stage.said("stop") {
+        if game.pace.steps == 0 { fail Refusal.new("commands.tick.step.stop.fail") }
+        game.set_steps(0)
+        game.report(source, protocol.Text.translated("commands.tick.step.stop.success"))
+    } else if stage.said("step") {
+        if !game.pace.frozen { fail Refusal.new("commands.tick.step.fail") }
+        game.set_steps(ticks)
+        game.report(source, protocol.Text.translated("commands.tick.step.success", [protocol.Text.literal("$ticks")]))
+    } else if stage.said("sprint") && stage.said("stop") {
+        if !game.end_sprint(source) { fail Refusal.new("commands.tick.sprint.stop.fail") }
+        game.report(source, protocol.Text.translated("commands.tick.sprint.stop.success"))
+    } else if stage.said("sprint") {
+        let was_racing = game.pace.is_racing()
+        game.pace.sprint = .Some(Sprint {
+            ticks: ticks.to_u64(), left: ticks.to_u64(), spent_ns: 0, begun: false
+            was_frozen: game.pace.frozen
+        })
+        game.freeze(false)
+        if was_racing { game.report(source, protocol.Text.translated("commands.tick.sprint.stop.success")) }
+        game.report(source, protocol.Text.translated("commands.tick.status.sprinting"))
+    } else {
+        let freezes = stage.said("freeze")
+        if freezes {
+            let _ = game.end_sprint(source)
+            if game.pace.steps > 0 { game.set_steps(0) }
+        }
+        game.freeze(freezes)
+        game.report(source, protocol.Text.translated("commands.tick.status.${if freezes { "frozen" } else { "running" }}"))
+    }
+}
+
+priv fn milliseconds(ns: u64) -> protocol.Text { decimal(ns.to_f64() / MILLISECOND_NS, 1) }
+
+priv fn Game.tell_pace(mut game: Game, source: Source) {
+    let took = game.pace.took.clone()
+    took.sort()
+    let sum: u64 = 0
+    for ns in took { sum += ns }
+    let average = sum / REMEMBERED
+    let rate = decimal(game.pace.rate.to_f64(), 1)
+    if game.pace.is_racing() {
+        game.report(source, protocol.Text.translated("commands.tick.status.sprinting"))
+        game.report(source, protocol.Text.translated("commands.tick.query.rate.sprinting", [rate, milliseconds(average)]))
+    } else {
+        let state = if game.pace.frozen {
+            "frozen"
+        } else if average > game.pace.tick_ns() {
+            "lagging"
+        } else {
+            "running"
+        }
+        game.report(source, protocol.Text.translated("commands.tick.status.$state"))
+        game.report(source, protocol.Text.translated("commands.tick.query.rate.running", [
+            rate, milliseconds(average), milliseconds(game.pace.tick_ns()),
+        ]))
+    }
+    game.report(source, protocol.Text.translated("commands.tick.query.percentiles", [
+        milliseconds(took[REMEMBERED / 2]), milliseconds(took[REMEMBERED * 95 / 100])
+        milliseconds(took[REMEMBERED * 99 / 100]), protocol.Text.literal("$REMEMBERED")
+    ]))
+}

@@ -7,7 +7,9 @@ pub const TICKS_PER_SECOND: u64 = 20
 priv const OVERWORLD: str = "minecraft:overworld"
 
 /// Ticks between questions whether a client still answers.
-priv const PING_EVERY: u64 = 15 * TICKS_PER_SECOND
+priv const CHORES_MS: u64 = 50
+/// In milliseconds, since ticks can be short or long.
+priv const PING_EVERY: u64 = 15_000
 /// Ticks until the disk is asked again for what it refused.
 priv const RETRY_EVERY: u64 = 5 * TICKS_PER_SECOND
 /// Ticks between saves of the players and the state of the world.
@@ -61,9 +63,20 @@ pub struct Game {
     saved_clocks: Vec<anvil.Clock>
     biome_weather: terrain.BiomeWeather
     pub sleepers: Sleepers
-    /// Ticks since the world began.
+    /// Ticks since the world began, with those in which it was frozen. `time` leaves them out.
     age: u64
+    /// How many those were.
+    held: u64
+    pub pace: Pace
+    /// Counts for the chores that need not keep up with a race of `/tick sprint`: it grows with every
+    /// tick, but in a race only every `CHORES_MS`.
+    chores: u64
+    chores_ms: u64
+    /// When this tick began, by any clock that only goes forward.
+    clock_ms: u64
     next_entity: u32
+    /// The packet about recipes, the same for everyone.
+    recipes: protocol.Packets
 }
 
 pub fn Game.new(
@@ -72,6 +85,8 @@ pub fn Game.new(
     move access: admin.Access = admin.Access.new(),
     move properties: admin.Properties = admin.Properties.new(),
 ) -> Game {
+    let recipes = protocol.Packets.new(.Some(config.compression_threshold))
+    recipes.recipes()
     let WorldState { level, clocks, weather, rules, border } = move saved
     if !level.initialized {
         level.initialized = true
@@ -113,13 +128,20 @@ pub fn Game.new(
         age
         biome_weather: terrain.BiomeWeather.new()
         sleepers: Sleepers { active: 0, asleep: 0 }
+        held: 0
+        pace: Pace.new()
+        clock_ms: 0
+        chores: 0
+        chores_ms: 0
         next_entity: 1
+        recipes
     }
 }
 
 /// Advances the world by a twentieth of a second. `now_ms` is any clock that only goes forward.
 pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     game.age += 1
+    game.clock_ms = now_ms
     for message in move messages {
         match move message {
             .Joined(player) => game.await_save(move player),
@@ -132,18 +154,32 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
         }
     }
     game.tick_sleep()
-    game.tick_sky()
-    game.border.tick()
+    let has_chores = !game.pace.is_racing() || now_ms >= game.chores_ms + CHORES_MS
+    if has_chores {
+        game.chores += 1
+        game.chores_ms = now_ms
+    }
+    let moves = game.pace.take_step()
+    if moves {
+        game.tick_sky()
+        game.border.tick()
+    } else {
+        game.held += 1
+    }
     game.tick_players()
     game.tick_mining()
     // First, so that nothing lives on in chunks that everyone just left.
     for player in mut game.players { player.view.claim_chunks(mut game.chunks) }
     game.wake_entities()
-    game.tick_blocks()
-    game.spawn_mobs()
-    game.tick_entities()
-    game.tick_moving_blocks()
-    game.tick_machines()
+    if moves {
+        game.tick_blocks()
+        game.spawn_mobs()
+        game.tick_entities()
+        game.tick_moving_blocks()
+        game.tick_machines()
+    } else {
+        game.chunks.systems.containers.forget_kept()
+    }
     game.check_windows()
     game.send_block_changes()
     game.send_light_changes()
@@ -159,7 +195,8 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     }
     game.load_chunks()
     game.check_pings(now_ms)
-    game.save_and_unload()
+    if has_chores && game.chores % TICKS_PER_SECOND == 0 { game.send_time() }
+    if has_chores { game.save_and_unload() }
     game.flush()
 }
 
@@ -180,9 +217,9 @@ priv fn Game.load_chunks(mut game: Game) {
 priv fn Game.save_and_unload(mut game: Game) {
     game.mark_entities_unsaved(false)
     if game.autosaves { game.chunks.autosave() }
-    if game.age % RETRY_EVERY == 0 { game.chunks.retry() }
-    if game.age % UNLOAD_EVERY == 0 { game.chunks.unload() }
-    if game.autosaves && game.age % SAVE_EVERY == 0 { game.save_players_and_level() }
+    if game.chores % RETRY_EVERY == 0 { game.chunks.retry() }
+    if game.chores % UNLOAD_EVERY == 0 { game.chunks.unload() }
+    if game.autosaves && game.chores % SAVE_EVERY == 0 { game.save_players_and_level() }
 }
 
 /// Queues saves for everything that changed, as `/save-all` does.
@@ -360,10 +397,13 @@ priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.
     let entity = game.next_entity
     game.next_entity += 1
     let player = Player.new(
-        move who, entity, game.level.game_mode, game.spawn, config.view_distance, config.compression_threshold, game.age,
+        move who, entity, game.level.game_mode, game.spawn, config.view_distance, config.compression_threshold, game.clock_ms,
     )
     player.rotation = game.spawn_turn
-    if saved.take() is .Some(returning) { player.restore(returning) }
+    if saved.take() is .Some(returning) {
+        player.restore(returning)
+        if player.enchanting_seed == 0 { player.enchanting_seed = enchanting_seed(mut game.entities.random) }
+    }
     player.out.join(protocol.Join {
         entity
         dimensions: [OVERWORLD]
@@ -375,6 +415,7 @@ priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.
     })
     let place = player.position
     player.teleport_to(place)
+    player.out.append(game.recipes)
     player.out.append(game.surroundings(player))
     player.out.view_center(player.view.center)
 
@@ -416,6 +457,7 @@ pub fn Game.surroundings(game: Game, player: Player) -> protocol.Packets {
     out.difficulty(game.difficulty)
     out.select_slot(player.slot)
     out.default_spawn(OVERWORLD, game.spawn.block(), game.spawn_turn)
+    game.pace.show(mut out)
     game.show_sky(mut out)
     out.experience(player.vitals.progress, player.vitals.level, player.vitals.total_experience)
     out.wait_for_chunks()
@@ -498,12 +540,12 @@ priv fn Game.settle_guesses(mut game: Game) {
 priv fn Game.check_pings(mut game: Game, now_ms: u64) {
     for i in 0..game.players.len() {
         let ping = game.players[i].ping
-        if game.players[i].leaving || game.age - ping.sent_tick < PING_EVERY { continue }
+        if game.players[i].leaving || now_ms - ping.sent_ms < PING_EVERY { continue }
         if ping.waiting {
             game.kick(i, protocol.Text.translated("disconnect.timeout"))
             continue
         }
-        game.players[i].ping = Ping { sent_tick: game.age, sent_ms: now_ms, waiting: true, ..ping }
+        game.players[i].ping = Ping { sent_ms: now_ms, waiting: true, ..ping }
         game.players[i].out.keep_alive(now_ms)
     }
 }
@@ -520,6 +562,6 @@ priv fn Game.flush(mut game: Game) {
 }
 
 /// Ticks since the world began.
-pub fn Game.time(game: Game) -> i64 { game.age.to_i64() }
+pub fn Game.time(game: Game) -> i64 { (game.age - game.held).to_i64() }
 
 pub fn Game.view_distance(game: Game) -> u32 { game.config.view_distance }

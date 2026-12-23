@@ -1,0 +1,122 @@
+/// Which structures reach into a chunk, and putting their blocks into the land.
+namespace terrain
+
+/// How far from its first chunk a structure can reach, in chunks.
+const START_REACH: i32 = 8
+
+/// The buildings of one structure that reach into a chunk, or near enough to shape its ground.
+priv struct StructurePart {
+    kind: u32
+    /// The middle of the whole structure, at the height of its first building.
+    middle: world.BlockPos
+    pieces: Vec<StructurePiece>
+}
+
+/// What reaches into the chunk at `pos`, by the structures' first chunks.
+priv fn parts_near(t: WorldGenerator, pool: Vec<std.sync.Mutex<PoolBucket>>, mut s: Scratch, pos: world.ChunkPos) -> Vec<StructurePart> {
+    let parts: Vec<StructurePart> = []
+    let sets = t.structures.sets
+    let first: Vec<world.ChunkPos> = []
+    for i in 0..sets.len() {
+        if sets[i].members.is_empty() { continue }
+        for from in chosen_chunks(sets, i.to_u32(), t.seed, pos, START_REACH) { if !first.contains(from) { first.push(from) } }
+    }
+    first.sort_by_key { from => (from.x, from.z) }
+    for from in first {
+        pool[POOL_BUCKETS * 2 + chunk_bucket(from, POOL_BUCKETS)].with { mut bucket => {
+            let entry = take_entry(mut bucket.starts, from) ?? PoolEntry { pos: from, item: starts_in(t, mut s, from), uses: 0 }
+            add_parts(entry.item, pos, mut parts)
+            keep_entry(mut bucket.starts, move entry, std.u32.MAX)
+        } }
+    }
+    parts
+}
+
+priv fn add_parts(starts: Vec<StructureStart>, pos: world.ChunkPos, mut parts: Vec<StructurePart>) {
+    let columns = Bounds {
+        min: world.BlockPos { x: pos.x * 16, y: 0, z: pos.z * 16 }, max: world.BlockPos { x: pos.x * 16 + 15, y: 0, z: pos.z * 16 + 15 }
+    }
+    for start in starts {
+        if !start.bounds.touches_columns(columns) { continue }
+        let first = start.pieces[0].bounds
+        let middle = world.BlockPos {
+            x: first.min.x + (first.max.x - first.min.x + 1) / 2, y: first.min.y, z: first.min.z + (first.max.z - first.min.z + 1) / 2
+        }
+        let near = columns.grown(BEARD_REACH)
+        let pieces: Vec<StructurePiece> = []
+        for piece in start.pieces { if piece.bounds.touches_columns(near) { pieces.push(piece.clone()) } }
+        parts.push(StructurePart { kind: start.kind, middle, pieces })
+    }
+}
+
+/// Puts a structure's blocks into the chunk in the middle of `land`, but not into those around it.
+priv fn place_structure(all: Structures, part: StructurePart, mut land: Region, mut r: Random) {
+    let corner = moved(land.lowest(), 16, 1, 16)
+    // Nothing goes into the lowest layer of the world.
+    let chunk = Bounds { min: corner, max: moved(corner, 15, land.height.sections.to_i32() * 16 - 2, 15) }
+    for piece in part.pieces {
+        if !piece.bounds.touches(chunk) { continue }
+        let takes_water = if all.kinds[part.kind.to_u64()].plan is .Jigsaw { plan } { plan.takes_water } else { true }
+        let _ = place_element(all, piece.element, piece, part.middle, takes_water, chunk, mut land, mut r)
+    }
+}
+
+priv fn place_element(
+    all: Structures, element: u32, piece: StructurePiece, middle: world.BlockPos, takes_water: bool, chunk: Bounds,
+    mut land: Region, mut r: Random,
+) -> bool {
+    let e = all.elements[element.to_u64()]
+    match e.kind {
+        .Nothing => true
+        .Building { template, processors, skips_air, takes_water: own, .. } => {
+            let rules = PiecePlacing { middle, follows_ground: e.follows_ground, skips_air, takes_water: own ?? takes_water }
+            let how = Placing { stance: Stance { turn: piece.turn }, min: chunk.min, max: chunk.max, piece: .Some(rules) }
+            place_template(all.templates[template.to_u64()], how, processors, mut land, mut r, piece.at)
+        }
+        .Feature { planting } => if planting is .Some(p) { place_planting(p, [], mut land, mut r, piece.at) } else { false }
+        .Several { parts } => {
+            for part in parts { if !place_element(all, part, piece, middle, takes_water, chunk, mut land, mut r) { return false } }
+            true
+        }
+    }
+}
+
+/// The structures that start in the chunk at `pos`, one for each set at most.
+priv fn starts_in(t: WorldGenerator, mut s: Scratch, pos: world.ChunkPos) -> Vec<StructureStart> {
+    let starts: Vec<StructureStart> = []
+    let sets = t.structures.sets
+    for i in 0..sets.len() {
+        if sets[i].members.is_empty() || chosen_chunks(sets, i.to_u32(), t.seed, pos, 0).is_empty() { continue }
+        if start_of_set(t, mut s, sets[i], pos) is .Some(start) { starts.push(move start) }
+    }
+    starts
+}
+
+/// Tries the structures of a set in a drawn order until one suits the place.
+priv fn start_of_set(t: WorldGenerator, mut s: Scratch, set: StructureSet, pos: world.ChunkPos) -> Option<StructureStart> {
+    let options = set.members.clone()
+    let total = set.total
+    let r = Random.legacy(0)
+    r.set_large_feature_seed(t.seed, pos.x, pos.z)
+    while !options.is_empty() {
+        let index: u64 = 0
+        if set.members.len() > 1 {
+            let left = r.next_below(total)
+            for (weight, _) in options {
+                left -= weight
+                if left < 0 { break }
+                index += 1
+            }
+        }
+        let (weight, kind) = options[index]
+        match t.structures.kinds[kind.to_u64()].plan {
+            // Whether it would suit the place is not known, so nothing takes its turn.
+            .Unknown => return .None
+            .Never => {}
+            .Jigsaw { plan } => if plan_jigsaw(t, mut s, kind, plan, pos) is .Some(start) { return .Some(start) }
+        }
+        let _ = options.try_remove(index)
+        total -= weight
+    }
+    .None
+}

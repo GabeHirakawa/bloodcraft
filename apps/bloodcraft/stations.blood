@@ -1,0 +1,207 @@
+/// Blocks that work only while someone uses them: crafting tables, anvils, looms and the like.
+/// Their windows hold the items, and give them back on closing.
+namespace bloodcraft
+
+/// How often an anvil suffers from its use.
+priv const ANVIL_WEAR: f32 = 0.12
+
+/// Opens the window of a station. False if the block is none.
+pub fn Game.open_station(mut game: Game, who: u64, pos: world.BlockPos, block: gamedata.Block) -> bool {
+    let (menu, kind, title): (menus.MenuKind, u16, str) = if block == gamedata.block.CRAFTING_TABLE {
+        (.Crafting, gamedata.menu.CRAFTING, "container.crafting")
+    } else if block == gamedata.block.ENCHANTING_TABLE {
+        (.Enchanting, gamedata.menu.ENCHANTMENT, "container.enchant")
+    } else if gamedata.block_tag.ANVIL.contains(block.id) {
+        (.Anvil, gamedata.menu.ANVIL, "container.repair")
+    } else if block == gamedata.block.GRINDSTONE {
+        (.Grindstone, gamedata.menu.GRINDSTONE, "container.grindstone_title")
+    } else if block == gamedata.block.SMITHING_TABLE {
+        (.Smithing, gamedata.menu.SMITHING, "container.upgrade")
+    } else if block == gamedata.block.STONECUTTER {
+        (.Stonecutter, gamedata.menu.STONECUTTER, "container.stonecutter")
+    } else if block == gamedata.block.LOOM {
+        (.Loom, gamedata.menu.LOOM, "container.loom")
+    } else if block == gamedata.block.CARTOGRAPHY_TABLE {
+        (.Cartography, gamedata.menu.CARTOGRAPHY_TABLE, "container.cartography_table")
+    } else {
+        return false
+    }
+    game.open_window(who, menu, kind, protocol.Text.translated(title).to_nbt(), .Station(pos))
+    true
+}
+
+/// Whether `block` is what a station's window belongs to. An anvil may be more damaged than before.
+pub fn is_station_of(kind: menus.MenuKind, block: gamedata.Block) -> bool {
+    match kind {
+        .Crafting => block == gamedata.block.CRAFTING_TABLE,
+        .Enchanting => block == gamedata.block.ENCHANTING_TABLE,
+        .Anvil => gamedata.block_tag.ANVIL.contains(block.id),
+        .Grindstone => block == gamedata.block.GRINDSTONE,
+        .Smithing => block == gamedata.block.SMITHING_TABLE,
+        .Stonecutter => block == gamedata.block.STONECUTTER,
+        .Loom => block == gamedata.block.LOOM,
+        .Cartography => block == gamedata.block.CARTOGRAPHY_TABLE,
+        _ => false,
+    }
+}
+
+/// A new seed for `Player.enchanting_seed`, so that tables offer something else.
+pub fn enchanting_seed(mut random: std.rand.Rng) -> i32 { (random.next() >> 32).to_i32() }
+
+/// Call this after a click in a station's window.
+pub fn Game.settle_station(mut game: Game, who: u64, pos: world.BlockPos) {
+    let kind = game.players[who].window.menu.kind
+    if kind is .Enchanting { return game.update_offers(who, pos) }
+    let done = game.players[who].window.menu.take_deeds()
+    if done.made == 0 { return }
+    match kind {
+        .Anvil => {
+            if !(game.players[who].mode is .Creative) { game.lose_levels(who, done.levels) }
+            for _ in 0..done.made { game.wear_anvil(who, pos) }
+        }
+        .Grindstone => {
+            if done.experience > 0 {
+                let half = (done.experience + 1) / 2
+                game.drop_experience(pos, half + game.entities.random.below(half.to_u64()).to_u32())
+            }
+            game.show_event(pos, 1042)
+        }
+        .Smithing => game.show_event(pos, 1044),
+        .Stonecutter => game.play_block_sound(pos, gamedata.sound.UI_STONECUTTER_TAKE_RESULT, 1.0, 1.0, .None),
+        .Loom => game.play_block_sound(pos, gamedata.sound.UI_LOOM_TAKE_RESULT, 1.0, 1.0, .None),
+        .Cartography => game.play_block_sound(pos, gamedata.sound.UI_CARTOGRAPHY_TABLE_TAKE_RESULT, 1.0, 1.0, .None),
+        _ => (),
+    }
+}
+
+/// Has everyone near hear one of the numbered sounds that clients know.
+priv fn Game.show_event(mut game: Game, pos: world.BlockPos, event: i32) {
+    let packets = game.packets()
+    packets.level_event(event, pos, 0)
+    game.send_to_viewers(pos.chunk(), packets)
+}
+
+priv fn Game.update_offers(mut game: Game, who: u64, pos: world.BlockPos) {
+    let shelves = game.count_shelves(pos)
+    let seed = game.players[who].enchanting_seed
+    let item = game.players[who].window.menu.slots[menus.ENCHANTED_SLOT].clone()
+    game.players[who].window.offers = menus.Offers.of(item, shelves, seed)
+}
+
+/// The bookshelves two blocks away from an enchanting table, with nothing between.
+pub fn Game.count_shelves(game: Game, table: world.BlockPos) -> u32 {
+    let count: u32 = 0
+    for y in 0i32..2 {
+        for z in -2i32..3 {
+            for x in -2i32..3 {
+                if x != 2 && x != -2 && z != 2 && z != -2 { continue }
+                let shelf = game.block_at(world.BlockPos { x: table.x + x, y: table.y + y, z: table.z + z })
+                let between = game.block_at(world.BlockPos { x: table.x + x / 2, y: table.y + y, z: table.z + z / 2 })
+                if shelf is .Some(block) && gamedata.block_tag.ENCHANTMENT_POWER_PROVIDER.contains(block.id)
+                    && between is .Some(gap) && gamedata.block_tag.ENCHANTMENT_POWER_TRANSMITTER.contains(gap.id)
+                {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+/// A button in a window, such as an offer of an enchanting table or a stone to cut.
+pub fn Game.press_button(mut game: Game, who: u64, window: u32, button: u32) {
+    if window != game.players[who].window.number || game.players[who].mode is .Spectator { return }
+    if !game.window_stands(who) { return }
+    let .Station(pos) = game.players[who].window.source else { return }
+    if game.players[who].window.menu.kind is .Enchanting {
+        if button < 3 { game.enchant(who, pos, button) }
+    } else {
+        game.players[who].window.menu.pick(button)
+    }
+}
+
+priv fn Game.enchant(mut game: Game, who: u64, pos: world.BlockPos, which: u32) {
+    let is_creative = game.players[who].mode is .Creative
+    let offers = game.players[who].window.offers
+    let needed = offers.list[which.to_u64()].levels
+    let .Some(stack) = game.players[who].window.menu.slots[menus.ENCHANTED_SLOT].clone() else { return }
+    let lapis: u32 = match game.players[who].window.menu.slots[menus.LAPIS_SLOT] {
+        .Some(there) => there.count.to_u32(),
+        .None => 0,
+    }
+    // The third offer costs three levels and three pieces, but asks for the levels that it shows.
+    let price = which + 1
+    let level = game.players[who].vitals.level
+    if needed == 0 || !is_creative && (lapis < price || level < price || level < needed) { return }
+    let enchanted = stack.clone()
+    offers.apply(mut enchanted, which.to_u64(), game.players[who].enchanting_seed)
+    if enchanted == stack { return }
+    game.players[who].window.menu.slots[menus.ENCHANTED_SLOT] = .Some(enchanted)
+    game.lose_levels(who, price)
+    game.players[who].enchanting_seed = enchanting_seed(mut game.entities.random)
+    if !is_creative { let _ = items.take_from(mut game.players[who].window.menu.slots[menus.LAPIS_SLOT], price.to_u8()) }
+    game.update_offers(who, pos)
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.BLOCK_ENCHANTMENT_TABLE_USE
+        source: .Blocks
+        at: physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+        volume: 1.0
+        pitch: game.entities.random.range_f64(0.9, 1.0).to_f32()
+    })
+}
+
+/// The name field of an anvil.
+pub fn Game.rename_item(mut game: Game, who: u64, name: str) {
+    if game.players[who].mode is .Spectator || !game.window_stands(who) { return }
+    let owner = game.players[who].owner()
+    game.players[who].window.menu.rename(name, owner)
+}
+
+/// The sound of an anvil, and perhaps a crack.
+priv fn Game.wear_anvil(mut game: Game, who: u64, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let suffers = !(game.players[who].mode is .Creative) && game.entities.random.unit_f32() < ANVIL_WEAR
+    let block = gamedata.block_of(state)
+    let breaks = suffers && block == gamedata.block.DAMAGED_ANVIL
+    if breaks {
+        let _ = game.change_block(pos, world.AIR)
+    } else if suffers {
+        let next = if block == gamedata.block.ANVIL { gamedata.block.CHIPPED_ANVIL } else { gamedata.block.DAMAGED_ANVIL }
+        let facing = gamedata.property(state, "facing") ?? "north"
+        let worn = gamedata.with_property(next.default_state(), "facing", facing) ?? next.default_state()
+        let _ = game.change_block(pos, worn)
+    }
+    let packets = game.packets()
+    packets.anvil_used(pos, breaks)
+    game.send_to_viewers(pos.chunk(), packets)
+}
+
+/// The numbers that an enchanting table's window shows, in the order of the protocol.
+priv fn offer_numbers(offers: menus.Offers, seed: i32) -> Vec<u16> {
+    // The seed picks the strange letters. Clients get the lower half of it.
+    let numbers = [offer.levels.to_u16() for offer in offers.list]
+    numbers.push((seed.to_u32() & 0xFFFF).to_u16())
+    let nothing: u16 = 0xFFFF
+    for offer in offers.list { numbers.push(if offer.clue is .Some(clue) { clue.id } else { nothing }) }
+    for offer in offers.list { numbers.push(if offer.clue is .Some(clue) { clue.level.to_u16() } else { nothing }) }
+    numbers
+}
+
+/// The numbers that a player's window shows besides its slots.
+pub fn Game.window_numbers(game: Game, who: u64) -> Vec<u16> {
+    let Window { source, offers, .. } = game.players[who].window
+    match game.players[who].window.menu.kind {
+        .Enchanting => return offer_numbers(offers, game.players[who].enchanting_seed),
+        .Anvil => return [std.num.min(game.players[who].window.menu.work.price, 0x7FFF).to_u16()],
+        .Smithing => return [if game.players[who].window.menu.is_mismatched() { 1 } else { 0 }],
+        .Stonecutter | .Loom => return [game.players[who].window.menu.picked()],
+        _ => (),
+    }
+    let .Block(pos) = source else { return [] }
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return [] }
+    match storage.machine {
+        .None | .Hopper(_) => [],
+        .Furnace(furnace) => [each.to_u16() for each in furnace.numbers()],
+        .BrewingStand(stand) => [each.to_u16() for each in stand.numbers()],
+    }
+}
