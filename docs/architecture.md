@@ -16,6 +16,7 @@ A package may depend only on packages above it in this table.
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
+| `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
@@ -108,6 +109,18 @@ server and the official one. Older or newer saves are refused with `WrongVersion
   players and the files in `data`.
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
+
+## Loaded chunks
+
+The game task owns a `ChunkMap` for each dimension. `want` and `release` follow what players see.
+`next_job` gives work for the workers: `Load` a chunk with `anvil.load_chunk`, or generate it, and
+`install` the `Prepared` result; `Save` one with `anvil.save_chunk`. Change blocks only with `set_block`,
+which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
+`take_changes`. Systems that keep part of a chunk in their own form, such as containers, take it out with
+`take_field` and give it back through `LiveData`.
+
+A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
+chunks go to players and take changes.
 
 ## Item stacks
 

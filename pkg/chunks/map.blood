@@ -1,0 +1,382 @@
+/// The game task owns a `ChunkMap` for each dimension and never waits for a disk. It says which chunks
+/// it wants, hands the resulting `Job`s to workers, and installs what they give back.
+namespace chunks
+
+/// A chunk in memory. Its light and heightmaps are right for its blocks.
+pub struct Loaded {
+    pub chunk: world.Chunk
+    pub heightmaps: world.Heightmaps
+    pub light: world.ChunkLight
+    /// What the save holds besides; see `anvil.SavedChunk`.
+    pub rest: nbt.Compound
+    pub section_rest: Vec<nbt.Compound>
+    /// Whether it differs from what was last handed out to be saved.
+    priv unsaved: bool
+    /// Goes up with every change to blocks or light. A packet that was encoded from an older version is
+    /// out of date.
+    pub version: u32
+    /// How many chunks of the nine around it, itself included, are loaded.
+    priv around: u8
+    priv changes: Changes
+}
+
+/// What changed in a chunk since `take_changes`.
+pub struct Changes {
+    pub pos: world.ChunkPos
+    /// Every changed block. One that changed twice is there twice.
+    pub blocks: Vec<world.BlockPos> = []
+    /// A bit for each section of `ChunkLight` whose light changed, the lowest section first.
+    pub sky_light: u64 = 0
+    pub block_light: u64 = 0
+}
+
+/// Work for a worker.
+pub enum Job {
+    /// Load this chunk, or generate it if it was never saved. Answer with `install` or `load_failed`.
+    Load { pos: world.ChunkPos }
+    /// Save this chunk. Answer with `saved` or `save_failed`. Saves of one chunk have to run in order.
+    Save { chunk: anvil.SavedChunk }
+}
+
+/// Data of a chunk that the game keeps in its own form while the chunk is loaded, such as chests and
+/// scheduled ticks. The game takes it out with `take_field` when the chunk is ready.
+pub trait LiveData {
+    /// Adds the fields to save with the chunk at `pos`, under the names they have in Minecraft's saves.
+    fn add_fields(data: Self, pos: world.ChunkPos, mut fields: nbt.Compound);
+    /// The chunk at `pos` was unloaded, after `add_fields` if it had changes.
+    fn unloaded(mut data: Self, pos: world.ChunkPos);
+}
+
+pub struct ChunkMap {
+    priv height: world.Height
+    priv loaded: Vec<Loaded>
+    priv slots: Map<world.ChunkPos, u64>
+    /// How many times each chunk is needed, by a player or as a neighbor.
+    priv needs: Map<world.ChunkPos, u32>
+    priv loading: Set<world.ChunkPos>
+    /// Saves under way for each chunk. Until they are done, the disk holds old data.
+    priv saving: Map<world.ChunkPos, u32>
+    /// Chunks that the disk gave trouble with, until `retry`: what it did not take, each once and no
+    /// longer loaded, and what it did not give.
+    priv refused: Vec<anvil.SavedChunk>
+    priv unread: Vec<world.ChunkPos>
+    priv jobs: std.VecDeque<Job>
+    priv ready: Vec<world.ChunkPos>
+    /// Chunks whose `changes` are not empty.
+    priv changed: Vec<world.ChunkPos>
+    /// The slots of the nine chunks around `near`, or `NOT_LOADED`. Light looks blocks up millions of
+    /// times, always close to one chunk, so it must not search a map for each.
+    priv near: world.ChunkPos
+    priv near_slots: [u64; 9]
+    /// Where `save_next` goes on, so that every chunk gets its turn.
+    priv next_save: u64
+}
+
+priv const NOT_LOADED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub fn ChunkMap.new(height: world.Height) -> ChunkMap
+    requires height.sections <= 62
+{
+    ChunkMap {
+        height,
+        loaded: [],
+        slots: Map.new(),
+        needs: Map.new(),
+        loading: Set.new(),
+        saving: Map.new(),
+        refused: [],
+        unread: [],
+        jobs: std.VecDeque.new(),
+        ready: [],
+        changed: [],
+        near: .{ x: 0, z: 0 },
+        near_slots: [NOT_LOADED; 9],
+        next_save: 0,
+    }
+}
+
+pub fn ChunkMap.height(map: ChunkMap) -> world.Height { map.height }
+
+pub fn ChunkMap.loaded_count(map: ChunkMap) -> u64 { map.loaded.len() }
+
+pub fn ChunkMap.get_view(map: ChunkMap, pos: world.ChunkPos) -> Option<view Loaded> from { map } {
+    let .Some(slot) = map.slots.index_of_opt(pos) else { return .None }
+    .Some(map.loaded[map.slots.values_view()[slot]])
+}
+
+/// Whether `pos` and all its neighbors are loaded, so that its light is final and it can be sent.
+pub fn ChunkMap.is_ready(map: ChunkMap, pos: world.ChunkPos) -> bool {
+    let .Some(chunk) = map.get_view(pos) else { return false }
+    chunk.around == 9
+}
+
+/// Asks for the chunk at `pos` to be loaded and made ready. Call once for each player who sees it, the
+/// nearest chunks first, and `release` later.
+pub fn ChunkMap.want(mut map: ChunkMap, pos: world.ChunkPos) {
+    map.need(pos)
+    for i in 0..9u64 { if i != 4 { map.need(neighbor(pos, i)) } }
+}
+
+/// Takes back one `want`. The chunk stays until `unload_unused`.
+pub fn ChunkMap.release(mut map: ChunkMap, pos: world.ChunkPos) {
+    for i in 0..9u64 {
+        let at = neighbor(pos, i)
+        let left = map.needs.get_cloned(at) ?? 0
+        if left > 1 { map.needs.insert(at, left - 1) } else { let _ = map.needs.remove(at) }
+    }
+}
+
+priv fn ChunkMap.need(mut map: ChunkMap, pos: world.ChunkPos) {
+    map.needs.insert(pos, (map.needs.get_cloned(pos) ?? 0) + 1)
+    map.request(pos)
+}
+
+/// Has `pos` loaded unless it is loaded, on its way, or still being saved.
+priv fn ChunkMap.request(mut map: ChunkMap, pos: world.ChunkPos) {
+    if map.slots.contains(pos) || map.loading.contains(pos) || map.saving.contains(pos) { return }
+    map.loading.insert(pos)
+    map.jobs.push_back(.Load { pos })
+}
+
+/// The next piece of work, or `.None`. Skips chunks that nobody needs any more.
+pub fn ChunkMap.next_job(mut map: ChunkMap) -> Option<Job> {
+    loop {
+        let .Some(job) = map.jobs.pop_front() else { return .None }
+        if job is .Load { pos } {
+            if !map.needs.contains(pos) {
+                let _ = map.loading.remove(pos)
+                continue
+            }
+        }
+        return .Some(move job)
+    }
+}
+
+/// Adds a chunk that a worker loaded or generated. `is_new` says that no save has it yet.
+pub fn ChunkMap.install(mut map: ChunkMap, move prepared: Prepared) {
+    let pos = prepared.chunk.pos
+    let _ = map.loading.remove(pos)
+    if map.slots.contains(pos) { return }
+    let Prepared { chunk, heightmaps, light: lit, rest, section_rest, is_new } = move prepared
+    map.slots.insert(pos, map.loaded.len())
+    map.loaded.push(Loaded {
+        chunk, heightmaps, light: lit, rest, section_rest,
+        unsaved: is_new, version: 0, around: 0, changes: Changes { pos },
+    })
+    map.go_near(pos)
+    let height = map.height
+    light.join_chunk(mut map, pos, height)
+
+    let around: u8 = 0
+    for i in 0..9u64 {
+        let slot = map.near_slots[i]
+        if slot == NOT_LOADED { continue }
+        around += 1
+        if i == 4 { continue }
+        map.loaded[slot].around += 1
+        if map.loaded[slot].around == 9 { map.ready.push(neighbor(pos, i)) }
+    }
+    map.loaded[map.near_slots[4]].around = around
+    if around == 9 { map.ready.push(pos) }
+}
+
+/// A `Load` job failed, and the chunk may be on the disk all the same. `retry` asks for it again.
+pub fn ChunkMap.load_failed(mut map: ChunkMap, pos: world.ChunkPos) { map.unread.push(pos) }
+
+/// Chunks that became ready since the last call.
+pub fn ChunkMap.take_ready(mut map: ChunkMap) -> Vec<world.ChunkPos> { std.mem.replace(mut map.ready, []) }
+
+/// The block at `pos`: air outside the dimension, `.None` where nothing is loaded.
+pub fn ChunkMap.block_at(map: ChunkMap, pos: world.BlockPos) -> Option<world.BlockState> {
+    let .Some(chunk) = map.get_view(pos.chunk()) else { return .None }
+    .Some(chunk.chunk.block(pos.x, pos.y, pos.z))
+}
+
+/// Changes a block, with the heightmaps and light that depend on it. Returns the block it replaced, or
+/// `.None`, without a change, outside the dimension or in a chunk that is not ready. Its light could
+/// reach a neighbor that is not loaded, which would come back with the light of a lamp long gone.
+pub fn ChunkMap.set_block(mut map: ChunkMap, pos: world.BlockPos, state: world.BlockState) -> Option<world.BlockState> {
+    if !map.height.contains(pos.y) { return .None }
+    let .Some(slot) = map.slots.get_cloned(pos.chunk()) else { return .None }
+    if map.loaded[slot].around < 9 { return .None }
+    let old = map.loaded[slot].chunk.set_block(pos.x, pos.y, pos.z, state)
+    if old == state { return .Some(old) }
+    let chunk = map.loaded[slot].chunk
+    map.loaded[slot].heightmaps.update(chunk, pos.x, pos.y, pos.z, anvil.stops_heightmap)
+    map.note_change(slot)
+    map.loaded[slot].changes.blocks.push(pos)
+    if light.affects_light(old, state) {
+        map.go_near(pos.chunk())
+        light.update_block(mut map, pos)
+    }
+    .Some(old)
+}
+
+/// Takes a field that this package does not understand out of a loaded chunk, such as
+/// `block_entities`. From then on `LiveData.add_fields` has to supply it.
+pub fn ChunkMap.take_field(mut map: ChunkMap, pos: world.ChunkPos, name: str) -> Option<nbt.Tag> {
+    let .Some(slot) = map.slots.get_cloned(pos) else { return .None }
+    map.loaded[slot].rest.remove(name)
+}
+
+/// Marks a chunk to be saved after a change to its `LiveData`.
+pub fn ChunkMap.mark_unsaved(mut map: ChunkMap, pos: world.ChunkPos) {
+    if map.slots.get_cloned(pos) is .Some(slot) { map.loaded[slot].unsaved = true }
+}
+
+/// What changed in each chunk since the last call. Send it to the players who have the chunk.
+pub fn ChunkMap.take_changes(mut map: ChunkMap) -> Vec<Changes> {
+    let out: Vec<Changes> = []
+    for pos in std.mem.replace(mut map.changed, []) {
+        if map.slots.get_cloned(pos) is .Some(slot) {
+            out.push(std.mem.replace(mut map.loaded[slot].changes, Changes { pos }))
+        }
+    }
+    out
+}
+
+priv fn ChunkMap.note_change(mut map: ChunkMap, slot: u64) {
+    map.loaded[slot].unsaved = true
+    map.loaded[slot].version = map.loaded[slot].version.wrapping_add(1)
+    let changes = map.loaded[slot].changes
+    if changes.blocks.is_empty() && changes.sky_light == 0 && changes.block_light == 0 {
+        map.changed.push(changes.pos)
+    }
+}
+
+/// Goes on to the next `count` chunks, around and around, and queues saves for those with changes. They
+/// stay loaded. A few of them every tick spread the work, and a crash loses only what changed since
+/// the last time around.
+pub fn ChunkMap.save_next<D: LiveData>(mut map: ChunkMap, count: u64, data: D) {
+    for _ in 0..std.num.min(count, map.loaded.len()) {
+        let slot = if map.next_save < map.loaded.len() { map.next_save } else { 0 }
+        map.next_save = slot + 1
+        if !map.loaded[slot].unsaved { continue }
+        map.loaded[slot].unsaved = false
+        let chunk = map.loaded[slot].clone().into_saved(data)
+        map.start_save(move chunk)
+    }
+}
+
+/// Removes chunks that nobody needs, and queues saves for those with changes.
+pub fn ChunkMap.unload_unused<D: LiveData>(mut map: ChunkMap, mut data: D) {
+    let slot = map.loaded.len()
+    while slot > 0 {
+        slot -= 1
+        let pos = map.loaded[slot].chunk.pos
+        if map.needs.contains(pos) { continue }
+        for i in 0..9u64 {
+            if i == 4 { continue }
+            if map.slots.get_cloned(neighbor(pos, i)) is .Some(other) { map.loaded[other].around -= 1 }
+        }
+        let _ = map.slots.remove(pos)
+        let removed: Option<Loaded> = try map.loaded.swap_remove(slot)
+        let .Some(gone) = removed else { continue }
+        if slot < map.loaded.len() { map.slots.insert(map.loaded[slot].chunk.pos, slot) }
+        if gone.unsaved { map.start_save(gone.into_saved(data)) }
+        data.unloaded(pos)
+    }
+}
+
+priv fn ChunkMap.start_save(mut map: ChunkMap, move chunk: anvil.SavedChunk) {
+    let pos = chunk.chunk.pos
+    map.saving.insert(pos, (map.saving.get_cloned(pos) ?? 0) + 1)
+    map.jobs.push_back(.Save { chunk })
+}
+
+/// A save finished.
+pub fn ChunkMap.saved(mut map: ChunkMap, pos: world.ChunkPos) {
+    let left = map.saving.get_cloned(pos) ?? 0
+    if left > 1 {
+        map.saving.insert(pos, left - 1)
+        return
+    }
+    let _ = map.saving.remove(pos)
+    // Someone may have come back while it was being saved.
+    if map.needs.contains(pos) { map.request(pos) }
+}
+
+/// A save failed, and this is the chunk that is not on the disk. Answer in the order of the saves.
+pub fn ChunkMap.save_failed(mut map: ChunkMap, move chunk: anvil.SavedChunk) {
+    let pos = chunk.chunk.pos
+    if map.slots.get_cloned(pos) is .Some(slot) {
+        // `save_next` gets to it again.
+        map.loaded[slot].unsaved = true
+        map.saved(pos)
+    } else if (map.saving.get_cloned(pos) ?? 0) > 1 {
+        // A newer save is under way, which this one must not replace.
+        map.saved(pos)
+    } else {
+        map.refused.push(chunk)
+    }
+}
+
+/// Asks the disk again for what it failed at. Call it every few seconds: a full disk stays full for a
+/// while, and each failure costs a line in the log.
+pub fn ChunkMap.retry(mut map: ChunkMap) {
+    for chunk in move std.mem.replace(mut map.refused, []) { map.jobs.push_back(.Save { chunk: move chunk }) }
+    for pos in move std.mem.replace(mut map.unread, []) {
+        if map.loading.remove(pos) && map.needs.contains(pos) { map.request(pos) }
+    }
+}
+
+/// How many saves are queued or on their way to the disk. Once this is 0, `unsaved_left` says whether
+/// all is well.
+pub fn ChunkMap.saves_left(map: ChunkMap) -> u64 { map.saving.len() - map.refused.len() }
+
+/// How many chunks differ from what is on the disk, or on its way there.
+pub fn ChunkMap.unsaved_left(map: ChunkMap) -> u64 {
+    map.refused.len() + map.loaded.count({ chunk => chunk.unsaved })
+}
+
+priv fn Loaded.into_saved<D: LiveData>(move chunk: Loaded, data: D) -> anvil.SavedChunk {
+    let Loaded { chunk: blocks, heightmaps, light: lit, rest, section_rest, .. } = move chunk
+    data.add_fields(blocks.pos, mut rest)
+    anvil.SavedChunk { chunk: blocks, heightmaps, light: .Some(lit), rest, section_rest }
+}
+
+/// Chunk `i` of the nine around `pos`, which is number 4.
+priv fn neighbor(pos: world.ChunkPos, i: u64) -> world.ChunkPos {
+    .{ x: pos.x + (i % 3).to_i32() - 1, z: pos.z + (i / 3).to_i32() - 1 }
+}
+
+priv fn ChunkMap.go_near(mut map: ChunkMap, pos: world.ChunkPos) {
+    map.near = pos
+    for i in 0..9u64 { map.near_slots[i] = map.slots.get_cloned(neighbor(pos, i)) ?? NOT_LOADED }
+}
+
+/// The slot of the chunk that holds `pos`. Light reaches 15 blocks, so it stays near.
+@inline
+priv fn ChunkMap.near_slot(map: ChunkMap, pos: world.BlockPos) -> u64 {
+    let x = (pos.x >> 4) - map.near.x + 1
+    let z = (pos.z >> 4) - map.near.z + 1
+    if x < 0 || x > 2 || z < 0 || z > 2 { return NOT_LOADED }
+    map.near_slots[(z * 3 + x).to_u64()]
+}
+
+priv fn ChunkMap.light_section(map: ChunkMap, y: i32) -> u64 { ((y >> 4) - map.height.min_section + 1).to_u64() }
+
+impl light.World for ChunkMap {
+    fn level(w: ChunkMap, kind: world.LightKind, pos: world.BlockPos) -> Option<u8> {
+        if pos.y < w.height.min_y() - 16 || pos.y >= w.height.end_y() + 16 { return .None }
+        let slot = w.near_slot(pos)
+        if slot == NOT_LOADED { return .None }
+        .Some(w.loaded[slot].light.at(kind, w.light_section(pos.y), world.cell_index(pos.x, pos.y, pos.z)))
+    }
+
+    fn block(w: ChunkMap, pos: world.BlockPos) -> world.BlockState {
+        w.loaded[w.near_slot(pos)].chunk.block(pos.x, pos.y, pos.z)
+    }
+
+    fn set_level(mut w: ChunkMap, kind: world.LightKind, pos: world.BlockPos, level: u8) {
+        let slot = w.near_slot(pos)
+        let section = w.light_section(pos.y)
+        w.note_change(slot)
+        w.loaded[slot].light.set(kind, section, world.cell_index(pos.x, pos.y, pos.z), level)
+        let bit = 1u64 << section
+        match kind {
+            .Sky => { w.loaded[slot].changes.sky_light = w.loaded[slot].changes.sky_light | bit }
+            .Block => { w.loaded[slot].changes.block_light = w.loaded[slot].changes.block_light | bit }
+        }
+    }
+}
