@@ -91,6 +91,9 @@ priv fn read_content(
         let selector = saved.get_str_view("selector")?.to_owned()
         if !accepts_selector(selector) { return .None }
         out.push("selector", .String(selector))
+        if saved.get_view("separator") is .Some(separator) {
+            out.push("separator", read_part(separator, depth + 1, accepts_selector)?)
+        }
     }
     .Some(())
 }
@@ -176,10 +179,24 @@ priv fn is_web_address(url: str) -> bool {
     let lower = std.text.ascii_lower_str(url)
     let rest = lower.strip_prefix("https://") ?? lower.strip_prefix("http://") ?? ""
     if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") { return false }
-    std.bytes.of_str(rest).all({ b =>
-        b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || std.bytes.of_str("-._~:/?=&+,;@!$'()*").contains(b)
-    })
+    let bytes = std.bytes.of_str(rest)
+    let has_fragment = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '#' {
+            if has_fragment { return false }
+            has_fragment = true
+        } else if b == '%' {
+            if i + 2 >= bytes.len() || !is_hex(bytes[i + 1]) || !is_hex(bytes[i + 2]) { return false }
+        } else if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || std.bytes.of_str("-._~:/?=&+,;@!$'()*").contains(b)) {
+            return false
+        }
+    }
+    true
 }
+
+/// Whether `b` is a digit of a hexadecimal number in small letters.
+priv fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
 
 priv fn read_hover(
     saved: nbt.Compound,
@@ -193,8 +210,7 @@ priv fn read_hover(
         "show_text" => out.push("value", read_part(saved.get_view("value")?, depth + 1, accepts_selector)?),
         "show_item" => {
             let stack = clean_stack(items.ItemStack.from_nbt(saved)?, depth + 1)?
-            // This package cannot vouch for components that it does not know.
-            if stack.components.changed_view().any({ component => component is .Other { .. } }) { return .None }
+            if !is_known(stack) { return .None }
             for entry in stack.to_nbt().entries_view() {
                 if entry.name == "count" && stack.count == 1 { continue }
                 out.push(entry.name.clone(), entry.tag.clone())
@@ -225,6 +241,30 @@ priv fn read_hover(
         _ => return .None,
     }
     .Some(out)
+}
+
+/// Whether this package knows all components of the stack and of those inside it, and so can vouch that
+/// clients read them.
+priv fn is_known(stack: items.ItemStack) -> bool {
+    for component in stack.components.changed_view() {
+        match component {
+            .Other { .. } => return false,
+            .ChargedProjectiles(stacks) | .BundleContents(stacks) => {
+                for inner in stacks { if !is_known(inner) { return false } }
+            }
+            .Container(slots) => for slot in slots { if !is_known_slot(slot) { return false } },
+            .PotDecorations(sides) => {
+                let front_and_back = is_known_slot(sides.front) && is_known_slot(sides.back)
+                if !front_and_back || !is_known_slot(sides.left) || !is_known_slot(sides.right) { return false }
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
+priv fn is_known_slot(slot: Option<items.ItemStack>) -> bool {
+    if slot is .Some(stack) { is_known(stack) } else { true }
 }
 
 /// The stack with its texts as packets spell them, or `.None` if one is no text. Texts of items hold no
@@ -286,7 +326,7 @@ priv fn clean_slot(slot: Option<items.ItemStack>, depth: u32) -> Option<Option<i
     }
 }
 
-/// The selectors in `markup`, for `fill_in`.
+/// The selectors in `markup`, for `fill_in`, with as many copies as it has.
 pub fn selectors_in(markup: nbt.Tag) -> Vec<str> {
     let out: Vec<str> = []
     match markup {
@@ -295,7 +335,9 @@ pub fn selectors_in(markup: nbt.Tag) -> Vec<str> {
             for entry in saved.entries_view() {
                 match entry.name {
                     "selector" => if entry.tag is .String(selector) { out.push(selector.clone()) },
-                    "extra" | "with" | "hover_event" | "value" | "name" => out.append_move(selectors_in(entry.tag)),
+                    "separator" | "extra" | "with" | "hover_event" | "value" | "name" => {
+                        out.append_move(selectors_in(entry.tag))
+                    }
                     _ => (),
                 }
             }
@@ -305,34 +347,52 @@ pub fn selectors_in(markup: nbt.Tag) -> Vec<str> {
     out
 }
 
-/// `markup` with names in place of its selectors: `found` has the names for each.
-pub fn fill_in(markup: nbt.Tag, found: [(str, Text)]) -> nbt.Tag {
+/// `markup` with names in place of its selectors: `found` has the names for each of `selectors_in`.
+pub fn fill_in(markup: nbt.Tag, found: [Vec<Text>]) -> nbt.Tag {
+    let used: u64 = 0
+    fill_in_from(markup, found, mut used)
+}
+
+/// `used` counts the selectors that have their names. This goes through `markup` in the order of
+/// `selectors_in`, because two selectors that read the same, such as `@r`, may find different players.
+priv fn fill_in_from(markup: nbt.Tag, found: [Vec<Text>], mut used: u64) -> nbt.Tag {
     match markup {
-        .List(parts) => .List([fill_in(part, found) for part in parts]),
+        .List(parts) => {
+            let out: Vec<nbt.Tag> = []
+            for part in parts { out.push(fill_in_from(part, found, mut used)) }
+            .List(out)
+        }
         .Compound(saved) => {
             let out = nbt.Compound.new()
+            let names: Option<Vec<Text>> = .None
+            let separator = Text.literal(", ").with_color(.Gray).to_nbt()
+            let extra: Vec<nbt.Tag> = []
             for entry in saved.entries_view() {
                 match entry.name {
                     "selector" => {
-                        // The names come first, in the style of this text.
+                        names = if used < found.len { .Some(found[used].clone()) } else { .Some([]) }
+                        used += 1
                         out.push("text", .String(""))
-                        let extra: Vec<nbt.Tag> = []
-                        for (selector, names) in found {
-                            if entry.tag is .String(wanted) && wanted == selector {
-                                extra.push(names.to_nbt())
-                                break
-                            }
-                        }
-                        for part in saved.get_list_view("extra") ?? [] { extra.push(fill_in(part, found)) }
-                        out.push("extra", .List(extra))
                     }
-                    "extra" if saved.contains("selector") => (),
-                    "extra" | "with" | "hover_event" | "value" | "name" => {
-                        out.push(entry.name.clone(), fill_in(entry.tag, found))
+                    "separator" => separator = fill_in_from(entry.tag, found, mut used),
+                    "extra" => {
+                        if fill_in_from(entry.tag, found, mut used) is .List(parts) { extra = parts }
+                    }
+                    "with" | "hover_event" | "value" | "name" => {
+                        out.push(entry.name.clone(), fill_in_from(entry.tag, found, mut used))
                     }
                     _ => out.push(entry.name.clone(), entry.tag.clone()),
                 }
             }
+            // The names come first, in the style of this text.
+            let parts: Vec<nbt.Tag> = []
+            for name in names ?? [] {
+                if !parts.is_empty() { parts.push(separator.clone()) }
+                parts.push(name.to_nbt())
+            }
+            parts.append_move(extra)
+            // Clients refuse an empty list.
+            if !parts.is_empty() { out.push("extra", .List(parts)) }
             .Compound(out)
         }
         _ => markup.clone(),
