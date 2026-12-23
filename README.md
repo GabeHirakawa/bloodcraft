@@ -29,8 +29,8 @@ The world is flat unless you give the server what it needs to make vanilla's ter
 is only read, never run. The same seed gives the same land, caves, ores, plants and trees as in
 vanilla, and the same villages, outposts, ancient cities, trial chambers, trail ruins, camps, igloos,
 shipwrecks, ocean ruins, buried treasure, ruined portals, mineshafts, desert and jungle
-temples, swamp huts, strongholds, Nether fortresses and end cities. Ocean monuments and woodland
-mansions are still to come.
+temples, swamp huts, ocean monuments, strongholds, Nether fortresses and end cities. Woodland mansions
+are still to come.
 
 ```sh
 ./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026
