@@ -9,7 +9,9 @@
 5. `savecheck compare` checks that the blocks and biomes are still the same.
 6. `savecheck light` compares the official server's light with ours.
 7. Test players play on Bloodcraft in a new flat world, and the official server opens and saves it. Its
-   blocks and light have to stay the same, and Bloodcraft has to open it again.
+   blocks and light have to stay the same.
+8. The official server puts entities there, Bloodcraft runs and saves the world once more, and the
+   official server has to find them as they were.
 
 The jar is downloaded into WORK_DIR from Mojang and must not be committed. Needs Java 25, from
 $JAVA_HOME or the PATH.
@@ -72,6 +74,28 @@ QUESTIONS = [
     "execute if block 4 202 4 minecraft:glowstone run say glowstone kept",
 ]
 ANSWERS = ["chest kept", "stairs kept", "glowstone kept"]
+
+# Kinds that Bloodcraft knows and one that it does not. The pen keeps the animals off the players' way.
+SUMMON = [
+    "fill 38 -60 38 46 -57 46 minecraft:glass hollow",
+    "summon minecraft:cow 40 -59 40 {CustomName:\"Bessie\",Health:3.5f,Tags:[\"kept\"],PersistenceRequired:1b}",
+    "summon minecraft:sheep 42 -59 42 {Color:14b,Age:-24000}",
+    "summon minecraft:item 44 -59 44 {Item:{id:\"minecraft:diamond\",count:5},Age:-32768s}",
+    "summon minecraft:experience_orb 44 -59 40 {Value:7s}",
+    "summon minecraft:armor_stand 40 -59 44 {CustomName:\"Stranger\",ShowArms:1b}",
+]
+IN_PEN = "x=38,y=-60,z=38,dx=8,dy=3,dz=8"
+ENTITY_QUESTIONS = [
+    f"execute if entity @e[{IN_PEN},type={kind},limit=1,nbt={nbt}] run say {kind} kept"
+    for kind, nbt in {
+        "cow": "{CustomName:\"Bessie\",Health:3.5f,Tags:[\"kept\"],PersistenceRequired:1b}",
+        "sheep": "{Color:14b}",
+        "item": "{Item:{id:\"minecraft:diamond\",count:5}}",
+        "experience_orb": "{Value:7s}",
+        "armor_stand": "{CustomName:\"Stranger\",ShowArms:1b}",
+    }.items()
+]
+ENTITY_ANSWERS = [f"{kind} kept" for kind in ("cow", "sheep", "item", "experience_orb", "armor_stand")]
 
 TROUBLE = re.compile(r"/(ERROR|FATAL)\]|Failed to|Couldn't|corrupt|[Rr]ecovering|Exception|Missing|[Uu]nable to")
 
@@ -153,7 +177,8 @@ def reopen(directory: Path, world: str, questions: list[str]) -> Server:
     server = Server(directory, world)
     server.wait_for("Done (")
     server.say([*FREEZE, "forceload add -96 -96 111 111"])
-    server.wait_for("to be force loaded")
+    # Or "No chunks were marked for force loading", if an earlier start did it.
+    server.wait_for("force load")
     server.say([*questions, "say asked"])
     server.wait_for("] asked")
     server.stop()
@@ -208,7 +233,9 @@ def main() -> int:
     checks.append(problems(reopen(options.directory, ours.name, grass), ["land kept"]))
     checks.append(subprocess.run([options.savecheck.resolve(), "compare", before, ours]).returncode)
     checks.append(subprocess.run([options.savecheck.resolve(), "light", ours]).returncode)
+    reopen(options.directory, ours.name, SUMMON)
     play_on_bloodcraft(options.bloodcraft, ours, ["join", "chunks"])
+    checks.append(problems(reopen(options.directory, ours.name, ENTITY_QUESTIONS), ENTITY_ANSWERS))
     return max(checks)
 
 
