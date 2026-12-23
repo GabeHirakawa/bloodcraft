@@ -691,6 +691,27 @@ async def farm_animals(target: Target) -> None:
         expect(wool() <= shorn, "the sheep gave wool twice")
 
 
+@scenario
+async def enchanted_sword(target: Target) -> None:
+    """A sword of the highest sharpness kills a cow at once, and the client hears of what else is on it."""
+    async with target.player("knight") as knight:
+        x, ground, z = await _workshop(knight)
+        known = set(knight.entities)
+        knight.hold(protocol.ITEMS["cow_spawn_egg"])
+        knight.place_on((x, ground, z))
+        find = lambda: next((e for e in knight.entities.values() if e.kind == protocol.COW_ENTITY and e.id not in known), None)
+        cow = await knight.wait_for(find, "the cow")
+        knight.hold_enchanted(protocol.ITEMS["diamond_sword"], sharpness=255, efficiency=5, sweeping_edge=3)
+        await knight.wait_for(lambda: "enchantment.efficiency/mainhand" in knight.modifiers, "the attributes")
+        expect(knight.modifiers["enchantment.efficiency/mainhand"] == 26, f"the changes are {knight.modifiers}")
+        expect(knight.modifiers["enchantment.sweeping_edge/mainhand"] == 0.75, f"the changes are {knight.modifiers}")
+        # The sword needs a moment to be ready.
+        await knight.settle(1)
+        knight.attack(cow.id)
+        await knight.wait_for(lambda: (cow.id, 2) in knight.gestures, "the sparks of an enchanted weapon")
+        await knight.wait_for(lambda: cow.id not in knight.entities, "the cow to die")
+
+
 async def _workshop(player: Player) -> Position:
     """Hovers over level ground that is far enough from where the others are to leave holes in it."""
     assert player.position is not None

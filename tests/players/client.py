@@ -291,6 +291,10 @@ class Player:
         self.vitals: list[tuple[float, int, float]] = []
         #: Each hit that the client saw: the victim, the kind of damage and who dealt it.
         self.hits: list[tuple[int, str, int | None]] = []
+        #: Each swing, critical hit and the like: whose, and what.
+        self.gestures: list[tuple[int, int]] = []
+        #: What changes the player's own attributes now, by the name of the change.
+        self.modifiers: dict[str, float] = {}
         #: Each push of the player's own body.
         self.pushes: list[tuple[float, float, float]] = []
         #: Each explosion: where, its power and how many blocks it reached.
@@ -672,6 +676,17 @@ class Player:
         r.varint(), r.optional(r.vec3)
         name, _ = self.registries["minecraft:damage_type"][kind]
         self.hits.append((victim, name.removeprefix("minecraft:"), None if cause < 0 else cause))
+
+    def _play_animate(self, r: Reader) -> None:
+        self.gestures.append((r.varint(), r.u8()))
+
+    def _play_update_attributes(self, r: Reader) -> None:
+        entity = r.varint()
+        for _ in range(r.varint()):
+            r.varint(), r.f64()
+            for name, amount, _ in r.many(lambda: (r.string(), r.f64(), r.varint())):
+                if entity == self.entity_id:
+                    self.modifiers[name.removeprefix("minecraft:")] = amount
 
     def _play_set_entity_motion(self, r: Reader) -> None:
         entity, velocity = r.varint(), r.packed_velocity()
@@ -1078,6 +1093,17 @@ class Player:
         contents = Writer().boolean(True).varint(potion).boolean(False).varint(0).boolean(False)
         body = Writer().i16(36).varint(1).varint(item).varint(1).varint(0)
         body.varint(protocol.COMPONENTS["potion_contents"]).varint(len(contents.bytes())).raw(contents.bytes())
+        self.connection.send("set_creative_mode_slot", body)
+        self.select(0)
+
+    def hold_enchanted(self, item: int, **levels: int) -> None:
+        """Like `hold`, with enchantments, whose ids depend on the server's registry."""
+        names = [name.removeprefix("minecraft:") for name, _ in self.registries["minecraft:enchantment"]]
+        contents = Writer().varint(len(levels))
+        for name, level in levels.items():
+            contents.varint(names.index(name)).varint(level)
+        body = Writer().i16(36).varint(1).varint(item).varint(1).varint(0)
+        body.varint(protocol.COMPONENTS["enchantments"]).varint(len(contents.bytes())).raw(contents.bytes())
         self.connection.send("set_creative_mode_slot", body)
         self.select(0)
 
