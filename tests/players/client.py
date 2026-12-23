@@ -730,9 +730,12 @@ class Player:
         target = (x, y, z)
         # A server that stalls for half a second gets the moves of that time in one tick, takes them
         # for one that is too fast and sends the player back. A real client then goes on from there.
-        # Once is enough: a server that refuses the way itself does so again.
-        if not await self._walk(target, step) and not await self._walk(target, step):
-            raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
+        # The official server can say so twice, when it catches up faster than the answer arrives. One
+        # that refuses the way itself does so every time.
+        for _ in range(3):
+            if await self._walk(target, step):
+                return
+        raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
 
     async def _walk(self, target: tuple[float, float, float], step: float) -> bool:
         """Whether the server let the player go all the way."""
