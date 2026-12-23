@@ -20,6 +20,7 @@ MENUS: dict[str, int] = DATA["menus"]
 DOOR_STATES: dict[tuple[str, bool], frozenset[int]] = {
     (key.split(",")[0], key.endswith("true")): frozenset(states) for key, states in DATA["door_states"].items()
 }
+BLOCK_ENTITIES: dict[str, int] = DATA["block_entities"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 ITEM_ENTITY: int = DATA["entity_types"]["item"]
 #: What each number for a kind of command argument means.

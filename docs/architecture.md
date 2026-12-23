@@ -124,6 +124,7 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
+  Where two chunks want the same place, the first one stays, but trunks grow through leaves.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
@@ -183,6 +184,22 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
   client knows at the end of the tick, and `Game.show_equipment` does the same for the others nearby.
 - `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
+
+## Blocks with items
+
+`apps/bloodcraft/containers.blood` keeps what is in chests, barrels, shulker boxes, hoppers, dispensers
+and droppers, by position. Each half of a double chest has its own 27 slots. An ender chest shows
+`player.ender_chest`.
+
+- The items live with the block, not with the window, because several players and hoppers use them.
+  `Game.borrow_slots` puts them in a player's window for one click or one comparison with what the
+  client knows, and `Game.return_slots` puts them back.
+- Whoever replaces a block with another kind calls `Game.block_removed`, which lets the contents fall
+  out. A shulker box keeps them: pass the answer to `finished` for the item that drops. Whoever places
+  a block from an item calls `Game.fill_from_item`.
+- Nobody counts who opens and closes: `Game.check_windows` compares the open windows with those of the
+  tick before and moves the lids.
+- A chunk packet lists its block entities, or clients would draw no chests.
 
 ## Mining
 
@@ -288,7 +305,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
-| Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file |
+| Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
