@@ -322,6 +322,26 @@ async def doors(target: Target) -> None:
 
 
 @scenario
+async def beds_by_day(target: Target) -> None:
+    """A bed sets the respawn point at any time, but nobody sleeps in it by day."""
+    async with target.player("sleeper") as player:
+        # With room for the other half, whichever way the player looks.
+        ground = await _clearing(player)
+        foot = (ground[0], ground[1] + 1, ground[2])
+        await _fly_to(player, ground[0] + 0.5, ground[1] + 2, ground[2] + 0.5)
+        player.hold(protocol.ITEMS["red_bed"])
+        player.place_on(ground)
+        await player.wait_for(lambda: player.block(foot) not in protocol.AIR_STATES, "the bed")
+        for wanted in ("block.minecraft.set_spawn", "block.minecraft.bed.no_sleep"):
+            player.place_on(foot)
+            await player.wait_for(lambda: any(line.text == wanted for line in player.chat), wanted)
+        said = [line.text for line in player.chat].count("block.minecraft.set_spawn")
+        expect(said == 1, f"the respawn point was set {said} times")
+        player.dig(foot)
+        await player.wait_for(lambda: player.block(foot) == 0, "the bed to break")
+
+
+@scenario
 async def flowing_water(target: Target) -> None:
     """Water from a bucket spreads, and dries up when the bucket takes it back."""
     air, source, flowing = (protocol.BLOCKS[name] for name in ("air", "water", "water[level=1]"))

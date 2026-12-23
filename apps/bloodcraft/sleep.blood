@@ -1,0 +1,159 @@
+/// Sleeping in beds, and skipping the night when enough players do.
+namespace bloodcraft
+
+/// Ticks in bed until a player counts for skipping the night.
+priv const DEEP_SLEEP: u32 = 100
+/// Beds work while the sky is this much darker than at noon.
+priv const DARK_ENOUGH: u8 = 4
+/// Sleepers lie this far above the bed.
+priv const ABOVE_BED: f64 = 0.125
+
+/// How many players could sleep, and how many do.
+@derive(Copy, Eq, Show)
+pub struct Sleepers { pub active: u32, pub asleep: u32 }
+
+pub fn is_straw_bed(state: world.BlockState) -> bool {
+    gamedata.block_of(state) == gamedata.block.STRAW_BED
+}
+
+/// The bed there, if there is one.
+priv fn Game.bed_at(game: Game, pos: world.BlockPos) -> Option<world.BlockState> {
+    let state = game.chunks.block(pos) ?? return .None
+    if gamedata.block_tag.BEDS.contains(gamedata.block_of(state).id) { .Some(state) } else { .None }
+}
+
+/// Where a player lies whose head is in this block.
+priv fn Game.lying_place(game: Game, head: world.BlockPos) -> Option<world.Vec3> {
+    let bed = game.bed_at(head) ?? return .None
+    // A straw bed's pillow is higher than what the player lies on.
+    let under = if is_straw_bed(bed) { game.bed_at(head.neighbor(blocks.facing_of(bed).opposite())) ?? return .None } else { bed }
+    let outline = gamedata.facts(under).outline
+    let top = 0.0
+    for i in 0..outline.len() { top = std.f64.max(top, outline.box_at(i).max.y) }
+    let floor = middle(head)
+    .Some(world.Vec3 { y: floor.y + top + ABOVE_BED, ..floor })
+}
+
+/// A player clicked a bed. Tells them why, if they cannot sleep in it.
+pub fn Game.lie_down(mut game: Game, who: u64, head: world.BlockPos) {
+    let .Some(bed) = game.bed_at(head) else { return }
+    if game.players[who].posture.bed is .Some(_) || !game.players[who].is_present() { return }
+    if game.try_bed(who, head, bed) is .Some(problem) {
+        game.players[who].out.action_bar(protocol.Text.translated(problem))
+    }
+}
+
+/// Puts the player to bed, or answers what is in the way.
+priv fn Game.try_bed(mut game: Game, who: u64, head: world.BlockPos, bed: world.BlockState) -> Option<str> {
+    if gamedata.property(bed, "occupied") == .Some("true") { return .Some("block.minecraft.bed.occupied") }
+    let foot = head.neighbor(blocks.facing_of(bed).opposite())
+    let position = game.players[who].position
+    if !is_beside(position, head) && !is_beside(position, foot) { return .Some("block.minecraft.bed.too_far_away") }
+    for part in [head, foot] {
+        let above = game.chunks.block(part.neighbor(.Up)) ?? world.AIR
+        if gamedata.facts(above).has(.Suffocates) { return .Some("block.minecraft.bed.obstructed") }
+    }
+    if !is_straw_bed(bed) { game.set_respawn(who, head) }
+    if game.darkness() < DARK_ENOUGH { return .Some("block.minecraft.bed.no_sleep") }
+    let place = game.lying_place(head) ?? return .None
+    if gamedata.with_property(bed, "occupied", "true") is .Some(taken) { let _ = game.change_block(head, taken) }
+    game.players[who].teleport_to(place)
+    game.players[who].moved = physics.ZERO
+    game.players[who].vitals.life.fallen = 0.0
+    game.players[who].vitals.asleep_for = 0
+    game.set_bed(who, .Some(head))
+    if game.rules.number(.PlayersSleepingPercentage) > 100 { return .Some("sleep.not_possible") }
+    .None
+}
+
+priv fn is_beside(at: world.Vec3, bed: world.BlockPos) -> bool {
+    let away = physics.subtract(at, middle(bed))
+    away.x.abs() <= 3.0 && away.y.abs() <= 2.0 && away.z.abs() <= 3.0
+}
+
+/// Makes a bed or an anchor the place where the player comes back to life.
+pub fn Game.set_respawn(mut game: Game, who: u64, pos: world.BlockPos) {
+    let is_new = if game.players[who].respawn is .Some(old) { old.pos != pos } else { true }
+    game.players[who].respawn = .Some(Respawn { pos, turn: game.players[who].rotation, forced: false })
+    if is_new { game.players[who].out.message(protocol.Text.translated("block.minecraft.set_spawn")) }
+}
+
+/// Unlike the rest of a posture, the player's own client needs to hear of this.
+priv fn Game.set_bed(mut game: Game, who: u64, bed: Option<world.BlockPos>) {
+    game.players[who].posture = protocol.Posture { bed, ..game.players[who].posture }
+    let packets = game.packets()
+    packets.posture(game.players[who].entity, game.players[who].stance())
+    game.show_to_all(who, packets)
+}
+
+/// Gets a player out of bed, if they are in one, and puts them beside it.
+pub fn Game.get_up(mut game: Game, who: u64) {
+    let .Some(head) = game.players[who].posture.bed else { return }
+    let still_lies = game.lying_place(head) == .Some(game.players[who].position)
+    game.set_bed(who, .None)
+    let packets = game.packets()
+    packets.wake_up(game.players[who].entity)
+    game.show_to_all(who, packets)
+    if game.bed_at(head) is .Some(bed) {
+        if gamedata.with_property(bed, "occupied", "false") is .Some(free) { let _ = game.change_block(head, free) }
+        if is_straw_bed(bed) {
+            game.play_block_sound(head, gamedata.sound.BLOCK_STRAW_BED_BREAK_LEAVE, 1.0, 1.0, .None)
+            let _ = game.change_block(head, world.AIR)
+        }
+        // Someone may have moved the player away, who then stays where they are.
+        if still_lies {
+            let above = middle(head.neighbor(.Up))
+            let to = game.place_beside_bed(head, bed, game.players[who].rotation.yaw)
+                ?? world.Vec3 { y: above.y + 0.1, ..above }
+            game.players[who].position = to
+            game.players[who].rotation = look_at_bed(to, head)
+        }
+    }
+    game.players[who].teleport_to(game.players[who].position)
+}
+
+/// Lets the sleepers sleep for a tick, and the night pass when there are enough of them.
+pub fn Game.tick_sleep(mut game: Game) {
+    let now = Sleepers { active: 0, asleep: 0 }
+    let deep: u32 = 0
+    for who in 0..game.players.len() {
+        if game.players[who].leaving { continue }
+        if game.players[who].posture.bed is .Some(head) {
+            let still_lies = game.lying_place(head) == .Some(game.players[who].position)
+            if !still_lies || game.darkness() < DARK_ENOUGH { game.get_up(who) }
+        }
+        if game.players[who].mode is .Spectator { continue }
+        now.active += 1
+        if game.players[who].posture.bed is .None { continue }
+        now.asleep += 1
+        game.players[who].vitals.asleep_for += 1
+        if game.players[who].vitals.asleep_for >= DEEP_SLEEP { deep += 1 }
+    }
+    let percentage = game.rules.number(.PlayersSleepingPercentage).to_i64()
+    let needed = std.num.max((now.active.to_i64() * percentage + 99) / 100, 1)
+    let before = game.sleepers
+    game.sleepers = now
+    if now != before && (now.asleep > 0 || before.asleep > 0) && percentage <= 100 {
+        game.announce_sleepers(now.asleep, needed)
+    }
+    if deep.to_i64() >= needed { game.skip_night() }
+}
+
+priv fn Game.announce_sleepers(mut game: Game, asleep: u32, needed: i64) {
+    let text = if asleep.to_i64() >= needed {
+        protocol.Text.translated("sleep.skipping_night")
+    } else {
+        protocol.Text.translated("sleep.players_sleeping", [
+            protocol.Text.literal("${asleep}"), protocol.Text.literal("${needed}"),
+        ])
+    }
+    for player in mut game.players { player.out.action_bar(text) }
+}
+
+priv fn Game.skip_night(mut game: Game) {
+    if game.rules.on(.AdvanceTime) { game.go_to_morning() }
+    for who in 0..game.players.len() { game.get_up(who) }
+    if game.rules.on(.AdvanceWeather) && game.weather.is_raining() { game.weather.clear_up() }
+    // Nobody needs to hear that they all got up.
+    game.sleepers = Sleepers { asleep: 0, ..game.sleepers }
+}

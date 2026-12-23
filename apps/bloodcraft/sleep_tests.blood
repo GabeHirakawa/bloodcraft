@@ -1,0 +1,127 @@
+namespace bloodcraft
+
+test "a sleeper gets out on the right side of a bed that points any way, unless they look there" {
+    let game = bedroom(["Alice"])
+    let head = world.BlockPos { x: 8, y: LEVEL, z: 8 }
+    let cases: [(str, f32, f64, f64); 4] = [
+        ("east", -90.0, 0.0, 1.0), ("west", 90.0, 0.0, -1.0), ("south", 0.0, -1.0, 0.0), ("south", 45.0, 1.0, 0.0),
+    ]
+    for (facing, yaw, x, z) in cases {
+        let bed = gamedata.with_property(gamedata.state.RED_BED, "facing", facing) ?? world.AIR
+        let place = game.place_beside_bed(head, bed, yaw)
+        assert place == .Some(bed_spot(8.5 + x, 0.0, 8.5 + z))
+    }
+}
+
+/// A bed in the flat world with its pillow in the north, at night.
+priv fn bedroom(names: [str]) -> Game {
+    let game = new_game(Config { compression_threshold: THRESHOLD, mode: .Survival })
+    let id: u64 = 2
+    for name in names {
+        step(mut game, [joining(id, name)])
+        id += 1
+    }
+    for _ in 0..3 { step(mut game, []) }
+    for who in 0..game.players.len() { game.players[who].vitals.loading = 0 }
+    let foot = gamedata.state.RED_BED
+    let head = gamedata.with_property(foot, "part", "head") ?? foot
+    assert game.place_state(FOOT, foot, false) && game.place_state(PILLOW, head, false)
+    game.clocks[0].ticks = 18_000
+    game
+}
+
+priv const FOOT: world.BlockPos = world.BlockPos { x: 2, y: LEVEL, z: 2 }
+priv const PILLOW: world.BlockPos = world.BlockPos { x: 2, y: LEVEL, z: 1 }
+
+priv fn bed_spot(x: f64, y: f64, z: f64) -> world.Vec3 { .{ x, y: LEVEL.to_f64() + y, z } }
+
+priv fn go_to_bed(mut game: Game, who: u64) {
+    game.players[who].position = bed_spot(3.5, 0.0, 2.5)
+    game.lie_down(who, PILLOW)
+}
+
+priv fn is_occupied(game: Game, pos: world.BlockPos) -> bool {
+    gamedata.property(game.chunks.block(pos) ?? world.AIR, "occupied") == .Some("true")
+}
+
+test "a player who sleeps through the night stands beside the bed in the morning" {
+    let game = bedroom(["Alice"])
+    game.weather = Weather { raining: true, rain_level: 1.0, ..game.weather }
+    go_to_bed(mut game, 0)
+    assert game.players[0].posture.bed == .Some(PILLOW)
+    assert game.players[0].position == bed_spot(2.5, 0.6875, 1.5)
+    assert is_occupied(game, PILLOW) && is_occupied(game, FOOT)
+    assert game.players[0].respawn is .Some(own) && own.pos == PILLOW && !own.forced
+    for _ in 0..99 { step(mut game, []) }
+    assert game.players[0].posture.bed is .Some(_)
+    step(mut game, [])
+    assert game.players[0].posture.bed is .None
+    assert !is_occupied(game, PILLOW) && !is_occupied(game, FOOT)
+    assert game.day_time() == 24_001
+    assert !game.weather.raining
+    // Whoever stands east of the bed has its right side behind them when they look west.
+    assert game.players[0].position == bed_spot(3.5, 0.0, 1.5)
+    assert game.players[0].rotation.yaw == 90.0
+}
+
+test "the night passes only when enough players sleep" {
+    let game = bedroom(["Alice", "Bob"])
+    go_to_bed(mut game, 0)
+    for _ in 0..150 { step(mut game, []) }
+    assert game.players[0].posture.bed is .Some(_)
+    game.rules.set_number(.PlayersSleepingPercentage, 50)
+    step(mut game, [])
+    assert game.players[0].posture.bed is .None && game.day_time() < 24_100
+}
+
+test "a bed takes one sleeper, at night, from nearby" {
+    let game = bedroom(["Alice", "Bob"])
+    go_to_bed(mut game, 0)
+    go_to_bed(mut game, 1)
+    assert game.players[1].posture.bed is .None && game.players[1].respawn is .None
+    step(mut game, [says(2, .LeaveBed)])
+    assert game.players[0].posture.bed is .None && !is_occupied(game, PILLOW)
+
+    game.players[1].position = bed_spot(6.0, 0.0, 2.5)
+    game.lie_down(1, PILLOW)
+    assert game.players[1].posture.bed is .None && game.players[1].respawn is .None
+    game.clocks[0].ticks = 6_000
+    go_to_bed(mut game, 1)
+    assert game.players[1].posture.bed is .None && game.players[1].respawn is .Some(_)
+}
+
+test "a blow wakes a sleeper, and moves do not" {
+    let game = bedroom(["Alice", "Bob"])
+    go_to_bed(mut game, 0)
+    let away = bed_spot(3.0, 0.0, 3.0)
+    step(mut game, [says(2, .Move(protocol.Movement { position: .Some(away), rotation: .None, on_ground: true }))])
+    assert game.players[0].posture.bed is .Some(_) && game.players[0].position.x == 2.5
+    assert game.hurt_player(0, Damage { kind: gamedata.damage.GENERIC, amount: 1.0 })
+    assert game.players[0].posture.bed is .None && !is_occupied(game, PILLOW)
+}
+
+test "the sleeper of a broken bed gets up" {
+    let game = bedroom(["Alice", "Bob"])
+    go_to_bed(mut game, 0)
+    assert game.destroy_block(FOOT, false)
+    step(mut game, [])
+    assert game.players[0].posture.bed is .None
+}
+
+test "the dead come back beside their bed, or at the world's spawn without one" {
+    let game = bedroom(["Alice"])
+    go_to_bed(mut game, 0)
+    for goes_back in [true, false] {
+        assert game.hurt_player(0, Damage { kind: gamedata.damage.GENERIC_KILL, amount: 1000.0 })
+        assert game.players[0].vitals.life.is_dead() && game.players[0].posture.bed is .None
+        step(mut game, [says(2, .Respawn)])
+        assert !game.players[0].vitals.life.is_dead() && game.players[0].returning is .None
+        if goes_back {
+            assert game.players[0].position == bed_spot(3.5, 0.0, 1.5)
+            assert game.destroy_block(PILLOW, false)
+        } else {
+            assert game.players[0].position == game.spawn && game.players[0].respawn is .None
+        }
+        game.players[0].vitals.loading = 0
+    }
+}
