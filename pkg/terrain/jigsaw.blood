@@ -1,0 +1,329 @@
+/// Planning structures of many buildings: which ones connect to which, and where each stands.
+namespace terrain
+
+/// A structure as it stands in the world, before any of its blocks are placed.
+pub struct StructureStart {
+    /// Its number among the structures.
+    kind: u32
+    /// The chunk that it belongs to.
+    chunk: world.ChunkPos
+    /// Everything that it can change, with the ground that makes room for it.
+    bounds: Bounds
+    pieces: Vec<StructurePiece>
+}
+
+pub struct StructurePiece {
+    element: u32
+    /// Where the building's corner is, before turning.
+    at: world.BlockPos
+    turn: QuarterTurn
+    bounds: Bounds
+    /// How far above its lowest block the ground is.
+    ground: i32
+    /// Where it connects to others, for the shape of the ground.
+    junctions: Vec<Junction>
+}
+
+@derive(Copy)
+pub struct Junction { x: i32, ground_y: i32, z: i32 }
+
+/// Where new buildings may go: in `outer`, but not in any of `taken`.
+priv struct FreeSpace { outer: Bounds, taken: Vec<Bounds> }
+
+priv fn is_free(room: FreeSpace, bounds: Bounds) -> bool { room.outer.covers(bounds) && !room.taken.any { other => other.touches(bounds) } }
+
+/// A building that others are still to be connected to.
+@derive(Copy)
+priv struct Waiting { piece: u64, room: u64, depth: i32, order: i32 }
+
+/// The structure of `kind` that starts in the chunk at `pos`, or nothing if the place does not suit it.
+priv fn plan_jigsaw(t: WorldGenerator, mut s: Scratch, kind: u32, plan: JigsawPlan, pos: world.ChunkPos) -> Option<StructureStart> {
+    let all = t.structures
+    let r = Random.legacy(0)
+    r.set_large_feature_seed(t.seed, pos.x, pos.z)
+    let start = world.BlockPos { x: pos.x * 16, y: draw_height(plan.height, mut r), z: pos.z * 16 }
+    let aliases = draw_aliases(plan.aliases, start, t.seed)
+    let turn = TURNS[r.next_below(4).to_u64()]
+    let pool = all.pools[resolve_alias(aliases, plan.pool).to_u64()]
+    if pool.choices.is_empty() { return .None }
+    let element = pool.choices[r.next_below(pool.choices.len().to_i32()).to_u64()]
+    let .Some(size) = element_bounds(all, element, turn) else { return .None }
+    let anchor = world.BlockPos { x: 0, y: 0, z: 0 }
+    if plan.anchor is .Some(name) {
+        let joints = shuffled_joints(all, element, start, turn, mut r)
+        let .Some(joint) = joints.find { j => j.name == .Some(name) } else { return .None }
+        anchor = moved(joint.at, -start.x, -start.y, -start.z)
+    }
+    let corner = moved(start, -anchor.x, -anchor.y, -anchor.z)
+    let bounds = size.shifted(corner.x, corner.y, corner.z)
+    let (x, z) = (half(bounds.max.x + bounds.min.x), half(bounds.max.z + bounds.min.z))
+    let bottom = if plan.from_ground is .Some(counts_water) { start.y + first_free_height(t, mut s, x, z, counts_water) } else { corner.y }
+    // Every building starts with its ground one above its lowest block.
+    let up = bottom - (bounds.min.y + 1)
+    bounds = bounds.shifted(0, up, 0)
+    corner = moved(corner, 0, up, 0)
+    let (low, high) = (t.height.min_y() + plan.padding.0, t.height.end_y() - 1 - plan.padding.1)
+    if plan.padding != (0, 0) && (bounds.min.y < low || bounds.max.y > high) { return .None }
+    let y = bottom + anchor.y
+    if !all.kinds[kind.to_u64()].biomes[biome_at(t, mut s, x, y, z).id.to_u64()] { return .None }
+
+    let pieces: Vec<StructurePiece> = [StructurePiece { element, at: corner, turn, bounds, ground: 1, junctions: [] }]
+    if plan.depth > 0 {
+        let outer = Bounds {
+            min: world.BlockPos { x: x - plan.reach, y: std.num.max(y - plan.reach_up, low), z: z - plan.reach }
+            max: world.BlockPos { x: x + plan.reach, y: std.num.min(y + plan.reach_up, high), z: z + plan.reach }
+        }
+        connect_all(t, mut s, plan, aliases, FreeSpace { outer, taken: [bounds] }, mut pieces, mut r)
+    }
+    let whole = pieces[0].bounds
+    for piece in pieces { whole = whole.joined(piece.bounds) }
+    if all.kinds[kind.to_u64()].ground != .Untouched { whole = whole.grown(BEARD_REACH) }
+    .Some(StructureStart { kind, chunk: pos, bounds: whole, pieces })
+}
+
+/// Half of a number, towards zero.
+priv fn half(x: i32) -> i32 { x / 2 }
+
+/// Connects buildings to the first of `pieces` and to each other, nearest first unless their joints
+/// say otherwise.
+priv fn connect_all(
+    t: WorldGenerator, mut s: Scratch, plan: JigsawPlan, aliases: Vec<(u32, u32)>, move first: FreeSpace,
+    mut pieces: Vec<StructurePiece>, mut r: Random,
+) {
+    let rooms: Vec<FreeSpace> = [move first]
+    let waiting: Vec<Waiting> = [Waiting { piece: 0, room: 0, depth: 0, order: 0 }]
+    while !waiting.is_empty() {
+        let next: u64 = 0
+        for i in 1..waiting.len() { if waiting[i].order > waiting[next].order { next = i } }
+        let from = waiting[next]
+        let _ = waiting.try_remove(next)
+        connect_to(t, mut s, plan, aliases, from, mut rooms, mut pieces, mut waiting, mut r)
+    }
+}
+
+/// Finds a building for each joint of `from`.
+priv fn connect_to(
+    t: WorldGenerator, mut s: Scratch, plan: JigsawPlan, aliases: Vec<(u32, u32)>, from: Waiting, mut rooms: Vec<FreeSpace>,
+    mut pieces: Vec<StructurePiece>, mut waiting: Vec<Waiting>, mut r: Random,
+) {
+    let all = t.structures
+    let (element, turn, bounds, corner) = (pieces[from.piece].element, pieces[from.piece].turn, pieces[from.piece].bounds, pieces[from.piece].at)
+    // The room inside the building itself, for those that go into it.
+    let inside: Option<u64> = .None
+    for joint in shuffled_joints(all, element, corner, turn, mut r) {
+        let target = joint.at.neighbor(joint.front)
+        let pool = all.pools[resolve_alias(aliases, joint.pool).to_u64()]
+        if pool.choices.is_empty() { continue }
+        let fallback = all.pools[pool.fallback.to_u64()]
+        let room = from.room
+        if bounds.contains(target) {
+            let made = inside ?? {
+                rooms.push(FreeSpace { outer: bounds, taken: [] })
+                rooms.len() - 1
+            }
+            inside = .Some(made)
+            room = made
+        }
+        let choices: Vec<u32> = if from.depth != plan.depth { shuffled(pool.choices, mut r) } else { [] }
+        choices.append_copy(shuffled(fallback.choices, mut r))
+        let link = Link { joint, target, from: from.piece, room }
+        for choice in choices {
+            if choice == NOTHING { break }
+            let .Some(piece) = fit_choice(t, mut s, plan, aliases, mut link, choice, mut rooms, mut pieces, mut r) else { continue }
+            if from.depth + 1 <= plan.depth {
+                waiting.push(Waiting { piece, room, depth: from.depth + 1, order: joint.place_order })
+            }
+            break
+        }
+    }
+}
+
+/// A joint that waits for a building, and the block where that one's joint has to be.
+priv struct Link {
+    joint: Joint
+    target: world.BlockPos
+    from: u64
+    room: u64
+    /// The height of the ground at the joint, once something asked for it.
+    ground: Option<i32> = .None
+}
+
+priv fn ground_at(t: WorldGenerator, mut s: Scratch, mut link: Link) -> i32 {
+    let height = link.ground ?? first_free_height(t, mut s, link.joint.at.x, link.joint.at.z, true)
+    link.ground = .Some(height)
+    height
+}
+
+/// Puts the building `choice` at a joint, turned in the first way that fits. Answers the new piece.
+priv fn fit_choice(
+    t: WorldGenerator, mut s: Scratch, plan: JigsawPlan, aliases: Vec<(u32, u32)>, mut link: Link, choice: u32,
+    mut rooms: Vec<FreeSpace>, mut pieces: Vec<StructurePiece>, mut r: Random,
+) -> Option<u64> {
+    let all = t.structures
+    let origin = world.BlockPos { x: 0, y: 0, z: 0 }
+    let from_follows = all.elements[pieces[link.from].element.to_u64()].follows_ground
+    let follows = all.elements[choice.to_u64()].follows_ground
+    let (from_low, from_ground) = (pieces[link.from].bounds.min.y, pieces[link.from].ground)
+    // Seen from the lowest block of the building that is there.
+    let joint_y = link.joint.at.y - from_low
+    for way in shuffled([0u32, 1, 2, 3], mut r) {
+        let turn = TURNS[way.to_u64()]
+        let joints = shuffled_joints(all, choice, origin, turn, mut r)
+        let .Some(size) = element_bounds(all, choice, turn) else { return .None }
+        let extra = if plan.leaves_room && size.max.y - size.min.y + 1 <= 16 { tallest_inside(all, aliases, size, joints) } else { 0 }
+        for joint in joints {
+            if !can_attach(link.joint, joint) { continue }
+            let corner = moved(link.target, -joint.at.x, -joint.at.y, -joint.at.z)
+            let bounds = size.shifted(corner.x, corner.y, corner.z)
+            let up = joint_y - joint.at.y + link.joint.front.dy()
+            let low = if !from_follows && !follows { from_low + up } else { ground_at(t, mut s, mut link) - joint.at.y }
+            corner = moved(corner, 0, low - bounds.min.y, 0)
+            bounds = bounds.shifted(0, low - bounds.min.y, 0)
+            if extra > 0 { bounds.max.y = std.num.max(bounds.max.y, bounds.min.y + std.num.max(extra + 1, bounds.max.y - bounds.min.y)) }
+            if !is_free(rooms[link.room], bounds) { continue }
+            rooms[link.room].taken.push(bounds)
+            let ground = if follows { 1 } else { from_ground - up }
+            let meeting_y = if !from_follows {
+                from_low + joint_y
+            } else if !follows {
+                low + joint.at.y
+            } else {
+                ground_at(t, mut s, mut link) + up / 2
+            }
+            pieces[link.from].junctions.push(Junction { x: link.target.x, ground_y: meeting_y - joint_y + from_ground, z: link.target.z })
+            let back = Junction { x: link.joint.at.x, ground_y: meeting_y - joint.at.y + ground, z: link.joint.at.z }
+            pieces.push(StructurePiece { element: choice, at: corner, turn, bounds, ground, junctions: [back] })
+            return .Some(pieces.len() - 1)
+        }
+    }
+    .None
+}
+
+/// How tall the buildings can be that connect to `joints` inside of `size`.
+priv fn tallest_inside(all: Structures, aliases: Vec<(u32, u32)>, size: Bounds, joints: Vec<Joint>) -> i32 {
+    let tallest: i32 = 0
+    for joint in joints {
+        if !size.contains(joint.at.neighbor(joint.front)) { continue }
+        let pool = all.pools[resolve_alias(aliases, joint.pool).to_u64()]
+        tallest = std.num.max(tallest, pool.tallest)
+        if pool.fallback != NO_POOL { tallest = std.num.max(tallest, all.pools[pool.fallback.to_u64()].tallest) }
+    }
+    tallest
+}
+
+priv fn can_attach(from: Joint, to: Joint) -> bool {
+    from.front == to.front.opposite() && (from.rolls || from.top == to.top) && (to.name is .None || to.name == .Some(from.target))
+}
+
+/// The joints of an element that stands at `at`, in the order in which to try them.
+priv fn shuffled_joints(all: Structures, element: u32, at: world.BlockPos, turn: QuarterTurn, mut r: Random) -> Vec<Joint> {
+    match all.elements[element.to_u64()].kind {
+        .Nothing => []
+        // Anything can go on top of a feature, whatever it asks for.
+        .Feature { .. } => [Joint {
+            at, front: .Down, top: .South, rolls: true, name: .None, pool: all.nowhere, target: 0, choice_order: 0, place_order: 0
+        }]
+        .Several { parts } => shuffled_joints(all, parts[0], at, turn, mut r)
+        .Building { joints, .. } => {
+            if joints.is_empty() { return [] }
+            let palette_random = Random.legacy(position_seed(at.x, at.y, at.z))
+            let palette = palette_random.next_below(joints.len().to_i32())
+            let stance = Stance { turn }
+            let placed: Vec<Joint> = []
+            for j in joints[palette.to_u64()] {
+                let place = stance.move_place(j.at)
+                placed.push(Joint { at: moved(at, place.x, place.y, place.z), front: turn_face(j.front, turn), top: turn_face(j.top, turn), ..j })
+            }
+            let order = shuffled(placed, mut r)
+            // Keeps the drawn order among equals.
+            order.sort_by_key { j => -j.choice_order }
+            order
+        }
+    }
+}
+
+priv fn turn_face(face: world.Face, turn: QuarterTurn) -> world.Face {
+    match turn {
+        .None => face
+        .Right => face.clockwise()
+        .Around => if face.is_horizontal() { face.opposite() } else { face }
+        .Left => face.counter_clockwise()
+    }
+}
+
+priv fn shuffled<T: std.Copy + std.Clone>(items: [T], mut r: Random) -> Vec<T> {
+    let order = std.slice.to_vec(items)
+    let left = order.len()
+    while left > 1 {
+        let other = r.next_below(left.to_i32()).to_u64()
+        // Plain copies, so that no view of the list is held while it changes.
+        let kept = order[left - 1].clone()
+        order[left - 1] = order[other].clone()
+        order[other] = kept
+        left -= 1
+    }
+    order
+}
+
+/// What the names of pools stand for in the structure that starts at `start`.
+priv fn draw_aliases(aliases: Vec<PoolAlias>, start: world.BlockPos, seed: i64) -> Vec<(u32, u32)> {
+    if aliases.is_empty() { return [] }
+    let all = Random.legacy(seed)
+    let r = all.fork_positional().at(start.x, start.y, start.z)
+    let drawn: Vec<(u32, u32)> = []
+    draw_group(aliases, mut r, mut drawn)
+    drawn
+}
+
+priv fn draw_group(aliases: Vec<PoolAlias>, mut r: Random, mut drawn: Vec<(u32, u32)>) {
+    for alias in aliases {
+        match alias {
+            .Direct { from, to } => drawn.push((from, to))
+            .Draw { from, total, options } => {
+                let left = r.next_below(total)
+                for (weight, to) in options {
+                    left -= weight
+                    if left < 0 {
+                        drawn.push((from, to))
+                        break
+                    }
+                }
+            }
+            .DrawGroup { total, options } => {
+                let left = r.next_below(total)
+                for (weight, group) in options {
+                    left -= weight
+                    if left < 0 {
+                        draw_group(group, mut r, mut drawn)
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_alias(drawn: Vec<(u32, u32)>, pool: u32) -> u32 {
+    for (from, to) in drawn { if from == pool { return to } }
+    pool
+}
+
+/// The biome of the 4x4x4 cell around a block, from noise alone.
+priv fn biome_at(t: WorldGenerator, mut s: Scratch, x: i32, y: i32, z: i32) -> world.Biome {
+    let (x, y, z) = (x & -4, y & -4, z & -4)
+    match t.biomes {
+        .End => end_biome(t, mut s, x, y, z)
+        .Nearest { tree, .. } => {
+            let c = t.climate
+            let last: Option<u32> = .None
+            tree.find(Climate {
+                temperature: quantize_climate(t.graph.sample(mut s, c.temperature, x, y, z))
+                humidity: quantize_climate(t.graph.sample(mut s, c.humidity, x, y, z))
+                continentalness: quantize_climate(t.graph.sample(mut s, c.continentalness, x, y, z))
+                erosion: quantize_climate(t.graph.sample(mut s, c.erosion, x, y, z))
+                depth: quantize_climate(t.graph.sample(mut s, c.depth, x, y, z))
+                weirdness: quantize_climate(t.graph.sample(mut s, c.weirdness, x, y, z))
+            }, mut last)
+        }
+    }
+}

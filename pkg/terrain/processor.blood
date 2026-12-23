@@ -9,6 +9,8 @@ pub enum Processor {
     Rules { rules: Vec<ProcessorRule> }
     /// Never replaces these in the land.
     Protect { blocks: StateSet }
+    /// Changes only some blocks of each building, chosen at random once all others are done.
+    Capped { rules: Vec<ProcessorRule>, limit: IntProvider }
 }
 
 pub struct ProcessorRule {
@@ -16,34 +18,90 @@ pub struct ProcessorRule {
     input: BlockTest
     /// What the land has to have in its place.
     location: BlockTest
+    /// A chance that changes with the distance from the middle of the structure.
+    distance: Option<DistanceChance>
     output: u16
     /// Whether it gets something to find in it.
     adds_loot: bool
 }
 
-/// What becomes of one block, or nothing if it is left out.
-priv fn process_block(all: Vec<Processor>, land: Region, mut r: Random, block: TemplateBlock) -> Option<TemplateBlock> {
+@derive(Copy)
+pub struct DistanceChance {
+    axis: world.Axis
+    nearest: i32
+    farthest: i32
+    chance_near: f32
+    chance_far: f32
+}
+
+priv fn DistanceChance.passes(d: DistanceChance, at: world.BlockPos, middle: world.BlockPos, mut r: Random) -> bool {
+    let distance = match d.axis {
+        .X => at.x - middle.x
+        .Y => at.y - middle.y
+        .Z => at.z - middle.z
+    }
+    if distance < 0 { distance = -distance }
+    let share = (distance - d.nearest).to_f32() / (d.farthest - d.nearest).to_f32()
+    let chance = if share < 0.0 { d.chance_near } else if share > 1.0 { d.chance_far } else { d.chance_near + share * (d.chance_far - d.chance_near) }
+    r.next_f32() <= chance
+}
+
+/// What becomes of one block, or nothing if it is left out. Structures draw anew for every place, so
+/// that it does not matter which chunk comes first; `middle` is the middle of the structure.
+priv fn process_block(
+    all: Vec<Processor>, land: Region, mut r: Random, middle: Option<world.BlockPos>, block: TemplateBlock,
+) -> Option<TemplateBlock> {
     let result = block
     for processor in all {
         match processor {
             .Rot { blocks, kept_share } => {
                 let can_rot = if blocks is .Some(set) { set.contains(result.state) } else { true }
-                if can_rot && r.next_f32() > kept_share { return .None }
+                if !can_rot { continue }
+                let own = place_random(result.at)
+                let drawn = if middle is .Some(_) { own.next_f32() } else { r.next_f32() }
+                if drawn > kept_share { return .None }
             }
-            .Rules { rules } => {
-                let own = Random.legacy(position_seed(result.at.x, result.at.y, result.at.z))
-                let there = land.block(result.at)
-                for rule in rules {
-                    if !rule.input.passes(result.state, result.at.y, mut own) || !rule.location.passes(there, result.at.y, mut own) { continue }
-                    result = TemplateBlock { at: result.at, state: rule.output, has_data: result.has_data || rule.adds_loot }
-                    break
-                }
-            }
+            .Rules { rules } => result = change_block(rules, land, middle, result)
             .Protect { blocks } => if blocks.contains(land.block(result.at)) { return .None }
+            // For a whole building only.
+            .Capped { .. } => {}
         }
     }
     .Some(result)
 }
+
+priv fn change_block(rules: Vec<ProcessorRule>, land: Region, middle: Option<world.BlockPos>, block: TemplateBlock) -> TemplateBlock {
+    let r = place_random(block.at)
+    let there = land.block(block.at)
+    for rule in rules {
+        if !rule.input.passes(block.state, block.at.y, mut r) || !rule.location.passes(there, block.at.y, mut r) { continue }
+        if rule.distance is .Some(chance) && !chance.passes(block.at, middle ?? block.at, mut r) { continue }
+        return TemplateBlock { at: block.at, state: rule.output, has_data: block.has_data || rule.adds_loot }
+    }
+    block
+}
+
+/// Changes some of a building's blocks, chosen with `r`.
+priv fn process_capped(
+    rules: Vec<ProcessorRule>, limit: IntProvider, land: Region, mut r: Random, middle: Option<world.BlockPos>, mut kept: Vec<TemplateBlock>,
+) {
+    if kept.is_empty() { return }
+    let left = draw_int(limit, mut r)
+    if left < 1 { return }
+    let order: Vec<u32> = []
+    for i in 0..kept.len() { order.push(i.to_u32()) }
+    for index in shuffled(order, mut r) {
+        let old = kept[index.to_u64()]
+        let changed = change_block(rules, land, middle, old)
+        if changed.state == old.state && changed.has_data == old.has_data { continue }
+        kept[index.to_u64()] = changed
+        left -= 1
+        if left == 0 { return }
+    }
+}
+
+/// The random numbers that belong to one place, whatever else is drawn.
+priv fn place_random(at: world.BlockPos) -> Random { Random.legacy(position_seed(at.x, at.y, at.z)) }
 
 /// Reads a list of processors or the name of a file with one. Nothing if this server lacks any of them.
 priv fn read_processors(data: WorldgenData, json: std.json.Cursor) -> Option<Vec<Processor>> fails { std.json.Bad, DataError } {
@@ -72,20 +130,54 @@ priv fn read_processor(json: std.json.Cursor) -> Option<Processor> fails { std.j
         }
         "protected_blocks" => .Some(.Protect { blocks: read_block_set(json.field("value")?)? })
         "rule" => {
-            let rules: Vec<ProcessorRule> = []
-            let items = json.field("rules")?
-            while items.next_elem()? is .Some(item) {
-                if item.opt_field("position_predicate")? is .Some(_) { return .None }
-                let input = read_block_test(item.field("input_predicate")?)?
-                let location = read_block_test(item.field("location_predicate")?)?
-                let adds_loot = if item.opt_field("block_entity_modifier")? is .Some(change) {
-                    if local_name(change.field("type")?.as_str()?) != "append_loot" { return .None }
-                    true
-                } else { false }
-                rules.push(ProcessorRule { input, location, output: read_state(item.field("output_state")?)?, adds_loot })
-            }
+            let .Some(rules) = read_rules(json)? else { return .None }
             .Some(.Rules { rules })
+        }
+        "capped" => {
+            let delegate = json.field("delegate")?
+            if local_name(delegate.field("processor_type")?.as_str()?) != "rule" { return .None }
+            let .Some(rules) = read_rules(delegate)? else { return .None }
+            .Some(.Capped { rules, limit: read_int_provider(json.field("limit")?)? })
         }
         _ => .None
     }
+}
+
+/// Rules from the data pack, or nothing if this server lacks what one of them does.
+priv fn read_rules(json: std.json.Cursor) -> Option<Vec<ProcessorRule>> fails { std.json.Bad, DataError } {
+    let rules: Vec<ProcessorRule> = []
+    let items = json.field("rules")?
+    while items.next_elem()? is .Some(item) {
+        let distance: Option<DistanceChance> = .None
+        if item.opt_field("position_predicate")? is .Some(chance) {
+            match local_name(chance.field("predicate_type")?.as_str()?) {
+                "always_true" => {}
+                "axis_aligned_linear_pos" => distance = read_distance_chance(chance)?
+                _ => return .None
+            }
+        }
+        let input = read_block_test(item.field("input_predicate")?)?
+        let location = read_block_test(item.field("location_predicate")?)?
+        let adds_loot = if item.opt_field("block_entity_modifier")? is .Some(change) {
+            if local_name(change.field("type")?.as_str()?) != "append_loot" { return .None }
+            true
+        } else { false }
+        rules.push(ProcessorRule { input, location, distance, output: read_state(item.field("output_state")?)?, adds_loot })
+    }
+    .Some(rules)
+}
+
+priv fn read_distance_chance(json: std.json.Cursor) -> Option<DistanceChance> fails { std.json.Bad, DataError } {
+    let axis: world.Axis = match json.str_or("axis", "y")? {
+        "x" => .X
+        "y" => .Y
+        "z" => .Z
+        _ => fail unsupported("unknown axis")
+    }
+    let nearest = if json.opt_field("min_dist")? is .Some(x) { json_i32(x)? } else { 0 }
+    let farthest = if json.opt_field("max_dist")? is .Some(x) { json_i32(x)? } else { 0 }
+    if nearest < 0 || nearest >= farthest || farthest > 30000000 { fail unsupported("min_dist has to be less than max_dist") }
+    let chance_near = if json.opt_field("min_chance")? is .Some(x) { json_f32(x)? } else { 0.0 }
+    let chance_far = if json.opt_field("max_chance")? is .Some(x) { json_f32(x)? } else { 0.0 }
+    .Some(DistanceChance { axis, nearest, farthest, chance_near, chance_far })
 }
