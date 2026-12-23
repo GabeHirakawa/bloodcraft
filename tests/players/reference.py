@@ -214,7 +214,9 @@ def run(directory: Path, world: str, mode: str, seed: int, command: list[str]) -
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="python3 -m tests.players.reference")
+    parser = argparse.ArgumentParser(
+        prog="python3 -m tests.players.reference", epilog="run takes the command to run while the server is up after --"
+    )
     parser.add_argument("directory", type=Path)
     parser.add_argument("action", choices=("run", "extract"))
     parser.add_argument(
@@ -226,8 +228,11 @@ def main() -> int:
     )
     parser.add_argument("--mode", choices=("creative", "survival"), default="creative", help="which scenarios to run")
     parser.add_argument("--seed", type=int, default=1, help="the world seed (default: %(default)s)")
-    parser.add_argument("command", nargs="*", help="for run: the command to run while the server is up")
-    options = parser.parse_args()
+    # Some versions of argparse take no positional argument after the options, so the command is cut off first.
+    arguments = sys.argv[1:]
+    split = arguments.index("--") if "--" in arguments else len(arguments)
+    command = arguments[split + 1 :]
+    options = parser.parse_args(arguments[:split])
     options.directory.mkdir(parents=True, exist_ok=True)
     if options.action == "extract":
         extract(options.directory)
@@ -235,7 +240,7 @@ def main() -> int:
     if not options.accept_eula:
         parser.error("run needs --accept-eula")
     default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}", "--mode", options.mode]
-    return run(options.directory, options.world, options.mode, options.seed, options.command or default)
+    return run(options.directory, options.world, options.mode, options.seed, command or default)
 
 
 if __name__ == "__main__":
