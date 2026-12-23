@@ -129,6 +129,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
+- `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
+  and `ChunkSource.find_spawn` in the app looks from there on.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
@@ -273,6 +275,10 @@ are. `Me` holds both places for the length of a tick.
   in vanilla, and most goals think every other tick.
 - `walking.blood` moves the body along a path from `pathing`, with vanilla's acceleration and turns.
 - `mobs.blood` is the rest of a tick: what hurts a mob, its death and loot, and when it vanishes.
+- `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
+  animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
+  stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
+  animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
 
@@ -348,7 +354,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob` |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
