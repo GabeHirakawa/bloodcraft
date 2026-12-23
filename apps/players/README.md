@@ -48,7 +48,7 @@ this plays the scenarios for survival mode.
 
 ## Write a scenario
 
-A scenario is a function in a file of its feature, such as `scenarios_wolves.blood`. Give a new feature a
+A scenario is a function in a file of its feature, such as `scenarios_pets.blood`. Give a new feature a
 new file. Then add its name to `Scenario` in `scenarios.blood` and its call to `Scenario.play`, both by the
 alphabet, so that two changes that add scenarios rarely touch the same lines. If it needs survival mode,
 name it in `Scenario.mode` too.
