@@ -69,6 +69,7 @@ class Settings:
     matched: bool = True
     heap: str = "4G"
     cpus: str = ""
+    saved: Path | None = None  # A world to start from.
 
 
 def _download(url: str, path: Path, algorithm: str, digest: str) -> None:
@@ -134,17 +135,42 @@ class Server:
         self.startup = time.perf_counter() - begun
         if self.settings.matched:
             for rule, value in MATCHED_RULES.items():
-                self._say(f"gamerule {rule} {value}")
+                self.say(f"gamerule {rule} {value}")
 
-    def _say(self, command: str) -> None:
+    def say(self, command: str) -> None:
         assert self.process.stdin is not None
         self.process.stdin.write(command.encode() + b"\n")
         self.process.stdin.flush()
+
+    def ask(self, command: str, answer: str, patience: float) -> re.Match[str]:
+        """Give a command and wait until the log has an answer of that form."""
+        before = self.log.stat().st_size
+        self.say(command)
+        deadline = time.monotonic() + patience
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            with self.log.open("rb") as log:
+                log.seek(before)
+                text = log.read().decode(errors="replace")
+            if (found := re.search(answer, text, re.S)) is not None:
+                return found
+        raise TimeoutError(f"{self.name} did not answer {command!r}")
+
+    def entities(self) -> int | None:
+        """How many there are in the overworld besides players, unless the server is too busy to say."""
+        # Bloodcraft words its answers itself.
+        answer = r"[Tt]est pass\D*(\d+)|[Tt]est fail"
+        try:
+            return int(self.ask("execute if entity @e[type=!player,distance=0..]", answer, 30)[1] or 0)
+        except TimeoutError:
+            return None
 
     def write_properties(self) -> None:
         """Bloodcraft reads the original's settings file too."""
         settings = self.settings
         shutil.rmtree(self.directory / "world", ignore_errors=True)
+        if settings.saved is not None:
+            shutil.copytree(settings.saved, self.directory / "world")
         properties = {
             **PROPERTIES,
             "level-type": f"minecraft\\:{settings.world}",
@@ -186,20 +212,12 @@ class JavaServer(Server):
         return [_java(), f"-Xms{settings.heap}", f"-Xmx{settings.heap}", *self.flags, "-jar", self.jar, "nogui"]
 
     def tick_times(self, patience: float) -> dict[str, float] | None:
-        before = self.log.stat().st_size
-        self._say("tick query")
-        deadline = time.monotonic() + patience
-        while time.monotonic() < deadline:
-            time.sleep(0.1)
-            with self.log.open("rb") as log:
-                log.seek(before)
-                text = log.read().decode(errors="replace")
-            average = re.search(r"Average time per tick: ([\d.]+)ms", text)
-            percentiles = re.search(r"P50: ([\d.]+)ms P95: ([\d.]+)ms P99: ([\d.]+)ms", text)
-            if average and percentiles:
-                p50, p95, p99 = map(float, percentiles.groups())
-                return {"average": float(average[1]), "p50": p50, "p95": p95, "p99": p99}
-        return None
+        form = r"Average time per tick: ([\d.]+)ms.*?P50: ([\d.]+)ms P95: ([\d.]+)ms P99: ([\d.]+)ms"
+        try:
+            found = self.ask("tick query", form, patience)
+        except TimeoutError:
+            return None
+        return dict(zip(("average", "p50", "p95", "p99"), map(float, found.groups())))
 
 
 class Vanilla(JavaServer):
