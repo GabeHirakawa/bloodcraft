@@ -1,0 +1,126 @@
+/// Reading the protocol's primitive values, with every length checked before it is used.
+namespace protocol.wire
+
+/// Reads one packet from front to back.
+@derive(Copy)
+pub struct Decoder { priv bytes: std.bytes.Reader }
+
+pub fn Decoder.new(bytes: [u8]) -> Decoder { Decoder { bytes: std.bytes.Reader.new(bytes) } }
+
+pub fn Decoder.byte(mut d: Decoder) -> u8 fails { protocol.Error } {
+    let .Some(v) = d.bytes.u8() else { fail .Truncated }
+    v
+}
+
+pub fn Decoder.boolean(mut d: Decoder) -> bool fails { protocol.Error } { d.byte()? != 0 }
+
+pub fn Decoder.short(mut d: Decoder) -> i16 fails { protocol.Error } {
+    let .Some(v) = d.bytes.i16_be() else { fail .Truncated }
+    v
+}
+
+pub fn Decoder.long(mut d: Decoder) -> i64 fails { protocol.Error } {
+    let .Some(v) = d.bytes.i64_be() else { fail .Truncated }
+    v
+}
+
+/// A finite number: no real client sends anything else, and NaN would poison positions.
+pub fn Decoder.float(mut d: Decoder) -> f32 fails { protocol.Error } {
+    let .Some(bits) = d.bytes.u32_be() else { fail .Truncated }
+    let v = std.f32.from_bits(bits)
+    if !v.is_finite() { fail .BadValue }
+    v
+}
+
+/// A finite number, like `float`.
+pub fn Decoder.double(mut d: Decoder) -> f64 fails { protocol.Error } {
+    let .Some(bits) = d.bytes.u64_be() else { fail .Truncated }
+    let v = std.f64.from_bits(bits)
+    if !v.is_finite() { fail .BadValue }
+    v
+}
+
+/// An unsigned reading of a VarInt: 7 bits a byte, low bits first, at most 5 bytes.
+pub fn Decoder.var_u32(mut d: Decoder) -> u32 fails { protocol.Error } {
+    let value: u64 = 0
+    for i in 0..5 {
+        let byte = d.byte()?.to_u64()
+        value |= (byte & 0x7F) << (7 * i)
+        if byte < 0x80 { return (value & 0xFFFF_FFFF).to_u32() }
+    }
+    fail .VarIntTooLong
+}
+
+pub fn Decoder.var_i32(mut d: Decoder) -> i32 fails { protocol.Error } { d.var_u32()?.to_i32() }
+
+/// The length of a list, string or byte array, refused if it is over `max`.
+pub fn Decoder.length(mut d: Decoder, max: u64) -> u64 fails { protocol.Error } {
+    let len = d.var_u32()?.to_u64()
+    if len > max { fail .TooLong { len, max } }
+    len
+}
+
+pub fn Decoder.take(mut d: Decoder, len: u64) -> [u8] from { d } fails { protocol.Error } {
+    let .Some(v) = d.bytes.take(len) else { fail .Truncated }
+    v
+}
+
+/// A string of at most `max` UTF-16 units, which is how Minecraft counts.
+pub fn Decoder.text(mut d: Decoder, max: u64) -> str fails { protocol.Error } {
+    let len = d.length(max * 3)?
+    let bytes = d.take(len)?
+    let units: u64 = 0
+    for b in bytes {
+        // Each character has one byte that is not a continuation byte; those of 4 bytes take two units.
+        if b & 0xC0 != 0x80 { units += 1 }
+        if b >= 0xF0 { units += 1 }
+    }
+    if units > max { fail .TooLong { len: units, max } }
+    std.text.from_utf8_slice(bytes) catch { _ => fail .BadUtf8 }
+}
+
+pub fn Decoder.uuid(mut d: Decoder) -> std.Uuid fails { protocol.Error } {
+    let hi = d.long()?.to_u64()
+    std.Uuid { hi, lo: d.long()?.to_u64() }
+}
+
+/// A block position packed into 64 bits: x in 26, z in 26, y in 12, all signed.
+pub fn Decoder.block_pos(mut d: Decoder) -> world.BlockPos fails { protocol.Error } {
+    let packed = d.long()?.to_u64()
+    world.BlockPos {
+        x: sign_extend(packed >> 38, 26)
+        y: sign_extend(packed & 0xFFF, 12)
+        z: sign_extend((packed >> 12) & 0x3FF_FFFF, 26)
+    }
+}
+
+pub fn Decoder.vec3(mut d: Decoder) -> world.Vec3 fails { protocol.Error } {
+    let x = d.double()?
+    let y = d.double()?
+    world.Vec3 { x, y, z: d.double()? }
+}
+
+pub fn Decoder.rotation(mut d: Decoder) -> world.Rotation fails { protocol.Error } {
+    let yaw = d.float()?
+    world.Rotation { yaw, pitch: d.float()? }
+}
+
+/// Everything that is left.
+pub fn Decoder.rest(mut d: Decoder) -> [u8] from { d } fails { protocol.Error } {
+    d.take(d.bytes.remaining())?
+}
+
+/// Drops what is left of a packet that the server does not read to its end.
+pub fn Decoder.skip_rest(mut d: Decoder) { let _ = d.bytes.skip(d.bytes.remaining()) }
+
+/// Minecraft drops clients that send more than a packet holds, so a wrong layout shows early.
+pub fn Decoder.finish(d: Decoder) fails { protocol.Error } {
+    if !d.bytes.is_empty() { fail .TrailingBytes { count: d.bytes.remaining() } }
+}
+
+/// Reads the low `bits` of `value` as a signed number.
+priv fn sign_extend(value: u64, bits: u64) -> i32 {
+    let limit = 1i64 << bits.to_i64() - 1
+    let v = value.to_i64()
+    (if v >= limit { v - 2 * limit } else { v }).to_i32()
+}

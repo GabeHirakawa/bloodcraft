@@ -1,0 +1,404 @@
+/// What clients send, decoded. Each function takes one packet as `FrameDecoder.next` returns it.
+namespace protocol
+
+/// The first packet of every connection: what the client speaks and what it wants.
+pub struct Intention {
+    pub protocol: u32
+    /// The address the player typed, which may be anything.
+    pub host: str
+    pub port: u16
+    pub next: Next
+}
+
+@derive(Copy, Eq, Show)
+pub enum Next {
+    Status
+    Login
+    /// Another server sent the client here. Continues like `Login`.
+    Transfer
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusPacket {
+    Request
+    Ping { token: u64 }
+}
+
+pub enum LoginPacket {
+    /// In offline mode the server picks its own id for the player and ignores `id`.
+    Hello { name: str, id: std.Uuid }
+    /// The client's half of the key exchange. `digest` proves that it saw the same exchange.
+    Key { public_key: Vec<u8>, digest: Vec<u8> }
+    Acknowledged
+    OptionsApplied
+    /// Answers questions that this server never asks.
+    Ignored
+}
+
+pub enum ConfigurationPacket {
+    Settings { settings: ClientSettings }
+    /// The client already has the data of these packs, so the server may send names alone.
+    KnownPacks { packs: Vec<KnownPack> }
+    KeepAlive { token: u64 }
+    /// The client has everything and is entering the game.
+    Finished
+    Ignored { kind: id.ConfigurationServerbound }
+}
+
+@derive(Eq, Show)
+pub struct KnownPack { pub namespace_: str, pub id: str, pub version: str }
+
+/// The player's choices in the options menu that matter to a server.
+@derive(Eq, Show)
+pub struct ClientSettings {
+    pub language: str
+    /// In chunks. Bound it before use: a client may ask for anything from -128 to 127.
+    pub view_distance: i8
+    pub chat: ChatVisibility
+    pub chat_colors: bool
+    /// Which outer layers of the skin show, one bit each.
+    pub skin_parts: u8
+    pub left_handed: bool
+    pub listed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChatVisibility { Full, CommandsOnly, Hidden }
+
+@derive(Copy, Eq, Show)
+pub enum Hand { Main, Off }
+
+/// A player's packets in the game. Kinds that the server does not act on yet arrive as `Ignored`.
+pub enum PlayPacket {
+    /// The client moved to where `player_position` with this id told it to.
+    TeleportAccepted { id: u32 }
+    Attack { entity: u32 }
+    Chat { message: str }
+    /// A command without its slash.
+    Command { command: str }
+    /// How many chunks a tick the client can take. Not bounded.
+    ChunkBatchReceived { chunks_per_tick: f32 }
+    Respawn
+    Settings { settings: ClientSettings }
+    KeepAlive { token: u64 }
+    Move { move_: Movement }
+    Ping { token: u64 }
+    SetFlying { flying: bool }
+    BlockAction { action: BlockAction, pos: world.BlockPos, face: world.Face, sequence: u32 }
+    DropItem { whole_stack: bool }
+    ReleaseItem
+    SwapHands
+    SetSprinting { sprinting: bool }
+    Input { input: Input }
+    /// The client finished loading the world and shows it.
+    Loaded
+    /// The arm swung without hitting anything.
+    Swing
+    SelectSlot { slot: u8 }
+    /// A creative player put an item in a slot. Item data beyond the kind and count is dropped.
+    SetCreativeSlot { slot: i16, item: Option<ItemStack> }
+    UseItemOn { use_: BlockUse }
+    UseItem { hand: Hand, sequence: u32, rotation: world.Rotation }
+    Ignored { kind: id.PlayServerbound }
+}
+
+/// A move packet: whatever is `.None` did not change.
+@derive(Copy, Eq, Show)
+pub struct Movement {
+    pub position: Option<world.Vec3>
+    pub rotation: Option<world.Rotation>
+    pub on_ground: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockAction { StartBreaking, AbortBreaking, FinishBreaking }
+
+/// The movement keys a player holds down.
+@derive(Copy, Eq, Show)
+pub struct Input { pub bits: u8 }
+
+@derive(Copy, Eq, Show)
+pub struct ItemStack { pub item: u16, pub count: u32 }
+
+/// A right click on a block.
+@derive(Copy, Eq, Show)
+pub struct BlockUse {
+    pub hand: Hand
+    pub pos: world.BlockPos
+    pub face: world.Face
+    /// Where on the block the player clicked, from 0 to 1 on each axis for a full block.
+    pub cursor: world.Vec3
+    pub inside: bool
+    /// Echo it in `block_changed_ack`, so that the client drops its own guess of the result.
+    pub sequence: u32
+}
+
+pub fn Input.sneaking(input: Input) -> bool { input.bits & 0x20 != 0 }
+
+pub fn Input.sprinting(input: Input) -> bool { input.bits & 0x40 != 0 }
+
+priv const MAX_CHAT: u64 = 256
+priv const MAX_COMMAND: u64 = 32767
+priv const MAX_KNOWN_PACKS: u64 = 64
+priv const HOTBAR_SLOTS: i16 = 9
+
+pub fn decode_handshake(packet: [u8]) -> Intention fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = d.var_u32()?
+    if kind != 0 { fail .UnknownPacket { id: kind } }
+    let protocol = d.var_u32()?
+    let host = d.text(255)?
+    let port = d.short()?.to_u16()
+    let next: Next = match d.var_u32()? {
+        1 => .Status,
+        2 => .Login,
+        3 => .Transfer,
+        _ => fail .BadValue,
+    }
+    d.finish()?
+    Intention { protocol, host, port, next }
+}
+
+pub fn decode_status(packet: [u8]) -> StatusPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = read_packet_id(mut d, id.STATUS_SERVERBOUND_COUNT)?
+    let decoded: StatusPacket = match id.StatusServerbound.of(kind) {
+        .StatusRequest => .Request,
+        .PingRequest => .Ping(d.long()?.to_u64()),
+    }
+    d.finish()?
+    decoded
+}
+
+pub fn decode_login(packet: [u8]) -> LoginPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = read_packet_id(mut d, id.LOGIN_SERVERBOUND_COUNT)?
+    let decoded: LoginPacket = match id.LoginServerbound.of(kind) {
+        .Hello => {
+            let name = d.text(16)?
+            if !is_player_name(name) { fail .BadValue }
+            .Hello { name, id: d.uuid()? }
+        }
+        .Key => {
+            let len = d.length(MAX_PUBLIC_KEY)?
+            let public_key = d.take(len)?.to_vec()
+            .Key { public_key, digest: d.take(DIGEST_LEN)?.to_vec() }
+        }
+        .LoginAcknowledged => .Acknowledged,
+        .OptionsApplied => .OptionsApplied,
+        .CustomQueryAnswer | .CookieResponse => {
+            d.skip_rest()
+            .Ignored
+        }
+    }
+    d.finish()?
+    decoded
+}
+
+pub fn decode_configuration(packet: [u8]) -> ConfigurationPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = id.ConfigurationServerbound.of(read_packet_id(mut d, id.CONFIGURATION_SERVERBOUND_COUNT)?)
+    let decoded: ConfigurationPacket = match kind {
+        .ClientInformation => .Settings(read_client_settings(mut d)?),
+        .SelectKnownPacks => .KnownPacks(read_known_packs(mut d)?),
+        .KeepAlive => .KeepAlive(d.long()?.to_u64()),
+        .FinishConfiguration => .Finished,
+        _ => {
+            d.skip_rest()
+            .Ignored(kind)
+        }
+    }
+    d.finish()?
+    decoded
+}
+
+pub fn decode_play(packet: [u8]) -> PlayPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = id.PlayServerbound.of(read_packet_id(mut d, id.PLAY_SERVERBOUND_COUNT)?)
+    let decoded: PlayPacket = match kind {
+        .AcceptTeleportation => {
+            let teleport = d.var_u32()?
+            let _ = d.vec3()?
+            let _ = d.rotation()?
+            .TeleportAccepted(teleport)
+        }
+        .Attack => .Attack(d.var_u32()?),
+        .Chat => {
+            // The time, signature and seen messages after the text are for signed chat.
+            let message = d.text(MAX_CHAT)?
+            d.skip_rest()
+            .Chat(message)
+        }
+        .ChatCommand => .Command(d.text(MAX_COMMAND)?),
+        .ChatCommandSigned => {
+            let command = d.text(MAX_COMMAND)?
+            d.skip_rest()
+            .Command(command)
+        }
+        .ChunkBatchReceived => .ChunkBatchReceived(d.float()?),
+        .ClientCommand => match d.var_u32()? {
+            0 => .Respawn,
+            1 | 2 => .Ignored(kind),
+            _ => fail .BadValue,
+        },
+        .ClientInformation => .Settings(read_client_settings(mut d)?),
+        .KeepAlive => .KeepAlive(d.long()?.to_u64()),
+        .MovePlayerPos => read_movement(mut d, true, false)?,
+        .MovePlayerPosRot => read_movement(mut d, true, true)?,
+        .MovePlayerRot => read_movement(mut d, false, true)?,
+        .MovePlayerStatusOnly => read_movement(mut d, false, false)?,
+        .PingRequest => .Ping(d.long()?.to_u64()),
+        .PlayerAbilities => .SetFlying(d.byte()? & 2 != 0),
+        .PlayerAction => read_player_action(mut d)?,
+        .PlayerCommand => read_player_command(mut d)?,
+        .PlayerInput => .Input(Input { bits: d.byte()? }),
+        .PlayerLoaded => .Loaded,
+        .Punch => .Swing,
+        .SetCarriedItem => {
+            let slot = d.short()?
+            if slot < 0 || slot >= HOTBAR_SLOTS { fail .BadValue }
+            .SelectSlot(slot.to_u8())
+        }
+        .SetCreativeModeSlot => {
+            let slot = d.short()?
+            .SetCreativeSlot { slot, item: read_item_stack(mut d)? }
+        }
+        .UseItemOn => .UseItemOn(read_block_use(mut d)?),
+        .UseItem => {
+            let hand = read_hand(mut d)?
+            let sequence = d.var_u32()?
+            .UseItem { hand, sequence, rotation: d.rotation()? }
+        }
+        _ => {
+            d.skip_rest()
+            .Ignored(kind)
+        }
+    }
+    d.finish()?
+    decoded
+}
+
+/// Vanilla's rule for names: 1 to 16 printable ASCII characters without spaces.
+priv fn is_player_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for b in std.bytes.of_str(name) {
+        if b <= ' ' || b >= 0x7F { return false }
+    }
+    true
+}
+
+/// A packet id below `count`, the number of packets the phase has.
+priv fn read_packet_id(mut d: wire.Decoder, count: u32) -> u64 fails { Error } {
+    let v = d.var_u32()?
+    if v >= count { fail .UnknownPacket { id: v } }
+    v.to_u64()
+}
+
+priv fn read_client_settings(mut d: wire.Decoder) -> ClientSettings fails { Error } {
+    let language = d.text(16)?
+    let view_distance = d.byte()?.to_i8()
+    let chat: ChatVisibility = match d.var_u32()? {
+        0 => .Full,
+        1 => .CommandsOnly,
+        2 => .Hidden,
+        _ => fail .BadValue,
+    }
+    let chat_colors = d.boolean()?
+    let skin_parts = d.byte()?
+    // Here 0 is the left hand, unlike in packets about what a hand did.
+    let left_handed = d.var_u32()? == 0
+    let _filter_text = d.boolean()?
+    let listed = d.boolean()?
+    let _particles = d.var_u32()?
+    ClientSettings { language, view_distance, chat, chat_colors, skin_parts, left_handed, listed }
+}
+
+priv fn read_known_packs(mut d: wire.Decoder) -> Vec<KnownPack> fails { Error } {
+    let count = d.length(MAX_KNOWN_PACKS)?
+    let packs: Vec<KnownPack> = []
+    for _ in 0..count {
+        let namespace_ = d.text(MAX_COMMAND)?
+        let id = d.text(MAX_COMMAND)?
+        packs.push(KnownPack { namespace_, id, version: d.text(MAX_COMMAND)? })
+    }
+    packs
+}
+
+priv fn read_movement(mut d: wire.Decoder, moved: bool, turned: bool) -> PlayPacket fails { Error } {
+    let position: Option<world.Vec3> = if moved { .Some(d.vec3()?) } else { .None }
+    let rotation: Option<world.Rotation> = if turned { .Some(d.rotation()?) } else { .None }
+    .Move(Movement { position, rotation, on_ground: d.byte()? & 1 != 0 })
+}
+
+priv fn read_player_action(mut d: wire.Decoder) -> PlayPacket fails { Error } {
+    let action = d.var_u32()?
+    let pos = d.block_pos()?
+    let face = face_of(d.byte()?.to_u32())?
+    let sequence = d.var_u32()?
+    match action {
+        0 => .BlockAction { action: .StartBreaking, pos, face, sequence },
+        2 => .BlockAction { action: .AbortBreaking, pos, face, sequence },
+        3 => .BlockAction { action: .FinishBreaking, pos, face, sequence },
+        4 => .DropItem(true),
+        5 => .DropItem(false),
+        6 => .ReleaseItem,
+        8 => .SwapHands,
+        // Turning to another face while breaking, canceling an item's use, and stabbing.
+        1 | 7 | 9 => .Ignored(.PlayerAction),
+        _ => fail .BadValue,
+    }
+}
+
+priv fn read_player_command(mut d: wire.Decoder) -> PlayPacket fails { Error } {
+    let _entity = d.var_u32()?
+    let command = d.var_u32()?
+    let _data = d.var_u32()?
+    match command {
+        1 => .SetSprinting(true),
+        2 => .SetSprinting(false),
+        0 | 3 | 4 | 5 | 6 => .Ignored(.PlayerCommand),
+        _ => fail .BadValue,
+    }
+}
+
+priv fn read_item_stack(mut d: wire.Decoder) -> Option<ItemStack> fails { Error } {
+    let count = d.var_i32()?
+    if count <= 0 { return .None }
+    let item = d.var_u32()?
+    if item > 0xFFFF { fail .BadValue }
+    // The rest is the item's data, in a format of its own for each of some hundred kinds.
+    d.skip_rest()
+    .Some(ItemStack { item: item.to_u16(), count: count.to_u32() })
+}
+
+priv fn read_block_use(mut d: wire.Decoder) -> BlockUse fails { Error } {
+    let hand = read_hand(mut d)?
+    let pos = d.block_pos()?
+    let face = face_of(d.var_u32()?)?
+    let x = d.float()?.to_f64()
+    let y = d.float()?.to_f64()
+    let z = d.float()?.to_f64()
+    let inside = d.boolean()?
+    let _world_border = d.boolean()?
+    BlockUse { hand, pos, face, cursor: world.Vec3 { x, y, z }, inside, sequence: d.var_u32()? }
+}
+
+priv fn read_hand(mut d: wire.Decoder) -> Hand fails { Error } {
+    match d.var_u32()? {
+        0 => .Main,
+        1 => .Off,
+        _ => fail .BadValue,
+    }
+}
+
+priv fn face_of(id: u32) -> world.Face fails { Error } {
+    match id {
+        0 => .Down,
+        1 => .Up,
+        2 => .North,
+        3 => .South,
+        4 => .West,
+        5 => .East,
+        _ => fail .BadValue,
+    }
+}
