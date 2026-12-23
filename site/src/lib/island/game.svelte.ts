@@ -74,6 +74,8 @@ export class Game {
 		this.#world = new World(module, this.#seed);
 		this.#grown = this.#calm ? ALL : 0;
 		this.#view.load(this.#world, this.#grown);
+		// A tap can come before the first frame, and needs the right shape to find its block.
+		this.#fit(this.#canvas.getBoundingClientRect().width);
 		this.#listen(signal);
 		this.#run();
 	}
@@ -99,8 +101,7 @@ export class Game {
 		this.#clock = now;
 		const box = this.#canvas.getBoundingClientRect();
 		if (!box.width || box.bottom < 0 || box.top > innerHeight) return;
-		const width = Math.round(Math.min(480, Math.max(300, box.width / 2)));
-		const cleared = resize(this.#canvas, width, Math.round(width * 0.86));
+		const cleared = this.#fit(box.width);
 
 		let changed = false;
 		for (this.#debt += passed; this.#debt >= TICK; this.#debt -= TICK) changed = this.#tick() || changed;
@@ -119,6 +120,12 @@ export class Game {
 		// Half of the frames are enough, except while someone turns it.
 		this.#skip = !this.#skip && !this.#held && !cleared;
 		if (!this.#skip) this.#view.draw(this.#world, this.#calm ? 0 : now / 1000);
+	}
+
+	/** Returns whether the size changed, which empties the canvas. */
+	#fit(shown: number): boolean {
+		const width = Math.round(Math.min(480, Math.max(300, shown / 2)));
+		return resize(this.#canvas, width, Math.round(width * 0.86));
 	}
 
 	#tick(): boolean {
@@ -153,7 +160,7 @@ export class Game {
 		const { item } = tools[this.tool];
 		if (hit.kind === Kind.lever) {
 			world.use(hit.cell, hit.face);
-			if (hit.cell.every((v, i) => v === world.lever[i])) this.blown = true;
+			if (!world.charged) this.blown = true;
 		} else if (hit.kind === Kind.tnt && item !== 'tnt') {
 			world.use(hit.cell, hit.face, true);
 		} else if (item) {

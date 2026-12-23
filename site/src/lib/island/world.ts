@@ -73,6 +73,12 @@ export class World {
 		return true;
 	}
 
+	/** Whether the TNT in the dam still waits for the lever. */
+	get charged(): boolean {
+		const [x, y, z] = this.lever;
+		return kindOf(this.at(x - 6, y - 2, z)) === Kind.tnt;
+	}
+
 	/** How the block there looks. Air is 0. */
 	at(x: number, y: number, z: number): number {
 		if (x < 0 || y < 0 || z < 0 || x >= SIZE || z >= SIZE || y >= TALL) return 0;
