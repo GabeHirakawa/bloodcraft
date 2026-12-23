@@ -5,7 +5,6 @@ not be committed."""
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 import re
@@ -18,11 +17,12 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tests.players import client, protocol
-from tests.players.reference import JAR_SHA1, JAR_URL
+from . import protocol
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 PORT = 25571
+JAR_URL = "https://piston-data.mojang.com/v1/objects/{sha1}/server.jar"
+JAR_SHA1 = "20079a472e74225dc17f924ae69eb7710b372f58"  # 26.4.1
 PAPER_BUILD = 83  # Alpha: PaperMC has no stable build for 26.4.1 yet.
 PAPER_SHA256 = "ae8dee266402b69e05b4487ad6ffc184353ff190856be009f80e39af1892143e"
 PAPER_URL = "https://fill-data.papermc.io/v1/objects/{sha}/paper-{version}-{build}.jar"
@@ -128,11 +128,9 @@ class Server:
             if self.process.poll() is not None or time.perf_counter() - begun > 300:
                 self.stop()
                 raise SystemExit(f"{self.name} did not start:\n{self.log.read_text()[-3000:]}")
-            try:
-                asyncio.run(client.status("127.0.0.1", PORT))
+            if protocol.answers("127.0.0.1", PORT):
                 break
-            except (OSError, client.Disconnected, asyncio.TimeoutError):
-                time.sleep(0.02)
+            time.sleep(0.02)
         self.startup = time.perf_counter() - begun
         if self.settings.matched:
             for rule, value in MATCHED_RULES.items():
