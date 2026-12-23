@@ -28,6 +28,7 @@ pub struct Mob {
     pub legs: Legs
     pub mind: Mind
     pub fuse: Fuse
+    pub effects: combat.Effects
     told: MobSeen
 }
 
@@ -77,6 +78,7 @@ pub fn Game.spawn_mob(mut game: Game, kind: gamedata.EntityType, at: world.Vec3,
         legs: Legs.new(at)
         mind: Mind.new()
         fuse: Fuse.new()
+        effects: combat.Effects.new()
         told: MobSeen { health: 0.0, burning: false, fighting: false, climbing: false, is_baby, fuse: Fuse.new(), drawing: false }
     }
     if slot == game.entities.mobs.len() { game.entities.mobs.push(mob) } else { game.entities.mobs[slot] = mob }
@@ -135,6 +137,7 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     let eyes = game.entities.list[at].eye_height()
     let depth = game.entities.list[at].body.depth(game.chunks, eyes)
     game.suffer(me, depth)
+    game.tick_effects(.Mob(me))
     if game.entities.mobs[me.slot].life.is_dead() { return }
     // Monsters lose interest faster in the light.
     game.entities.mobs[me.slot].idle += if game.traits(me).is_monster && game.is_bright(me) { 3 } else { 1 }
@@ -218,7 +221,7 @@ priv fn Game.suffer(mut game: Game, me: Me, depth: physics.Depth) {
         harms.push(Damage { kind: gamedata.damage.IN_WALL, amount: 1.0 })
     }
     let breathes = !gamedata.entity_tag.CAN_BREATHE_UNDER_WATER.contains(kind.id)
-    if game.entities.mobs[me.slot].life.breathe(depth.eyes_in_water && breathes) {
+    if game.entities.mobs[me.slot].life.breathe(depth.eyes_in_water && breathes, game.entities.mobs[me.slot].effects.breath()) {
         harms.push(Damage { kind: gamedata.damage.DROWN, amount: 2.0 })
     }
     let withstands_fire = kind.has(.FireImmune)
@@ -237,8 +240,15 @@ priv fn Game.suffer(mut game: Game, me: Me, depth: physics.Depth) {
     if is_wet || !touched.in_flames && game.entities.mobs[me.slot].life.burning <= 0 {
         game.entities.mobs[me.slot].life.cool(MOB_FIRE_RESISTANCE)
     }
+    if is_wet && hates_water(kind) { harms.push(Damage { kind: gamedata.damage.DROWN, amount: 1.0 }) }
     for harm in touched.harms { harms.push(harm) }
     for harm in harms { let _ = game.hurt_mob(me, harm) }
+}
+
+/// Whether water and rain hurt it.
+pub fn hates_water(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.ENDERMAN || kind == gamedata.entity.BLAZE || kind == gamedata.entity.STRIDER
+        || kind == gamedata.entity.SNOW_GOLEM
 }
 
 /// How many ticks of flames a mob withstands before catching fire.
@@ -304,7 +314,7 @@ priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physic
     // The move may have ended in water, which catches the mob in the same tick.
     let arrived = body.depth(game.chunks, game.entities.list[me.at].eye_height())
     let is_held = arrived.water > 0.0 || gamedata.block_tag.FALL_DAMAGE_RESETTING.contains(inside.id)
-    if is_held { fallen = 0.0 }
+    if is_held || game.entities.mobs[me.slot].effects.softens_falls() { fallen = 0.0 }
     game.entities.mobs[me.slot].life.fallen = if body.on_ground { 0.0 } else { fallen }
     if !body.on_ground || fallen == 0.0 { return }
     if kind == gamedata.entity.CREEPER { game.entities.mobs[me.slot].fuse.jolt(fallen) }
@@ -314,7 +324,7 @@ priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physic
         game.finish_rules(rules)
     }
     if gamedata.entity_tag.FALL_DAMAGE_IMMUNE.contains(kind.id) { return }
-    let landing = game.landing(body.position, fallen)
+    let landing = game.landing(body.position, fallen, game.mob_attribute(me, gamedata.attribute.SAFE_FALL_DISTANCE, 3.0))
     if landing.amount == 0.0 { return }
     let sound = if landing.amount > 4.0 {
         gamedata.sound.ENTITY_GENERIC_BIG_FALL
@@ -362,6 +372,8 @@ pub fn Game.hurt_mob(mut game: Game, me: Me, damage: Damage) -> bool {
     if game.entities.list[me.at].gone || game.entities.mobs[me.slot].life.is_dead() { return false }
     let kind = game.entities.list[me.at].kind
     if gamedata.damage_tag.IS_FIRE.contains(damage.kind) && kind.has(.FireImmune) { return false }
+    let is_fire = gamedata.damage_tag.IS_FIRE.contains(damage.kind)
+    if is_fire && game.entities.mobs[me.slot].effects.has(gamedata.effect.FIRE_RESISTANCE) { return false }
     if gamedata.damage_tag.IS_FALL.contains(damage.kind) && gamedata.entity_tag.FALL_DAMAGE_IMMUNE.contains(kind.id) {
         return false
     }
@@ -375,6 +387,7 @@ pub fn Game.hurt_mob(mut game: Game, me: Me, damage: Damage) -> bool {
     if !gamedata.damage_tag.BYPASSES_ARMOR.contains(damage.kind) {
         dealt = combat.after_armor(dealt, traits.armor.to_f32(), traits.toughness.to_f32())
     }
+    dealt = game.entities.mobs[me.slot].effects.after_resistance(damage.kind, dealt)
     let _ = game.entities.mobs[me.slot].life.lose(dealt)
     if damage.cause is .Some(id) {
         if !gamedata.damage_tag.NO_ANGER.contains(damage.kind) {
@@ -533,7 +546,8 @@ priv fn Game.note_changes(mut game: Game, me: Me) {
         fuse: Fuse { swell: 0, ..mob.fuse }
         drawing: mob.mind.aim.drawn is .Some(_)
     }
-    if now == mob.told { return }
+    if now == mob.told && !mob.effects.changed { return }
+    game.entities.mobs[me.slot].effects.changed = false
     game.entities.mobs[me.slot].told = now
     game.entities.list[me.at].changed = true
 }
@@ -545,14 +559,22 @@ priv const STILL: u32 = 0xFFFFFFFF
 pub fn Game.mob_data(game: Game, me: Me) -> Vec<protocol.EntityData> {
     let mob = game.entities.mobs[me.slot]
     let kind = game.entities.list[me.at].kind
+    let looks = protocol.Posture {
+        sneaking: false
+        sprinting: false
+        burning: mob.life.burning > 0
+        invisible: mob.effects.has(gamedata.effect.INVISIBILITY)
+        glowing: mob.effects.has(gamedata.effect.GLOWING)
+    }
     let data: Vec<protocol.EntityData> = [
-        protocol.EntityData { index: 0, value: .Byte(if mob.life.burning > 0 { 1 } else { 0 }) },
+        protocol.EntityData { index: 0, value: .Byte(looks.flags()) },
         protocol.EntityData {
             index: protocol.LIVING_FLAGS, value: .Byte(if mob.mind.aim.drawn is .Some(_) { 1 } else { 0 })
         },
         protocol.EntityData { index: protocol.HEALTH, value: .Float(mob.life.health) },
         protocol.EntityData { index: 15, value: .Byte(if mob.mind.arms_up { 4 } else { 0 }) },
     ]
+    for each in move effect_data(mob.effects) { data.push(each) }
     let grows = kind.category() is .Creature || is_zombie(kind)
     if grows { data.push(protocol.EntityData { index: 16, value: .Bool(mob.youth > 0) }) }
     if game.traits(me).climbs {

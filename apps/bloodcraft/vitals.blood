@@ -30,6 +30,8 @@ pub struct Vitals {
     pub asleep_for: u32
     pub died_at: Option<world.BlockPos>
     pub using: Option<Use>
+    pub effects: combat.Effects
+    pub traits: ToldTraits
     /// Items that the player cannot use yet, and the tick from which they can.
     pub cooldowns: Vec<(gamedata.Item, u64)>
     /// What the client was last told.
@@ -44,7 +46,7 @@ pub struct Vitals {
 }
 
 @derive(Copy, Eq)
-priv struct Told { health: f32, food: u32, hungry: bool, air: i32, burning: bool }
+priv struct Told { health: f32, food: u32, hungry: bool, air: i32, burning: bool, absorption: f32 }
 
 pub fn Vitals.new() -> Vitals {
     Vitals {
@@ -59,9 +61,11 @@ pub fn Vitals.new() -> Vitals {
         asleep_for: 0
         died_at: .None
         using: .None
+        effects: combat.Effects.new()
+        traits: ToldTraits.new()
         cooldowns: []
         // Differs from every real state, so that the first tick tells everything.
-        told: Told { health: -1.0, food: 0, hungry: false, air: combat.FULL_AIR, burning: false }
+        told: Told { health: -1.0, food: 0, hungry: false, air: combat.FULL_AIR, burning: false, absorption: 0.0 }
         level: 0
         progress: 0.0
         total_experience: 0
@@ -99,7 +103,11 @@ priv fn Game.tick_body(mut game: Game, who: u64) {
     game.players[who].vitals.rise = if game.players[who].on_ground { RESTING_RISE } else { (rise - 0.08) * 0.98 }
     if game.players[who].flying { game.players[who].vitals.life.fallen = 0.0 }
     if game.players[who].mode is .Spectator { return }
+    if game.players[who].vitals.effects.softens_falls() { game.players[who].vitals.life.fallen = 0.0 }
     game.meet_hazards(who)
+    game.tick_effects(.Player(who))
+    // Hazards and effects kill.
+    if game.players[who].vitals.life.is_dead() { return }
     game.keep_using(who)
     game.digest(who)
 }
@@ -146,27 +154,42 @@ priv fn Game.tell_vitals(mut game: Game, who: u64) {
         hungry: hunger.saturation == 0.0
         air: life.air
         burning: life.burning > 0
+        absorption: life.absorption
     }
-    if now == told { return }
+    if now == told && !game.players[who].vitals.effects.changed { return }
     game.players[who].vitals.told = now
     if now.health != told.health || now.food != told.food || now.hungry != told.hungry {
         game.players[who].out.health(life.health, hunger.food, hunger.saturation)
     }
     let entity = game.players[who].entity
     let packets = game.packets()
-    if now.burning != told.burning { packets.posture(entity, game.players[who].stance()) }
+    if now.burning != told.burning || game.players[who].vitals.effects.changed { packets.posture(entity, game.players[who].stance()) }
     if now.health != told.health || now.air != told.air {
         packets.entity_data(entity, [
             protocol.EntityData { index: protocol.AIR, value: .Int(life.air.to_u32()) },
             protocol.EntityData { index: protocol.HEALTH, value: .Float(life.health) },
         ])
     }
+    if now.absorption != told.absorption {
+        packets.entity_data(entity, [
+            protocol.EntityData { index: protocol.PLAYER_ABSORPTION, value: .Float(life.absorption) },
+        ])
+    }
+    if game.players[who].vitals.effects.changed {
+        packets.entity_data(entity, effect_data(game.players[who].vitals.effects))
+        game.players[who].vitals.effects.changed = false
+    }
     game.show_to_all(who, packets)
 }
 
 /// How others see the player stand.
 pub fn Player.stance(player: Player) -> protocol.Posture {
-    protocol.Posture { burning: player.vitals.life.burning > 0, ..player.posture }
+    protocol.Posture {
+        burning: player.vitals.life.burning > 0
+        invisible: player.vitals.effects.has(gamedata.effect.INVISIBILITY)
+        glowing: player.vitals.effects.has(gamedata.effect.GLOWING)
+        ..player.posture
+    }
 }
 
 /// Whether the player can act and be acted on: in the world, not dead and done loading.
@@ -181,6 +204,8 @@ pub fn Game.show_to_all(mut game: Game, who: u64, packets: protocol.Packets) {
 
 /// Takes over what a player's save says.
 pub fn Vitals.restore(mut vitals: Vitals, saved: nbt.Compound) {
+    vitals.effects = effects_from_nbt(saved)
+    vitals.life.most_health = vitals.effects.attribute(gamedata.attribute.MAX_HEALTH, 20.0).to_f32()
     restore_life(mut vitals.life, saved)
     if saved_number(saved, "foodLevel", 0.0, 20.0) is .Some(food) { vitals.hunger.food = food.to_u32() }
     let food = vitals.hunger.food.to_f64()
@@ -196,6 +221,7 @@ pub fn Vitals.restore(mut vitals: Vitals, saved: nbt.Compound) {
 /// Adds the fields that `restore` reads to a player's save.
 pub fn Vitals.add_fields(vitals: Vitals, mut saved: nbt.Compound) {
     add_life_fields(vitals.life, mut saved)
+    saved.insert("active_effects", effects_to_nbt(vitals.effects))
     saved.insert("foodLevel", .Int(vitals.hunger.food.to_i32()))
     saved.insert("foodSaturationLevel", .Float(vitals.hunger.saturation))
     saved.insert("foodExhaustionLevel", .Float(vitals.hunger.exhaustion))

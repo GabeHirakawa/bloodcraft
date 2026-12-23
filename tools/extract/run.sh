@@ -51,5 +51,12 @@ classpath=$(find "$PWD/versions/$version" "$PWD/libraries" -name '*.jar' | tr '\
 "$java" -cp "$classpath" "$root/tools/extract/Extract.java" "$work/extracted" \
     >"$work/extract.log" 2>&1 || { tail -20 "$work/extract.log" >&2; exit 1; }
 
-cd "$root"
-exec blood run datagen.main -- "$work" pkg
+# In a workspace of its own: this one does not load while a table and its struct differ, which is just
+# when the tables have to be written again.
+rm -rf "$work/workspace"
+mkdir -p "$work/workspace/apps"
+cp -R "$root/apps/datagen" "$work/workspace/apps/"
+printf 'Workspace {\n    toolchain: "%s"\n    members: ["apps/*"]\n}\n' \
+    "$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' "$root/workspace.blood")" >"$work/workspace/workspace.blood"
+cd "$work/workspace"
+exec blood run datagen.main -- "$work" "$root/pkg"

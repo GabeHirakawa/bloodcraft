@@ -1,0 +1,391 @@
+/// Status effects on players and mobs. `pkg/combat` knows how they stack and wear off.
+namespace bloodcraft
+
+/// A living being that can have effects, by its place in the world.
+@derive(Copy)
+pub enum Patient { Player(u64), Mob(Me) }
+
+/// How a dose reaches somebody.
+@derive(Copy)
+pub struct Dosage {
+    /// How much of the dose arrives, for those that act at once.
+    pub share: f64 = 1.0
+    /// Who is to blame, and what carried it.
+    pub cause: Option<u32> = .None
+    pub direct: Option<u32> = .None
+}
+
+priv fn Game.kind_of_patient(game: Game, body: Patient) -> gamedata.EntityType {
+    match body {
+        .Player(_) => gamedata.entity.PLAYER,
+        .Mob(me) => game.entities.list[me.at].kind,
+    }
+}
+
+pub fn Game.life_of(game: Game, body: Patient) -> combat.Life {
+    match body {
+        .Player(who) => game.players[who].vitals.life,
+        .Mob(me) => game.entities.mobs[me.slot].life,
+    }
+}
+
+pub fn Game.set_life(mut game: Game, body: Patient, life: combat.Life) {
+    match body {
+        .Player(who) => game.players[who].vitals.life = life,
+        .Mob(me) => game.entities.mobs[me.slot].life = life,
+    }
+}
+
+/// Moves the effects out, to change them. Give them back with `set_effects`.
+priv fn Game.take_effects(mut game: Game, body: Patient) -> combat.Effects {
+    match body {
+        .Player(who) => std.mem.replace(mut game.players[who].vitals.effects, combat.Effects.new()),
+        .Mob(me) => std.mem.replace(mut game.entities.mobs[me.slot].effects, combat.Effects.new()),
+    }
+}
+
+priv fn Game.set_effects(mut game: Game, body: Patient, move effects: combat.Effects) {
+    match body {
+        .Player(who) => game.players[who].vitals.effects = effects,
+        .Mob(me) => game.entities.mobs[me.slot].effects = effects,
+    }
+}
+
+/// Gives a dose to a player or a mob. Healing and the like work at once. Answers whether it did
+/// anything.
+pub fn Game.treat(mut game: Game, body: Patient, dose: items.Effect, how: Dosage = Dosage {}) -> bool {
+    if !gamedata.is_instant(dose.id) { return game.add_effect(body, dose) }
+    game.act(body, dose, how)
+    true
+}
+
+/// Lays an effect on a player or a mob. Answers whether they feel any difference.
+pub fn Game.add_effect(mut game: Game, body: Patient, dose: items.Effect) -> bool {
+    if dose.ticks == 0 || combat.is_immune(game.kind_of_patient(body), dose.id) { return false }
+    let effects = game.take_effects(body)
+    let is_new = !effects.has(dose.id)
+    let is_felt = effects.add(dose)
+    let now = effects.find(dose.id) ?? dose
+    game.set_effects(body, effects)
+    if is_felt {
+        game.refresh_body(body)
+        game.tell_effect(body, now, is_new)
+    }
+    if is_new && gamedata.effect_sound(dose.id) is .Some(sound) { game.effect_sound(body, sound) }
+    if dose.id == gamedata.effect.ABSORPTION {
+        let life = game.life_of(body)
+        life.absorption = std.f32.max(life.absorption, 4.0 * (dose.amplifier.to_f32() + 1.0))
+        game.set_life(body, life)
+    }
+    is_felt
+}
+
+/// Ends an effect. Answers whether there was one.
+pub fn Game.end_effect(mut game: Game, body: Patient, id: u16) -> bool {
+    let effects = game.take_effects(body)
+    let was_there = effects.remove(id)
+    game.set_effects(body, effects)
+    if was_there { game.tell_end(body, id) }
+    was_there
+}
+
+/// Ends all effects. Answers whether there were any.
+pub fn Game.end_all_effects(mut game: Game, body: Patient) -> bool {
+    let effects = game.take_effects(body)
+    let ended = effects.clear()
+    game.set_effects(body, effects)
+    for id in ended { game.tell_end(body, id) }
+    !ended.is_empty()
+}
+
+/// A tick of all effects on a player or a mob.
+pub fn Game.tick_effects(mut game: Game, body: Patient) {
+    let is_bare = match body {
+        .Player(who) => game.players[who].vitals.effects.active.is_empty(),
+        .Mob(me) => game.entities.mobs[me.slot].effects.active.is_empty(),
+    }
+    if is_bare { return }
+    // Without yellow hearts left, the effect has nothing to hold.
+    if game.life_of(body).absorption <= 0.0 { let _ = game.end_effect(body, gamedata.effect.ABSORPTION) }
+    let effects = game.take_effects(body)
+    let acting = effects.acting(game.age)
+    let passed = effects.pass()
+    game.set_effects(body, effects)
+    for effect in acting {
+        if game.life_of(body).is_dead() { return }
+        game.act(body, effect, Dosage {})
+    }
+    for effect in passed.news {
+        game.refresh_body(body)
+        game.tell_effect(body, effect, false)
+    }
+    for id in passed.ended { game.tell_end(body, id) }
+}
+
+/// Does what an effect does in one go.
+priv fn Game.act(mut game: Game, body: Patient, effect: items.Effect, how: Dosage) {
+    match effect.id {
+        gamedata.effect.INSTANT_HEALTH | gamedata.effect.INSTANT_DAMAGE => {
+            match combat.remedy(effect, game.kind_of_patient(body), how.share) {
+                .Heals(amount) => game.heal(body, amount),
+                .Hurts(amount) => {
+                    let is_thrown = how.direct is .Some(_)
+                    let kind = if is_thrown { gamedata.damage.INDIRECT_MAGIC } else { gamedata.damage.MAGIC }
+                    game.harm_patient(body, Damage { kind, amount, cause: how.cause, direct: how.direct })
+                }
+            }
+        }
+        gamedata.effect.REGENERATION => game.heal(body, 1.0),
+        gamedata.effect.POISON => {
+            if game.life_of(body).health > 1.0 {
+                game.harm_patient(body, Damage { kind: gamedata.damage.MAGIC, amount: 1.0 })
+            }
+        }
+        gamedata.effect.WITHER => game.harm_patient(body, Damage { kind: gamedata.damage.WITHER, amount: 1.0 }),
+        gamedata.effect.HUNGER => {
+            if body is .Player(who) { game.players[who].exhaust(0.005 * (effect.amplifier.to_f32() + 1.0)) }
+        }
+        gamedata.effect.SATURATION => {
+            if body is .Player(who) {
+                let points = std.num.min(effect.amplifier, 254) + 1
+                game.players[who].vitals.hunger.eat(gamedata.Food {
+                    nutrition: points, saturation: points.to_f32() * 2.0, always_edible: true
+                })
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn Game.heal(mut game: Game, body: Patient, amount: f32) {
+    let life = game.life_of(body)
+    life.heal(amount)
+    game.set_life(body, life)
+}
+
+priv fn Game.harm_patient(mut game: Game, body: Patient, damage: Damage) {
+    let _ = match body {
+        .Player(who) => game.hurt_player(who, damage),
+        .Mob(me) => game.hurt_mob(me, damage),
+    }
+}
+
+/// Fits the health to an effect that began or ended.
+priv fn Game.refresh_body(mut game: Game, body: Patient) {
+    let base = match body {
+        .Player(_) => 20.0,
+        .Mob(me) => game.traits(me).most_health,
+    }
+    let most_health = match body {
+        .Player(who) => game.players[who].attribute(gamedata.attribute.MAX_HEALTH, base),
+        .Mob(me) => game.mob_attribute(me, gamedata.attribute.MAX_HEALTH, base),
+    }
+    let most_absorption = match body {
+        .Player(who) => game.players[who].attribute(gamedata.attribute.MAX_ABSORPTION, 0.0),
+        .Mob(me) => game.mob_attribute(me, gamedata.attribute.MAX_ABSORPTION, 0.0),
+    }
+    let life = game.life_of(body)
+    life.most_health = std.f64.clamp(most_health, 1.0, 1024.0).to_f32()
+    life.health = std.f32.min(life.health, life.most_health)
+    life.absorption = std.f32.min(life.absorption, most_absorption.to_f32())
+    game.set_life(body, life)
+}
+
+/// One of a mob's attributes with what its effects do. `base` is what it has without them.
+pub fn Game.mob_attribute(game: Game, me: Me, attribute: u16, base: f64) -> f64 {
+    game.entities.mobs[me.slot].effects.attribute(attribute, base)
+}
+
+/// Players hear of their own effects. Others only see the bubbles.
+priv fn Game.tell_effect(mut game: Game, body: Patient, effect: items.Effect, begins: bool) {
+    let .Player(who) = body else { return }
+    game.players[who].out.effect(game.players[who].entity, effect, begins)
+    game.players[who].vitals.traits.outdated = true
+}
+
+priv fn Game.tell_end(mut game: Game, body: Patient, id: u16) {
+    game.refresh_body(body)
+    let .Player(who) = body else { return }
+    game.players[who].out.remove_effect(game.players[who].entity, id)
+    game.players[who].vitals.traits.outdated = true
+}
+
+priv fn Game.effect_sound(mut game: Game, body: Patient, sound: u16) {
+    match body {
+        .Player(who) => game.play_sound(protocol.Sound { sound, source: .Players, at: game.players[who].position }),
+        .Mob(me) => game.mob_sound(me, .Some(sound)),
+    }
+}
+
+/// What clients draw of the effects on a body.
+pub fn effect_data(effects: combat.Effects) -> Vec<protocol.EntityData> {
+    let shown = [active.now for active in effects.active]
+    let few = shown.all { effect => effect.ambient || !effect.particles }
+    [
+        protocol.EntityData { index: protocol.BUBBLES, value: .Bubbles(shown) },
+        protocol.EntityData { index: protocol.FEW_BUBBLES, value: .Bool(few) },
+    ]
+}
+
+/// Keeps a dying player alive if they hold a totem of undying. Answers whether it did.
+pub fn Game.cheat_death(mut game: Game, who: u64, damage: Damage) -> bool {
+    if gamedata.damage_tag.BYPASSES_INVULNERABILITY.contains(damage.kind) { return false }
+    let hand: protocol.Hand = if game.players[who].holds_totem(.Main) {
+        .Main
+    } else if game.players[who].holds_totem(.Off) {
+        .Off
+    } else {
+        return false
+    }
+    game.take_held(who, hand)
+    game.players[who].vitals.life.health = 1.0
+    let _ = game.end_all_effects(.Player(who))
+    let doses = [
+        items.Effect { id: gamedata.effect.REGENERATION, amplifier: 1, ticks: 900 },
+        items.Effect { id: gamedata.effect.ABSORPTION, amplifier: 1, ticks: 100 },
+        items.Effect { id: gamedata.effect.FIRE_RESISTANCE, amplifier: 0, ticks: 800 },
+    ]
+    for dose in doses { let _ = game.add_effect(.Player(who), dose) }
+    let packets = game.packets()
+    packets.entity_event(game.players[who].entity, .CheatedDeath)
+    game.show_to_all(who, packets)
+    true
+}
+
+priv fn Player.holds_totem(player: Player, hand: protocol.Hand) -> bool {
+    player.item_in(hand) is .Some(stack) && stack.item == gamedata.item.TOTEM_OF_UNDYING
+}
+
+/// What the client knows about its player's attributes.
+pub struct ToldTraits {
+    /// Set when items, effects or the game mode may have changed them.
+    pub outdated: bool
+    /// Those that differ from what clients assume.
+    changed: Vec<u16>
+}
+
+pub fn ToldTraits.new() -> ToldTraits { ToldTraits { outdated: true, changed: [] } }
+
+/// What every player starts with. Clients know these too, so only changes are sent. Vanilla keeps the
+/// attack damage and a few others to itself.
+priv const BASES: [(u16, f64); 14] = [
+    (gamedata.attribute.ARMOR, 0.0),
+    (gamedata.attribute.ARMOR_TOUGHNESS, 0.0),
+    (gamedata.attribute.ATTACK_SPEED, 4.0),
+    (gamedata.attribute.BLOCK_INTERACTION_RANGE, 4.5),
+    (gamedata.attribute.ENTITY_INTERACTION_RANGE, 3.0),
+    (gamedata.attribute.LUCK, 0.0),
+    (gamedata.attribute.MAX_ABSORPTION, 0.0),
+    (gamedata.attribute.MAX_HEALTH, 20.0),
+    (gamedata.attribute.MOVEMENT_SPEED, 0.10000000149011612),
+    (gamedata.attribute.SAFE_FALL_DISTANCE, 3.0),
+    (gamedata.attribute.EXPLOSION_KNOCKBACK_RESISTANCE, 0.0),
+    (gamedata.attribute.JUMP_STRENGTH, 0.41999998688697815),
+    (gamedata.attribute.STEP_HEIGHT, 0.6),
+    (gamedata.attribute.GRAVITY, 0.08),
+]
+
+/// Tells every player what their items, effects and game mode do to their attributes. Clients need it
+/// for the armor bar, their speed and how soon a weapon is ready.
+pub fn Game.show_attributes(mut game: Game) {
+    for player in mut game.players {
+        if !player.vitals.traits.outdated { continue }
+        player.vitals.traits.outdated = false
+        let states: Vec<protocol.AttributeState> = []
+        let changed: Vec<u16> = []
+        for (attribute, base) in BASES {
+            let modifiers = player.modifiers_of(attribute)
+            if !modifiers.is_empty() {
+                changed.push(attribute)
+            } else if !player.vitals.traits.changed.contains(attribute) {
+                continue
+            }
+            states.push(protocol.AttributeState { attribute, base, modifiers })
+        }
+        player.vitals.traits.changed = changed
+        if !states.is_empty() { player.out.attributes(player.entity, states) }
+    }
+}
+
+priv fn Player.modifiers_of(player: Player, attribute: u16) -> Vec<protocol.AttributeModifier> {
+    let found: Vec<protocol.AttributeModifier> = []
+    for place in WORN {
+        let .Some(stack) = player.worn(place) else { continue }
+        let item = stack.item
+        for i in 0..item.modifier_count() {
+            let gamedata.ItemModifier { id, amount, operation, slot, .. } = item.modifier_at(i)
+            if item.modifier_at(i).attribute != attribute || slot != place { continue }
+            found.push(protocol.AttributeModifier { id: id.clone(), amount, operation })
+        }
+    }
+    for active in player.vitals.effects.active {
+        for change in gamedata.effect_modifiers(active.now.id) {
+            if change.attribute != attribute { continue }
+            let amount = change.amount * (active.now.amplifier.to_f64() + 1.0)
+            found.push(protocol.AttributeModifier { id: change.id.clone(), amount, operation: change.operation })
+        }
+    }
+    if player.mode is .Creative && attribute == gamedata.attribute.BLOCK_INTERACTION_RANGE {
+        found.push(protocol.AttributeModifier {
+            id: "minecraft:creative_mode_block_range", amount: 0.5, operation: .AddValue
+        })
+    }
+    if player.mode is .Creative && attribute == gamedata.attribute.ENTITY_INTERACTION_RANGE {
+        found.push(protocol.AttributeModifier {
+            id: "minecraft:creative_mode_entity_range", amount: 2.0, operation: .AddValue
+        })
+    }
+    // Clients add this one themselves, but it goes when we send the speed without it.
+    if player.posture.sprinting && attribute == gamedata.attribute.MOVEMENT_SPEED && !found.is_empty() {
+        found.push(protocol.AttributeModifier {
+            id: "minecraft:sprinting", amount: 0.30000001192092896, operation: .AddMultipliedTotal
+        })
+    }
+    found
+}
+
+/// Tells a player who joins about the effects that they left with.
+pub fn Player.write_effects(player: Player, mut out: protocol.Packets) {
+    for active in player.vitals.effects.active { out.effect(player.entity, active.now, false) }
+}
+
+/// Effects as vanilla saves them: each with the weaker ones behind it nested inside.
+pub fn effects_to_nbt(effects: combat.Effects) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for active in effects.active {
+        let nested: Option<nbt.Compound> = .None
+        for i in 0..active.waiting.len() {
+            let each = active.waiting[active.waiting.len() - 1 - i].to_nbt()
+            if move nested is .Some(inner) { each.insert("hidden_effect", .Compound(inner)) }
+            nested = .Some(each)
+        }
+        let all = active.now.to_nbt()
+        if move nested is .Some(inner) { all.insert("hidden_effect", .Compound(inner)) }
+        list.push(.Compound(all))
+    }
+    .List(list)
+}
+
+/// How many weaker doses may wait behind one. There are 256 strengths.
+priv const MOST_DOSES: u64 = 256
+
+/// Reads what `effects_to_nbt` wrote. Leaves out what makes no sense.
+pub fn effects_from_nbt(saved: nbt.Compound) -> combat.Effects {
+    let effects = combat.Effects.new()
+    for tag in saved.get_list_view("active_effects") ?? [] {
+        let .Some(each) = tag.as_compound_view() else { continue }
+        let .Some(id) = gamedata.registry.MOB_EFFECT.id_of(each.get_str_view("id") ?? "") else { continue }
+        if effects.has(id) { continue }
+        let now = items.Effect.from_nbt(id, each)
+        if now.ticks == 0 || now.ticks < -1 { continue }
+        let waiting: Vec<items.Effect> = []
+        let inner = each.get_compound_view("hidden_effect")
+        while inner is .Some(weaker) && waiting.len() < MOST_DOSES {
+            waiting.push(items.Effect.from_nbt(id, weaker))
+            inner = weaker.get_compound_view("hidden_effect")
+        }
+        effects.active.push(combat.Active { now, waiting })
+        effects.changed = true
+    }
+    effects
+}
