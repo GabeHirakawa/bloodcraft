@@ -46,8 +46,20 @@ PROPERTIES = {
     "simulation-distance": "6",
 }
 
-BLOCKS = (
-    "air cave_air void_air bedrock stone dirt grass_block sand sandstone gravel deepslate podzol coarse_dirt"
+BLOCKS = ("air", "cave_air", "void_air", "stone")
+TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
+#: Full cubes that a scenario may build on, in all their states. Players can
+#: spawn on top of a tree, so that includes leaves.
+GROUND = [
+    *"bedrock stone dirt grass_block sand sandstone gravel deepslate podzol coarse_dirt mycelium".split(),
+    *"rooted_dirt moss_block mud clay red_sand terracotta snow_block andesite diorite granite tuff calcite".split(),
+    *(f"{tree}_{part}" for tree in TREES for part in ("log", "leaves")),
+    *("azalea_leaves", "flowering_azalea_leaves"),
+]
+#: What may lie on that ground and leaves plain air when it is broken.
+COVER = (
+    "short_grass fern leaf_litter snow bush dead_bush short_dry_grass firefly_bush wildflowers pink_petals "
+    "dandelion poppy azure_bluet cornflower oxeye_daisy allium lily_of_the_valley moss_carpet"
 ).split()
 
 
@@ -76,6 +88,7 @@ def extract(directory: Path) -> None:
     reports = {name: json.loads((out / "reports" / f"{name}.json").read_text()) for name in ("packets", "blocks", "registries")}
     key = "minecraft:{}".format
     registry = lambda name, entry: reports["registries"][key(name)]["entries"][key(entry)]["protocol_id"]
+    states = lambda names: sorted(state["id"] for name in names for state in reports["blocks"][key(name)]["states"])
     data = {
         "generated": "by python3 -m tests.players.reference DIR extract; do not edit",
         **{field: protocol.DATA[field] for field in ("minecraft", "protocol", "data_version")},
@@ -94,6 +107,8 @@ def extract(directory: Path) -> None:
             name: next(state["id"] for state in reports["blocks"][key(name)]["states"] if state.get("default"))
             for name in BLOCKS
         },
+        "ground_states": states(GROUND),
+        "cover_states": states(COVER),
         "items": {"stone": registry("item", "stone")},
         "entity_types": {"player": registry("entity_type", "player")},
     }
@@ -114,10 +129,11 @@ def wait_until_open(server: subprocess.Popen[bytes], log: Path) -> None:
     raise SystemExit(f"the official server did not start in {START_TIMEOUT} s:\n{log.read_text()[-3000:]}")
 
 
-def run(directory: Path, world: str, command: list[str]) -> int:
+def run(directory: Path, world: str, seed: int, command: list[str]) -> int:
     jar = download(directory)
     (directory / "eula.txt").write_text("eula=true\n")
-    (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in {**PROPERTIES, "level-type": f"minecraft\\:{world}"}.items()))
+    properties = {**PROPERTIES, "level-type": f"minecraft\\:{world}", "level-seed": str(seed)}
+    (directory / "server.properties").write_text("".join(f"{name}={value}\n" for name, value in properties.items()))
     shutil.rmtree(directory / WORLD, ignore_errors=True)  # Every run starts afresh.
     log = directory / "server.log"
     with log.open("wb") as output:
@@ -148,6 +164,7 @@ def main() -> int:
         "--world", choices=("flat", "normal"), default="flat",
         help="normal terrain has the mixed blocks and biomes that a flat world never sends",
     )
+    parser.add_argument("--seed", type=int, default=1, help="the world seed (default: %(default)s)")
     parser.add_argument("command", nargs="*", help="for run: the command to run while the server is up")
     options = parser.parse_args()
     options.directory.mkdir(parents=True, exist_ok=True)
@@ -157,7 +174,7 @@ def main() -> int:
     if not options.accept_eula:
         parser.error("run needs --accept-eula")
     default = [sys.executable, "-m", "tests.players", f"127.0.0.1:{PORT}"]
-    return run(options.directory, options.world, options.command or default)
+    return run(options.directory, options.world, options.seed, options.command or default)
 
 
 if __name__ == "__main__":

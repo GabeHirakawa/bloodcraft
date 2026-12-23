@@ -17,7 +17,9 @@ ITEMS: dict[str, int] = DATA["items"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
 AIR_STATES = frozenset(BLOCKS[name] for name in ("air", "cave_air", "void_air"))
 #: Full cubes that a scenario may build on.
-GROUND_STATES = frozenset(BLOCKS.values()) - AIR_STATES | {BLOCKS["grass_block"] - 1}
+GROUND_STATES: frozenset[int] = frozenset(DATA["ground_states"])
+#: Plants and snow that one creative click removes from on top of the ground.
+COVER_STATES: frozenset[int] = frozenset(DATA["cover_states"])
 
 
 def serverbound(state: str, name: str) -> int:

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from . import protocol
-from .client import Disconnected, Player, Position, status
+from .client import Player, Position, Refused, status
 
 
 @dataclass(frozen=True)
@@ -52,8 +52,8 @@ async def wrong_version(target: Target) -> None:
     player = target.player("old", version=protocol.PROTOCOL_VERSION - 1)
     try:
         await player.join(10)
-    except Disconnected as reason:
-        expect(player.received["login/login_disconnect"] or "closed" not in str(reason), "dropped without a reason")
+    except Refused as reason:
+        expect(str(reason), "the server gave an empty reason")
     else:
         raise AssertionError("a client of another version got in")
     finally:
@@ -159,19 +159,19 @@ async def players_see_each_other(target: Target) -> None:
 
 def _building_site(player: Player) -> Position:
     """Solid ground within reach, away from anyone standing at spawn. Bare
-    ground if there is any, else ground under one block, such as a flower."""
+    ground if there is any, else ground under a small plant or snow."""
     assert player.position is not None
     px, py, pz = (int(part // 1) for part in player.position)
-    ring = [(dx, dz) for r in (2, 3) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r]
-    for cover in (0, 1):
+    ring = [(dx, dz) for r in (2, 3, 1) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r]
+    # Search near the player's feet, since the top of the column may be a tree.
+    solid = protocol.GROUND_STATES
+    for bare in (True, False):
         for x, z in ((px + dx, pz + dz) for dx, dz in ring):
-            chunk = player.chunks.get((x >> 4, z >> 4))
-            top = chunk.top(x, z) if chunk else None
-            if chunk is None or top is None:
-                continue
-            y = top - cover
-            if abs(y + 1 - py) <= 2 and chunk.block(x, y, z) in protocol.GROUND_STATES:
-                return x, y, z
+            for y in range(py + 1, py - 4, -1):
+                ground, cover, above = (player.block((x, y + up, z)) for up in range(3))
+                covers = protocol.AIR_STATES if bare else protocol.COVER_STATES
+                if ground in solid and cover in covers and above in protocol.AIR_STATES:
+                    return x, y, z
     raise AssertionError("no solid ground near spawn to build on")
 
 

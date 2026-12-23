@@ -28,6 +28,10 @@ class Disconnected(Exception):
     """The server ended the connection."""
 
 
+class Refused(Disconnected):
+    """The server ended the connection and told the player why."""
+
+
 class ScenarioTimeout(Exception):
     """The server did not do something in time."""
 
@@ -136,6 +140,9 @@ class Entity:
     uuid: uuid.UUID
     kind: int
     position: tuple[float, float, float]
+    #: Where relative moves start from. Teleports leave it alone, so it can
+    #: differ from the position.
+    base: tuple[float, float, float]
 
 
 @dataclass(frozen=True)
@@ -291,7 +298,7 @@ class Player:
     # Login
 
     def _login_login_disconnect(self, r: Reader) -> None:
-        raise Disconnected(plain_text(json.loads(r.string(262144))))
+        raise Refused(plain_text(json.loads(r.string(262144))))
 
     def _login_key(self, _: Reader) -> None:
         raise Disconnected("the server wants encryption; run it with online mode off")
@@ -328,7 +335,7 @@ class Player:
     # Configuration
 
     def _configuration_disconnect(self, r: Reader) -> None:
-        raise Disconnected(plain_text(r.nbt()))
+        raise Refused(plain_text(r.nbt()))
 
     def _configuration_keep_alive(self, r: Reader) -> None:
         self.connection.send("keep_alive", Writer().i64(r.i64()))
@@ -361,7 +368,7 @@ class Player:
     # Play
 
     def _play_disconnect(self, r: Reader) -> None:
-        raise Disconnected(plain_text(r.nbt()))
+        raise Refused(plain_text(r.nbt()))
 
     def _play_keep_alive(self, r: Reader) -> None:
         self.connection.send("keep_alive", Writer().i64(r.i64()))
@@ -479,7 +486,8 @@ class Player:
             self.tab_list.pop(profile, None)
 
     def _play_add_entity(self, r: Reader) -> None:
-        entity = Entity(r.varint(), r.uuid(), r.varint(), r.vec3())
+        number, profile, kind, position = r.varint(), r.uuid(), r.varint(), r.vec3()
+        entity = Entity(number, profile, kind, position, position)
         r.packed_velocity()
         r.raw(3)  # Pitch, yaw and head yaw.
         r.varint()
@@ -492,8 +500,8 @@ class Player:
     def _step_entity(self, number: int, r: Reader) -> None:
         delta = (r.i16(), r.i16(), r.i16())
         if (entity := self.entities.get(number)) is not None:
-            x, y, z = (old + step / 4096 for old, step in zip(entity.position, delta))
-            entity.position = (x, y, z)
+            x, y, z = (old + step / 4096 for old, step in zip(entity.base, delta))
+            entity.position = entity.base = (x, y, z)
 
     def _read_entity_move(self, r: Reader) -> None:
         number, properties = r.varint(), r.varint()
@@ -529,8 +537,8 @@ class Player:
         else:
             raise WireError(f"unknown path type {kind}")
         r.f32(), r.f32(), r.f32(), r.boolean()
-        if number in self.entities:
-            self.entities[number].position = position
+        if (entity := self.entities.get(number)) is not None:
+            entity.position = entity.base = position
 
     def _play_teleport_entity(self, r: Reader) -> None:
         number, change = r.varint(), r.vec3()

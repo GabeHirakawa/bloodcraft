@@ -1,0 +1,396 @@
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import net.minecraft.SharedConstants;
+import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.LayeredRegistryAccess;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistrySynchronization;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.RegistryLayer;
+import net.minecraft.server.WorldLoader;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.tags.TagNetworkSerialization;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+/**
+ * Writes the facts about blocks, entities, registries and tags that Mojang's own data generator
+ * leaves out, as JSON for apps/datagen. Runs against the official server's classes: see run.sh.
+ */
+public final class Extract {
+    private static final Gson GSON = new Gson();
+    private static final EmptyBlockGetter VOID = EmptyBlockGetter.INSTANCE;
+    private static final BlockPos ORIGIN = BlockPos.ZERO;
+
+    /** Every distinct shape once, as a list of boxes; states refer to them by index. */
+    private final Map<List<List<Double>>, Integer> shapes = new LinkedHashMap<>();
+
+    public static void main(String[] args) throws Exception {
+        Path out = Path.of(args[0]);
+        Files.createDirectories(out);
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        // Loading the vanilla pack also binds tags and item components to the static registries.
+        LayeredRegistryAccess<RegistryLayer> registries = loadVanilla();
+        Extract extract = new Extract();
+        write(out, "version.json", version());
+        write(out, "blocks.json", extract.blocks());
+        write(out, "items.json", items());
+        write(out, "entities.json", entities());
+        write(out, "registries.json", builtInRegistries());
+        write(out, "synced_registries.json", syncedRegistries(registries));
+        write(out, "tags.json", tags(registries));
+        System.exit(0); // The loader's worker threads are not daemons.
+    }
+
+    private static LayeredRegistryAccess<RegistryLayer> loadVanilla() {
+        var packs = ServerPacksSource.createVanillaTrustedRepository();
+        var config = new WorldLoader.PackConfig(packs, WorldDataConfiguration.DEFAULT, false, true);
+        var init = new WorldLoader.InitConfig(
+            config, Commands.CommandSelection.DEDICATED, PermissionSet.ALL_PERMISSIONS);
+        return WorldLoader.<Object, LayeredRegistryAccess<RegistryLayer>>load(
+            init,
+            context -> new WorldLoader.DataLoadOutput<>(null, context.datapackDimensions()),
+            (resources, server, access, cookie) -> {
+                resources.close();
+                return access;
+            },
+            Runnable::run,
+            Runnable::run).join();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static JsonObject version() {
+        var current = SharedConstants.getCurrentVersion();
+        JsonObject o = new JsonObject();
+        o.addProperty("name", current.name());
+        o.addProperty("protocol", SharedConstants.getProtocolVersion());
+        o.addProperty("data_version", SharedConstants.WORLD_VERSION);
+        return o;
+    }
+
+    private JsonObject blocks() {
+        Map<Block, String> blockEntities = new IdentityHashMap<>();
+        for (var type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
+            for (Block block : BuiltInRegistries.BLOCK) {
+                if (type.isValid(block.defaultBlockState())) {
+                    blockEntities.put(block, BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type).toString());
+                }
+            }
+        }
+        JsonArray blocks = new JsonArray();
+        for (Block block : BuiltInRegistries.BLOCK) {
+            blocks.add(block(block, blockEntities.get(block)));
+        }
+        JsonObject o = new JsonObject();
+        o.add("blocks", blocks);
+        o.add("shapes", GSON.toJsonTree(shapes.keySet()));
+        return o;
+    }
+
+    private JsonObject block(Block block, String blockEntity) {
+        List<BlockState> states = block.getStateDefinition().getPossibleStates();
+        int first = Block.getId(states.getFirst());
+        JsonArray properties = new JsonArray();
+        for (Property<?> property : block.getStateDefinition().getProperties()) {
+            properties.add(property(property));
+        }
+        BlockState normal = block.defaultBlockState();
+        JsonObject o = new JsonObject();
+        o.addProperty("name", BuiltInRegistries.BLOCK.getKey(block).toString());
+        o.addProperty("first_state", first);
+        o.addProperty("default_state", Block.getId(normal));
+        o.add("properties", properties);
+        o.addProperty("item", BuiltInRegistries.ITEM.getKey(block.asItem()).toString());
+        o.addProperty("block_entity", blockEntity);
+        o.addProperty("hardness", block.defaultDestroyTime());
+        o.addProperty("blast_resistance", block.getExplosionResistance());
+        o.addProperty("friction", block.getFriction());
+        o.addProperty("speed_factor", block.getSpeedFactor());
+        o.addProperty("jump_factor", block.getJumpFactor());
+        o.addProperty("map_color", block.defaultMapColor().id);
+        o.addProperty("loot_table", block.getLootTable().map(k -> k.identifier().toString()).orElse(null));
+        o.addProperty("sounds", normal.getSounds().map(k -> k.identifier().toString()).orElse(null));
+        JsonArray rows = new JsonArray();
+        for (int i = 0; i < states.size(); i++) {
+            BlockState state = states.get(i);
+            if (Block.getId(state) != first + i) {
+                throw new IllegalStateException("states of " + block + " are not consecutive");
+            }
+            checkNumbering(block, state, i);
+            rows.add(state(state));
+        }
+        o.add("states", rows);
+        return o;
+    }
+
+    /** gamedata computes ids from properties, counting with the last property fastest. */
+    private static void checkNumbering(Block block, BlockState state, int index) {
+        int rest = index;
+        for (Property<?> property : List.copyOf(block.getStateDefinition().getProperties()).reversed()) {
+            int size = property.getPossibleValues().size();
+            if (property.getPossibleValues().indexOf(state.getValue(property)) != rest % size) {
+                throw new IllegalStateException("unexpected state numbering in " + block);
+            }
+            rest /= size;
+        }
+    }
+
+    private static <T extends Comparable<T>> JsonObject property(Property<T> property) {
+        JsonArray values = new JsonArray();
+        property.getPossibleValues().forEach(value -> values.add(property.getName(value)));
+        JsonObject o = new JsonObject();
+        o.addProperty("name", property.getName());
+        o.add("values", values);
+        return o;
+    }
+
+    @SuppressWarnings("deprecation") // Mojang still uses isSolid and liquid itself.
+    private JsonObject state(BlockState state) {
+        JsonArray flags = new JsonArray();
+        flag(flags, "air", state.isAir());
+        flag(flags, "solid", state.isSolid());
+        flag(flags, "liquid", state.liquid());
+        flag(flags, "replaceable", state.canBeReplaced());
+        flag(flags, "random_ticks", state.isRandomlyTicking());
+        flag(flags, "needs_tool", state.requiresCorrectToolForDrops());
+        flag(flags, "lava_ignites", state.ignitedByLava());
+        flag(flags, "conducts_redstone", state.isRedstoneConductor(VOID, ORIGIN));
+        flag(flags, "signal_source", state.isSignalSource());
+        flag(flags, "analog_output", state.hasAnalogOutputSignal());
+        flag(flags, "full_cube", state.isCollisionShapeFullBlock(VOID, ORIGIN));
+        flag(flags, "occludes", state.canOcclude());
+        flag(flags, "shape_occludes_light", state.useShapeForLightOcclusion());
+        flag(flags, "skylight_passes", state.propagatesSkylightDown());
+        flag(flags, "suffocates", state.isSuffocating(VOID, ORIGIN));
+        flag(flags, "motion_blocking", Heightmap.Types.MOTION_BLOCKING.isOpaque().test(state));
+        flag(flags, "motion_blocking_no_leaves",
+            Heightmap.Types.MOTION_BLOCKING_NO_LEAVES.isOpaque().test(state));
+        flag(flags, "ocean_floor", Heightmap.Types.OCEAN_FLOOR.isOpaque().test(state));
+        for (Direction side : Direction.values()) {
+            flag(flags, "opaque_" + side.getSerializedName(),
+                Block.isFaceFull(state.getFaceOcclusionShape(side), side));
+        }
+        for (Direction side : Direction.values()) {
+            flag(flags, "sturdy_" + side.getSerializedName(), state.isFaceSturdy(VOID, ORIGIN, side));
+        }
+        var fluid = state.getFluidState();
+        JsonObject o = new JsonObject();
+        o.add("flags", flags);
+        o.addProperty("light", state.getLightEmission());
+        o.addProperty("opacity", state.getLightDampening());
+        o.addProperty("piston", state.getPistonPushReaction().name().toLowerCase(Locale.ROOT));
+        o.addProperty("fluid", BuiltInRegistries.FLUID.getKey(fluid.getType()).toString());
+        o.addProperty("fluid_level", fluid.getAmount());
+        o.addProperty("collision", shape(state.getCollisionShape(VOID, ORIGIN)));
+        o.addProperty("outline", shape(state.getShape(VOID, ORIGIN)));
+        return o;
+    }
+
+    private static void flag(JsonArray flags, String name, boolean set) {
+        if (set) {
+            flags.add(name);
+        }
+    }
+
+    private int shape(VoxelShape shape) {
+        List<List<Double>> boxes = new ArrayList<>();
+        for (AABB b : shape.toAabbs()) {
+            boxes.add(List.of(b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ));
+        }
+        return shapes.computeIfAbsent(boxes, unused -> shapes.size());
+    }
+
+    /** What item components do not say: Mojang's generator already reports those. */
+    private static JsonArray items() {
+        JsonArray items = new JsonArray();
+        for (Item item : BuiltInRegistries.ITEM) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", BuiltInRegistries.ITEM.getKey(item).toString());
+            if (item instanceof BlockItem places) {
+                o.addProperty("block", BuiltInRegistries.BLOCK.getKey(places.getBlock()).toString());
+            }
+            items.add(o);
+        }
+        return items;
+    }
+
+    private static JsonArray entities() {
+        JsonArray entities = new JsonArray();
+        for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", EntityType.getKey(type).toString());
+            o.addProperty("category", type.getCategory().getName());
+            o.addProperty("width", type.getWidth());
+            o.addProperty("height", type.getHeight());
+            o.addProperty("eye_height", type.getDimensions().eyeHeight());
+            o.addProperty("tracking_range", type.clientTrackingRange());
+            o.addProperty("update_interval", type.updateInterval());
+            o.addProperty("track_deltas", type.trackDeltas());
+            o.addProperty("fire_immune", type.fireImmune());
+            o.addProperty("summonable", type.canSummon());
+            o.addProperty("saved", type.canSerialize());
+            o.addProperty("peaceful", type.isAllowedInPeaceful());
+            o.addProperty("loot_table",
+                type.getDefaultLootTable().map(k -> k.identifier().toString()).orElse(null));
+            o.add("attributes", attributes(type));
+            entities.add(o);
+        }
+        return entities;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static JsonObject attributes(EntityType<?> type) {
+        JsonObject o = new JsonObject();
+        if (!DefaultAttributes.hasSupplier(type)) {
+            return o;
+        }
+        var supplier = DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) type);
+        BuiltInRegistries.ATTRIBUTE.listElements().forEach(attribute -> {
+            if (supplier.hasAttribute(attribute)) {
+                o.addProperty(attribute.key().identifier().toString(), supplier.getBaseValue(attribute));
+            }
+        });
+        return o;
+    }
+
+    /** The registries fixed in the game's code, with entry names in network id order. */
+    private static JsonArray builtInRegistries() {
+        JsonArray out = new JsonArray();
+        BuiltInRegistries.REGISTRY.listElements()
+            .sorted(Comparator.comparing(r -> r.key().identifier().toString()))
+            .forEach(registry -> out.add(registry(registry.key().identifier(), registry.value())));
+        return out;
+    }
+
+    private static <T> JsonObject registry(Identifier name, Registry<T> registry) {
+        JsonArray entries = new JsonArray();
+        for (T entry : registry) {
+            if (registry.getId(entry) != entries.size()) {
+                throw new IllegalStateException(name + " is not in id order");
+            }
+            entries.add(registry.getKey(entry).toString());
+        }
+        JsonObject o = new JsonObject();
+        o.addProperty("name", name.toString());
+        o.add("entries", entries);
+        return o;
+    }
+
+    /** The registries a server sends during configuration, as if the client had no data packs. */
+    private static JsonArray syncedRegistries(LayeredRegistryAccess<RegistryLayer> registries) {
+        JsonArray out = new JsonArray();
+        var access = registries.getAccessFrom(RegistryLayer.WORLD);
+        RegistrySynchronization.packRegistries(
+            registries.compositeAccess().createSerializationContext(NbtOps.INSTANCE), access, Set.of(), (key, entries) -> {
+                JsonArray rows = new JsonArray();
+                for (var entry : entries) {
+                    JsonObject row = new JsonObject();
+                    row.addProperty("name", entry.id().toString());
+                    row.addProperty("nbt", entry.data().map(Extract::networkNbt).orElseThrow());
+                    rows.add(row);
+                }
+                JsonObject o = new JsonObject();
+                o.addProperty("name", key.identifier().toString());
+                o.add("entries", rows);
+                out.add(o);
+            });
+        return out;
+    }
+
+    private static String networkNbt(Tag tag) {
+        var bytes = new ByteArrayOutputStream();
+        try {
+            NbtIo.writeAnyTag(sorted(tag), new DataOutputStream(bytes));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return HexFormat.of().formatHex(bytes.toByteArray());
+    }
+
+    /** A copy whose compounds keep their keys in order, so that every run writes the same bytes. */
+    private static Tag sorted(Tag tag) {
+        if (tag instanceof ListTag list) {
+            ListTag copy = new ListTag();
+            list.forEach(element -> copy.add(sorted(element)));
+            return copy;
+        }
+        if (tag instanceof CompoundTag compound) {
+            Map<String, Tag> entries = new TreeMap<>();
+            compound.keySet().forEach(key -> entries.put(key, sorted(compound.get(key))));
+            try {
+                var constructor = CompoundTag.class.getDeclaredConstructor(Map.class);
+                constructor.setAccessible(true);
+                return constructor.newInstance(entries);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        return tag;
+    }
+
+    /** Tags as the server sends them: resolved to network ids. */
+    private static JsonArray tags(LayeredRegistryAccess<RegistryLayer> registries) {
+        JsonArray out = new JsonArray();
+        TagNetworkSerialization.serializeTagsToNetwork(registries).entrySet().stream()
+            .sorted(Comparator.comparing(e -> e.getKey().identifier().toString()))
+            .forEach(registry -> {
+                JsonArray rows = new JsonArray();
+                registry.getValue().tags().entrySet().stream()
+                    .sorted(Comparator.comparing(e -> e.getKey().toString()))
+                    .forEach(tag -> {
+                        JsonObject row = new JsonObject();
+                        row.addProperty("name", tag.getKey().toString());
+                        row.add("ids", GSON.toJsonTree(tag.getValue().toIntArray()));
+                        rows.add(row);
+                    });
+                JsonObject o = new JsonObject();
+                o.addProperty("registry", registry.getKey().identifier().toString());
+                o.add("tags", rows);
+                out.add(o);
+            });
+        return out;
+    }
+
+    private static void write(Path dir, String name, Object value) throws IOException {
+        Files.writeString(dir.resolve(name), GSON.toJson(value));
+    }
+}
