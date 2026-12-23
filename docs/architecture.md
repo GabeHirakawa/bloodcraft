@@ -163,6 +163,10 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `generate` also answers what the chunk's chests, spawners, bee nests and the like hold, in the format of
   saves, from `contents.blood`. The app takes it in like the block entities of a chunk that was saved. A
   chest has the name of a loot table and vanilla's seed for it, so it gives the same items as there.
+- Fluids that border on air, such as a spring in a cave wall, begin to flow once a chunk and all around it are
+  in the world. `Generated.restless` lists them, together with water that will bubble over magma, but without
+  those that are shut in. The list travels in the chunk's field `PostProcessing`, as in saves of the
+  official server, and `blocks.Rules.start_block` starts each one.
 - `inhabitants.blood` moves in those who live in structures, and minecarts, item frames and End crystals.
   They stand where vanilla's do, but what vanilla rolls when a mob spawns, such as the profession of a
   villager or the color of a cat, isn't done. The app gets them as saved entities, which it wakes with the chunk.
@@ -385,6 +389,9 @@ are. `Me` holds both places for the length of a tick.
 - `mobs.blood` is the rest of a tick: what hurts a mob, its death and loot, and when it vanishes.
 - `husbandry.blood` is what players do with animals by hand: feeding, breeding, shearing, dyeing, milking.
   `Game.use_on_entity` starts it. Sheep that graze and hens that lay are there too.
+- `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
+  teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
+  lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -510,7 +517,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Only functions and their tags count, `function ... with` needs `/data` first, and vanilla's own data stays built in |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods

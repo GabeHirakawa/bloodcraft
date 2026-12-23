@@ -1,0 +1,273 @@
+/// Wolves: their coats and voices, whom they are angry at, whom they hunt, and how they beg and shake.
+namespace bloodcraft
+
+/// A grudge that outlasts the fight, for mobs that leave others alone until then.
+@derive(Copy)
+pub struct Anger {
+    /// The game time at which it ends, or -1.
+    pub until: i64
+    pub at: Option<std.Uuid>
+}
+
+pub fn Anger.new() -> Anger { Anger { until: -1, at: .None } }
+
+/// The shortest grudge of a wolf, and how much longer it can be, in ticks.
+priv const SHORTEST_GRUDGE: i64 = 400
+priv const LONGER_GRUDGE: u64 = 381
+/// Ticks between looks at whether a grudge goes on. Vanilla renews it every tick, and with it what
+/// clients know.
+priv const GRUDGE_CHECK: u32 = 10
+/// Ticks for which a wolf shakes itself.
+priv const SHAKING_TIME: u32 = 41
+/// How far above and below itself a wolf looks for prey.
+priv const HUNTING_HEIGHT: f64 = 4.0
+
+/// Gives a wolf that comes into the world the coat of the biome and any of the voices.
+pub fn Game.dress_wolf(mut game: Game, me: Me) {
+    let position = game.entities.list[me.at].body.position
+    let coat = coat_of(game.chunks.biome(position.block()))
+    let voices = gamedata.registry.WOLF_SOUND_VARIANT.len()
+    game.entities.mobs[me.slot].pet.variant = gamedata.registry.WOLF_VARIANT.id_of("minecraft:$coat") ?? 0
+    game.entities.mobs[me.slot].pet.voice = game.entities.random.below(voices.to_u64()).to_u16()
+}
+
+priv fn coat_of(biome: u16) -> str {
+    if gamedata.biome_tag.IS_JUNGLE.contains(biome) { return "rusty" }
+    if gamedata.biome_tag.IS_SAVANNA.contains(biome) { return "spotted" }
+    if gamedata.biome_tag.IS_BADLANDS.contains(biome) { return "striped" }
+    match gamedata.registry.BIOME.entry_name(biome) {
+        "minecraft:snowy_taiga" => "ashen",
+        "minecraft:old_growth_pine_taiga" => "black",
+        "minecraft:old_growth_spruce_taiga" => "chestnut",
+        "minecraft:grove" => "snowy",
+        "minecraft:forest" => "woods",
+        _ => "pale",
+    }
+}
+
+/// What the sounds of this wolf are called after. All pups sound alike.
+priv fn Mob.wolf_voice(mob: Mob) -> str {
+    if mob.youth > 0 { return "baby_wolf" }
+    let name = gamedata.registry.WOLF_SOUND_VARIANT.entry_name(mob.pet.voice)
+    let voice = name["minecraft:".len()..name.len()]
+    if voice == "classic" { "wolf" } else { "wolf_$voice" }
+}
+
+/// Settles how a mob of a kind with several voices sounds, which changes when it grows up.
+pub fn Mob.find_voice(mut mob: Mob, kind: gamedata.EntityType) {
+    if kind != gamedata.entity.WOLF { return }
+    let voice = mob.wolf_voice()
+    mob.traits.hurt_sound = sound_of(voice, "hurt")
+    mob.traits.death_sound = sound_of(voice, "death")
+}
+
+/// What a wolf says now and then: it growls when angry, and whines when it is hurt and has an owner.
+pub fn Game.wolf_sound(mut game: Game, me: Me) -> Option<u16> {
+    let voice = game.entities.mobs[me.slot].wolf_voice()
+    if game.is_angry(me) { return sound_of(voice, "growl") }
+    if game.entities.random.below(3) != 0 { return sound_of(voice, "ambient") }
+    let mob = game.entities.mobs[me.slot]
+    sound_of(voice, if mob.pet.owner is .Some(_) && mob.life.health < 20.0 { "whine" } else { "pant" })
+}
+
+/// Whether a mob bears someone a grudge.
+pub fn Game.is_angry(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].pet.anger.until > game.time() }
+
+pub fn Game.tick_wolf(mut game: Game, me: Me, depth: physics.Depth) {
+    game.shake_dry(me, depth)
+    let target = game.entities.mobs[me.slot].target
+    let Anger { until, at } = game.entities.mobs[me.slot].pet.anger
+    let is_due = game.entities.list[me.at].ticks % GRUDGE_CHECK == 0
+    if target is .Some(_) && (is_due || at is .None) {
+        game.entities.mobs[me.slot].pet.anger = Anger { at: game.uuid_of(target), until: game.end_of_grudge() }
+    } else if is_due && (at is .Some(_) || until > 0) && (until <= game.time() || game.is_forgiven(at)) {
+        game.calm_down(me)
+    }
+}
+
+priv fn Game.end_of_grudge(mut game: Game) -> i64 {
+    game.time() + SHORTEST_GRUDGE + game.entities.random.below(LONGER_GRUDGE).to_i64()
+}
+
+/// Whether there is nobody left to be angry at.
+priv fn Game.is_forgiven(game: Game, at: Option<std.Uuid>) -> bool {
+    let .Some(id) = game.with_uuid(at) else { return false }
+    if game.find_player(id) is .Some(who) {
+        let player = game.players[who]
+        return player.mode is .Creative | .Spectator || game.difficulty is .Peaceful
+            || player.vitals.life.is_dead() && game.rules.on(.ForgiveDeadPlayers)
+    }
+    game.being(id) is .None
+}
+
+priv fn Game.calm_down(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].pet.anger = Anger.new()
+    game.entities.mobs[me.slot].hurt_by = .None
+    game.end_quarrel(me)
+}
+
+/// A wolf that comes out of the water shakes itself.
+priv fn Game.shake_dry(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let Pet { wet, shaking, .. } = game.entities.mobs[me.slot].pet
+    let packets = game.packets()
+    if depth.water > 0.0 || game.is_rained_on(body) {
+        game.entities.mobs[me.slot].pet.wet = true
+        if shaking > 0 { packets.entity_event(id, .StopsShaking) }
+        game.entities.mobs[me.slot].pet.shaking = 0
+    } else if shaking > 0 {
+        game.entities.mobs[me.slot].pet.shaking = shaking - 1
+        if shaking == 1 { game.entities.mobs[me.slot].pet.wet = false }
+    } else if wet && body.on_ground && game.entities.mobs[me.slot].legs.has_arrived() {
+        game.entities.mobs[me.slot].pet.shaking = SHAKING_TIME
+        packets.entity_event(id, .ShakesItself)
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_WOLF_SHAKE))
+    }
+    game.send_to_watchers(id, packets)
+}
+
+/// Settles whom a wolf fights. First come its owner's enemies, then its own, then prey.
+pub fn Game.choose_wolf_target(mut game: Game, me: Me) {
+    let quarrel = game.entities.mobs[me.slot].mind.quarrel
+    if !(quarrel is .None) && !game.stays_angry(me) {
+        game.end_quarrel(me)
+        quarrel = .None
+    }
+    if game.fight_of_owner(me) is .Some((id, at, why)) && why.rank() < quarrel.rank() {
+        if why is .Defend {
+            game.entities.mobs[me.slot].pet.defended_at = at
+        } else {
+            game.entities.mobs[me.slot].pet.assisted_at = at
+        }
+        game.pick_quarrel(me, id, why)
+        return
+    }
+    if game.wolf_strikes_back(me, quarrel) { return }
+    let anger = game.entities.mobs[me.slot].pet.anger
+    let hates_all = anger.at is .None && game.is_angry(me) && game.rules.on(.UniversalAnger)
+    if Quarrel.Hunt.rank() < quarrel.rank() && (anger.at is .Some(_) || hates_all) && game.entities.random.below(5) == 0
+        && game.find_prey(me, anger.at) is .Some(id)
+    {
+        game.pick_quarrel(me, id, .Hunt)
+        return
+    }
+    let is_wild = game.entities.mobs[me.slot].pet.owner is .None
+    if is_wild && Quarrel.Prey.rank() < quarrel.rank() && game.entities.random.below(5) == 0
+        && game.nearest_quarry(me, .Prey) is .Some(id)
+    {
+        game.pick_quarrel(me, id, .Prey)
+        return
+    }
+    if Quarrel.Foe.rank() < quarrel.rank() && game.entities.random.below(5) == 0
+        && game.nearest_quarry(me, .Foe) is .Some(id)
+    {
+        game.pick_quarrel(me, id, .Foe)
+    }
+}
+
+/// Turns a wolf and its pack against whoever hurt it, but never against its owner.
+priv fn Game.wolf_strikes_back(mut game: Game, me: Me, quarrel: Quarrel) -> bool {
+    let .Some((id, at)) = game.entities.mobs[me.slot].hurt_by else { return false }
+    if at == game.entities.mobs[me.slot].mind.avenged_at || game.age - at > GRUDGE_LASTS { return false }
+    let is_player = game.find_player(id) is .Some(_)
+    if is_player && game.rules.on(.UniversalAnger) {
+        game.entities.mobs[me.slot].mind.avenged_at = at
+        for other in game.pack_of(me) {
+            game.calm_down(other)
+            game.entities.mobs[other.slot].pet.anger.until = game.end_of_grudge()
+        }
+        return true
+    }
+    if Quarrel.Avenge.rank() >= quarrel.rank() || !game.is_fair_game(id) { return false }
+    let is_master = game.uuid_of(.Some(id)) == game.entities.mobs[me.slot].pet.owner
+    if is_master { return false }
+    game.entities.mobs[me.slot].mind.avenged_at = at
+    game.pick_quarrel(me, id, .Avenge)
+    game.call_for_help(me, id)
+    true
+}
+
+/// This wolf and those around it.
+priv fn Game.pack_of(game: Game, me: Me) -> Vec<Me> {
+    let sight = game.traits(me).sight
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: sight, y: 10.0, z: sight })
+    let pack = [me]
+    for at in game.entities.touching(around) {
+        if at == me.at || game.entities.list[at].kind != gamedata.entity.WOLF { continue }
+        if game.mob_at(at) is .Some(other) { pack.push(other) }
+    }
+    pack
+}
+
+/// Whether wolves go after this mob without a reason: as food if they are wild, and skeletons always.
+priv fn Game.is_quarry(game: Game, me: Me, why: Quarrel) -> bool {
+    let kind = game.entities.list[me.at].kind
+    if why is .Foe {
+        return gamedata.entity_tag.SKELETONS.contains(kind.id) && kind.category() is .Monster
+            && kind != gamedata.entity.CAMEL_HUSK
+    }
+    if kind == gamedata.entity.TURTLE {
+        return game.entities.mobs[me.slot].youth > 0 && !game.is_in_water(me)
+    }
+    kind == gamedata.entity.SHEEP || kind == gamedata.entity.RABBIT || kind == gamedata.entity.FOX
+}
+
+priv fn Game.is_in_water(game: Game, me: Me) -> bool {
+    game.entities.list[me.at].body.depth(game.chunks, 0.0).water > 0.0
+}
+
+priv fn Game.nearest_quarry(game: Game, me: Me, why: Quarrel) -> Option<u32> {
+    let body = game.entities.list[me.at].body
+    let sight = game.traits(me).sight
+    let nearest = sight * sight
+    let found: Option<u32> = .None
+    let around = world.Vec3 { x: sight, y: HUNTING_HEIGHT, z: sight }
+    for at in game.entities.touching(physics.inflated(body.bounds(), around)) {
+        let .Some(other) = game.mob_at(at) else { continue }
+        if !game.is_quarry(other, why) { continue }
+        let id = game.entities.list[at].id
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, body.position)
+        if gap >= nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+/// Notes the nearest player, if they hold something that a wolf would like.
+pub fn Game.wants_to_beg(mut game: Game, me: Me, range: f64) -> bool {
+    let position = game.entities.list[me.at].body.position
+    let .Some(who) = game.nearest_player(position, range) else { return false }
+    if !game.is_tasty(me, who) { return false }
+    game.entities.mobs[me.slot].mind.watched = .Some(game.players[who].entity)
+    true
+}
+
+pub fn Game.goes_on_begging(game: Game, me: Me, range: f64) -> bool {
+    let Mind { watched, watch_left, .. } = game.entities.mobs[me.slot].mind
+    let .Some(id) = watched else { return false }
+    let .Some(who) = game.find_player(id) else { return false }
+    watch_left > 0 && game.is_tasty(me, who) && game.gap(me, id) is .Some(gap) && gap <= range * range
+}
+
+priv fn Game.is_tasty(game: Game, me: Me, who: u64) -> bool {
+    let food = game.traits(me).food
+    for hand in [protocol.Hand.Main, .Off] {
+        let .Some(stack) = game.players[who].item_in(hand) else { continue }
+        if stack.item == gamedata.item.BONE || food is .Some(tag) && tag.contains(stack.item.id) { return true }
+    }
+    false
+}
+
+pub fn Anger.add_fields(anger: Anger, mut out: nbt.Compound) {
+    out.insert("anger_end_time", .Long(anger.until))
+    match anger.at {
+        .Some(id) => out.insert("angry_at", anvil.uuid_tag(id)),
+        .None => { let _ = out.remove("angry_at") }
+    }
+}
+
+pub fn Anger.from_nbt(saved: nbt.Compound) -> Anger {
+    Anger { until: saved.get_i64("anger_end_time") ?? -1, at: saved_uuid(saved, "angry_at") }
+}
