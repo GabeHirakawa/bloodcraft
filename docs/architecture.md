@@ -33,7 +33,6 @@ A package may depend only on packages above it in this table.
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
-| `tests/players` | The older form of `apps/players` in Python, which is moving there | sockets | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
