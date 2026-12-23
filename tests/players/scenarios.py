@@ -845,6 +845,47 @@ async def farm_animals(target: Target) -> None:
 
 
 @scenario
+async def wolves(target: Target) -> None:
+    """Bones tame a wolf. It sits when its owner says so, and wears a collar that they can dye."""
+    async with target.player("shepherd") as owner:
+        x, ground, z = await _workshop(owner)
+        known = set(owner.entities)
+        owner.hold(protocol.ITEMS["wolf_spawn_egg"])
+        owner.place_on((x, ground, z))
+        wolf = (await owner.wait_for(
+            lambda: [e for e in owner.entities.values() if e.kind == protocol.WOLF_ENTITY and e.id not in known], "the wolf"
+        ))[0]
+
+        async def click_until(done: Callable[[], bool], what: str) -> None:
+            for _ in range(40):
+                # Downhill it may walk out of reach, or under a tree for a while.
+                try:
+                    await owner.walk_to(wolf.position[0], wolf.position[1] + 3, wolf.position[2])
+                except WireError:
+                    await owner.settle(1)
+                    continue
+                owner.use_on_entity(wolf.id)
+                await owner.settle(0.5)
+                if done():
+                    return
+            raise AssertionError(what)
+
+        flags = lambda: wolf.looks.get(18, 0)
+        expect(wolf.looks.get(19) is None, "a wild wolf has an owner")
+        owner.hold(protocol.ITEMS["bone"])
+        await click_until(lambda: flags() & 4 != 0, "no bone tamed the wolf")
+        expect(wolf.looks[19] == owner.uuid, f"the wolf belongs to {wolf.looks[19]}")
+        expect(wolf.looks[9] == 40, f"the tame wolf has {wolf.looks[9]} health")
+        await owner.wait_for(lambda: flags() == 5, "the wolf to sit")
+        owner.hold(protocol.ITEMS["blue_dye"])
+        await click_until(lambda: wolf.looks.get(21) == 11, "the collar is not blue")
+        expect(flags() == 5, "the wolf got up for a dye")
+        owner.set_creative(36, 0, 0)
+        owner.use_on_entity(wolf.id)
+        await owner.wait_for(lambda: flags() == 4, "the wolf to get up")
+
+
+@scenario
 async def enchanted_sword(target: Target) -> None:
     """A sword of the highest sharpness kills a cow at once, and the client hears of what else is on it."""
     async with target.player("knight") as knight:
