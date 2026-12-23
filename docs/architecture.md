@@ -172,7 +172,15 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
 - To change what a player has, change `player.inventory`, or call `Game.give`, `Game.take_items` or
   `Game.take_held`. Nobody sends slot packets: `Game.send_slots` compares every slot with what the
   client knows at the end of the tick, and `Game.show_equipment` does the same for the others nearby.
+- `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
+
+## Mining
+
+`apps/bloodcraft/mining.blood` decides when a survival player has broken a block. The client only says
+when it began and when it thinks that it is done; the server counts ticks with the tool, enchantments,
+water and footing. `Game.wear_item` damages a tool or armor and shows it break. `finished` turns what a
+loot table gives into a stack.
 
 ## Loot
 
@@ -261,6 +269,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
+| Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
 | Mobs, items on the ground, combat | `entities.blood`, `dropped.blood`, `vitals.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
