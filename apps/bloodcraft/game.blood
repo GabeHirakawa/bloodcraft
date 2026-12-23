@@ -59,6 +59,7 @@ pub struct Game {
     pub clocks: Vec<Clock>
     pub weather: Weather
     pub border: Border
+    pub kept: KeptChunks
     pub teams: scores.Teams
     pub scores: scores.Board
     pub boss_bars: Vec<BossBar>
@@ -111,7 +112,7 @@ pub fn Game.new(
 ) -> Game {
     let recipes = protocol.Packets.new(.Some(config.compression_threshold))
     recipes.recipes()
-    let WorldState { level, clocks, weather, rules, borders, teams, scores, boss_bars, maps, sequences } = move saved
+    let WorldState { level, clocks, weather, rules, borders, teams, scores, boss_bars, maps, sequences, forced } = move saved
     if !level.initialized {
         level.initialized = true
         level.game_mode = config.mode
@@ -122,10 +123,12 @@ pub fn Game.new(
     let age = std.num.max(level.game_time, 0).to_u64()
     let parked: Vec<Realm> = []
     for dimension in world.DIMENSIONS {
-        parked.push(Realm.new(dimension, config, level.game_time, borders[dimension.index()]))
+        let at = dimension.index()
+        parked.push(Realm.new(dimension, config, level.game_time, borders[at], forced[at].clone()))
     }
-    let Realm { chunks: loaded, entities, border, sprouting } = Realm.new(.Overworld, config, level.game_time, borders[0])
-    Game {
+    let Realm { chunks: loaded, entities, border, kept, sprouting } =
+        Realm.new(.Overworld, config, level.game_time, borders[0], forced[0].clone())
+    let game = Game {
         config: config.clone()
         here: .Overworld
         parked
@@ -151,6 +154,7 @@ pub fn Game.new(
         clocks: load_clocks(clocks)
         weather: Weather.load(weather)
         border
+        kept
         teams
         scores
         boss_bars
@@ -179,6 +183,12 @@ pub fn Game.new(
         unlocks: Unlocks.new()
         atlas: Atlas.new(maps)
     }
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        game.keep_forced_chunks()
+    }
+    game.enter(.Overworld)
+    game
 }
 
 /// Advances the world by a twentieth of a second. `now_ms` is any clock that only goes forward.
@@ -216,6 +226,7 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
         if game.is_awake() { game.tick_dimension(moves, has_chores) }
     }
     game.tick_journeys()
+    game.tick_returning()
     game.enter(.Overworld)
     game.settle_guesses()
     game.unlock_recipes()
@@ -229,6 +240,7 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
 /// Lets everything in the dimension that the game works on live for a tick, unless the world stands
 /// still, and shows it to the players there.
 priv fn Game.tick_dimension(mut game: Game, moves: bool, has_chores: bool) {
+    game.tick_spreads()
     game.tick_players()
     game.follow_cameras()
     game.measure_players()
@@ -273,6 +285,8 @@ priv fn Game.claim_chunks(mut game: Game) {
 /// Gives the workers the nearest chunks that players lack. The players take turns, so that nobody waits
 /// for the whole view of somebody else.
 priv fn Game.load_chunks(mut game: Game) {
+    // One each tick, however much the players ask for.
+    if (try game.kept.awaited.pop()) is .Ok(pos) { game.chunks.load(pos) }
     let count = game.players.len()
     let without: u64 = 0
     let turn = game.age
@@ -282,6 +296,7 @@ priv fn Game.load_chunks(mut game: Game) {
         let found = game.players[who].is_here && game.players[who].view.load_next(mut game.chunks)
         without = if found { 0 } else { without + 1 }
     }
+    while game.chunks.has_idle_workers() && (try game.kept.awaited.pop()) is .Ok(pos) { game.chunks.load(pos) }
 }
 
 /// Every chunk in turn, and the rest now and then, so that a crash costs little.
@@ -333,6 +348,8 @@ priv fn Game.save_level(mut game: Game) {
     let level = game.level.clone()
     let borders = [realm.border for realm in game.parked]
     borders[game.here.index()] = game.border
+    let forced = [realm.kept.forced.clone() for realm in game.parked]
+    forced[game.here.index()] = game.kept.forced.clone()
     level.difficulty = game.difficulty
     level.spawn.pos = game.spawn.block()
     level.spawn.dimension = game.spawn_dimension.name()
@@ -343,6 +360,7 @@ priv fn Game.save_level(mut game: Game) {
         clocks: save_clocks(game.clocks, game.saved_clocks)
         weather: game.weather.save()
         borders
+        forced
         teams: game.teams.clone()
         scores: game.scores.clone()
         boss_bars: game.boss_bars.clone()

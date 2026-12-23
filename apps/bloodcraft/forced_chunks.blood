@@ -1,0 +1,148 @@
+/// Chunks that stay loaded although nobody is near.
+namespace bloodcraft
+
+/// How many chunks one `/forceload` can name.
+priv const MAX_AT_ONCE: i64 = 256
+
+/// What `/forceload` keeps loaded. Vanilla sorts by one number, with z in its upper half and x below
+/// without its sign.
+pub struct ForcedChunks { sorted: std.BTreeSet<(i32, u32)> }
+
+/// What a dimension loads for other reasons than the views of players.
+pub struct KeptChunks {
+    pub forced: ForcedChunks
+    /// Not loaded yet.
+    pub awaited: Vec<world.ChunkPos>
+    pub spreads: Vec<Spread>
+}
+
+pub fn ForcedChunks.new() -> ForcedChunks { ForcedChunks { sorted: std.BTreeSet.new() } }
+
+priv fn ForcedChunks.count(forced: ForcedChunks) -> u64 { forced.sorted.len() }
+
+pub fn ForcedChunks.list(forced: ForcedChunks) -> Vec<world.ChunkPos> {
+    [world.ChunkPos { x: x.to_i32(), z } for (z, x) in forced.sorted.to_vec_cloned()]
+}
+
+priv fn ForcedChunks.contains(forced: ForcedChunks, pos: world.ChunkPos) -> bool {
+    forced.sorted.contains((pos.z, pos.x.to_u32()))
+}
+
+/// Adds or removes a chunk. Says no if there was nothing to do.
+priv fn ForcedChunks.change(mut forced: ForcedChunks, pos: world.ChunkPos, adds: bool) -> bool {
+    let key = (pos.z, pos.x.to_u32())
+    if adds { forced.sorted.insert(key) } else { forced.sorted.remove(key) }
+}
+
+/// Reads `minecraft:chunk_tickets`, which also has chunks that are kept for other reasons and not for long.
+pub fn ForcedChunks.load(saved: nbt.Compound) -> ForcedChunks {
+    let forced = ForcedChunks.new()
+    let .Some(tickets) = saved.get_list_view("tickets") else { return forced }
+    for ticket in tickets {
+        let .Compound(fields) = ticket else { continue }
+        if !(fields.get_str_view("type") is .Some(kind) && kind == FORCED) { continue }
+        let .Some(at) = fields.get_ints_view("chunk_pos") else { continue }
+        if at.len() == 2 { let _ = forced.change(world.ChunkPos { x: at[0], z: at[1] }, true) }
+    }
+    forced
+}
+
+pub fn ForcedChunks.save(forced: ForcedChunks) -> nbt.Compound {
+    let tickets: Vec<nbt.Tag> = []
+    for pos in forced.list() {
+        let ticket = nbt.Compound.new()
+        ticket.push("chunk_pos", .IntArray([pos.x, pos.z]))
+        ticket.push("level", .Int(FORCED_LEVEL))
+        ticket.push("type", .String(FORCED.clone()))
+        tickets.push(.Compound(ticket))
+    }
+    let out = nbt.Compound.new()
+    out.push("tickets", .List(tickets))
+    out
+}
+
+priv const FORCED: str = "minecraft:forced"
+/// The level at which vanilla runs everything in a chunk.
+priv const FORCED_LEVEL: i32 = 31
+
+/// Keeps a chunk until `game.chunks.release`, and has it loaded as soon as the workers have time.
+pub fn Game.keep_chunk(mut game: Game, pos: world.ChunkPos) {
+    game.chunks.want(pos)
+    if !game.chunks.is_ready(pos) { game.kept.awaited.push(pos) }
+}
+
+/// Keeps what the save says.
+pub fn Game.keep_forced_chunks(mut game: Game) {
+    for pos in game.kept.forced.list() { game.keep_chunk(pos) }
+}
+
+pub fn Game.command_forceload(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let dimension = protocol.Text.literal(game.here.name())
+    if stage.said("query") {
+        if stage.has("pos") {
+            let pos = source.forced_block(stage, "pos")?.chunk()
+            let words: Vec<protocol.Text> = [chunk_text(pos), dimension]
+            if !game.kept.forced.contains(pos) { fail Refusal.new("commands.forceload.query.failure", words) }
+            game.answer(source, protocol.Text.translated("commands.forceload.query.success", words))
+            return
+        }
+        let count = game.kept.forced.count()
+        game.counted(count)
+        if count == 0 {
+            // For vanilla this succeeds, however red the answer is.
+            game.tell(source, failure(protocol.Text.translated("commands.forceload.added.none", [dimension])))
+            return
+        }
+        let names = protocol.Text.literal(std.text.join([shown_chunk(pos) for pos in game.kept.forced.list()], ", "))
+        let words: Vec<protocol.Text> = if count == 1 { [dimension, names] } else {
+            [protocol.Text.literal("$count"), dimension, names]
+        }
+        game.answer(source, protocol.Text.translated(single_or_multiple("commands.forceload.list", count), words))
+        return
+    }
+    if stage.said("all") {
+        for pos in game.kept.forced.list() { game.chunks.release(pos) }
+        game.kept.forced = ForcedChunks.new()
+        game.result = 0
+        game.report(source, protocol.Text.translated("commands.forceload.removed.all", [dimension]))
+        return
+    }
+    let adds = stage.said("add")
+    let from_ = source.forced_block(stage, "from")?
+    let to = if stage.has("to") { source.forced_block(stage, "to")? } else { from_ }
+    let low = world.ChunkPos { x: std.num.min(from_.x, to.x) >> 4, z: std.num.min(from_.z, to.z) >> 4 }
+    let high = world.ChunkPos { x: std.num.max(from_.x, to.x) >> 4, z: std.num.max(from_.z, to.z) >> 4 }
+    let asked = (high.x - low.x + 1).to_i64() * (high.z - low.z + 1).to_i64()
+    if asked > MAX_AT_ONCE {
+        fail Refusal.new("commands.forceload.toobig", [
+            protocol.Text.literal("$MAX_AT_ONCE"), protocol.Text.literal("$asked"),
+        ])
+    }
+    let changed: Vec<world.ChunkPos> = []
+    for x in low.x..high.x + 1 {
+        for z in low.z..high.z + 1 {
+            let pos = world.ChunkPos { x, z }
+            if !game.kept.forced.change(pos, adds) { continue }
+            changed.push(pos)
+            if adds { game.keep_chunk(pos) } else { game.chunks.release(pos) }
+        }
+    }
+    let key = if adds { "commands.forceload.added" } else { "commands.forceload.removed" }
+    if changed.is_empty() { fail Refusal.new("$key.failure") }
+    game.counted(changed.len())
+    let words: Vec<protocol.Text> = if changed.len() == 1 { [chunk_text(changed[0]), dimension] } else {
+        [protocol.Text.literal("${changed.len()}"), dimension, chunk_text(low), chunk_text(high)]
+    }
+    game.report(source, protocol.Text.translated(single_or_multiple(key, changed.len()), words))
+}
+
+priv fn shown_chunk(pos: world.ChunkPos) -> str { "[${pos.x}, ${pos.z}]" }
+
+priv fn chunk_text(pos: world.ChunkPos) -> protocol.Text { protocol.Text.literal(shown_chunk(pos)) }
+
+/// The block above or below which a chunk is meant.
+priv fn Source.forced_block(source: Source, stage: command.Stage, name: str) -> world.BlockPos fails { Refusal } {
+    let pos = source.block(stage, name)
+    if !is_across_world(pos.x) || !is_across_world(pos.z) { fail Refusal.new("argument.pos.outofworld") }
+    pos
+}

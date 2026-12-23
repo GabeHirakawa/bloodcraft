@@ -190,8 +190,11 @@ class Entity:
     stack: tuple[int, int] | None = None
     #: How it moved when it appeared.
     velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    #: What the server says besides. For projectiles that is who shot them.
+    #: What the server says besides. For projectiles that is who shot them, and for frames and paintings
+    #: where they look, as the faces of `touch`.
     data: int = 0
+    #: How frames, paintings and armor stands look, by the numbers of the fields.
+    looks: dict[int, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -306,6 +309,8 @@ class Player:
         #: Each explosion: where, its power and how many blocks it reached.
         self.explosions: list[tuple[tuple[float, float, float], float, int]] = []
         #: The messages on the player's own death screens.
+        #: What game event packets were about, by number: 0 for a lost respawn point, 4 for the credits.
+        self.game_events: list[int] = []
         self.deaths: list[str] = []
         self.levels = 0
         #: Our own status effects: the amplifier and the ticks that each had left when we heard of it.
@@ -531,6 +536,7 @@ class Player:
 
     def _play_game_event(self, r: Reader) -> None:
         event, value = r.u8(), r.f32()
+        self.game_events.append(event)
         if event == 3:
             self.game_mode = int(value)
 
@@ -651,6 +657,13 @@ class Player:
 
     def _play_set_entity_data(self, r: Reader) -> None:
         entity = self.entities.get(r.varint())
+        if entity is not None and entity.kind in (protocol.FRAME_ENTITY, protocol.PAINTING_ENTITY, protocol.STAND_ENTITY):
+            # A byte, a number, a fraction, an item, a flag, three angles, a direction and a painting.
+            angles = lambda: (r.f32(), r.f32(), r.f32())
+            readers = {0: r.u8, 1: r.varint, 3: r.f32, 9: angles, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
+            while (index := r.u8()) != 0xFF:
+                entity.looks[index] = readers[r.varint()]()
+            return
         if entity is None or entity.kind != protocol.ITEM_ENTITY:
             r.raw(r.remaining)  # Some values have formats that no scenario needs.
             return
@@ -1091,16 +1104,27 @@ class Player:
         self.connection.send("attack", Writer().varint(entity))
         self.connection.send("punch")
 
-    def use_on_entity(self, entity: int) -> None:
-        """Right clicks an entity at its feet with the main hand."""
-        self.connection.send("interact", Writer().varint(entity).varint(0).u8(0).boolean(False))
+    def use_on_entity(self, entity: int, height: float = 0.0) -> None:
+        """Right clicks an entity with the main hand, at some height up to 2 above its feet."""
+        w = Writer().varint(entity).varint(0)
+        if height == 0.0:
+            w.u8(0)
+        else:
+            x, y, z = (round((part / 2 * 0.5 + 0.5) * 32766) for part in (0.0, height, 0.0))
+            bits = 2 | x << 3 | y << 18 | z << 33
+            w.u8(bits & 0xFF).u8(bits >> 8 & 0xFF).raw((bits >> 16).to_bytes(4, "big"))
+        self.connection.send("interact", w.boolean(False))
 
     async def respawn(self) -> None:
         """Leave the death screen and wait for the world."""
         teleports = self.teleports
         self.connection.send("client_command", Writer().varint(0))
         await self.wait_for(lambda: self.teleports != teleports, "a position after respawning")
-        await self.wait_for(lambda: self._own_chunk() is not None, "the chunk at the spawn position", 30)
+        await self.finish_loading()
+
+    async def finish_loading(self) -> None:
+        """Wait for the land after coming into a world. Until the server hears of it, nothing hurts the player."""
+        await self.wait_for(lambda: self._own_chunk() is not None, "the chunk at the new position", 30)
         self.connection.send("player_loaded")
 
     def fly(self) -> None:
@@ -1195,6 +1219,10 @@ class Player:
     def pick(self, pos: Position, with_data: bool) -> None:
         """Press the pick block key, with or without the control key."""
         self.connection.send("pick_item_from_block", Writer().block_pos(pos).boolean(with_data))
+
+    def pick_entity(self, entity: int) -> None:
+        """Press the pick block key on an entity."""
+        self.connection.send("pick_item_from_entity", Writer().varint(entity).boolean(False))
 
     def data_of(self, pos: Position) -> dict[str, Any]:
         """What the server told about a block beyond its state, such as the words on a sign."""

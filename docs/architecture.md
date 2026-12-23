@@ -246,6 +246,27 @@ carries it what is new.
   `Game.save_maps` hands it those that changed.
 - A window needs to know whether a map can be enlarged or locked, so `Game.show_maps` tells it before each
   click. The map that comes out has `Component.MapWork`, and `Game.finish_maps` makes the new one.
+- An item frame with a map calls `Atlas.show` every ten ticks. Those who see the frame then hear of the
+  map, and the map stays in memory.
+
+## Item frames and paintings
+
+`hanging.blood` has both, as `What.Hanging` in the entities: where they fit, what a click or a blow does to
+them, and when they fall.
+
+- Their place is the block that they hang in and the side that they look to. `Entities.straighten` works
+  out the rest. Use `Entity.bounds`, not `body.bounds()`, for the room that an entity of any kind takes up.
+- Comparators ask `Entities.frame_signal`. Whoever changes a frame has to call `Game.update_comparators`.
+
+## Armor stands
+
+`stands.blood` has them as `What.Stand` in the entities. They are no mobs: they have a `combat.Life` for
+their health and fire, but `Game.hurt_stand` decides what harms them.
+
+- `Game.being` finds them too, so that blows and arrows do. `Game.patient` does not, since potions pass
+  them by.
+- A marker is a stand without a body. Whatever looks for entities to touch or push has to skip it.
+- `Game.put_on_stand` is the one place that changes what they wear, and shows it.
 
 ## Blocks with items
 
@@ -451,13 +472,15 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Dimensions | `dimensions.blood` | `game.enter(.Nether)` turns to another dimension; see "Dimensions" below |
-| Travel, Nether portals | `travel.blood`, `portals.blood`, `pkg/blocks/portals.blood` | `Player.passage`; `Game.use_portals` for each player in step 2, and `Game.tick_journeys` after the dimensions |
+| Travel: Nether and End portals, gateways | `travel.blood`, `portals.blood`, `end_portals.blood`, `gateways.blood`, `pkg/blocks/portals.blood` | `Player.passage`; `Game.use_portals` for each player in step 2, and `Game.tick_journeys` after the dimensions |
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Boss bars | `boss_bars.blood` | The bars of `/bossbar`. Bars of mobs are not there yet; `Packets.add_boss_bar` and the like serve them too |
 | Spectators | `spectating.blood` | Seeing through someone else's eyes: `Player.camera`, `/spectate` and clicks |
+| Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
+| Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
 | Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
 | Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
@@ -470,10 +493,12 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Item frames, paintings | `hanging.blood` | `What.Hanging` in the entities; `Game.hang_item` in `building.blood`, `Game.use_on_entity` and `Game.attack` for clicks |
+| Armor stands | `stands.blood` | `What.Stand` in the entities; `Game.set_up_stand` in `building.blood`, `Game.use_on_entity`, `Game.hurt` and `Game.dress` for dispensers |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Arrows, bows, thrown items | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
 | Status effects, potions | `effects.blood`, `splashes.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
-| Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
+| Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
@@ -512,3 +537,6 @@ Each system has a file of its own and touches the shared ones with a line or two
   end loaded over the next ticks, and then finds or builds the exit.
 - `game.chunks.portals` knows the blocks of Nether portals in every chunk that was loaded or searched. A
   worker searches saved chunks for them; nobody loads 289 chunks to find a portal.
+- An End gateway is a journey within the End. Its exit is searched for once and saved in its block entity.
+- `player.in_credits` means that they watch the end of the game: they are in no dimension until their
+  client asks to come back, and `is_here` is false.

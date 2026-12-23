@@ -300,30 +300,57 @@ async def operator_scores(target: Target) -> None:
         await bob.wait_for(lambda: team not in bob.teams, "the team to go")
 
 
+PORTALS = {protocol.BLOCKS["nether_portal[axis=x]"], protocol.BLOCKS["nether_portal[axis=z]"]}
+
+
+def _is_in_portal(player: Player) -> bool:
+    assert player.position is not None
+    return player.block(tuple(math.floor(part) for part in player.position)) in PORTALS
+
+
+async def _light_portal(chief: Player, bob: Player) -> Position:
+    """Has an operator build a Nether portal high in the air, near which both fly. Answers its lower corner."""
+    x, _, z = _building_site(bob)
+    y = 150
+    bob.fly()
+    chief.fly()
+    chief.command(f"tp @s {bob.name}")
+    chief.command(f"fill {x} {y} {z} {x + 3} {y + 4} {z} obsidian")
+    chief.command(f"fill {x + 1} {y + 1} {z} {x + 2} {y + 3} {z} air")
+    chief.command(f"setblock {x + 1} {y + 1} {z} fire")
+    await bob.wait_for(lambda: bob.block((x + 2, y + 3, z)) in PORTALS, "the portal to light up")
+    return x, y, z
+
+
+async def _clear_portal(chief: Player, corner: Position) -> None:
+    """Takes a portal away again, or the next run would come back out of it."""
+    x, y, z = corner
+    chief.command(f"fill {x} {y} {z} {x + 3} {y + 4} {z} air")
+    await chief.wait_for(lambda: chief.block((x + 2, y + 3, z)) not in PORTALS, "the portal to go")
+    # Players rest for ten ticks after a portal, also across a new login. Whoever enters the next one
+    # sooner has to leave it first.
+    await chief.settle(0.7)
+
+
+async def _pass_portal(chief: Player, player: Player, place: tuple[float, float, float], dimension: str) -> None:
+    """Has an operator put a player into a portal, and waits until they are through."""
+    # Integers would mean the middle of a block.
+    x, y, z = map(float, place)
+    chief.command(f"tp {player.name} {x} {y} {z}")
+    await player.wait_for(lambda: player.dimension == dimension, dimension, timeout=30)
+    await player.finish_loading()
+
+
 @scenario
 async def nether_portal(target: Target) -> None:
     """A lit portal takes a player to the Nether, and the one that they come out of back again."""
     async with target.operator() as chief, target.player("bob") as bob:
-        x, _, z = _building_site(bob)
-        y = 150
-        portals = {protocol.BLOCKS["nether_portal[axis=x]"], protocol.BLOCKS["nether_portal[axis=z]"]}
-
-        def is_inside() -> bool:
-            assert bob.position is not None
-            return bob.block(tuple(math.floor(part) for part in bob.position)) in portals
-
-        bob.fly()
-        chief.command(f"tp @s {bob.name}")
-        chief.command(f"fill {x} {y} {z} {x + 3} {y + 4} {z} obsidian")
-        chief.command(f"fill {x + 1} {y + 1} {z} {x + 2} {y + 3} {z} air")
-        chief.command(f"setblock {x + 1} {y + 1} {z} fire")
-        await bob.wait_for(lambda: bob.block((x + 2, y + 3, z)) in portals, "the portal to light up")
-        # Integers would mean the middle of a block.
+        x, y, z = await _light_portal(chief, bob)
         chief.command(f"tp {bob.name} {x + 2}.0 {y + 1} {z + 2.5}")
         await bob.wait_for(lambda: bob.position == (x + 2, y + 1, z + 2.5), "being teleported")
         await bob.step_to(x + 2, y + 1, z + 0.5)
         await bob.wait_for(lambda: bob.dimension == "minecraft:the_nether", "the Nether", timeout=30)
-        await bob.wait_for(is_inside, "the portal in the Nether", timeout=30)
+        await bob.wait_for(lambda: _is_in_portal(bob), "the portal in the Nether", timeout=30)
         assert bob.position is not None
         ax, ay, az = bob.position
         # One block here is worth eight there, and a new portal is up to 16 blocks off.
@@ -336,11 +363,94 @@ async def nether_portal(target: Target) -> None:
         await bob.settle(1)
         await bob.step_to(ax, ay, az)
         await bob.wait_for(lambda: bob.dimension == "minecraft:overworld", "the overworld", timeout=30)
-        await bob.wait_for(is_inside, "the first portal", timeout=30)
+        await bob.wait_for(lambda: _is_in_portal(bob), "the first portal", timeout=30)
         expect(bob.position[1] == y + 1 and abs(bob.position[2] - z - 0.5) < 0.01, f"came back at {bob.position}")
-        # Or the next run would come back out of this portal.
-        chief.command(f"fill {x} {y} {z} {x + 3} {y + 4} {z} air")
-        await chief.wait_for(lambda: chief.block((x + 2, y + 3, z)) not in portals, "the portal to go")
+        await _clear_portal(chief, (x, y, z))
+
+
+@scenario
+async def respawn_anchor(target: Target) -> None:
+    """A charge in an anchor brings a player who died back to the Nether, once."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, y, z = await _light_portal(chief, bob)
+        for player in (chief, bob):
+            await _pass_portal(chief, player, (x + 2, y + 1, z + 0.5), "minecraft:the_nether")
+        await chief.wait_for(lambda: _is_in_portal(chief), "the portal in the Nether", timeout=30)
+        assert chief.position is not None
+        way_back = chief.position
+        # Nobody goes through a portal again before they were out of it for a moment.
+        chief.fly()
+        await chief.step_to(way_back[0], way_back[1], way_back[2] + 1)
+        ax, ay, az = math.floor(way_back[0]) + 8, 100, math.floor(way_back[2])
+        anchor = (ax, ay, az)
+        chief.command(f"fill {ax - 2} {ay - 1} {az - 2} {ax + 2} {ay - 1} {az + 2} obsidian")
+        chief.command(f"fill {ax - 2} {ay} {az - 2} {ax + 2} {ay + 3} {az + 2} air")
+        chief.command(f"setblock {ax} {ay} {az} respawn_anchor[charges=1]")
+        chief.command(f"tp {bob.name} {ax + 2.5} {ay}.0 {az + 0.5}")
+        await bob.wait_for(lambda: bob.block(anchor) == protocol.BLOCKS["respawn_anchor[charges=1]"], "the anchor", 30)
+        await bob.wait_for(lambda: bob.position == (ax + 2.5, ay, az + 0.5), "being teleported")
+        bob.select(8)
+        await bob.settle(0.5)
+        bob.place_on(anchor)
+        await bob.wait_for(
+            lambda: any(line.text == "block.minecraft.set_spawn" for line in bob.chat), "the new respawn point"
+        )
+        chief.command(f"kill {bob.name}")
+        await bob.wait_for(lambda: len(bob.deaths) == 1, "death")
+        await bob.respawn()
+        expect(bob.dimension == "minecraft:the_nether", f"came back in {bob.dimension}")
+        expect(bob.position == (ax + 0.5, ay, az - 0.5), f"came back at {bob.position}, the anchor is at {anchor}")
+        await bob.wait_for(lambda: bob.block(anchor) == protocol.BLOCKS["respawn_anchor[charges=0]"], "the charge to go")
+        bob.game_events.clear()
+        # The server hears from both players in any order, and nothing hurts someone who is still loading.
+        await bob.settle(0.5)
+        chief.command(f"kill {bob.name}")
+        await bob.wait_for(lambda: len(bob.deaths) == 2, "another death")
+        await bob.respawn()
+        expect(bob.dimension == "minecraft:overworld", f"an empty anchor led to {bob.dimension}")
+        expect(0 in bob.game_events, "nobody said that the anchor is empty")
+        await _pass_portal(chief, chief, way_back, "minecraft:overworld")
+        await _clear_portal(chief, (x, y, z))
+
+
+@scenario
+async def end_portal(target: Target) -> None:
+    """An End portal leads to the platform in the End. The way back shows the credits first."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, _, z = _building_site(bob)
+        entry = (x, 160, z)
+        exit_ = (102, 49, 0)
+        chief.fly()
+        bob.fly()
+        chief.command(f"tp @s {bob.name}")
+        chief.command(f"setblock {x} 160 {z} end_portal")
+        await bob.wait_for(lambda: bob.block(entry) == protocol.BLOCKS["end_portal"], "the portal")
+        for player in (bob, chief):
+            await _pass_portal(chief, player, (x + 0.5, 160.4, z + 0.5), "minecraft:the_end")
+        expect(bob.position == (100.5, 49, 0.5), f"arrived at {bob.position}")
+        expect(bob.rotation[0] == 90, f"arrived looking to {bob.rotation}")
+        ground = {(px, 48, pz) for px in range(98, 103) for pz in range(-2, 3)}
+        obsidian = protocol.BLOCKS["obsidian"]
+        await bob.wait_for(lambda: all(bob.block(pos) == obsidian for pos in ground), "the platform", 30)
+        # The next one to arrive clears this away.
+        chief.command(f"setblock {exit_[0]} {exit_[1]} {exit_[2]} end_portal")
+        await bob.wait_for(lambda: bob.block(exit_) == protocol.BLOCKS["end_portal"], "the way back")
+        bob.fly()
+        await bob.step_to(102.5, 49.4, 0.5)
+        await bob.wait_for(lambda: 4 in bob.game_events, "the credits")
+        await bob.settle(0.5)
+        expect(bob.dimension == "minecraft:the_end", "did not wait for the end of the credits")
+        await bob.respawn()
+        expect(bob.dimension == "minecraft:overworld", f"came back in {bob.dimension}")
+        # The operator may have seen them in an earlier run.
+        chief.command("tp @s 102.5 49.4 0.5")
+        is_done = lambda: 4 in chief.game_events or chief.dimension == "minecraft:overworld"
+        await chief.wait_for(is_done, "the operator to leave")
+        if chief.dimension != "minecraft:overworld":
+            await chief.respawn()
+        chief.command(f"tp @s {bob.name}")
+        chief.command(f"setblock {x} 160 {z} air")
+        await bob.wait_for(lambda: bob.block(entry) in protocol.AIR_STATES, "the portal to go")
 
 
 @scenario
@@ -1941,6 +2051,105 @@ async def displays(target: Target) -> None:
         player.hold(protocol.ITEMS["beef"])
         player.place_on(spot)
         await player.wait_for(lambda: shown() == [(0, "minecraft:beef", 1)], "the beef over the fire")
+
+
+@scenario
+async def frames_and_paintings(target: Target) -> None:
+    """Frames hold items, turn them and show maps, paintings hang on walls, and both come off again."""
+    async with target.player("curator") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 2, z - 0.5)
+        player.look(0, 0)
+        await player.settle(0.1)
+        await _put(player, "stone", (x, ground, z))
+        player.select(0)
+        wall, front = (x, ground + 1, z), (x, ground + 1, z - 1)
+        there = lambda kind: next((e for e in player.entities.values() if e.kind == kind and e.position == front), None)
+
+        async def hang(item: str, kind: int) -> Entity:
+            player.hold(protocol.ITEMS[item])
+            player.touch(wall, 2, 0.5, 0.5, 0.0)
+            return await player.wait_for(lambda: there(kind), f"the {item} on the wall")
+
+        painting = await hang("painting", protocol.PAINTING_ENTITY)
+        expect(painting.data == 2, f"the painting looks to side {painting.data}, not to the north")
+        await player.wait_for(lambda: painting.looks.get(8) == 2 and painting.looks.get(9, 0) > 0, "the motif")
+        player.attack(painting.id)
+        await player.wait_for(lambda: there(protocol.PAINTING_ENTITY) is None, "the painting to come off")
+
+        frame = await hang("item_frame", protocol.FRAME_ENTITY)
+        expect(frame.data == 2, f"the frame looks to side {frame.data}, not to the north")
+        player.hold(protocol.ITEMS["diamond"])
+        player.use_on_entity(frame.id)
+        await player.wait_for(lambda: frame.looks.get(9) == stack("diamond"), "the diamond in the frame")
+        for turn in (1, 2):
+            player.use_on_entity(frame.id)
+            await player.wait_for(lambda: frame.looks.get(10) == turn, f"the diamond to be turned {turn} times")
+        player.attack(frame.id)
+        await player.wait_for(lambda: frame.looks.get(9) is None, "the diamond to come out")
+        player.set_creative(36, 0, 0)
+        player.pick_entity(frame.id)
+        await player.wait_for(lambda: player.windows[0][36] == stack("item_frame"), "a frame in the hand")
+
+        player.set_creative(36, 0, 0)
+        player.set_creative(37, protocol.ITEMS["map"], 1)
+        player.select(1)
+        player.use(0, -90)
+        in_hand = lambda: player.windows[0][36] and player.windows[0][36].map
+        await player.wait_for(lambda: in_hand() is not None, "a map in the inventory")
+        number = in_hand()
+        player.select(0)
+        await player.settle(0.2)
+        player.use_on_entity(frame.id)
+        await player.wait_for(lambda: frame.looks.get(9) == replace(stack("filled_map"), map=number), "the map in the frame")
+        marked = lambda: number in player.maps and any(kind == 1 for kind, _, _ in player.maps[number].marks)
+        await player.wait_for(marked, "the mark of the frame on the map")
+        for _ in range(2):
+            player.attack(frame.id)
+        await player.wait_for(lambda: there(protocol.FRAME_ENTITY) is None, "the frame to come off")
+        player.dig(wall)
+        await player.wait_for(lambda: player.block(wall) in protocol.AIR_STATES, "the wall to go")
+
+
+@scenario
+async def armor_stands(target: Target) -> None:
+    """An armor stand is put down, dressed, undressed where it is clicked, and broken."""
+    async with target.player("tailor") as player:
+        await _clear(player)
+        x, ground, z = await _clearing(player)
+        await _fly_to(player, x + 0.5, ground + 2, z - 1.5)
+        player.look(0, 0)
+        await player.settle(0.1)
+        player.select(0)
+        player.hold(protocol.ITEMS["armor_stand"])
+        player.touch((x, ground, z), 1, 0.5, 1.0, 0.5)
+        spot = (x + 0.5, ground + 1.0, z + 0.5)
+        there = lambda: next((e for e in player.entities.values() if e.kind == protocol.STAND_ENTITY and e.position == spot), None)
+        stand = await player.wait_for(there, "the stand on the ground")
+        # What is as usual may go without saying.
+        expect(stand.looks.get(15, 0) == 0, f"a new stand looks like {stand.looks.get(15)}")
+        head = lambda: player.equipment.get(stand.id, {}).get(5)
+        player.hold(protocol.ITEMS["iron_helmet"])
+        player.use_on_entity(stand.id, 0.5)
+        await player.wait_for(lambda: head() == stack("iron_helmet"), "the helmet on the stand")
+        async with target.player("customer") as other:
+            worn = lambda: other.equipment.get(stand.id, {}).get(5)
+            await other.wait_for(lambda: worn() == stack("iron_helmet"), "the helmet for who comes later")
+        player.hold(protocol.ITEMS["stick"])
+        player.use_on_entity(stand.id, 0.5)
+        player.set_creative(36, 0, 0)
+        player.use_on_entity(stand.id, 1.0)
+        await player.settle(0.3)
+        expect(not player.equipment[stand.id].get(0), "a stand without arms holds a stick")
+        expect(head() is not None, "the helmet came off with a click on the chest")
+        player.use_on_entity(stand.id, 1.7)
+        in_hand = lambda: player.windows[0][36] == stack("iron_helmet")
+        await player.wait_for(lambda: head() is None and in_hand(), "the helmet back in the hand")
+        player.pick_entity(stand.id)
+        await player.wait_for(lambda: stack("armor_stand") in player.windows[0], "a stand from the pick block key")
+        player.attack(stand.id)
+        await player.wait_for(lambda: stand.id not in player.entities, "the stand to break")
 
 
 @scenario

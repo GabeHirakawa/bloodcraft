@@ -1,0 +1,251 @@
+/// `/spreadplayers`: random places on the ground that are not too close to each other.
+namespace bloodcraft
+
+/// As many rounds as vanilla tries.
+priv const MAX_ROUNDS: u32 = 10_000
+
+/// People on the way to random places. The ground there may have to be loaded before anyone can stand on it.
+pub struct Spread {
+    source: Source
+    /// Who goes, by entity id, and to which of the places.
+    who: Vec<(u32, u64)>
+    /// The x and z of each place.
+    places: Vec<(f64, f64)>
+    center: (f64, f64)
+    /// How far apart the places are at least, and how far they can be from the center.
+    apart: f64
+    reach: f64
+    /// Nobody stands higher than this.
+    top: i32
+    by_team: bool
+    rounds: u32
+    /// How close the closest two places were in the last round.
+    closest: f64
+    /// Chunks that are kept until everyone has arrived.
+    claimed: Vec<world.ChunkPos>
+}
+
+priv enum Progress { Arrived, Waits }
+
+pub fn Game.command_spread(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let center = source.point(stage, "center")
+    let height = game.here.height()
+    let top = stage.whole("maxHeight") ?? height.end_y()
+    if top < height.min_y() {
+        fail Refusal.new("commands.spreadplayers.failed.invalid.height", [
+            protocol.Text.literal("$top"), protocol.Text.literal("${height.min_y()}"),
+        ])
+    }
+    let by_team = stage.flag("respectTeams") ?? false
+    let who: Vec<(u32, u64)> = []
+    let groups: Vec<Option<u64>> = []
+    for target in game.any_targets(source, stage, "targets")? {
+        let place = who.len()
+        if by_team {
+            // Whoever has no team shares a place too, and so do mobs.
+            let team: Option<u64> = match target {
+                .Player(at) => game.teams.team_of(game.players[at].profile.name),
+                .Thing(_) => .None,
+            }
+            place = groups.find_index { group => group == team } ?? groups.len()
+            if place == groups.len() { groups.push(team) }
+        }
+        who.push((game.entity_id(target), place))
+    }
+    let spread = Spread {
+        source
+        places: []
+        center: (center.x, center.z)
+        apart: fraction(stage, "spreadDistance", 0.0)
+        reach: fraction(stage, "maxRange", 1.0)
+        top
+        by_team
+        rounds: 0
+        closest: 0.0
+        claimed: []
+        who
+    }
+    let count = if by_team { groups.len() } else { spread.who.len() }
+    for _ in 0..count { spread.places.push(spread.any_place(mut game.random)) }
+    game.counted(count)
+    if game.go_on_spreading(mut spread)? is .Waits {
+        game.kept.spreads.push(spread)
+        // The answer comes once the ground is there.
+        fail Refusal { reason: protocol.Text.literal(""), is_waiting: true }
+    }
+}
+
+/// Goes on with those who wait for the ground.
+pub fn Game.tick_spreads(mut game: Game) {
+    let waiting: Vec<Spread> = []
+    std.mem.swap(mut waiting, mut game.kept.spreads)
+    for spread in move waiting {
+        let source = spread.source
+        try {
+            if game.go_on_spreading(mut spread)? is .Waits { game.kept.spreads.push(spread) }
+        } catch {
+            Refusal { reason, .. } => game.refuse(source, Refusal { reason })
+        }
+    }
+}
+
+priv fn Game.go_on_spreading(mut game: Game, mut spread: Spread) -> Progress fails { Refusal } {
+    while spread.rounds < MAX_ROUNDS {
+        spread.rounds += 1
+        if spread.push_apart(mut game.random) { continue }
+        if !game.has_ground_for(mut spread) {
+            spread.rounds -= 1
+            return .Waits
+        }
+        let all_safe = true
+        for i in 0..spread.places.len() {
+            if game.is_safe(spread.places[i], spread.top) { continue }
+            spread.places[i] = spread.any_place(mut game.random)
+            all_safe = false
+        }
+        if all_safe {
+            game.scatter_all(spread)
+            game.forget_ground(mut spread)
+            return .Arrived
+        }
+    }
+    game.forget_ground(mut spread)
+    fail Refusal.new("commands.spreadplayers.failed.${spread.kind()}", spread.words(spread.closest))
+}
+
+priv fn Spread.kind(spread: Spread) -> str { if spread.by_team { "teams" } else { "entities" } }
+
+priv fn Spread.words(spread: Spread, distance: f64) -> Vec<protocol.Text> {
+    let shown = if distance.is_finite() { std.text.fmt_f64_fixed(distance, 2) } else { "Infinity" }
+    [
+        protocol.Text.literal("${spread.places.len()}")
+        protocol.Text.literal(shown_side(spread.center.0))
+        protocol.Text.literal(shown_side(spread.center.1))
+        protocol.Text.literal(shown)
+    ]
+}
+
+/// Vanilla works with 32 bits here, so `0.1` stays that.
+priv fn shown_side(value: f64) -> str {
+    if value == value.floor() { "${value.to_i64()}.0" } else { "${value.to_f32()}" }
+}
+
+priv fn Spread.any_place(spread: Spread, mut random: std.rand.Rng) -> (f64, f64) {
+    let side = spread.reach * 2.0
+    (spread.center.0 - spread.reach + random.unit() * side, spread.center.1 - spread.reach + random.unit() * side)
+}
+
+priv fn between(one: (f64, f64), other: (f64, f64)) -> f64 { std.f64.hypot(one.0 - other.0, one.1 - other.1) }
+
+/// Moves each place away from those too close to it. Says whether any moved.
+priv fn Spread.push_apart(mut spread: Spread, mut random: std.rand.Rng) -> bool {
+    let moved = false
+    let closest = std.f64.INFINITY
+    for i in 0..spread.places.len() {
+        let here = spread.places[i]
+        let near: u64 = 0
+        let x = 0.0
+        let z = 0.0
+        for j in 0..spread.places.len() {
+            if i == j { continue }
+            let there = spread.places[j]
+            let far = between(here, there)
+            closest = std.f64.min(closest, far)
+            if far >= spread.apart { continue }
+            near += 1
+            x += there.0 - here.0
+            z += there.1 - here.1
+        }
+        if near > 0 {
+            // One block away from the middle of the others.
+            let length = std.f64.hypot(x, z)
+            here = if length > 0.0 { (here.0 - x / length, here.1 - z / length) } else { spread.any_place(mut random) }
+            moved = true
+        }
+        let inside = (
+            std.num.clamp(here.0, spread.center.0 - spread.reach, spread.center.0 + spread.reach),
+            std.num.clamp(here.1, spread.center.1 - spread.reach, spread.center.1 + spread.reach),
+        )
+        if inside != here { moved = true }
+        spread.places[i] = inside
+    }
+    spread.closest = if closest.is_finite() { closest } else { 0.0 }
+    moved
+}
+
+priv fn chunk_of(place: (f64, f64)) -> world.ChunkPos {
+    world.Vec3 { x: place.0, y: 0.0, z: place.1 }.block().chunk()
+}
+
+/// Whether the chunks of all places are loaded. Asks for those that are not.
+priv fn Game.has_ground_for(mut game: Game, mut spread: Spread) -> bool {
+    let missing: Vec<world.ChunkPos> = []
+    let all = true
+    for place in spread.places {
+        let pos = chunk_of(place)
+        if game.chunks.is_ready(pos) { continue }
+        all = false
+        if !spread.claimed.contains(pos) && !missing.contains(pos) { missing.push(pos) }
+    }
+    for pos in missing {
+        game.keep_chunk(pos)
+        spread.claimed.push(pos)
+    }
+    all
+}
+
+priv fn Game.forget_ground(mut game: Game, mut spread: Spread) {
+    for pos in spread.claimed { game.chunks.release(pos) }
+    spread.claimed = []
+}
+
+/// The height where someone stands who comes down from `top`: the first block that is not air, below two that are.
+priv fn Game.ground(game: Game, x: i32, z: i32, top: i32) -> i32 {
+    let bottom = game.here.height().min_y()
+    if game.chunks.surface(x, z, .WorldSurface) is .Some(surface) && surface <= top {
+        return if surface > bottom { surface } else { top + 1 }
+    }
+    let above = game.is_air(x, top + 1, z)
+    let feet = game.is_air(x, top, z)
+    let y = top
+    while y > bottom {
+        y -= 1
+        let here = game.is_air(x, y, z)
+        if !here && feet && above { return y + 1 }
+        above = feet
+        feet = here
+    }
+    top + 1
+}
+
+priv fn Game.is_air(game: Game, x: i32, y: i32, z: i32) -> bool {
+    (game.chunks.block(world.BlockPos { x, y, z }) ?? world.AIR).is_air()
+}
+
+priv fn Game.is_safe(game: Game, place: (f64, f64), top: i32) -> bool {
+    let at = world.Vec3 { x: place.0, y: 0.0, z: place.1 }.block()
+    let y = game.ground(at.x, at.z, top) - 1
+    let state = game.chunks.block(world.BlockPos { y, ..at }) ?? world.AIR
+    y < top && !gamedata.facts(state).has(.Liquid)
+        && gamedata.block_tag.ENTITIES_CAN_TELEPORT_TO.contains(gamedata.block_of(state).id)
+}
+
+priv fn Game.scatter_all(mut game: Game, spread: Spread) {
+    let total = 0.0
+    for (id, place) in spread.who {
+        let closest = std.f64.MAX
+        for other in 0..spread.places.len() {
+            if other != place { closest = std.f64.min(closest, between(spread.places[place], spread.places[other])) }
+        }
+        total += closest
+        let .Some(target) = game.target_of(id) else { continue }
+        let at = world.Vec3 { x: spread.places[place].0, y: 0.0, z: spread.places[place].1 }.block()
+        let y = game.ground(at.x, at.z, spread.top)
+        let turn = game.whereabouts(target).rotation
+        // Vanilla too says that everyone went there, even if nobody can be so far out.
+        let _ = try game.teleport(target, middle(world.BlockPos { y, ..at }), .Some(turn))
+    }
+    let average = if spread.who.len() < 2 { 0.0 } else { total / spread.who.len().to_f64() }
+    let key = "commands.spreadplayers.success.${spread.kind()}"
+    game.report(spread.source, protocol.Text.translated(key, spread.words(average)))
+}

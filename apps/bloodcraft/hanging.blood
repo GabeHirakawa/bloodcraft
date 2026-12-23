@@ -1,0 +1,503 @@
+/// Item frames and paintings: things that hang in front of a block for as long as it can hold them.
+namespace bloodcraft
+
+pub struct Hanging {
+    /// The block that it hangs in, not the one that holds it.
+    pub pos: world.BlockPos
+    /// Where it looks, away from what holds it.
+    pub face: world.Face
+    pub picture: Picture
+}
+
+pub enum Picture {
+    Frame { frame: Frame }
+    Painting { painting: Painting }
+}
+
+/// What tells one item frame from another.
+pub struct Frame {
+    pub item: Option<items.ItemStack> = Option.None
+    /// Eighths of a turn.
+    pub turn: u8 = 0
+    pub drop_chance: f32 = 1.0
+    /// Maps from the internet have frames that nothing changes, and frames that nobody sees.
+    pub fixed: bool = false
+    pub invisible: bool = false
+}
+
+/// The sizes are in blocks.
+@derive(Copy, Eq, Show)
+pub struct Painting { pub variant: u16, width: u8, height: u8 }
+
+/// How thick frames and paintings are.
+priv const DEPTH: f64 = 0.0625
+/// From the middle of a block to the middle of what hangs in it.
+priv const TO_WALL: f64 = 0.46875
+/// The sides of a frame, and of one with a map.
+priv const FRAME_SIZE: f64 = 0.75
+priv const MAP_SIZE: f64 = 1.0
+/// Ticks between two looks at whether it still holds.
+priv const CHECK_EVERY: u32 = 101
+/// How far in front of the wall its item appears.
+priv const DROP_AHEAD: f64 = 0.15
+
+/// Something that hangs, the item that hangs it up, and how it sounds. Only frames make the last three
+/// sounds.
+@derive(Copy)
+priv struct HangingKind {
+    kind: gamedata.EntityType
+    item: gamedata.Item
+    hangs: u16
+    breaks: u16
+    filled: u16 = 0
+    turned: u16 = 0
+    emptied: u16 = 0
+}
+
+priv const HANGING_KINDS: [HangingKind; 3] = [
+    HangingKind {
+        kind: gamedata.entity.ITEM_FRAME
+        item: gamedata.item.ITEM_FRAME
+        hangs: gamedata.sound.ENTITY_ITEM_FRAME_PLACE
+        breaks: gamedata.sound.ENTITY_ITEM_FRAME_BREAK
+        filled: gamedata.sound.ENTITY_ITEM_FRAME_ADD_ITEM
+        turned: gamedata.sound.ENTITY_ITEM_FRAME_ROTATE_ITEM
+        emptied: gamedata.sound.ENTITY_ITEM_FRAME_REMOVE_ITEM
+    },
+    HangingKind {
+        kind: gamedata.entity.GLOW_ITEM_FRAME
+        item: gamedata.item.GLOW_ITEM_FRAME
+        hangs: gamedata.sound.ENTITY_GLOW_ITEM_FRAME_PLACE
+        breaks: gamedata.sound.ENTITY_GLOW_ITEM_FRAME_BREAK
+        filled: gamedata.sound.ENTITY_GLOW_ITEM_FRAME_ADD_ITEM
+        turned: gamedata.sound.ENTITY_GLOW_ITEM_FRAME_ROTATE_ITEM
+        emptied: gamedata.sound.ENTITY_GLOW_ITEM_FRAME_REMOVE_ITEM
+    },
+    PAINTINGS,
+]
+priv const PAINTINGS: HangingKind = HangingKind {
+    kind: gamedata.entity.PAINTING
+    item: gamedata.item.PAINTING
+    hangs: gamedata.sound.ENTITY_PAINTING_PLACE
+    breaks: gamedata.sound.ENTITY_PAINTING_BREAK
+}
+
+pub fn is_hanging(kind: gamedata.EntityType) -> bool { HANGING_KINDS.any({ each => each.kind == kind }) }
+
+priv fn is_frame(kind: gamedata.EntityType) -> bool { is_hanging(kind) && kind != gamedata.entity.PAINTING }
+
+priv fn hanging_kind(kind: gamedata.EntityType) -> HangingKind {
+    for each in HANGING_KINDS { if each.kind == kind { return each } }
+    PAINTINGS
+}
+
+priv fn Painting.of(variant: u16) -> Painting {
+    let bytes = std.bytes.Bytes.new()
+    gamedata.registry.PAINTING_VARIANT.push_entry_nbt(variant, mut bytes)
+    let entry = nbt.decode_network(bytes.view_of()) catch { _ => assert false }
+    Painting {
+        variant
+        width: (entry.value.get_i64("width") ?? 1).to_u8()
+        height: (entry.value.get_i64("height") ?? 1).to_u8()
+    }
+}
+
+pub fn Hanging.bounds(hanging: Hanging) -> gamedata.Box {
+    match hanging.picture {
+        .Frame(frame) => hanging.frame_box(if frame.map() is .Some(_) { MAP_SIZE } else { FRAME_SIZE }),
+        .Painting(painting) => {
+            // With an even number of blocks, the middle is between two of them.
+            let left = hanging.face.counter_clockwise()
+            let aside = if painting.width % 2 == 0 { 0.5 } else { 0.0 }
+            let up = if painting.height % 2 == 0 { 0.5 } else { 0.0 }
+            let middle = physics.add(hanging.on_wall(), world.Vec3 {
+                x: left.dx().to_f64() * aside, y: up, z: left.dz().to_f64() * aside
+            })
+            hanging.flat_box(middle, painting.width.to_f64(), painting.height.to_f64())
+        }
+    }
+}
+
+/// The room that it needs. A map in a frame may be in the way of others.
+priv fn Hanging.room(hanging: Hanging) -> gamedata.Box {
+    if hanging.picture is .Frame(_) { hanging.frame_box(FRAME_SIZE) } else { hanging.bounds() }
+}
+
+priv fn Hanging.frame_box(hanging: Hanging, side: f64) -> gamedata.Box { hanging.flat_box(hanging.on_wall(), side, side) }
+
+/// The middle of the block, moved back to the wall.
+priv fn Hanging.on_wall(hanging: Hanging) -> world.Vec3 {
+    physics.add(physics.corner(hanging.pos), world.Vec3 {
+        x: 0.5 - hanging.face.dx().to_f64() * TO_WALL
+        y: 0.5 - hanging.face.dy().to_f64() * TO_WALL
+        z: 0.5 - hanging.face.dz().to_f64() * TO_WALL
+    })
+}
+
+priv fn Hanging.flat_box(hanging: Hanging, middle: world.Vec3, width: f64, height: f64) -> gamedata.Box {
+    let axis = hanging.face.axis()
+    let half = world.Vec3 {
+        x: (if axis is .X { DEPTH } else { width }) / 2.0
+        y: (if axis is .Y { DEPTH } else { height }) / 2.0
+        z: (if axis is .Z { DEPTH } else { width }) / 2.0
+    }
+    gamedata.Box { min: physics.subtract(middle, half), max: physics.add(middle, half) }
+}
+
+/// How clients turn it. Those on floors and ceilings look up and down.
+priv fn Hanging.rotation(hanging: Hanging) -> world.Rotation {
+    match hanging.face {
+        .Down => world.Rotation { yaw: 0.0, pitch: 90.0 },
+        .Up => world.Rotation { yaw: 0.0, pitch: -90.0 },
+        _ => world.Rotation { yaw: compass_number(hanging.face).to_f32() * 90.0, pitch: 0.0 },
+    }
+}
+
+/// Quarters of a turn from south. Up and down have none, which is -1 in saves of maps.
+pub fn compass_number(face: world.Face) -> i32 {
+    match face {
+        .South => 0,
+        .West => 1,
+        .North => 2,
+        .East => 3,
+        .Down | .Up => -1,
+    }
+}
+
+/// The map that the frame shows.
+pub fn Frame.map(frame: Frame) -> Option<u32> { if frame.item is .Some(stack) { map_number(stack) } else { .None } }
+
+pub fn Hanging.data(hanging: Hanging) -> Vec<protocol.EntityData> {
+    let face = protocol.EntityData { index: protocol.HANGING_FACE, value: .Face(hanging.face) }
+    match hanging.picture {
+        .Frame(frame) => [
+            protocol.EntityData { index: protocol.FLAGS, value: .Byte(if frame.invisible { protocol.INVISIBLE } else { 0 }) },
+            face,
+            protocol.EntityData { index: protocol.FRAMED_ITEM, value: .Item(frame.item.clone()) },
+            protocol.EntityData { index: protocol.FRAMED_TURN, value: .Int(frame.turn.to_u32()) },
+        ],
+        .Painting(painting) => [
+            face,
+            protocol.EntityData { index: protocol.PAINTING_VARIANT, value: .Painting(painting.variant) },
+        ],
+    }
+}
+
+/// Hangs something up, whether it holds there or not, and returns its id.
+pub fn Game.hang(mut game: Game, kind: gamedata.EntityType, move hanging: Hanging) -> u32 {
+    let id = game.add_entity(kind, physics.corner(hanging.pos), physics.ZERO, .Hanging(hanging))
+    if game.entities.find(id) is .Some(at) {
+        game.entities.straighten(at)
+        game.entities.list[at].seen = game.entities.list[at].now_seen()
+    }
+    id
+}
+
+/// Puts the entity where its picture is, turned the way that it hangs. Call it after changes to either.
+pub fn Entities.straighten(mut entities: Entities, at: u64) {
+    let .Hanging(hanging) = entities.list[at].what else { return }
+    let box = hanging.bounds()
+    let rotation = hanging.rotation()
+    entities.list[at].body.position = physics.scale(physics.add(box.min, box.max), 0.5)
+    entities.list[at].body.velocity = physics.ZERO
+    entities.list[at].rotation = rotation
+    entities.list[at].head_yaw = 0.0
+    entities.move_index(at)
+}
+
+/// Hangs a frame or painting in another block, as commands do. Leaves other entities alone.
+pub fn Entities.rehang(mut entities: Entities, at: u64, pos: world.BlockPos) {
+    let .Hanging(hanging) = entities.list[at].what else { return }
+    entities.list[at].what = .Hanging(Hanging { pos, ..hanging.clone() })
+    entities.straighten(at)
+}
+
+/// Uses an item frame or a painting on a block. `.None` if the item is something else, or whether it
+/// hangs now.
+pub fn Game.hang_item(mut game: Game, who: u64, use_: protocol.BlockUse, stack: items.ItemStack) -> Option<bool> {
+    let found = HANGING_KINDS.find_index({ each => each.item == stack.item })?
+    let HangingKind { kind, hangs, .. } = HANGING_KINDS[found]
+    let pos = use_.pos.neighbor(use_.face)
+    let is_in_world = if is_frame(kind) { game.chunks.block(pos) is .Some(_) } else { use_.face.is_horizontal() }
+    if !is_in_world || !game.border.holds(pos) { return .Some(false) }
+    let picture: Picture = if is_frame(kind) {
+        .Frame(Frame {})
+    } else {
+        let .Some(painting) = game.pick_painting(pos, use_.face, stack) else { return .Some(false) }
+        .Painting(painting)
+    }
+    let hanging = Hanging { pos, face: use_.face, picture }
+    if !game.holds_up(hanging, .None) { return .Some(false) }
+    let id = game.hang(kind, hanging)
+    let .Some(at) = game.entities.find(id) else { return .Some(false) }
+    if stack.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(.CustomName(.String(name))) {
+        game.entities.list[at].name = .Some(name.clone())
+    }
+    game.hanging_sound(at, hangs)
+    .Some(true)
+}
+
+/// The painting that the item is of, or else one of the largest that fit.
+priv fn Game.pick_painting(
+    mut game: Game, pos: world.BlockPos, face: world.Face, stack: items.ItemStack,
+) -> Option<Painting> {
+    if stack.components.get_view(gamedata.component.PAINTING_VARIANT) is .Some(.Painting(variant)) {
+        return .Some(Painting.of(variant))
+    }
+    let placeable = gamedata.registry.PAINTING_VARIANT.tag("minecraft:placeable")?
+    let largest: Vec<Painting> = []
+    let most = 0u32
+    for i in 0..placeable.len() {
+        let painting = Painting.of(placeable.at(i))
+        let area = painting.width.to_u32() * painting.height.to_u32()
+        if area < most || !game.holds_up(Hanging { pos, face, picture: .Painting(painting) }, .None) { continue }
+        if area > most { largest.clear() }
+        most = area
+        largest.push(painting)
+    }
+    if largest.is_empty() { return .None }
+    .Some(largest[game.entities.random.below(largest.len())])
+}
+
+/// Whether something can hang there, with nothing in its way. `own` is its id if it does already.
+/// Where blocks are not loaded, it holds.
+priv fn Game.holds_up(game: Game, hanging: Hanging, own: Option<u32>) -> bool {
+    let is_painting = true
+    if hanging.picture is .Frame(frame) {
+        if frame.fixed { return true }
+        is_painting = false
+    }
+    let room = hanging.room()
+    if !physics.is_free(game.chunks, room) { return false }
+    let face = hanging.face
+    let into_wall = world.Vec3 { x: -0.5 * face.dx().to_f64(), y: -0.5 * face.dy().to_f64(), z: -0.5 * face.dz().to_f64() }
+    let behind = physics.inflated(physics.shifted(room, into_wall), world.Vec3 { x: -HAIR, y: -HAIR, z: -HAIR })
+    let low = behind.min.block()
+    let high = behind.max.block()
+    for y in low.y..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let .Some(state) = game.chunks.block(world.BlockPos { x, y, z }) else { continue }
+                let is_diode = blocks.kind_of(state) is .Repeater | .Comparator
+                if !gamedata.facts(state).has(.Solid) && !(is_diode && face.is_horizontal()) { return false }
+            }
+        }
+    }
+    for at in game.entities.touching(room) {
+        if own == .Some(game.entities.list[at].id) { continue }
+        let .Hanging(other) = game.entities.list[at].what else { continue }
+        if other.face == face || is_painting && other.picture is .Painting(_) { return false }
+    }
+    true
+}
+
+/// Keeps blocks out that it only touches.
+priv const HAIR: f64 = 0.0000001
+
+/// Lets a frame show its map, and has a look at the wall now and then.
+pub fn Game.tick_hanging(mut game: Game, at: u64) {
+    let .Hanging(hanging) = game.entities.list[at].what else { return }
+    let Entity { id, ticks, .. } = game.entities.list[at]
+    if ticks % SHOW_MAP_EVERY == 0 && hanging.picture is .Frame(frame) && frame.map() is .Some(map) {
+        game.atlas.show(HungMap { map, pos: hanging.pos, turn: compass_number(hanging.face) * 90, entity: id })
+    }
+    if ticks % CHECK_EVERY == 0 && !game.holds_up(hanging, .Some(id)) { game.take_down(at, .None) }
+}
+
+/// Has a player use a frame: they put something in, or turn what is there.
+pub fn Game.use_frame(mut game: Game, who: u64, at: u64, hand: protocol.Hand) {
+    let .Some(frame) = game.entities.frame_at(at) else { return }
+    if frame.fixed || game.players[who].mode is .Spectator { return }
+    let kind = hanging_kind(game.entities.list[at].kind)
+    if frame.item is .Some(_) {
+        frame.turn = (frame.turn + 1) % 8
+        game.entities.set_frame(at, frame)
+        game.hanging_sound(at, kind.turned)
+    } else {
+        let .Some(held) = game.players[who].item_in(hand) else { return }
+        let stack = held.clone()
+        if map_number(stack) is .Some(map) { if game.atlas.is_crowded(map) { return } }
+        stack.count = 1
+        frame.item = .Some(stack)
+        game.entities.set_frame(at, frame)
+        game.take_held(who, hand)
+        game.hanging_sound(at, kind.filled)
+    }
+    game.tell_comparators(at)
+}
+
+/// Hurts a frame or a painting, which takes the item out of a frame, or else breaks it. Answers whether
+/// it did.
+pub fn Game.hurt_hanging(mut game: Game, at: u64, damage: Damage) -> bool {
+    let by_creative = game.is_creative(damage.cause)
+    let cannot_be_stopped = by_creative || gamedata.damage_tag.BYPASSES_INVULNERABILITY.contains(damage.kind)
+    let is_protected = game.entities.list[at].rest.get_bool("Invulnerable") ?? false
+    if is_protected && !cannot_be_stopped { return false }
+    if game.entities.frame_at(at) is .Some(frame) {
+        if frame.fixed && !cannot_be_stopped { return false }
+        if !frame.fixed && frame.item is .Some(_) && !gamedata.damage_tag.IS_EXPLOSION.contains(damage.kind) {
+            game.empty_frame(at, damage.cause)
+            game.hanging_sound(at, hanging_kind(game.entities.list[at].kind).emptied)
+            return true
+        }
+    }
+    if !game.rules.on(.MobGriefing) && damage.cause is .Some(id) && game.is_mob(id) { return false }
+    game.take_down(at, damage.cause)
+    true
+}
+
+/// Breaks a frame or a painting, which falls as an item unless a creative player did it.
+pub fn Game.take_down(mut game: Game, at: u64, by: Option<u32>) {
+    if game.entities.list[at].gone { return }
+    game.entities.list[at].gone = true
+    let kind = hanging_kind(game.entities.list[at].kind)
+    let falls = game.rules.on(.EntityDrops)
+    let frame = game.entities.frame_at(at)
+    if frame is .Some(_) || falls { game.hanging_sound(at, kind.breaks) }
+    let is_fixed = frame is .Some(framed) && framed.fixed
+    if falls && !is_fixed && !game.is_creative(by) {
+        let stack = items.ItemStack.new(kind.item)
+        if game.entities.list[at].name.clone() is .Some(name) { stack.components.set(.CustomName(.String(name))) }
+        game.drop_ahead(at, stack)
+    }
+    if frame is .Some(_) { game.empty_frame(at, by) }
+}
+
+/// Takes the item out of a frame and drops it.
+priv fn Game.empty_frame(mut game: Game, at: u64, by: Option<u32>) {
+    let .Some(frame) = game.entities.frame_at(at) else { return }
+    let .Some(stack) = frame.item.take() else { return }
+    game.unmark_frame(at)
+    if frame.fixed { return }
+    let chance = frame.drop_chance
+    game.entities.set_frame(at, frame)
+    game.tell_comparators(at)
+    if !game.rules.on(.EntityDrops) || game.is_creative(by) { return }
+    if game.entities.random.unit_f32() < chance { game.drop_ahead(at, stack) }
+}
+
+/// Takes a frame off the map in it.
+pub fn Game.unmark_frame(mut game: Game, at: u64) {
+    let .Hanging(hanging) = game.entities.list[at].what else { return }
+    let pos = hanging.pos
+    if hanging.picture is .Frame(frame) && frame.map() is .Some(map) { game.atlas.forget_frame(map, pos) }
+}
+
+/// Has an item fall from where the entity hangs.
+priv fn Game.drop_ahead(mut game: Game, at: u64, move stack: items.ItemStack) {
+    let .Hanging(hanging) = game.entities.list[at].what else { return }
+    let face = hanging.face
+    let from_ = physics.add(game.entities.list[at].body.position, world.Vec3 {
+        x: face.dx().to_f64() * DROP_AHEAD
+        y: if face is .Down { -0.25 } else { 0.0 }
+        z: face.dz().to_f64() * DROP_AHEAD
+    })
+    let velocity = game.scatter()
+    let _ = game.drop_item(from_, velocity, stack, USUAL_PICKUP_DELAY)
+}
+
+/// A copy of the frame there, for changes.
+priv fn Entities.frame_at(entities: Entities, at: u64) -> Option<Frame> {
+    if entities.list[at].what is .Hanging(hanging) && hanging.picture is .Frame(frame) { .Some(frame.clone()) } else { .None }
+}
+
+priv fn Entities.set_frame(mut entities: Entities, at: u64, move frame: Frame) {
+    let .Hanging(hanging) = entities.list[at].what else { return }
+    let Hanging { pos, face, .. } = hanging
+    entities.list[at].what = .Hanging(Hanging { pos, face, picture: .Frame(frame) })
+    entities.list[at].changed = true
+}
+
+/// Comparators read a frame through the block that holds it.
+priv fn Game.tell_comparators(mut game: Game, at: u64) {
+    let .Hanging(hanging) = game.entities.list[at].what else { return }
+    let pos = hanging.pos
+    game.update_comparators(pos)
+}
+
+/// What a comparator reads from the frame in a block that looks to `face`: how far its item is turned,
+/// or 0 without one.
+pub fn Entities.frame_signal(entities: Entities, pos: world.BlockPos, face: world.Face) -> Option<u8> {
+    let corner = physics.corner(pos)
+    let space = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    let signal: Option<u8> = .None
+    for at in entities.touching(space) {
+        let .Hanging(hanging) = entities.list[at].what else { continue }
+        let .Frame(frame) = hanging.picture else { continue }
+        if hanging.face != face { continue }
+        // Two of them say nothing.
+        if signal is .Some(_) { return .None }
+        signal = .Some(if frame.item is .Some(_) { frame.turn % 8 + 1 } else { 0 })
+    }
+    signal
+}
+
+/// What a creative player gets who picks the entity.
+pub fn Entity.as_item(entity: Entity) -> Option<items.ItemStack> {
+    if entity.what is .Stand(_) { return .Some(items.ItemStack.new(gamedata.item.ARMOR_STAND)) }
+    let .Hanging(hanging) = entity.what else {
+        let .Some(egg) = gamedata.Item.from_name("${entity.kind.name()}_spawn_egg") else { return .None }
+        return .Some(items.ItemStack.new(egg))
+    }
+    if hanging.picture is .Frame(frame) && frame.item is .Some(stack) { return .Some(stack.clone()) }
+    .Some(items.ItemStack.new(hanging_kind(entity.kind).item))
+}
+
+pub fn Game.is_creative(game: Game, id: Option<u32>) -> bool {
+    let .Some(entity) = id else { return false }
+    game.find_player(entity) is .Some(who) && game.players[who].mode is .Creative
+}
+
+priv fn Game.hanging_sound(mut game: Game, at: u64, sound: u16) {
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[at].body.position })
+}
+
+pub fn Hanging.add_fields(hanging: Hanging, mut out: nbt.Compound) {
+    out.insert("block_pos", .IntArray([hanging.pos.x, hanging.pos.y, hanging.pos.z]))
+    match hanging.picture {
+        .Frame(frame) => {
+            // What was in it when it was loaded may be gone.
+            let _ = out.remove("Item")
+            if frame.item is .Some(stack) { out.insert("Item", .Compound(stack.to_nbt())) }
+            out.insert("ItemRotation", .Byte(frame.turn.to_i8()))
+            out.insert("ItemDropChance", .Float(frame.drop_chance))
+            out.insert("Facing", .Byte(hanging.face.index().to_i8()))
+            out.insert("Invisible", nbt.Tag.from_bool(frame.invisible))
+            out.insert("Fixed", nbt.Tag.from_bool(frame.fixed))
+        }
+        .Painting(painting) => {
+            out.insert("facing", .Byte(compass_number(hanging.face).to_i8()))
+            out.insert("variant", .String(gamedata.registry.PAINTING_VARIANT.entry_name(painting.variant)))
+        }
+    }
+}
+
+/// `.None` for a painting that only a data pack has.
+pub fn Hanging.from_nbt(kind: gamedata.EntityType, position: world.Vec3, saved: nbt.Compound) -> Option<Hanging> {
+    let pos = position.block()
+    if saved.get_ints_view("block_pos") is .Some(at) && at.len == 3 {
+        let there = world.BlockPos { x: at[0], y: at[1], z: at[2] }
+        // Vanilla does not believe in one that is far from the entity either.
+        if physics.distance_squared(physics.corner(there), physics.corner(pos)) < 256.0 { pos = there }
+    }
+    if is_frame(kind) {
+        let number = std.num.clamp(saved.get_i64("Facing") ?? 0, 0, 5).to_u64()
+        let item: Option<items.ItemStack> = .None
+        if saved.get_compound_view("Item") is .Some(tag) { item = items.ItemStack.from_nbt(tag) }
+        return .Some(Hanging { pos, face: world.FACES[number], picture: .Frame(Frame {
+            item
+            turn: ((saved.get_i64("ItemRotation") ?? 0) & 7).to_u8()
+            drop_chance: (saved_number(saved, "ItemDropChance", 0.0, 1.0) ?? 1.0).to_f32()
+            fixed: saved.get_bool("Fixed") ?? false
+            invisible: saved.get_bool("Invisible") ?? false
+        }) })
+    }
+    let face: world.Face = match (saved.get_i64("facing") ?? 0) & 3 {
+        0 => .South,
+        1 => .West,
+        2 => .North,
+        _ => .East,
+    }
+    let variant = gamedata.registry.PAINTING_VARIANT.id_of(saved.get_str_view("variant") ?? "minecraft:kebab")?
+    .Some(Hanging { pos, face, picture: .Painting(Painting.of(variant)) })
+}
