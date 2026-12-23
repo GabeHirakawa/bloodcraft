@@ -4,7 +4,7 @@ Headless Minecraft 26.4.1 clients that join a server over the network and check 
 see.
 
 These scenarios are moving to Blood, in [`apps/players`](../../apps/players/README.md). **Write new ones
-there.** What is left here is mostly about inventories, windows of blocks and portals.
+there.** This older version goes away soon. CI runs only what has no scenario of the same name there.
 
 CI runs them against Bloodcraft on every pull request. They need Python 3.11 or later and nothing else. They share no code with
 the server on purpose: a misreading of the protocol in `pkg/protocol` cannot hide in the tests.

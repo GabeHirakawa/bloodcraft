@@ -6,7 +6,8 @@ share no networking code with the server, on purpose: a misreading of the protoc
 cannot hide here. Only the names and numbers of blocks, items and entities come from `pkg/gamedata`,
 and a wrong one fails on Mojang's server.
 
-The last scenarios in [`tests/players`](../../tests/players/README.md), in Python, are moving here.
+[`tests/players`](../../tests/players/README.md) is the older form in Python. It goes away once the last
+changes that still add scenarios there are merged.
 
 ## Run them
 
@@ -17,7 +18,16 @@ bloodcraft 127.0.0.1:25565 --offline --world /tmp/world
 /tmp/players 127.0.0.1:25565
 /tmp/players 127.0.0.1:25565 --only join --only chunks
 /tmp/players 127.0.0.1:25566 --survival          # for a server that runs with --survival
+/tmp/players 127.0.0.1:25565 --part 2/3          # the second third of the scenarios
 /tmp/players list
+```
+
+[`run.sh`](run.sh) does all of it: it starts a server for each part and one for survival mode, plays
+every scenario at once, and leaves the logs in the directory that you name. CI runs it on every pull
+request.
+
+```sh
+apps/players/run.sh /tmp/players bloodcraft /tmp/play
 ```
 
 `operators` makes two players operators: the one in the scenarios about commands, and the caretaker,
@@ -38,9 +48,10 @@ this plays the scenarios for survival mode.
 
 ## Write a scenario
 
-A scenario is a function in the `scenarios_*.blood` file that fits its subject. Add its name to
-`Scenario` in `scenarios.blood` and its call to `Scenario.play`. Those that need survival mode go to the
-end of the list.
+A scenario is a function in a file of its feature, such as `scenarios_wolves.blood`. Give a new feature a
+new file. Then add its name to `Scenario` in `scenarios.blood` and its call to `Scenario.play`, both by the
+alphabet, so that two changes that add scenarios rarely touch the same lines. If it needs survival mode,
+name it in `Scenario.mode` too.
 
 ```blood
 /// A placed block shows up for another player.
@@ -64,6 +75,7 @@ priv fn block_shows(mut stage: Stage) needs { Outside } fails { Trouble } {
   on the ground at the spawn position.
 - `stage.workshop` flies to level ground far from the others, for scenarios that leave holes. `stage.put`
   places a block, and `Stage.clear`, `open_window` and `expect_slots` in `windows.blood` are for items.
+  `stage.pen` keeps an animal from running off, which it does on natural terrain.
   `stack(gamedata.item.STONE, 5)` is a stack, and `Stack { damage: 3, ..stack(item) }` one with more to it.
 - A packet that no scenario has needed goes unread. To read it, add it to `Player.see_play` in
   `play.blood`, and read all of it.
