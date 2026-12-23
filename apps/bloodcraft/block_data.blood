@@ -1,0 +1,161 @@
+/// What signs, banners, heads and the like keep of their items, and how clients hear of it.
+namespace bloodcraft
+
+/// A component of an item that its block saves in a field of its own.
+priv struct KeptField { component: u16, field: str }
+
+/// The components that blocks of a kind keep in fields of their own. Other components of the item go
+/// into `components` as they are.
+priv fn kept_fields(entity: u16) -> Vec<KeptField> {
+    match entity {
+        gamedata.block_entity.SIGN | gamedata.block_entity.HANGING_SIGN => [
+            KeptField { component: gamedata.component.SIGN_TEXT_FRONT, field: "front_text" }
+            KeptField { component: gamedata.component.SIGN_TEXT_BACK, field: "back_text" }
+            KeptField { component: gamedata.component.WAXED, field: "is_waxed" }
+        ],
+        gamedata.block_entity.BANNER => [
+            KeptField { component: gamedata.component.BANNER_PATTERNS, field: "patterns" }
+            KeptField { component: gamedata.component.CUSTOM_NAME, field: "CustomName" }
+        ],
+        gamedata.block_entity.SKULL => [
+            KeptField { component: gamedata.component.PROFILE, field: "profile" }
+            KeptField { component: gamedata.component.NOTE_BLOCK_SOUND, field: "note_block_sound" }
+            KeptField { component: gamedata.component.CUSTOM_NAME, field: "custom_name" }
+        ],
+        gamedata.block_entity.DECORATED_POT => [
+            KeptField { component: gamedata.component.POT_DECORATIONS, field: "sherds" }
+        ],
+        _ => [],
+    }
+}
+
+/// What a block keeps of the item that a player placed. `.None` for blocks that keep nothing.
+priv fn data_from_item(entity: u16, components: items.Components) -> Option<nbt.Compound> {
+    let fields = kept_fields(entity)
+    if fields.is_empty() { return .None }
+    let saved = nbt.Compound.new()
+    let others = items.Components.new()
+    for component in components.changed_view() {
+        let id = component.id()
+        if id == gamedata.component.BLOCK_STATE || id == gamedata.component.CONTAINER { continue }
+        if fields.find_index({ each => each.component == id }) is .Some(at) {
+            let value = if component is .Waxed { nbt.Tag.from_bool(true) } else { component.to_nbt() }
+            saved.insert(fields[at].field.clone(), value)
+        } else {
+            others.set(component.clone())
+        }
+    }
+    if !others.is_empty() { saved.insert("components", .Compound(others.to_nbt())) }
+    .Some(saved)
+}
+
+/// The value of a component that `data_from_item` put away.
+priv fn component_in(saved: nbt.Compound, entity: u16, component: u16) -> Option<items.Component> {
+    let fields = kept_fields(entity)
+    if fields.find_index({ each => each.component == component }) is .Some(at) {
+        let value = saved.get_view(fields[at].field)?
+        if component == gamedata.component.WAXED && value.as_i64() == .Some(0) { return .None }
+        return items.Component.from_nbt(component, value)
+    }
+    let name = gamedata.registry.DATA_COMPONENT_TYPE.entry_name(component)
+    items.Component.from_nbt(component, saved.get_compound_view("components")?.get_view(name)?)
+}
+
+/// Puts what a block kept of its item on another one.
+pub fn Storage.write_to(storage: Storage, mut stack: items.ItemStack, component: u16) {
+    if component == gamedata.component.CUSTOM_NAME && storage.name is .Some(text) {
+        stack.components.set(.CustomName(text.clone()))
+    } else if component == gamedata.component.CONTAINER && !storage.is_empty() {
+        let slots = storage.slots.clone()
+        while slots.len() > 0 && slots[slots.len() - 1] is .None { slots.truncate(slots.len() - 1) }
+        stack.components.set(.Container(slots))
+    } else if component_in(storage.rest, storage.kind, component) is .Some(found) {
+        stack.components.set(found)
+    }
+}
+
+/// Everything that a block kept of its item, for a player who picks it with the control key.
+pub fn Storage.write_all_to(storage: Storage, mut stack: items.ItemStack) {
+    storage.write_to(mut stack, gamedata.component.CUSTOM_NAME)
+    storage.write_to(mut stack, gamedata.component.CONTAINER)
+    for each in kept_fields(storage.kind) { storage.write_to(mut stack, each.component) }
+    if storage.rest.get_compound_view("components") is .Some(others) {
+        let found = items.Components.from_nbt(others)
+        for component in found.changed_view() { stack.components.set(component.clone()) }
+    }
+}
+
+/// Whether clients draw blocks of this kind by more than their state.
+priv fn is_shown(entity: u16) -> bool {
+    match entity {
+        gamedata.block_entity.SIGN | gamedata.block_entity.HANGING_SIGN | gamedata.block_entity.BANNER
+            | gamedata.block_entity.SKULL | gamedata.block_entity.DECORATED_POT | gamedata.block_entity.BEACON
+            | gamedata.block_entity.MOB_SPAWNER | gamedata.block_entity.CAMPFIRE | gamedata.block_entity.SHELF
+            | gamedata.block_entity.STRUCTURE_BLOCK | gamedata.block_entity.JIGSAW
+            | gamedata.block_entity.END_GATEWAY => true,
+        _ => false,
+    }
+}
+
+/// What clients hear of saved data. `.None` if there is nothing to it.
+priv fn shown_part(saved: nbt.Compound) -> Option<nbt.Compound> {
+    if !is_shown(saved_kind(saved)?) { return .None }
+    let shown = saved.clone()
+    // Clients know the place, and must not learn what a spawner will bring next.
+    for name in ["id", "x", "y", "z", "components", "SpawnPotentials"] { let _ = shown.remove(name) }
+    if shown.is_empty() { .None } else { .Some(shown) }
+}
+
+/// What clients hear of the blocks in a chunk, together with the chunk.
+pub fn Containers.shown_in(all: Containers, pos: world.ChunkPos) -> Map<world.BlockPos, nbt.Tag> {
+    let out: Map<world.BlockPos, nbt.Tag> = []
+    let .Some(contents) = all.chunks.get_view(pos) else { return out }
+    for saved in contents.others {
+        if saved_pos(saved) is .Some(at) && shown_part(saved) is .Some(shown) { out.insert(at, .Compound(shown)) }
+    }
+    out
+}
+
+/// What a block without slots keeps, in the form of saves. `.None` if it keeps nothing.
+pub fn Containers.data_at(all: Containers, pos: world.BlockPos) -> Option<nbt.Compound> {
+    for saved in all.chunks.get_view(pos.chunk())?.others { if saved_pos(saved) == .Some(pos) { return .Some(saved.clone()) } }
+    .None
+}
+
+/// Gives a block without slots that was just placed what its item said.
+pub fn Game.keep_from_item(mut game: Game, pos: world.BlockPos, stack: items.ItemStack) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let .Some(entity) = gamedata.block_of(state).block_entity() else { return }
+    let .Some(saved) = data_from_item(entity, stack.components) else { return }
+    game.chunks.systems.containers.put_data(pos, entity, saved)
+}
+
+/// Tells players about the blocks whose data changed. Call it once their states are sent.
+pub fn Game.send_block_data(mut game: Game) {
+    let news = std.mem.replace(mut game.chunks.systems.containers.news, [])
+    news.sort()
+    news.dedup()
+    for pos in news {
+        // Players who get the chunk later must not get it as it was before.
+        game.chunks.mark_changed(pos.chunk())
+        let .Some(saved) = game.chunks.systems.containers.data_at(pos) else { continue }
+        let .Some(entity) = saved_kind(saved) else { continue }
+        let packets = game.packets()
+        packets.block_data(pos, entity, shown_part(saved) ?? nbt.Compound.new())
+        game.send_to_viewers(pos.chunk(), packets)
+    }
+}
+
+/// Makes the item that a player picks like the block. Banners and pots always keep their looks, and
+/// `all` asks for the rest.
+pub fn Game.copy_block(mut game: Game, pos: world.BlockPos, mut stack: items.ItemStack, all: bool) {
+    let containers = game.chunks.systems.containers
+    let state = game.chunks.block(pos) ?? world.AIR
+    let entity = gamedata.block_of(state).block_entity()
+    if !all && entity != .Some(gamedata.block_entity.BANNER) && entity != .Some(gamedata.block_entity.DECORATED_POT) { return }
+    if containers.blocks.get_view(pos) is .Some(storage) {
+        storage.write_all_to(mut stack)
+    } else if containers.data_at(pos) is .Some(saved) {
+        Storage.of_data(saved).write_all_to(mut stack)
+    }
+}

@@ -91,6 +91,8 @@ class Chunk:
     heightmaps: dict[int, list[int]] = field(default_factory=dict)
     #: The kinds of the block entities that came with the chunk, by position.
     block_entities: dict[tuple[int, int, int], int] = field(default_factory=dict)
+    #: What the server told about blocks beyond their states, by position.
+    block_data: dict[tuple[int, int, int], Any] = field(default_factory=dict)
     #: Blocks that changed since the chunk arrived, by section and index in it.
     changes: dict[tuple[int, int], int] = field(default_factory=dict)
 
@@ -153,10 +155,10 @@ def read_chunk(r: Reader, biome_count: int, min_y: int = OVERWORLD_MIN_Y) -> Chu
         section_biomes = read_container(data, 1, (biome_count - 1).bit_length())
         check_ids("biome", section_biomes.counts, biome_count)
         biomes.append(section_biomes)
-    block_entities = {}
+    block_entities, block_data = {}, {}
     for _ in range(r.count(1 << 16)):
         place, y, kind = r.u8(), r.i16(), r.varint()
         block_entities[x * 16 + (place >> 4), y, z * 16 + (place & 15)] = kind
-        r.nbt()
+        block_data[x * 16 + (place >> 4), y, z * 16 + (place & 15)] = r.nbt()
     read_light(r)
-    return Chunk(x, z, min_y, sections, biomes, heightmaps, block_entities)
+    return Chunk(x, z, min_y, sections, biomes, heightmaps, block_entities, block_data)

@@ -236,7 +236,7 @@ A map's item holds only its number. `pkg/maps` holds what is on it, and `apps/bl
 the rest: `Game.tick_maps` draws the land around players with a map in their hand and tells everyone who
 carries it what is new.
 
-- Only maps that somebody carries are in memory. The disk task reads the others when they are needed, and
+- Only maps that somebody carries or has in a window are in memory. The disk task reads the others when they are needed, and
   `Game.save_maps` hands it those that changed.
 - A window needs to know whether a map can be enlarged or locked, so `Game.show_maps` tells it before each
   click. The map that comes out has `Component.MapWork`, and `Game.finish_maps` makes the new one.
@@ -269,6 +269,17 @@ ender chest shows `player.ender_chest`.
 - `container_saves.blood` takes `block_entities` out of a loaded chunk and gives them back when it is
   saved. Those that no system here knows, and unknown fields of the others, stay as they were.
 - A chest with a loot table fills up in `Game.unpack_loot`, when a player opens it or it breaks.
+
+## Blocks with words and looks
+
+Signs, banners, heads and decorated pots have no slots, but they keep components of the item that they
+were placed from. `apps/bloodcraft/block_data.blood` does that for all of them: `kept_fields` lists which
+components a kind of block keeps, and under which names Mojang's format saves them.
+
+- Clients must know what such a block looks like. Chunk packets have it, and whoever changes it calls
+  `Game.send_block_data`.
+- `signs.blood` has what players do to signs. Only one player writes on a sign at a time, and
+  `Player.writing` says who; text from anybody else is ignored.
 
 ## Mining
 
@@ -432,7 +443,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
