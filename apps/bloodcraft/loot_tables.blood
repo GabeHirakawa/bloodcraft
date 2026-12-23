@@ -1,0 +1,197 @@
+/// Rolls loot tables: those of data packs first, and else the game's own.
+namespace bloodcraft
+
+/// What loot is rolled for. The game's own tables look at `own`, and those of packs at all the rest.
+pub struct Cause {
+    pub own: loot.Event = loot.Event {}
+    pub origin: Option<world.Vec3> = Option.None
+    /// The block of `own`, and what was in it.
+    pub pos: Option<world.BlockPos> = Option.None
+    pub held: Option<Storage> = Option.None
+    pub tool: Option<items.ItemStack> = Option.None
+    /// Ids of entities.
+    pub this: Option<u32> = Option.None
+    pub attacker: Option<u32> = Option.None
+    pub direct_attacker: Option<u32> = Option.None
+    pub interacting: Option<u32> = Option.None
+}
+
+/// Rolls the table called `name`. A table that nobody has gives nothing.
+pub fn Game.roll_table(mut game: Game, name: str, cause: Cause) -> Vec<items.ItemStack> {
+    let random = game.entities.random.clone()
+    let stacks = game.rolled(name, cause, mut random)
+    game.entities.random = random
+    stacks
+}
+
+/// Like `roll_table`, with random numbers of its own.
+pub fn Game.rolled(game: Game, name: str, cause: Cause, mut random: std.rand.Rng) -> Vec<items.ItemStack> {
+    if !game.runs.library.loot.has_table(name) { return roll_own(name, cause.own, cause.held, mut random) }
+    let run = drops.Run.new(std.rand.seeded(random.next()))
+    game.runs.library.loot.roll(name, game, game.drops_event(cause), mut run) ?? []
+}
+
+/// Rolls a table that is built into the server.
+priv fn roll_own(name: str, event: loot.Event, held: Option<Storage>, mut random: std.rand.Rng) -> Vec<items.ItemStack> {
+    let .Some(table) = loot.Table.from_name(name) else { return [] }
+    let stacks: Vec<items.ItemStack> = []
+    for drop in table.roll(event, mut random).drops { stacks.push(finished(drop, event.block, held, mut random)) }
+    stacks
+}
+
+pub fn Game.drops_event(game: Game, cause: Cause) -> drops.Event {
+    let occasion = predicates.Occasion { origin: cause.origin, tool: cause.tool.clone() }
+    for (party, id) in [
+        (predicates.Party.This, cause.this), (predicates.Party.Attacker, cause.attacker),
+        (predicates.Party.DirectAttacker, cause.direct_attacker), (predicates.Party.Interacting, cause.interacting),
+    ] {
+        if id is .Some(known) && predicates.Scene.subject(game, known) is .Some(subject) { occasion.cast.push((party, subject)) }
+    }
+    if cause.attacker is .Some(id) && game.find_player(id) is .Some(who) && cause.own.killed_by_player {
+        occasion.cast.push((.AttackingPlayer, game.player_subject(who)))
+    }
+    if cause.pos is .Some(pos) && cause.own.block is .Some(state) {
+        occasion.block = .Some(predicates.BlockAt { pos, state })
+        if occasion.origin is .None { occasion.origin = .Some(center_of(pos)) }
+    }
+    if cause.own.damage is .Some(kind) {
+        occasion.damage = .Some(predicates.DamageFacts {
+            kind
+            direct: subject_in(occasion, .DirectAttacker)
+            source: subject_in(occasion, .Attacker)
+            is_direct: cause.direct_attacker == cause.attacker
+        })
+    }
+    let held: Option<drops.Held> = .None
+    if cause.held is .Some(storage) && cause.pos is .Some(pos) { held = .Some(storage.held(pos)) }
+    drops.Event {
+        occasion, luck: cause.own.luck, explosion_radius: cause.own.explosion_radius
+        killed_by_player: cause.own.killed_by_player, held
+    }
+}
+
+priv fn Storage.held(storage: Storage, pos: world.BlockPos) -> drops.Held {
+    let stack = items.ItemStack.new(gamedata.item.STONE)
+    storage.write_all_to(mut stack)
+    drops.Held { data: storage.to_saved(pos), components: stack.components, slots: storage.slots.clone() }
+}
+
+priv fn subject_in(occasion: predicates.Occasion, party: predicates.Party) -> Option<predicates.Subject> {
+    for each in occasion.cast { if each.0 == party { return .Some(each.1.clone()) } }
+    .None
+}
+
+/// The target with an entity id.
+priv fn Game.target_with(game: Game, id: u32) -> Option<Target> {
+    if game.find_player(id) is .Some(who) { return .Some(.Player(who)) }
+    if game.entities.find(id) is .Some(_) { .Some(.Thing(id)) } else { .None }
+}
+
+impl drops.World for Game {
+    fn agrees(game: Game, condition: predicates.Condition, occasion: predicates.Occasion) -> bool {
+        condition.holds(game, occasion)
+    }
+
+    /// The table of a pack may lead to one of the game's own.
+    fn roll_own(game: Game, table: str, event: drops.Event, mut random: std.rand.Rng) -> Option<Vec<items.ItemStack>> {
+        if loot.Table.from_name(table) is .None { return .None }
+        let own = loot.Event {
+            explosion_radius: event.explosion_radius, luck: event.luck, killed_by_player: event.killed_by_player
+            tool: tool_for_loot(event.occasion.tool)
+            this: game.loot_party(event, .This)
+            attacker: game.loot_party(event, .Attacker)
+            direct_attacker: game.loot_party(event, .DirectAttacker)
+        }
+        if event.occasion.damage is .Some(damage) { own.damage = .Some(damage.kind) }
+        if event.occasion.block is .Some(at) {
+            own.block = .Some(at.state)
+            own.above = game.chunks.block(at.pos.neighbor(.Up))
+            own.below = game.chunks.block(at.pos.neighbor(.Down))
+        }
+        let held: Option<Storage> = .None
+        if event.held is .Some(found) && event.occasion.block is .Some(at) && storage_kind(gamedata.block_of(at.state)) is .Some(kind) {
+            held = .Some(Storage.from_saved(found.data, kind))
+        }
+        .Some(roll_own(table, own, held, mut random))
+    }
+
+    fn score_of(game: Game, entity: u32, objective: str) -> Option<i32> {
+        drops.World.score_named(game, game.holder(game.target_with(entity)?).name, objective)
+    }
+
+    fn score_named(game: Game, holder: str, objective: str) -> Option<i32> {
+        game.scores.objectives[game.scores.find(objective)?].score(holder)
+    }
+
+    fn clock(game: Game, name: str) -> Option<i64> {
+        let id = gamedata.registry.WORLD_CLOCK.id_of(name)?
+        .Some(game.clocks[id.to_u64()].ticks.to_i64())
+    }
+
+    fn stored(game: Game, storage: str) -> nbt.Compound { game.storage.by_name.get_cloned(storage) ?? nbt.Compound.new() }
+
+    fn entity_data(game: Game, entity: u32) -> Option<nbt.Compound> { predicates.Scene.saved_entity(game, entity) }
+
+    fn given_name(game: Game, entity: u32) -> Option<nbt.Tag> {
+        let at = game.entities.find(entity)?
+        game.entities.list[at].name.clone()
+    }
+
+    fn profile(game: Game, entity: u32) -> Option<nbt.Tag> {
+        let player = game.players[game.find_player(entity)?].profile
+        .Some(.Compound(items.Profile { id: .Some(player.id), name: .Some(player.name.clone()) }.to_nbt()))
+    }
+
+    fn fill_in(game: Game, text: nbt.Tag, entity: Option<u32>) -> nbt.Tag {
+        let who: Option<Target> = if entity is .Some(id) { game.target_with(id) } else { .None }
+        let found: Vec<Vec<protocol.Text>> = []
+        for wanted in protocol.look_ups_in(text) {
+            found.push(match wanted {
+                // Loot comes in the middle of a tick, where nobody else can be looked for.
+                .Names(selector) => if selector == "@s" && who is .Some(target) { [game.name_text(target)] } else { [] }
+                .Score { name, objective } => {
+                    let is_own = name == "*" || name == "@s"
+                    let holder = if is_own && who is .Some(target) { game.holder(target).name } else { name.clone() }
+                    match drops.World.score_named(game, holder, objective) {
+                        .Some(value) => [protocol.Text.literal("$value")]
+                        .None => []
+                    }
+                }
+            })
+        }
+        protocol.fill_in(text, found)
+    }
+
+    // Looking for a structure takes longer than a tick, so tables of packs give no maps to them yet.
+    fn draw_map(_: Game, mut _: items.ItemStack, _: drops.MapWish, _: world.Vec3) -> bool { false }
+
+    fn special(_: Game, name: str, event: drops.Event) -> Vec<items.ItemStack> {
+        let .Some(held) = event.held else { return [] }
+        match name {
+            // Of a decorated pot.
+            "minecraft:sherds" => {
+                let .Some(found) = held.components.get_view(gamedata.component.POT_DECORATIONS) else { return [] }
+                let .PotDecorations(sides) = found else { return [] }
+                [side.clone() ?? items.ItemStack.new(gamedata.item.BRICK) for side in [sides.back, sides.left, sides.right, sides.front]]
+            }
+            // Of a shulker box.
+            "minecraft:contents" => [slot.clone() ?? items.ItemStack.new(gamedata.item.AIR) for slot in held.slots if slot is .Some(_)]
+            _ => []
+        }
+    }
+
+    fn entity_slots(game: Game, entity: u32, slots: str) -> Vec<items.ItemStack> {
+        let .Some(numbers) = command.slots_named(slots) else { return [] }
+        let .Some(target) = game.target_with(entity) else { return [] }
+        let stacks: Vec<items.ItemStack> = []
+        for place in game.places_on(target, command.Slots { name: slots.clone(), numbers }) {
+            if game.stack_at(place) is .Some(stack) { stacks.push(stack) }
+        }
+        stacks
+    }
+}
+
+priv fn Game.loot_party(game: Game, event: drops.Event, party: predicates.Party) -> Option<loot.Entity> {
+    let subject = subject_in(event.occasion, party)?
+    game.loot_entity(game.target_with(subject.id?)?)
+}
