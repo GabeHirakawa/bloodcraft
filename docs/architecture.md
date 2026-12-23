@@ -6,7 +6,7 @@ A package may depend only on packages above it in this table.
 
 | Package | Holds | I/O | Owner thread |
 |---|---|---|---|
-| `pkg/world` | Shared types: block state, biome, positions, sections, chunks | none | Let players join the server |
+| `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
@@ -32,6 +32,13 @@ All in `pkg/world`:
 - **`Chunk`** is a column of `Section`s from the bottom of the dimension up. Each section has 4,096
   block states and 4,096 biomes in `Cells`, in y, z, x order with x fastest, which is the order that
   the protocol uses. Biomes are per block since Minecraft 26.4; older descriptions say per 4x4x4. `Cells.to_palette` gives the palette; each codec packs its own bits.
+- **`Heightmaps`** keeps the four per-column heights that clients and saves need, up to date as blocks
+  change. The caller says which blocks count, because `world` does not know what a block is.
+- **`ChunkLight`** holds sky and block light in `LightCells`, with one section more than the chunk at
+  each end, as in packets and saves.
+- **`pack_bits`, `unpack_bits`** are the long arrays that both packets and saves put palettes and
+  heightmaps in.
+- **`GameMode`, `Difficulty`**: `id` gives the number that packets and files use.
 
 ## How the server runs
 
