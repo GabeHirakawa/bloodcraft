@@ -1,0 +1,151 @@
+/// Boats and those who ride them, in a flat world.
+namespace bloodcraft
+
+/// Alice (2) in creative mode, who just put an oak boat on the ground in front of her.
+priv fn harbor() -> (Game, u32) {
+    let game = farmer(gamedata.item.OAK_BOAT)
+    step(mut game, [uses_hand(45.0)])
+    let id: u32 = 0
+    for entity in game.entities.list { if entity.what is .Boat(_) { id = entity.id } }
+    (game, id)
+}
+
+priv fn sneaks(on: bool) -> ToGame { says(2, .Input(protocol.Input { bits: if on { 0x20 } else { 0 } })) }
+
+/// Alice's client confirms the last teleport.
+priv fn confirms(game: Game) -> ToGame { says(2, .TeleportAccepted(game.players[0].last_teleport)) }
+
+priv fn body_of(game: Game, id: u32) -> physics.Body {
+    game.entities.list[game.entities.find(id) ?? 0].body
+}
+
+test "a boat item becomes a boat that a click boards" {
+    let (game, boat) = harbor()
+    assert count_of_kind(game, gamedata.entity.OAK_BOAT) == 1
+    assert in_hand(game).1 == 0
+    step(mut game, [])
+    let _ = sent_to(mut game, 2)
+    step(mut game, [touches(boat)])
+    assert game.players[0].vehicle == .Some(boat)
+    let seat = game.players[0].position
+    // A third of the boat's height up, less how far down players sit.
+    assert (seat.y - (-60.0 + 0.5625 / 3.0 - 0.6)).abs() < 0.0001
+    assert sent_to(mut game, 2).contains(number(.SetPassengers))
+}
+
+test "whoever sits in front steers, but not through walls or too far" {
+    let (game, boat) = harbor()
+    step(mut game, [touches(boat)])
+    step(mut game, [confirms(game)])
+    let from_ = body_of(game, boat).position
+    let turn = world.Rotation { yaw: 90.0, pitch: 0.0 }
+    let near = world.Vec3 { x: from_.x - 1.0, ..from_ }
+    step(mut game, [says(2, .Steer { position: near, rotation: turn, on_ground: true })])
+    assert body_of(game, boat).position == near
+    assert game.players[0].position.x == near.x
+    let far = world.Vec3 { x: from_.x - 40.0, ..from_ }
+    step(mut game, [says(2, .Steer { position: far, rotation: turn, on_ground: true })])
+    assert body_of(game, boat).position == near
+    assert sent_to(mut game, 2).contains(number(.MoveVehicle))
+    assert game.change_block(world.BlockPos { x: near.x.floor().to_i32() - 2, y: -60, z: near.z.floor().to_i32() }, gamedata.state.STONE)
+    let behind = world.Vec3 { x: near.x - 4.0, ..near }
+    step(mut game, [says(2, .Steer { position: behind, rotation: turn, on_ground: true })])
+    assert body_of(game, boat).position == near
+    // Their own moves on foot count for nothing now.
+    step(mut game, [says(2, .Move(protocol.Movement { position: .Some(spot(0.5, -60.0, 0.5)), rotation: .None, on_ground: true }))])
+    assert game.players[0].position.x == near.x
+}
+
+test "sneaking gets a rider off next to the boat" {
+    let (game, boat) = harbor()
+    step(mut game, [touches(boat)])
+    step(mut game, [confirms(game), sneaks(true)])
+    assert game.players[0].vehicle is .None
+    let place = game.players[0].position
+    let hull = body_of(game, boat).bounds()
+    assert place.y == -60.0 && !physics.overlaps(game.players[0].bounds(), hull)
+    assert game.entities.list[game.entities.find(boat) ?? 0].riders.is_empty()
+    // Those who sneak do not board.
+    step(mut game, [confirms(game), touches(boat)])
+    assert game.players[0].vehicle is .None
+}
+
+test "blows break a boat, and its riders land where it was" {
+    let (game, boat) = harbor()
+    step(mut game, [says(2, .Attack(boat))])
+    assert game.entities.find(boat) is .Some(at) && game.entities.list[at].what is .Boat(hit) && hit.knocks.harm > 0.0
+    let (_, _) = livestock(mut game, gamedata.entity.COW, 9.5)
+    step(mut game, [touches(boat)])
+    let _ = game.hurt(boat, Damage { kind: gamedata.damage.CACTUS, amount: 5.0 })
+    step(mut game, [])
+    assert game.entities.find(boat) is .None
+    assert game.players[0].vehicle is .None
+    assert given_off(game, gamedata.item.OAK_BOAT) == 1
+}
+
+test "animals board boats that touch them, two at most, and stay in them in a save" {
+    let (game, boat) = harbor()
+    let from_ = body_of(game, boat).position
+    for _ in 0..3 { let _ = game.spawn_mob(gamedata.entity.CHICKEN, from_) }
+    step(mut game, [])
+    let at = game.entities.find(boat) ?? 0
+    assert game.entities.list[at].riders.len() == 2
+    let saved = game.entities.saved(at)
+    assert saved.get_list_view("Passengers") is .Some(riders) && riders.len == 2
+    let chunk = from_.block().chunk()
+    let all = game.entities.to_save(chunk, true)
+    // The third chicken and the boat. Its riders are in it.
+    assert all is .Some(tags) && tags.len() == 2
+    step(mut game, [])
+    assert count_of_kind(game, gamedata.entity.CHICKEN) == 0
+    assert game.wake_entity(saved) is .Some(_)
+    assert count_of_kind(game, gamedata.entity.CHICKEN) == 2
+    for entity in game.entities.list { assert !(entity.what is .Mob { .. }) || entity.vehicle is .Some(_) }
+}
+
+test "a rider that the server does not know stays in the save" {
+    let game = farmer(gamedata.item.STICK)
+    let boat = nbt.Compound.new()
+    boat.insert("id", .String("minecraft:oak_boat"))
+    boat.insert("Pos", .List([.Double(0.5), .Double(-60.0), .Double(4.5)]))
+    let stranger = nbt.Compound.new()
+    stranger.insert("id", .String("minecraft:villager"))
+    boat.insert("Passengers", .List([.Compound(stranger)]))
+    assert game.wake_entity(boat) is .Some(_)
+    let at = game.entities.list.len() - 1
+    assert game.entities.list[at].riders.is_empty()
+    assert game.entities.saved(at).get_list_view("Passengers") is .Some(riders) && riders.len == 1
+}
+
+test "a rider stays in the seat while other dimensions have their turn, and leaves it by crossing" {
+    let (game, boat) = harbor()
+    step(mut game, [])
+    step(mut game, [touches(boat)])
+    game.enter(.Nether)
+    game.tick_riders()
+    assert game.players[0].vehicle == .Some(boat)
+    game.enter(.Overworld)
+    game.cross(0, .Nether)
+    assert game.players[0].vehicle is .None
+    game.enter(.Overworld)
+    assert game.entities.list[game.entities.find(boat) ?? 0].riders.is_empty()
+}
+
+test "new data for a boat does not double who sits in it" {
+    let game = duel()
+    let place = doubles(spot(5.5, -60.0, 5.5))
+    let pig = nbt.Compound.new()
+    pig.insert("id", .String("minecraft:pig"))
+    pig.insert("Pos", place.clone())
+    let saved = nbt.Compound.new()
+    saved.insert("id", .String("minecraft:oak_boat"))
+    saved.insert("Pos", place)
+    saved.insert("Passengers", .List([.Compound(pig)]))
+    let boat = game.wake_entity(saved) ?? 0
+    for _ in 0..2 {
+        let data = game.entities.saved(game.entities.find(boat) ?? 0)
+        assert data.get_list_view("Passengers") is .Some(riders) && riders.len == 1
+        game.reload_entity(boat, data)
+    }
+    assert game.entities.list[game.entities.find(boat) ?? 0].riders.len() == 1
+}
