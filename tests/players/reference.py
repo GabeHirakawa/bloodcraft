@@ -57,8 +57,8 @@ ITEMS = (
     "beef cow_spawn_egg diamond_sword "
     "lever redstone_lamp oak_door water_bucket "
     "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle hopper cobblestone "
-    "comparator enchanting_table lapis_lazuli iron_sword anvil "
-    "grindstone smithing_table stonecutter loom iron_pickaxe diamond_sword netherite_sword netherite_ingot "
+    "comparator red_bed enchanting_table lapis_lazuli iron_sword anvil "
+    "grindstone smithing_table stonecutter loom iron_pickaxe netherite_sword netherite_ingot "
     "netherite_upgrade_smithing_template andesite andesite_stairs white_banner red_dye"
 ).split()
 COMPONENTS = ("damage", "custom_name", "repair_cost", "enchantments", "stored_enchantments", "banner_patterns")

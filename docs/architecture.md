@@ -133,6 +133,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   decorated are a `blocks.Level`.
 - `read_feature_kind` in `decoration_load.blood`, `read_landform` in `landform_load.blood` and
   `read_cavern` in `cavern_load.blood` list the kinds of features that we can make. A feature with a part of another kind is left out as a whole.
+- `template.blood` puts buildings from the game's structure files into the land, `processor.blood` ages
+  them and `turn.blood` turns and mirrors any block state. Structures will build on these.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -152,7 +154,10 @@ server and the official one. Older or newer saves are refused with `WrongVersion
 
 ## Loaded chunks
 
-The game task owns a `ChunkMap` for each dimension. `want` and `release` follow what players see.
+The game task owns a `ChunkMap` for each dimension. `want` and `release` follow what players see,
+and `load` asks for what is missing. The game asks for the nearest chunks of each player in turn, and only
+for as many as the workers finish in about two ticks: players move, and a long queue would hold chunks that
+they have flown past.
 `next_job` gives work for the workers: `Load` a chunk with `anvil.load_chunk`, or generate it, and
 `install` the `Prepared` result; `Save` one with `anvil.save_chunk`. Change blocks only with `set_block`,
 which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
@@ -350,6 +355,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob` |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 

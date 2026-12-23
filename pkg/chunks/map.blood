@@ -56,6 +56,8 @@ pub struct ChunkMap {
     priv loading: Set<world.ChunkPos>
     /// Saves under way for each chunk. Until they are done, the disk holds old data.
     priv saving: Map<world.ChunkPos, u32>
+    /// Chunks to load once their saves are done.
+    priv after_save: Set<world.ChunkPos>
     /// Chunks that the disk gave trouble with, until `retry`: what it did not take, each once and no
     /// longer loaded, and what it did not give.
     priv refused: Vec<anvil.SavedChunk>
@@ -87,6 +89,7 @@ pub fn ChunkMap.new(height: world.Height) -> ChunkMap
         needs: Map.new(),
         loading: Set.new(),
         saving: Map.new(),
+        after_save: Set.new(),
         refused: [],
         unread: [],
         jobs: std.VecDeque.new(),
@@ -114,11 +117,20 @@ pub fn ChunkMap.is_ready(map: ChunkMap, pos: world.ChunkPos) -> bool {
     chunk.around == 9
 }
 
-/// Asks for the chunk at `pos` to be loaded and made ready. Call once for each player who sees it, the
-/// nearest chunks first, and `release` later.
+/// Keeps the chunk at `pos` and its neighbors from being unloaded. Call once for each player who sees
+/// it, and `release` later. `load` has them loaded.
 pub fn ChunkMap.want(mut map: ChunkMap, pos: world.ChunkPos) {
-    map.need(pos)
-    for i in 0..9u64 { if i != 4 { map.need(neighbor(pos, i)) } }
+    for i in 0..9u64 {
+        let at = neighbor(pos, i)
+        map.needs.insert(at, (map.needs.get_cloned(at) ?? 0) + 1)
+    }
+}
+
+/// Queues what is missing to make the wanted chunk at `pos` ready. Jobs keep their order, so call this
+/// only for as many chunks as the workers can take on soon: what matters most changes as players move.
+pub fn ChunkMap.load(mut map: ChunkMap, pos: world.ChunkPos) {
+    map.request(pos)
+    for i in 0..9u64 { if i != 4 { map.request(neighbor(pos, i)) } }
 }
 
 /// Takes back one `want`. The chunk stays until `unload_unused`.
@@ -126,18 +138,22 @@ pub fn ChunkMap.release(mut map: ChunkMap, pos: world.ChunkPos) {
     for i in 0..9u64 {
         let at = neighbor(pos, i)
         let left = map.needs.get_cloned(at) ?? 0
-        if left > 1 { map.needs.insert(at, left - 1) } else { let _ = map.needs.remove(at) }
+        if left > 1 {
+            map.needs.insert(at, left - 1)
+        } else {
+            let _ = map.needs.remove(at)
+            let _ = map.after_save.remove(at)
+        }
     }
 }
 
-priv fn ChunkMap.need(mut map: ChunkMap, pos: world.ChunkPos) {
-    map.needs.insert(pos, (map.needs.get_cloned(pos) ?? 0) + 1)
-    map.request(pos)
-}
-
-/// Has `pos` loaded unless it is loaded, on its way, or still being saved.
+/// Has `pos` loaded unless it is loaded or on its way. If it is still being saved, that comes first.
 priv fn ChunkMap.request(mut map: ChunkMap, pos: world.ChunkPos) {
-    if map.slots.contains(pos) || map.loading.contains(pos) || map.saving.contains(pos) { return }
+    if map.slots.contains(pos) || map.loading.contains(pos) { return }
+    if map.saving.contains(pos) {
+        map.after_save.insert(pos)
+        return
+    }
     map.loading.insert(pos)
     map.jobs.push_back(.Load { pos })
 }
@@ -302,7 +318,7 @@ pub fn ChunkMap.saved(mut map: ChunkMap, pos: world.ChunkPos) {
     }
     let _ = map.saving.remove(pos)
     // Someone may have come back while it was being saved.
-    if map.needs.contains(pos) { map.request(pos) }
+    if map.after_save.remove(pos) { map.request(pos) }
 }
 
 /// A save failed, and this is the chunk that is not on the disk. Answer in the order of the saves.
@@ -328,6 +344,9 @@ pub fn ChunkMap.retry(mut map: ChunkMap) {
         if map.loading.remove(pos) && map.needs.contains(pos) { map.request(pos) }
     }
 }
+
+/// How many loads are queued or in the hands of workers.
+pub fn ChunkMap.loads_left(map: ChunkMap) -> u64 { map.loading.len() - map.unread.len() }
 
 /// How many saves are queued or on their way to the disk. Once this is 0, `unsaved_left` says whether
 /// all is well.

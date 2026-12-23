@@ -168,6 +168,8 @@ class Entity:
     #: Where relative moves start from. Teleports leave it alone, so it can
     #: differ from the position.
     base: tuple[float, float, float]
+    #: Where it appeared. By the time a scenario looks, it may have moved.
+    first: tuple[float, float, float]
     #: What an item entity shows: how many of which item.
     stack: tuple[int, int] | None = None
 
@@ -560,7 +562,7 @@ class Player:
 
     def _play_add_entity(self, r: Reader) -> None:
         number, profile, kind, position = r.varint(), r.uuid(), r.varint(), r.vec3()
-        entity = Entity(number, profile, kind, position, position)
+        entity = Entity(number, profile, kind, position, position, position)
         r.packed_velocity()
         r.raw(3)  # Pitch, yaw and head yaw.
         r.varint()

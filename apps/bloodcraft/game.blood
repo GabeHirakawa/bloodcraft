@@ -59,6 +59,7 @@ pub struct Game {
     /// The same for clocks, of which there may be more than this server knows.
     saved_clocks: Vec<anvil.Clock>
     biome_weather: terrain.BiomeWeather
+    pub sleepers: Sleepers
     /// Ticks since the world began.
     age: u64
     next_entity: u32
@@ -113,6 +114,7 @@ pub fn Game.new(
         saved_clocks: clocks
         age
         biome_weather: terrain.BiomeWeather.new()
+        sleepers: Sleepers { active: 0, asleep: 0 }
         next_entity: 1
         recipes
     }
@@ -132,6 +134,7 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
             .Left(who) => game.leave(who),
         }
     }
+    game.tick_sleep()
     game.tick_sky()
     game.tick_players()
     game.tick_mining()
@@ -151,9 +154,23 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
         player.view.claim_chunks(mut game.chunks)
         player.view.send_chunks(mut game.chunks, mut player.out)
     }
+    game.load_chunks()
     game.check_pings(now_ms)
     game.save_and_unload()
     game.flush()
+}
+
+/// Gives the workers the nearest chunks that players lack. The players take turns, so that nobody waits
+/// for the whole view of somebody else.
+priv fn Game.load_chunks(mut game: Game) {
+    let count = game.players.len()
+    let without: u64 = 0
+    let turn = game.age
+    while without < count && game.chunks.has_idle_workers() {
+        let who = turn % count
+        turn += 1
+        without = if game.players[who].view.load_next(mut game.chunks) { 0 } else { without + 1 }
+    }
 }
 
 /// Every chunk in turn, and the rest now and then, so that a crash costs little.
@@ -179,6 +196,8 @@ priv fn Game.save_players_and_level(mut game: Game) {
 priv fn Game.save_leaving(mut game: Game, who: u64) {
     if game.players[who].leaving { return }
     game.close_window(who)
+    // First out of bed, or they come back lying in it.
+    game.get_up(who)
     game.save_player(who)
 }
 
@@ -232,7 +251,10 @@ pub fn Game.install(mut game: Game, move result: DiskResult) {
 /// Sends every player away and queues saves for everything. Call `tick` no more after this.
 pub fn Game.stop(mut game: Game) {
     let reason = protocol.Text.translated("multiplayer.disconnect.server_shutdown")
-    for i in 0..game.players.len() { game.kick(i, reason) }
+    for i in 0..game.players.len() {
+        game.get_up(i)
+        game.kick(i, reason)
+    }
     for player in move std.mem.replace(mut game.arriving, []) { game.turn_away(player.connection, reason) }
     game.save_all()
     game.flush()
@@ -397,6 +419,7 @@ pub fn Game.surroundings(game: Game, player: Player) -> protocol.Packets {
 priv fn Game.leave(mut game: Game, connection: ConnectionId) {
     let _ = game.take_arriving(connection)
     let .Some(at) = game.find(connection) else { return }
+    game.stop_returning(at)
     game.save_leaving(at)
     let .Some(gone) = game.players.try_remove(at) else { return }
     gone.view.release_chunks(mut game.chunks)
