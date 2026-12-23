@@ -1,0 +1,500 @@
+/// Numbers that loot works out: constants, dice, sums, scores and so on.
+namespace drops
+
+pub enum Number {
+    Constant(f64)
+    /// From a file.
+    Named(str)
+    Worked { by: Operation, from_: Vec<Number> }
+    If { rule: Rule, then: Vec<Number>, otherwise: Vec<Number> }
+    /// The value of the first case that holds, or else the last one.
+    Cases { cases: Vec<(Rule, Number)>, otherwise: Vec<Number> }
+    Weighted(Vec<(u32, Number)>)
+    Score { holder: Holder, objective: str, otherwise: Vec<Number> }
+    Stored { storage: str, path: nbt.Path, otherwise: Vec<Number> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    Add, Multiply, Least, Most, Mean, Length
+    Subtract, Divide, Remainder, FloorDivide, FloorRemainder, Power
+    Absolute, Negate, Ceiling, Floor, Round, Truncate, Root, Sine, Cosine
+    /// Between two numbers, both included.
+    Uniform
+    /// How many of so many tries succeed, with a chance.
+    Binomial
+    /// From the other kind of number.
+    Convert
+}
+
+pub enum Holder { Party(predicates.Party), Named(str) }
+
+/// A number that depends on the level of an enchantment.
+pub enum LevelValue {
+    Constant(f32)
+    Linear { base: f32, step: f32 }
+    Squared { added: f32 }
+    Clamped { value: Box<LevelValue>, min: f32, max: f32 }
+    Fraction { numerator: Box<LevelValue>, denominator: Box<LevelValue> }
+    Power { base: Box<LevelValue>, exponent: Box<LevelValue> }
+    Lookup { values: Vec<f32>, otherwise: Box<LevelValue> }
+}
+
+/// A range whose ends are numbers.
+pub struct Limits { min: Option<Number>, max: Option<Number> }
+
+pub fn read_whole(tag: nbt.Tag) -> Number fails { predicates.Malformed } { read_number(tag, true)? }
+
+pub fn read_fraction(tag: nbt.Tag) -> Number fails { predicates.Malformed } { read_number(tag, false)? }
+
+priv fn read_number(tag: nbt.Tag, whole: bool) -> Number fails { predicates.Malformed } {
+    if tag is .String(name) { return .Named(predicates.full_name(name)) }
+    if tag.as_f64() is .Some(value) { return .Constant(checked(value, whole)?) }
+    let fields = predicates.read_compound(tag, "a number")?
+    let name = kind_of(fields, "a number")?
+    match name {
+        "constant" => {
+            let value = need(fields, "value")?.as_f64() ?? { fail predicates.malformed("value has to be a number") }
+            return .Constant(checked(value, whole)?)
+        }
+        "conditional" => return .If {
+            rule: read_rule(need(fields, "condition")?)?
+            then: [read_number(need(fields, "on_true")?, whole)?]
+            otherwise: read_otherwise(fields, "on_false", whole)?
+        }
+        "number_dispatcher" => {
+            let cases: Vec<(Rule, Number)> = []
+            for one in predicates.read_list(need(fields, "cases")?, "cases")? {
+                let case = predicates.read_compound(one, "a case")?
+                cases.push((read_rule(need(case, "condition")?)?, read_number(need(case, "value")?, whole)?))
+            }
+            return .Cases { cases, otherwise: read_otherwise(fields, "default", whole)? }
+        }
+        "weighted_list" => {
+            let choices: Vec<(u32, Number)> = []
+            let total: u64 = 0
+            for one in predicates.read_list(need(fields, "distribution")?, "distribution")? {
+                let entry = predicates.read_compound(one, "an entry of a distribution")?
+                let weight = whole_in(entry, "weight", .None)?
+                if weight < 0 { fail predicates.malformed("a weight cannot be negative") }
+                total += weight.to_u64()
+                choices.push((weight.to_u32(), read_number(need(entry, "data")?, whole)?))
+            }
+            if total == 0 || total > 0x7FFF_FFFF { fail predicates.malformed("a distribution has to have weights") }
+            return .Weighted(choices)
+        }
+        "score" if whole => return .Score {
+            holder: read_holder(need(fields, "target")?)?
+            objective: predicates.read_str(need(fields, "score")?, "score")?
+            otherwise: read_otherwise(fields, "fallback", whole)?
+        }
+        "storage" => {
+            let text = predicates.read_str(need(fields, "path")?, "path")?
+            return .Stored {
+                storage: predicates.full_name(predicates.read_str(need(fields, "storage")?, "storage")?)
+                path: read_path(text)?
+                otherwise: read_otherwise(fields, "fallback", whole)?
+            }
+        }
+        _ => ()
+    }
+    let by: Operation = match name {
+        "add" => .Add
+        "mul" => .Multiply
+        "min" => .Least
+        "max" => .Most
+        "avg" => .Mean
+        "length" if !whole => .Length
+        "sub" => .Subtract
+        "div" => .Divide
+        "mod" => .Remainder
+        "floor_div" if whole => .FloorDivide
+        "floor_mod" if whole => .FloorRemainder
+        "pow" => .Power
+        "abs" => .Absolute
+        "negate" => .Negate
+        "ceil" if !whole => .Ceiling
+        "floor" if !whole => .Floor
+        "round" if !whole => .Round
+        "truncate" if !whole => .Truncate
+        "sqrt" if !whole => .Root
+        "sin" if !whole => .Sine
+        "cos" if !whole => .Cosine
+        "uniform" => .Uniform
+        "binomial" if whole => .Binomial
+        "from_float" if whole => .Convert
+        "from_int" if !whole => .Convert
+        _ => fail predicates.malformed("this server knows no number of the type $name")
+    }
+    .Worked { by, from_: read_inputs(fields, by, whole)? }
+}
+
+priv fn read_inputs(fields: nbt.Compound, by: Operation, whole: bool) -> Vec<Number> fails { predicates.Malformed } {
+    match by {
+        .Add | .Multiply | .Least | .Most | .Mean | .Length => {
+            let inputs: Vec<Number> = []
+            for one in predicates.read_list(need(fields, "inputs")?, "inputs", true)? { inputs.push(read_number(one, whole)?) }
+            inputs
+        }
+        .Subtract | .Divide | .Remainder | .FloorDivide | .FloorRemainder =>
+            [read_number(need(fields, "left")?, whole)?, read_number(need(fields, "right")?, whole)?]
+        .Power => [read_number(need(fields, "base")?, whole)?, read_number(need(fields, "exponent")?, whole)?]
+        .Uniform => [read_number(need(fields, "min")?, whole)?, read_number(need(fields, "max")?, whole)?]
+        .Binomial => [read_number(need(fields, "n")?, true)?, read_number(need(fields, "p")?, false)?]
+        .Convert => [read_number(need(fields, "input")?, !whole)?]
+        _ => [read_number(need(fields, "input")?, whole)?]
+    }
+}
+
+/// The number for when there is no other, which is 0 unless the field says more.
+priv fn read_otherwise(fields: nbt.Compound, name: str, whole: bool) -> Vec<Number> fails { predicates.Malformed } {
+    match fields.get_view(name) { .Some(tag) => [read_number(tag, whole)?], .None => [] }
+}
+
+priv fn checked(value: f64, whole: bool) -> f64 fails { predicates.Malformed } {
+    if !value.is_finite() { fail predicates.malformed("a number has to be finite") }
+    if !whole { return value }
+    if value < std.i32.MIN.to_f64() || value > std.i32.MAX.to_f64() { fail predicates.malformed("a number is too big") }
+    value.trunc()
+}
+
+priv fn read_holder(tag: nbt.Tag) -> Holder fails { predicates.Malformed } {
+    if tag is .String(name) { return .Party(party_named(name)?) }
+    let fields = predicates.read_compound(tag, "target")?
+    match kind_of(fields, "target")? {
+        "fixed" => .Named(predicates.read_str(need(fields, "name")?, "name")?)
+        "context" => .Party(party_named(predicates.read_str(need(fields, "target")?, "target")?)?)
+        other => fail predicates.malformed("nobody is found by $other")
+    }
+}
+
+priv fn read_path(text: str) -> nbt.Path fails { predicates.Malformed } {
+    let reader = command.Reader.new(text)
+    let path: Option<nbt.Path> = try reader.path()
+    if path is .Some(found) && reader.is_done() { return found }
+    fail predicates.malformed("$text is no path")
+}
+
+/// The type of something, without the namespace of the game.
+priv fn kind_of(fields: nbt.Compound, what: str) -> str fails { predicates.Malformed } {
+    let name = predicates.read_str(need(fields, "type")?, "the type of $what")?
+    name.strip_prefix("minecraft:") ?? name
+}
+
+priv fn need(fields: nbt.Compound, name: str) -> nbt.Tag fails { predicates.Malformed } {
+    match fields.get_view(name) {
+        .Some(tag) => tag.to_owned()
+        .None => fail predicates.malformed("something lacks its $name")
+    }
+}
+
+/// A constant number in a field.
+priv fn whole_in(fields: nbt.Compound, name: str, usual: Option<i64>) -> i64 fails { predicates.Malformed } {
+    if fields.get_view(name) is .None && usual is .Some(value) { return value }
+    let value = fields.get_i64(name) ?? { fail predicates.malformed("$name has to be a whole number") }
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() { fail predicates.malformed("$name is too big") }
+    value
+}
+
+priv fn fraction_in(fields: nbt.Compound, name: str) -> f32 fails { predicates.Malformed } {
+    let value = fields.get_f64(name) ?? { fail predicates.malformed("$name has to be a number") }
+    if !value.is_finite() { fail predicates.malformed("$name has to be finite") }
+    value.to_f32()
+}
+
+pub fn read_level_value(tag: nbt.Tag) -> LevelValue fails { predicates.Malformed } {
+    if tag.as_f64() is .Some(value) { return .Constant(checked(value, false)?.to_f32()) }
+    let fields = predicates.read_compound(tag, "a value by level")?
+    match kind_of(fields, "a value by level")? {
+        "linear" => .Linear { base: fraction_in(fields, "base")?, step: fraction_in(fields, "per_level_above_first")? }
+        "levels_squared" => .Squared { added: fraction_in(fields, "added")? }
+        "clamped" => .Clamped {
+            value: Box.new(read_level_value(need(fields, "value")?)?)
+            min: fraction_in(fields, "min")?
+            max: fraction_in(fields, "max")?
+        }
+        "fraction" => .Fraction {
+            numerator: Box.new(read_level_value(need(fields, "numerator")?)?)
+            denominator: Box.new(read_level_value(need(fields, "denominator")?)?)
+        }
+        "exponent" => .Power {
+            base: Box.new(read_level_value(need(fields, "base")?)?)
+            exponent: Box.new(read_level_value(need(fields, "power")?)?)
+        }
+        "lookup" => {
+            let values: Vec<f32> = []
+            for one in predicates.read_list(need(fields, "values")?, "values")? {
+                values.push(checked(one.as_f64() ?? { fail predicates.malformed("values have to be numbers") }, false)?.to_f32())
+            }
+            .Lookup { values, otherwise: Box.new(read_level_value(need(fields, "fallback")?)?) }
+        }
+        other => fail predicates.malformed("there is no value by level of the type $other")
+    }
+}
+
+pub fn LevelValue.at(value: LevelValue, level: i32) -> f32 {
+    match value {
+        .Constant(number) => number
+        .Linear { base, step } => base + step * (level - 1).to_f32()
+        .Squared(added) => (level * level).to_f32() + added
+        .Clamped { value: inner, min, max } => {
+            let number = inner.view().at(level)
+            if number < min { min } else if number > max { max } else { number }
+        }
+        .Fraction { numerator, denominator } => {
+            let below = denominator.view().at(level)
+            if below == 0.0 { 0.0 } else { numerator.view().at(level) / below }
+        }
+        .Power { base, exponent } => base.view().at(level).pow(exponent.view().at(level))
+        .Lookup { values, otherwise } => {
+            if level >= 1 && level.to_u64() <= values.len() { values[level.to_u64() - 1] } else { otherwise.view().at(level) }
+        }
+    }
+}
+
+/// Reads one number, or an object with `min`, `max` or both.
+priv fn read_limits(tag: nbt.Tag, whole: bool) -> Limits fails { predicates.Malformed } {
+    if tag is .Compound(fields) && !fields.contains("type") {
+        let limits = Limits { min: .None, max: .None }
+        if fields.get_view("min") is .Some(min) { limits.min = .Some(read_number(min, whole)?) }
+        if fields.get_view("max") is .Some(max) { limits.max = .Some(read_number(max, whole)?) }
+        return limits
+    }
+    let only = read_number(tag, whole)?
+    Limits { min: .Some(only.clone()), max: .Some(only) }
+}
+
+priv fn have<W: World>(
+    limits: Limits, value: f64, whole: bool, library: Library, game: W, event: Event, mut run: Run,
+) -> bool {
+    if limits.min is .Some(min) {
+        let least = if whole { min.whole(library, game, event, mut run).to_f64() } else { min.fraction(library, game, event, mut run).to_f64() }
+        if value < least { return false }
+    }
+    if limits.max is .Some(max) {
+        let most = if whole { max.whole(library, game, event, mut run).to_f64() } else { max.fraction(library, game, event, mut run).to_f64() }
+        if value > most { return false }
+    }
+    true
+}
+
+/// The number, or 0 if it cannot be worked out, as after a division by 0.
+pub fn Number.whole<W: World>(number: Number, library: Library, game: W, event: Event, mut run: Run) -> i32 {
+    number.try_whole(library, game, event, mut run) ?? 0
+}
+
+pub fn Number.fraction<W: World>(number: Number, library: Library, game: W, event: Event, mut run: Run) -> f32 {
+    let value = number.try_fraction(library, game, event, mut run) ?? 0.0
+    if value.is_finite() { value } else { 0.0 }
+}
+
+priv fn first_whole<W: World>(numbers: [Number], library: Library, game: W, event: Event, mut run: Run) -> Option<i32> {
+    if numbers.is_empty() { return .Some(0) }
+    numbers[0].try_whole(library, game, event, mut run)
+}
+
+priv fn first_fraction<W: World>(numbers: [Number], library: Library, game: W, event: Event, mut run: Run) -> Option<f32> {
+    if numbers.is_empty() { return .Some(0.0) }
+    numbers[0].try_fraction(library, game, event, mut run)
+}
+
+/// As in Java, where a result that does not fit is an error.
+priv fn to_whole(value: i64) -> Option<i32> {
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() { .None } else { .Some(value.to_i32()) }
+}
+
+priv fn Number.try_whole<W: World>(
+    number: Number, library: Library, game: W, event: Event, mut run: Run,
+) -> Option<i32> {
+    match number {
+        .Constant(value) => .Some(value.to_i32())
+        .Named(name) => {
+            let .Some(found) = library.wholes.get_view(name) else { return .Some(0) }
+            if !enter(mut run, "number", name) { return .Some(0) }
+            let value = found.try_whole(library, game, event, mut run)
+            leave(mut run)
+            value
+        }
+        .If { rule, then, otherwise } => {
+            let holds = rule.holds(library, game, event, mut run)
+            first_whole(if holds { then } else { otherwise }, library, game, event, mut run)
+        }
+        .Cases { cases, otherwise } => {
+            for (rule, value) in cases {
+                if rule.holds(library, game, event, mut run) { return value.try_whole(library, game, event, mut run) }
+            }
+            first_whole(otherwise, library, game, event, mut run)
+        }
+        .Weighted(choices) => choices[pick_weighted(choices, mut run)].1.try_whole(library, game, event, mut run)
+        .Score { holder, objective, otherwise } => {
+            let score: Option<i32> = match holder {
+                .Named(name) => game.score_named(name, objective)
+                .Party(party) => match id_of(event, party) {
+                    .Some(id) => game.score_of(id, objective)
+                    .None => .None
+                }
+            }
+            if score is .Some(value) { return .Some(value) }
+            first_whole(otherwise, library, game, event, mut run)
+        }
+        .Stored { storage, path, otherwise } => {
+            let found = path.find(.Compound(game.stored(storage)))
+            if found.len() == 1 && found[0].as_i64() is .Some(value) { return .Some(value.to_u32().to_i32()) }
+            first_whole(otherwise, library, game, event, mut run)
+        }
+        .Worked { by, from_ } => work_whole(by, from_, library, game, event, mut run)
+    }
+}
+
+priv fn work_whole<W: World>(
+    by: Operation, inputs: [Number], library: Library, game: W, event: Event, mut run: Run,
+) -> Option<i32> {
+    if by is .Convert {
+        let value = inputs[0].try_fraction(library, game, event, mut run)?
+        return if value.is_finite() && value.abs() < 9e18 { to_whole(value.to_i64()) } else { .None }
+    }
+    if by is .Binomial {
+        let tries = inputs[0].try_whole(library, game, event, mut run)?
+        let chance = inputs[1].try_fraction(library, game, event, mut run)?
+        if !chance.is_finite() { return .None }
+        let hits = 0i32
+        for _i: i32 in 0..std.num.min(tries, MOST_PICKS.to_i32()) { if run.random.unit_f32() < chance { hits += 1 } }
+        return .Some(hits)
+    }
+    let values: Vec<i64> = []
+    for input in inputs { values.push(input.try_whole(library, game, event, mut run)?.to_i64()) }
+    match by {
+        .Add | .Mean => {
+            let sum: i64 = 0
+            for value in values { sum += value }
+            if by is .Add { return to_whole(sum) }
+            if values.is_empty() { .None } else { to_whole(sum / values.len().to_i64()) }
+        }
+        .Multiply => {
+            let product: i64 = 1
+            for value in values { product = to_whole(product * value)?.to_i64() }
+            to_whole(product)
+        }
+        .Least => {
+            let least = std.i32.MAX.to_i64()
+            for value in values { least = std.num.min(least, value) }
+            to_whole(least)
+        }
+        .Most => {
+            let most = std.i32.MIN.to_i64()
+            for value in values { most = std.num.max(most, value) }
+            to_whole(most)
+        }
+        .Subtract => to_whole(values[0] - values[1])
+        .Divide => if values[1] == 0 { .None } else { to_whole(values[0] / values[1]) }
+        .Remainder => if values[1] == 0 { .None } else { to_whole(values[0] % values[1]) }
+        .FloorDivide | .FloorRemainder => {
+            if values[1] == 0 { return .None }
+            let quotient = values[0] / values[1]
+            let rest = values[0] % values[1]
+            let is_below = rest != 0 && (rest < 0) != (values[1] < 0)
+            if by is .FloorDivide { return to_whole(if is_below { quotient - 1 } else { quotient }) }
+            to_whole(if is_below { rest + values[1] } else { rest })
+        }
+        .Power => whole_power(values[0], values[1])
+        .Absolute => to_whole(values[0].abs())
+        .Negate => to_whole(-values[0])
+        .Uniform => {
+            if values[0] >= values[1] { return to_whole(values[0]) }
+            to_whole(values[0] + run.random.below((values[1] - values[0] + 1).to_u64()).to_i64())
+        }
+        // Only fractions have these.
+        _ => .None
+    }
+}
+
+priv fn whole_power(base: i64, exponent: i64) -> Option<i32> {
+    if exponent < 0 || base == 0 && exponent == 0 { return .None }
+    if base == 0 || base == 1 { return to_whole(if exponent == 0 { 1 } else { base }) }
+    if base == -1 { return .Some(if exponent % 2 == 0 { 1 } else { -1 }) }
+    let power: i64 = 1
+    for _i: i64 in 0..exponent { power = to_whole(power * base)?.to_i64() }
+    to_whole(power)
+}
+
+priv fn Number.try_fraction<W: World>(
+    number: Number, library: Library, game: W, event: Event, mut run: Run,
+) -> Option<f32> {
+    match number {
+        .Constant(value) => .Some(value.to_f32())
+        .Named(name) => {
+            let .Some(found) = library.fractions.get_view(name) else { return .Some(0.0) }
+            if !enter(mut run, "number", name) { return .Some(0.0) }
+            let value = found.try_fraction(library, game, event, mut run)
+            leave(mut run)
+            value
+        }
+        .If { rule, then, otherwise } => {
+            let holds = rule.holds(library, game, event, mut run)
+            first_fraction(if holds { then } else { otherwise }, library, game, event, mut run)
+        }
+        .Cases { cases, otherwise } => {
+            for (rule, value) in cases {
+                if rule.holds(library, game, event, mut run) { return value.try_fraction(library, game, event, mut run) }
+            }
+            first_fraction(otherwise, library, game, event, mut run)
+        }
+        .Weighted(choices) => choices[pick_weighted(choices, mut run)].1.try_fraction(library, game, event, mut run)
+        .Score { .. } => .None
+        .Stored { storage, path, otherwise } => {
+            let found = path.find(.Compound(game.stored(storage)))
+            if found.len() == 1 && found[0].as_f64() is .Some(value) { return .Some(value.to_f32()) }
+            first_fraction(otherwise, library, game, event, mut run)
+        }
+        .Worked { by, from_ } => work_fraction(by, from_, library, game, event, mut run)
+    }
+}
+
+priv fn work_fraction<W: World>(
+    by: Operation, inputs: [Number], library: Library, game: W, event: Event, mut run: Run,
+) -> Option<f32> {
+    if by is .Convert { return .Some(inputs[0].try_whole(library, game, event, mut run)?.to_f32()) }
+    let values: Vec<f32> = []
+    for input in inputs { values.push(input.try_fraction(library, game, event, mut run)?) }
+    .Some(match by {
+        .Add => values.fold(0.0f32, { sum, value => sum + value })
+        .Mean => values.fold(0.0f32, { sum, value => sum + value }) / values.len().to_f32()
+        .Multiply => values.fold(1.0f32, { product, value => product * value })
+        .Length => values.fold(0.0f32, { sum, value => sum + value * value }).sqrt()
+        .Least => values.fold(std.f32.MAX, { least, value => if value < least { value } else { least } })
+        .Most => values.fold(-std.f32.MAX, { most, value => if value > most { value } else { most } })
+        .Subtract => values[0] - values[1]
+        .Divide => values[0] / values[1]
+        .Remainder => if values[1] == 0.0 { return .None } else { values[0] % values[1] }
+        .Power => if values[0] == 0.0 && values[1] == 0.0 { return .None } else {
+            values[0].to_f64().pow(values[1].to_f64()).to_f32()
+        }
+        .Absolute => values[0].abs()
+        .Negate => -values[0]
+        .Ceiling => values[0].ceil()
+        .Floor => values[0].floor()
+        .Round => (values[0] + 0.5).floor()
+        .Truncate => values[0].trunc()
+        .Root => values[0].sqrt()
+        .Sine => values[0].sin()
+        .Cosine => values[0].cos()
+        .Uniform => if values[0] >= values[1] { values[0] } else {
+            values[0] + run.random.unit_f32() * (values[1] - values[0])
+        }
+        // Only whole numbers have these.
+        _ => return .None
+    })
+}
+
+/// The place of a choice, by its weight.
+priv fn pick_weighted<T>(choices: Vec<(u32, T)>, mut run: Run) -> u64 {
+    let total: u64 = 0
+    for (weight, _) in choices { total += weight.to_u64() }
+    let left = run.random.below(total)
+    for i in 0..choices.len() {
+        let weight = choices[i].0.to_u64()
+        if left < weight { return i }
+        left -= weight
+    }
+    choices.len() - 1
+}

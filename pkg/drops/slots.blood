@@ -1,0 +1,88 @@
+/// Where loot takes items that something already holds.
+namespace drops
+
+pub enum SlotSource {
+    Nothing
+    /// From a file.
+    Named(str)
+    Range { source: Source, slots: str }
+    /// What is in the items of other slots.
+    Inside { holder: Holding, slots: Box<SlotSource> }
+    Filtered { rule: predicates.ItemTest, slots: Box<SlotSource> }
+    Limited { limit: u64, slots: Box<SlotSource> }
+    Group(Vec<SlotSource>)
+}
+
+pub fn read_slot_source(tag: nbt.Tag) -> SlotSource fails { predicates.Malformed } {
+    match tag {
+        .String(name) => return .Named(predicates.full_name(name))
+        .List(_) => return .Group(read_slot_sources(tag)?)
+        _ => ()
+    }
+    let fields = predicates.read_compound(tag, "a slot source")?
+    let name = kind_of(fields, "a slot source")?
+    match name {
+        "empty" => .Nothing
+        "group" => .Group(read_slot_sources(need(fields, "terms")?)?)
+        "slot_range" => {
+            let slots = predicates.read_str(need(fields, "slots")?, "slots")?
+            if command.slots_named(slots) is .None { fail predicates.malformed("there are no slots $slots") }
+            .Range { source: read_source(need(fields, "source")?)?, slots }
+        }
+        "contents" => .Inside { holder: read_holding(fields)?, slots: Box.new(read_slot_source(need(fields, "slot_source")?)?) }
+        "filtered" => .Filtered {
+            rule: predicates.read_item_test(need(fields, "item_filter")?)?
+            slots: Box.new(read_slot_source(need(fields, "slot_source")?)?)
+        }
+        "limit_slots" => {
+            let limit = whole_in(fields, "limit", .None)?
+            if limit < 1 { fail predicates.malformed("limit has to be 1 or more") }
+            .Limited { limit: limit.to_u64(), slots: Box.new(read_slot_source(need(fields, "slot_source")?)?) }
+        }
+        _ => fail predicates.malformed("there is no slot source $name")
+    }
+}
+
+priv fn read_slot_sources(tag: nbt.Tag) -> Vec<SlotSource> fails { predicates.Malformed } {
+    let sources: Vec<SlotSource> = []
+    for one in predicates.read_list(tag, "slot sources", true)? { sources.push(read_slot_source(one)?) }
+    sources
+}
+
+/// Copies of the stacks in the slots, without the empty ones.
+pub fn SlotSource.stacks<W: World>(
+    source: SlotSource, library: Library, game: W, event: Event, mut run: Run,
+) -> Vec<items.ItemStack> {
+    match source {
+        .Nothing => []
+        .Named(name) => {
+            let .Some(found) = library.slots.get_view(name) else { return [] }
+            if !enter(mut run, "slots", name) { return [] }
+            let stacks = found.stacks(library, game, event, mut run)
+            leave(mut run)
+            stacks
+        }
+        .Range { source: from_, slots } => match from_ {
+            .Party(party) => match id_of(event, party) { .Some(id) => game.entity_slots(id, slots), .None => [] }
+            .Block => match event.occasion.block { .Some(at) => game.block_slots(at.pos, slots), .None => [] }
+        }
+        .Inside { holder, slots } => {
+            let out: Vec<items.ItemStack> = []
+            for stack in slots.view().stacks(library, game, event, mut run) {
+                for slot in held(Batch.of(stack), holder) { if slot is .Some(inner) { out.push(inner.clone()) } }
+            }
+            out
+        }
+        .Filtered { rule, slots } =>
+            [stack.clone() for stack in slots.view().stacks(library, game, event, mut run) if rule.matches(stack)]
+        .Limited { limit, slots } => {
+            let found = slots.view().stacks(library, game, event, mut run)
+            found[0..std.num.min(limit, found.len())].to_vec()
+        }
+        .Group(terms) => {
+            let out: Vec<items.ItemStack> = []
+            for term in terms { out.append_move(term.stacks(library, game, event, mut run)) }
+            out
+        }
+    }
+}
