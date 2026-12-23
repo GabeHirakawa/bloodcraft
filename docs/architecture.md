@@ -10,6 +10,7 @@ A package may depend only on packages above it in this table.
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
+
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
@@ -75,6 +76,20 @@ loaded chunks.
 3. After a block changes, `update_block` fixes the light around it. `affects_light` says whether that
    is needed at all.
 
+## Terrain
+
+`pkg/terrain` makes the same chunks as vanilla for a seed. The numbers that shape them live in
+Mojang's data pack, which we may not ship, so the app reads the files under
+`data/minecraft/worldgen/` and hands them over: they are in the server's own jar, nested in the
+`server.jar` that the operator downloads, at `META-INF/versions/<version>/server-<version>.jar`.
+
+- Fill a `WorldgenData` with `add("noise/offset", json)`, then make one `WorldGenerator` for each
+  dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- Each worker keeps a `ChunkScratch` from `new_scratch` and passes it to `generate`. It caches the
+  biomes of nearby chunks, so a worker is fastest on chunks next to each other.
+- Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
+  show in the terrain, such as single-precision rounding or the order of ties, we keep them.
+
 ## Saves
 
 `pkg/anvil` reads and writes the directory layout of Minecraft 26.4, so a world can move between this
@@ -115,6 +130,37 @@ sockets <-> network task <-> channels <-> game task <-> channels <-> workers
   that breaks the protocol or stops reading.
 - Workers get owned values and give back owned values. The game task installs a loaded chunk at the
   start of a tick.
-- Game rules that later work adds (mobs, inventories, redstone, commands) are systems that the tick
-  loop calls in a fixed order. They change the world only through the game state, which records what
-  to tell each player.
+
+The code is in `apps/bloodcraft`: `network.blood` and `session.blood` for connections,
+`workers.blood` for jobs, `game.blood` for the tick, and `messages.blood` for all that passes between
+tasks. `Game` does no I/O: tests hand it messages and read its outbox.
+
+### Adding game rules
+
+`Game.tick` runs its steps in this order. The order matters: what a player did this tick reaches the
+others in the same tick.
+
+1. **Messages from players.** `Game.handle` in `actions.blood` only sends each packet to the file
+   that knows its rules.
+2. **The world moves on.** Time today; scheduled and random block ticks, then entities, go here,
+   before `send_block_changes`.
+3. **Players hear about it**: changed blocks, entities that moved, chunks, pings.
+4. `flush` hands every player's packets to the network task.
+
+Each system has a file of its own and touches the shared ones with a line or two:
+
+| System | File | Where it plugs in |
+|---|---|---|
+| Commands | `commands.blood` | `Game.run_command`, called for every command |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
+| Mobs, items on the ground, combat | `entities.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+
+- A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
+  on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in
+  a package without I/O under `pkg/`.
+- Change blocks only with `ChunkStore.set_block`. It records what to tell players and to encode again.
+- Build a packet once with `game.packets()` and append it to everyone who needs it. For what happens
+  to an entity, `send_to_watchers` does that.
+- New packets go in `pkg/protocol`: clientbound ones as methods of `Packets`, in a file per subject.
+- Nothing in a tick may wait. Hand slow work to the workers as a `ChunkJob`.

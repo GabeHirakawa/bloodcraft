@@ -1,0 +1,208 @@
+/// Choosing a biome from the climate at a place, as the Overworld and the Nether do.
+namespace terrain
+
+const CLIMATE_AXES: u64 = 7
+/// Most children that a node of the search tree has. The shape of the tree decides ties, so it has
+/// to be vanilla's.
+const TREE_WIDTH: u64 = 19
+
+/// A range of one climate value, in ten-thousandths. A single value is a range from it to itself.
+@derive(Copy, Eq, Show)
+pub struct ClimateRange { pub min: i64, pub max: i64 }
+
+pub fn ClimateRange.new(min: f32, max: f32) -> ClimateRange {
+    ClimateRange { min: quantize_climate(min), max: quantize_climate(max) }
+}
+
+pub fn ClimateRange.point(at: f32) -> ClimateRange { ClimateRange.new(at, at) }
+
+/// From the start of `r` to the end of `to`.
+pub fn ClimateRange.through(r: ClimateRange, to: ClimateRange) -> ClimateRange {
+    ClimateRange { min: r.min, max: to.max }
+}
+
+/// How far `x` is outside. The upper end is outside already, by one.
+priv fn ClimateRange.distance(r: ClimateRange, x: i64) -> i64 {
+    if x >= r.max { x - r.max + 1 } else if x < r.min { r.min - x } else { 0 }
+}
+
+priv fn ClimateRange.center(r: ClimateRange) -> i64 { (r.min + r.max) / 2 }
+
+/// The climates that suit a biome.
+@derive(Copy, Eq, Show)
+pub struct ClimateBox {
+    pub temperature: ClimateRange
+    pub humidity: ClimateRange
+    pub continentalness: ClimateRange
+    pub erosion: ClimateRange
+    pub depth: ClimateRange
+    pub weirdness: ClimateRange
+    /// A handicap that makes the biome rarer.
+    pub offset: i64 = 0
+}
+
+/// The climate at a place, quantized like `ClimateRange`.
+@derive(Copy, Eq, Show)
+pub struct Climate {
+    pub temperature: i64
+    pub humidity: i64
+    pub continentalness: i64
+    pub erosion: i64
+    pub depth: i64
+    pub weirdness: i64
+}
+
+pub fn quantize_climate(value: f32) -> i64 { (value * 10000.0).to_i64() }
+
+/// Finds the biome whose climate is nearest.
+pub struct BiomeTree {
+    priv nodes: Vec<BiomeNode>
+    priv children: Vec<u32>
+    priv root: u32
+}
+
+@derive(Copy)
+priv struct BiomeNode {
+    space: [ClimateRange; 7]
+    /// Where the children are. A leaf has none, and holds a biome instead.
+    first: u32
+    count: u32
+    biome: world.Biome
+}
+
+priv struct Nearest { leaf: u32, distance: i64 }
+
+/// A tree of at least one biome. The order matters where two are equally near.
+pub fn BiomeTree.new(entries: [(ClimateBox, world.Biome)]) -> BiomeTree
+    requires !entries.is_empty()
+{
+    let tree = BiomeTree { nodes: [], children: [], root: 0 }
+    let leaves: Vec<u32> = []
+    leaves.reserve(entries.len())
+    for (at, biome) in entries {
+        let offset = ClimateRange { min: at.offset, max: at.offset }
+        let space = [at.temperature, at.humidity, at.continentalness, at.erosion, at.depth, at.weirdness, offset]
+        leaves.push(tree.nodes.len().to_u32())
+        tree.nodes.push(BiomeNode { space, first: 0, count: 0, biome })
+    }
+    tree.root = tree.build(move leaves)
+    tree
+}
+
+/// The biome nearest to `at`. `last` is a leaf found before: vanilla starts from it, which is
+/// quicker and prefers it where another is as near.
+pub fn BiomeTree.find(tree: BiomeTree, at: Climate, mut last: Option<u32>) -> world.Biome {
+    let target = [at.temperature, at.humidity, at.continentalness, at.erosion, at.depth, at.weirdness, 0]
+    let best = Nearest { leaf: last ?? tree.root, distance: std.i64.MAX }
+    if last is .Some(leaf) { best.distance = distance(tree.nodes[leaf.to_u64()].space, target) }
+    tree.search(tree.root, target, mut best)
+    last = .Some(best.leaf)
+    tree.nodes[best.leaf.to_u64()].biome
+}
+
+priv fn BiomeTree.search(tree: BiomeTree, node: u32, target: [i64; 7], mut best: Nearest) {
+    let at = tree.nodes[node.to_u64()]
+    if at.count == 0 {
+        let d = distance(at.space, target)
+        if d < best.distance {
+            best.leaf = node
+            best.distance = d
+        }
+        return
+    }
+    for i in at.first..at.first + at.count {
+        let child = tree.children[i.to_u64()]
+        if distance(tree.nodes[child.to_u64()].space, target) < best.distance { tree.search(child, target, mut best) }
+    }
+}
+
+priv fn distance(space: [ClimateRange; 7], target: [i64; 7]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..CLIMATE_AXES {
+        let d = space[i].distance(target[i])
+        sum += d * d
+    }
+    sum
+}
+
+/// Groups `members` under one node, by the axis on which the groups come out smallest.
+priv fn BiomeTree.build(mut tree: BiomeTree, move members: Vec<u32>) -> u32 {
+    if members.len() == 1 { return members[0] }
+    if members.len() <= TREE_WIDTH {
+        members.sort_by_key { m => middle_sum(tree.nodes[m.to_u64()].space) }
+        return tree.group(members)
+    }
+    let size = TREE_WIDTH
+    while size * TREE_WIDTH < members.len() { size *= TREE_WIDTH }
+    let best: Vec<(Vec<u32>, [ClimateRange; 7])> = []
+    let best_axis: u64 = 0
+    let best_cost = std.i64.MAX
+    for axis in 0..CLIMATE_AXES {
+        members.sort_by { (a: u32, b: u32) -> std.Ordering =>
+            compare(tree.nodes[a.to_u64()].space, tree.nodes[b.to_u64()].space, axis, false)
+        }
+        let groups: Vec<(Vec<u32>, [ClimateRange; 7])> = []
+        let cost: i64 = 0
+        let start: u64 = 0
+        while start < members.len() {
+            let end = std.num.min(start + size, members.len())
+            let space = tree.bounds(members[start..end])
+            for r in space { cost += magnitude(r.max - r.min) }
+            groups.push((std.slice.to_vec(members[start..end]), space))
+            start = end
+        }
+        if cost < best_cost {
+            best = move groups
+            best_axis = axis
+            best_cost = cost
+        }
+    }
+    best.sort_by { (a: (Vec<u32>, [ClimateRange; 7]), b: (Vec<u32>, [ClimateRange; 7])) -> std.Ordering =>
+        compare(a.1, b.1, best_axis, true)
+    }
+    let children: Vec<u32> = []
+    children.reserve(best.len())
+    for (group, _) in move best { children.push(tree.build(move group)) }
+    tree.group(children)
+}
+
+/// A new node over `members`.
+priv fn BiomeTree.group(mut tree: BiomeTree, members: [u32]) -> u32 {
+    let space = tree.bounds(members)
+    let first = tree.children.len().to_u32()
+    for m in members { tree.children.push(m) }
+    tree.nodes.push(BiomeNode { space, first, count: members.len().to_u32(), biome: world.Biome { id: 0 } })
+    (tree.nodes.len() - 1).to_u32()
+}
+
+/// The smallest space around all of `members`.
+priv fn BiomeTree.bounds(tree: BiomeTree, members: [u32]) -> [ClimateRange; 7] {
+    let space = tree.nodes[members[0].to_u64()].space
+    for m in members {
+        let other = tree.nodes[m.to_u64()].space
+        for i in 0..CLIMATE_AXES {
+            space[i] = ClimateRange { min: std.num.min(space[i].min, other[i].min), max: std.num.max(space[i].max, other[i].max) }
+        }
+    }
+    space
+}
+
+priv fn middle_sum(space: [ClimateRange; 7]) -> i64 {
+    let sum: i64 = 0
+    for r in space { sum += magnitude(r.center()) }
+    sum
+}
+
+/// Orders by the middle on `axis`, then on the axes after it, going around.
+priv fn compare(a: [ClimateRange; 7], b: [ClimateRange; 7], axis: u64, absolute: bool) -> std.Ordering {
+    for i in 0..CLIMATE_AXES {
+        let at = (axis + i) % CLIMATE_AXES
+        let x = a[at].center()
+        let y = b[at].center()
+        let order = if absolute { magnitude(x).cmp(magnitude(y)) } else { x.cmp(y) }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn magnitude(x: i64) -> i64 { if x < 0 { -x } else { x } }

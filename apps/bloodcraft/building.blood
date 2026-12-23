@@ -1,0 +1,136 @@
+/// Breaking and placing blocks.
+namespace bloodcraft
+
+/// Takes the block away once the player has finished breaking it.
+pub fn Game.break_block(
+    mut game: Game,
+    who: u64,
+    action: protocol.BlockAction,
+    pos: world.BlockPos,
+    sequence: u32,
+) {
+    game.players[who].acknowledge(sequence)
+    // Creative players break blocks at the first touch.
+    let finished = match game.players[who].mode {
+        .Creative => action is .StartBreaking,
+        .Survival => action is .FinishBreaking,
+        .Adventure | .Spectator => false,
+    }
+    if !finished { return }
+    if !game.players[who].can_reach(pos) {
+        game.show_real_block(who, pos)
+        return
+    }
+    let .Some(old) = game.chunks.block(pos) else { return }
+    if old.is_air() || (game.players[who].mode is .Survival && gamedata.block_of(old).hardness() < 0.0) {
+        game.show_real_block(who, pos)
+        return
+    }
+    let _ = game.chunks.set_block(pos, world.AIR)
+    // The one who broke it saw and heard it already.
+    let packets = game.packets()
+    packets.block_break_effect(pos, old)
+    for i in 0..game.players.len() {
+        if i != who && game.players[i].view.has(pos.chunk()) { game.players[i].out.append(packets) }
+    }
+}
+
+/// Places the block in the player's hand against the one that they clicked.
+pub fn Game.use_item_on(mut game: Game, who: u64, use_: protocol.BlockUse) {
+    game.players[who].acknowledge(use_.sequence)
+    if !game.place_block(who, use_) {
+        // The client may have placed it already on its side.
+        game.show_real_block(who, use_.pos)
+        game.show_real_block(who, use_.pos.neighbor(use_.face))
+    }
+}
+
+priv fn Game.place_block(mut game: Game, who: u64, use_: protocol.BlockUse) -> bool {
+    let player_mode = game.players[who].mode
+    if !(player_mode is .Creative | .Survival) || !(use_.hand is .Main) { return false }
+    if !game.players[who].can_reach(use_.pos) { return false }
+    let .Some(stack) = game.players[who].held() else { return false }
+    let .Some(block) = gamedata.Item { id: stack.item }.block() else { return false }
+    let .Some(clicked) = game.chunks.block(use_.pos) else { return false }
+    // Blocks like tall grass give way to the new one.
+    let pos = if gamedata.facts(clicked).has(.Replaceable) { use_.pos } else { use_.pos.neighbor(use_.face) }
+    let .Some(old) = game.chunks.block(pos) else { return false }
+    if !gamedata.facts(old).has(.Replaceable) { return false }
+    let state = placed_state(block, use_.face, use_.cursor, game.players[who].rotation)
+    if game.is_blocked(pos, state) { return false }
+    game.chunks.set_block(pos, state) is .Some(_)
+}
+
+/// Whether a player stands where the block would go.
+priv fn Game.is_blocked(game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let shape = gamedata.facts(state).collision
+    let at = world.Vec3 { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+    for i in 0..shape.len() {
+        let box = shape.box_at(i)
+        for player in game.players {
+            if player.mode is .Spectator { continue }
+            let feet = player.position
+            let half = gamedata.entity.PLAYER.width().to_f64() / 2.0
+            let height = gamedata.entity.PLAYER.height().to_f64()
+            if feet.x + half > at.x + box.min.x && feet.x - half < at.x + box.max.x
+                && feet.z + half > at.z + box.min.z && feet.z - half < at.z + box.max.z
+                && feet.y + height > at.y + box.min.y && feet.y < at.y + box.max.y
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Undoes what the client guessed about a block.
+priv fn Game.show_real_block(mut game: Game, who: u64, pos: world.BlockPos) {
+    if game.chunks.block(pos) is .Some(state) { game.players[who].out.block_update(pos, state) }
+}
+
+priv fn Player.acknowledge(mut player: Player, sequence: u32) {
+    let last = player.block_sequence ?? 0
+    player.block_sequence = .Some(std.num.max(last, sequence))
+}
+
+/// The state of a new block, turned the way that the player placed it.
+priv fn placed_state(
+    block: gamedata.Block,
+    face: world.Face,
+    cursor: world.Vec3,
+    rotation: world.Rotation,
+) -> world.BlockState {
+    let state = block.default_state()
+    let axis = match face {
+        .Down | .Up => "y",
+        .North | .South => "z",
+        .West | .East => "x",
+    }
+    state = gamedata.with_property(state, "axis", axis) ?? state
+    let upper = match face {
+        .Up => false,
+        .Down => true,
+        _ => cursor.y > 0.5,
+    }
+    if gamedata.property(state, "type") is .Some(kind) && kind != "double" {
+        state = gamedata.with_property(state, "type", if upper { "top" } else { "bottom" }) ?? state
+    }
+    if gamedata.property(state, "shape") is .Some(_) {
+        // Stairs climb away from the player.
+        state = gamedata.with_property(state, "half", if upper { "top" } else { "bottom" }) ?? state
+        return gamedata.with_property(state, "facing", heading(rotation.yaw)) ?? state
+    }
+    // Furnaces, chests and the like face the player.
+    gamedata.with_property(state, "facing", heading(rotation.yaw + 180.0)) ?? state
+}
+
+/// The compass direction nearest to a yaw.
+priv fn heading(yaw: f32) -> str {
+    let quarter = ((yaw / 90.0 + 0.5).floor().to_i64() % 4 + 4) % 4
+    match quarter {
+        0 => "south",
+        1 => "west",
+        2 => "north",
+        _ => "east",
+    }
+}

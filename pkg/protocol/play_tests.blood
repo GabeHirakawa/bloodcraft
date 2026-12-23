@@ -1,0 +1,123 @@
+/// Every expected value here was captured from Mojang's 26.4.1 server.
+namespace protocol
+
+priv const OVERWORLD: str = "minecraft:overworld"
+
+/// The SHA-256 of the packets in `out`, without lengths and ids.
+priv fn digest(out: Packets) -> str fails { Error } {
+    let frames = FrameDecoder.new(MAX_FRAME)
+    frames.feed(out.wire_view())
+    let packet: Vec<u8> = []
+    let all: Vec<u8> = []
+    while frames.next(mut packet)? { all.push_bytes(packet[1..]) }
+    let text: Vec<u8> = []
+    for b in std.crypto.sha256(all) { text.push_hex(b.to_u64(), 2, .Lower) }
+    text.to_str() catch { _ => assert false }
+}
+
+test "registry names and tags match the official server" {
+    let registries = Packets.new()
+    registries.registries(true)
+    assert digest(registries)? == "76f3b07bf847e41dd67694698c028ac7cb38398fcdc56bf29aaf15d694070940"
+    // The official server sends these in no particular order, so this is its packet sorted by name.
+    let tags = Packets.new()
+    tags.tags()
+    assert digest(tags)? == "a4906a331b1e067f8ded8afed7e53369f3da64977d1234359b4c79b7cbee5fae"
+}
+
+test "a superflat chunk matches the official server" {
+    let biome = gamedata.biome.PLAINS
+    let chunk = world.Chunk.empty(world.ChunkPos { x: -1, z: 0 }, world.OVERWORLD_HEIGHT, biome)
+    for x in 0i32..16 {
+        for z in 0i32..16 {
+            chunk.set_block(x, -64, z, gamedata.state.BEDROCK)
+            chunk.set_block(x, -63, z, gamedata.state.DIRT)
+            chunk.set_block(x, -62, z, gamedata.state.DIRT)
+            chunk.set_block(x, -61, z, gamedata.state.GRASS_BLOCK)
+        }
+    }
+    let ground: Vec<u8> = Vec.filled(world.LIGHT_BYTES, 0xFF)
+    for i in 0u64..512 { ground[i] = 0 }
+    let .Some(surface) = world.LightCells.from_packed(ground) else { assert false }
+    let sky: Vec<world.LightCells> = [world.LightCells.filled(15) for _ in 0u64..26]
+    sky[0] = world.LightCells.filled(0)
+    sky[1] = surface
+    let light = world.ChunkLight.from_sections(sky, [world.LightCells.filled(0) for _ in 0u64..26])
+    let out = Packets.new()
+    out.chunk(chunk, world.Heightmaps.from_chunk(chunk, { state, _ => !state.is_air() }), light)
+    assert digest(out)? == "abbd76f987d0adf3d7c37b6e254a009f29e0c5cad1333f73a53d4841eb41624e"
+}
+
+test "joining matches the official server" {
+    let out = Packets.new()
+    out.join(Join {
+        entity: 0x70
+        mode: .Creative
+        dimensions: [OVERWORLD, "minecraft:the_end", "minecraft:the_nether"]
+        dimension: OVERWORLD
+        dimension_type: 0
+        max_players: 20
+        view_distance: 4
+        simulation_distance: 4
+        flat: true
+        sea_level: -63
+        online_mode: false
+    })
+    out.abilities(.Creative, false)
+    out.player_position(1, world.Vec3 { x: -3.5, y: -60.0, z: -0.5 }, world.Rotation { yaw: 0.0, pitch: 0.0 })
+    out.default_spawn(OVERWORLD, world.BlockPos { x: 0, y: -60, z: 0 })
+    out.wait_for_chunks()
+    out.view_center(world.ChunkPos { x: -1, z: -1 })
+    out.health(20.0, 20, 5.0)
+    out.chunk_batch_finished(9)
+    let found = bodies(out)?
+    let expected: Vec<str> = [
+        "33000000700003136d696e6563726166743a6f766572776f726c64116d696e6563726166743a7468655f656e64146d696e6563726166743a7468655f6e657468657214040400010000136d696e6563726166743a6f766572776f726c640100010000c1ffffff0f0000"
+        "420d3d4ccccd3dcccccd"
+        "4a01c00c000000000000c04e000000000000bfe0000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        "64136d696e6563726166743a6f766572776f726c640000000000000fc40000000000000000"
+        "280d00000000"
+        "61ffffffff0fffffffff0f"
+        "6b41a000001440a00000"
+        "0c09"
+    ]
+    assert found == expected
+}
+
+test "what players see of each other matches the official server" {
+    let bob = std.Uuid { hi: 0xfaa5dca3c3d4354b, lo: 0xae1bdde9e5a14b3b }
+    let start = world.Vec3 { x: -5.5, y: -60.0, z: -5.5 }
+    let turned = world.Rotation { yaw: 90.0, pitch: 10.0 }
+    let out = Packets.new()
+    out.add_entity(130, bob, gamedata.entity.PLAYER, start, world.Rotation { yaw: 45.0, pitch: 0.0 })
+    let to = world.Vec3 { x: -4.5, y: -60.0, z: -5.0 }
+    let .Some(step) = move_between(start, to, 2, true) else { assert false }
+    out.move_entity(130, step, .Some(turned))
+    out.rotate_head(130, 90.0)
+    out.rotate_entity(130, world.Rotation { yaw: 45.0, pitch: 0.0 }, true)
+    out.held_item(130, .None)
+    let found = bodies(out)?
+    let expected: Vec<str> = [
+        "018201faa5dca3c3d4354bae1bdde9e5a14b3ba101c016000000000000c04e000000000000c0160000000000000000202000"
+        "3882010300021000000008004007"
+        "56820140"
+        "3a8201012000"
+        "6982010000"
+    ]
+    assert found == expected
+}
+
+test "moves add up without drift" {
+    // 1,000 steps of a third of 1/4096 block.
+    let shown: i64 = 0
+    let at = world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 1..1001 {
+        let next = world.Vec3 { x: i.to_f64() / 12288.0, ..at }
+        let .Some(step) = move_between(at, next, 1, true) else { assert false }
+        shown += step.x.to_i64()
+        at = next
+    }
+    assert shown == 333
+    let far = world.Vec3 { x: 9.0, ..at }
+    assert move_between(at, far, 1, true) is .None
+}
