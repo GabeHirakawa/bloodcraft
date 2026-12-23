@@ -1,0 +1,215 @@
+/// The world border: a square wall that players cannot build behind and that hurts who is outside.
+namespace bloodcraft
+
+/// How wide a border can be, which is also how wide it is in a new world.
+priv const WIDEST_BORDER: f64 = 59_999_968.0
+/// How far from the origin its middle can be.
+priv const FARTHEST_CENTER: f64 = 29_999_984.0
+
+/// Lengths are in blocks and times in ticks.
+@derive(Copy)
+pub struct Border {
+    x: f64 = 0.0
+    z: f64 = 0.0
+    size: f64 = 59_999_968.0
+    /// The size that it has once `ticks` have passed.
+    target: f64 = 59_999_968.0
+    ticks: u32 = 0
+    /// What a player loses each half second for each block outside.
+    damage: f64 = 0.2
+    /// How far outside that begins.
+    buffer: f64 = 5.0
+    warning_distance: u32 = 5
+    warning_time: u32 = 300
+}
+
+/// Takes over what makes sense in a save and leaves the rest as in a new world.
+pub fn Border.load(saved: nbt.Compound) -> Border {
+    let new = Border {}
+    let size = number_in(saved, "size", 1.0, WIDEST_BORDER) ?? new.size
+    let ticks = count_in(saved, "lerp_time") ?? 0
+    Border {
+        x: number_in(saved, "center_x", -FARTHEST_CENTER, FARTHEST_CENTER) ?? new.x
+        z: number_in(saved, "center_z", -FARTHEST_CENTER, FARTHEST_CENTER) ?? new.z
+        size
+        target: if ticks > 0 { number_in(saved, "lerp_target", 1.0, WIDEST_BORDER) ?? size } else { size }
+        ticks
+        damage: number_in(saved, "damage_per_block", 0.0, std.f32.MAX.to_f64()) ?? new.damage
+        buffer: number_in(saved, "safe_zone", 0.0, std.f32.MAX.to_f64()) ?? new.buffer
+        warning_distance: count_in(saved, "warning_blocks") ?? new.warning_distance
+        warning_time: count_in(saved, "warning_time") ?? new.warning_time
+    }
+}
+
+priv fn number_in(saved: nbt.Compound, name: str, least: f64, most: f64) -> Option<f64> {
+    let .Some(value) = saved.get_f64(name) else { return .None }
+    // Not true of NaN either.
+    if value >= least && value <= most { .Some(value) } else { .None }
+}
+
+priv fn count_in(saved: nbt.Compound, name: str) -> Option<u32> {
+    let .Some(value) = saved.get_i64(name) else { return .None }
+    if value >= 0 && value <= std.i32.MAX.to_i64() { .Some(value.to_u32()) } else { .None }
+}
+
+pub fn Border.save(border: Border) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.push("center_x", .Double(border.x))
+    out.push("center_z", .Double(border.z))
+    out.push("size", .Double(border.size))
+    out.push("lerp_target", .Double(border.target))
+    out.push("lerp_time", .Long(border.ticks.to_i64()))
+    out.push("damage_per_block", .Double(border.damage))
+    out.push("safe_zone", .Double(border.buffer))
+    out.push("warning_blocks", .Int(border.warning_distance.to_i32()))
+    out.push("warning_time", .Int(border.warning_time.to_i32()))
+    out
+}
+
+pub fn Border.shown(border: Border) -> protocol.BorderState {
+    protocol.BorderState {
+        x: border.x, z: border.z, size: border.size, target: border.target, ticks: border.ticks
+        warning_distance: border.warning_distance, warning_time: border.warning_time
+    }
+}
+
+/// Moves a border that is on its way by a tick. Clients do the same by themselves.
+pub fn Border.tick(mut border: Border) {
+    if border.ticks == 0 { return }
+    border.size += (border.target - border.size) / border.ticks.to_f64()
+    border.ticks -= 1
+    if border.ticks == 0 { border.size = border.target }
+}
+
+/// How far inside a place is, or how far outside if that is negative.
+pub fn Border.depth(border: Border, at: world.Vec3) -> f64 {
+    let x = side(border.x, border.size)
+    let z = side(border.z, border.size)
+    std.f64.min(std.f64.min(at.x - x.0, x.1 - at.x), std.f64.min(at.z - z.0, z.1 - at.z))
+}
+
+/// Whether players may change a block.
+pub fn Border.holds(border: Border, pos: world.BlockPos) -> bool {
+    let x = side(border.x, border.size)
+    let z = side(border.z, border.size)
+    let corner = physics.corner(pos)
+    corner.x >= x.0 && corner.x < x.1 && corner.z >= z.0 && corner.z < z.1
+}
+
+/// Where the border is along an axis. It never leaves the world.
+priv fn side(center: f64, size: f64) -> (f64, f64) {
+    (
+        std.f64.max(center - size / 2.0, -FARTHEST_CENTER),
+        std.f64.min(center + size / 2.0, FARTHEST_CENTER),
+    )
+}
+
+/// Whether a player can touch a block and is not kept from it by the border.
+pub fn Game.may_change(game: Game, who: u64, pos: world.BlockPos) -> bool {
+    game.players[who].can_reach(pos) && game.border.holds(pos)
+}
+
+/// Hurts a player who is outside.
+pub fn Game.press_border(mut game: Game, who: u64) {
+    let over = -(game.border.depth(game.players[who].position) + game.border.buffer)
+    if over <= 0.0 || game.border.damage <= 0.0 { return }
+    let amount = std.f64.max((over * game.border.damage).floor(), 1.0).to_f32()
+    let _ = game.hurt_player(who, Damage { kind: gamedata.damage.OUTSIDE_BORDER, amount })
+}
+
+pub fn Game.command_border(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let out = game.packets()
+    let border = game.border
+    let answer = if stage.said("get") {
+        game.answer(source, protocol.Text.translated("commands.worldborder.get", [decimal(border.size, 0)]))
+        return
+    } else if stage.said("center") {
+        border.command_center(source.point(stage, "pos"))?
+        out.border_center(border.x, border.z)
+        protocol.Text.translated("commands.worldborder.center.success", [decimal(border.x, 2), decimal(border.z, 2)])
+    } else if stage.said("damage") {
+        border.command_damage(stage)?
+    } else if stage.said("warning") {
+        let said = border.command_warning(stage)?
+        if stage.said("time") {
+            out.border_warning_time(border.warning_time)
+        } else {
+            out.border_warning_distance(border.warning_distance)
+        }
+        said
+    } else {
+        let said = border.command_size(stage)?
+        if border.ticks == 0 {
+            out.border_size(border.size)
+        } else {
+            out.border_moves(border.size, border.target, border.ticks)
+        }
+        said
+    }
+    game.border = border
+    for player in mut game.players { player.out.append(out) }
+    game.report(source, answer)
+}
+
+priv fn decimal(value: f64, digits: u64) -> protocol.Text {
+    protocol.Text.literal(std.text.fmt_f64_fixed(value, digits))
+}
+
+priv fn Border.command_size(mut border: Border, stage: command.Stage) -> protocol.Text fails { Refusal } {
+    let distance = fraction(stage, "distance", 0.0)
+    let ticks: u32 = if stage.find("time") is .Some(value) && value is .Integer(chosen) { chosen.to_u32() } else { 0 }
+    if stage.said("add") {
+        distance += border.size
+        // On top of the way that it still has to go, but only if the command has a time.
+        if stage.has("time") { ticks = std.num.min(ticks.to_i64() + border.ticks.to_i64(), std.i32.MAX.to_i64()).to_u32() }
+    }
+    if distance == border.size { fail Refusal.new("commands.worldborder.set.failed.nochange") }
+    if distance < 1.0 { fail Refusal.new("commands.worldborder.set.failed.small") }
+    if distance > WIDEST_BORDER { fail Refusal.new("commands.worldborder.set.failed.big", [protocol.Text.literal("$WIDEST_BORDER")]) }
+    let shown = decimal(distance, 1)
+    border.target = distance
+    border.ticks = ticks
+    if ticks == 0 {
+        border.size = distance
+        return protocol.Text.translated("commands.worldborder.set.immediate", [shown])
+    }
+    let way = if distance > border.size { "grow" } else { "shrink" }
+    protocol.Text.translated("commands.worldborder.set.$way", [shown, seconds(ticks)])
+}
+
+priv fn seconds(ticks: u32) -> protocol.Text { decimal(ticks.to_f64() / 20.0, 2) }
+
+priv fn Border.command_center(mut border: Border, to: world.Vec3) fails { Refusal } {
+    // Vanilla rounds these to 32 bits.
+    let x = to.x.to_f32().to_f64()
+    let z = to.z.to_f32().to_f64()
+    if x == border.x && z == border.z { fail Refusal.new("commands.worldborder.center.failed") }
+    if x.abs() > FARTHEST_CENTER || z.abs() > FARTHEST_CENTER {
+        fail Refusal.new("commands.worldborder.set.failed.far", [protocol.Text.literal("$FARTHEST_CENTER")])
+    }
+    border.x = x
+    border.z = z
+}
+
+priv fn Border.command_damage(mut border: Border, stage: command.Stage) -> protocol.Text fails { Refusal } {
+    let is_buffer = stage.said("buffer")
+    let chosen = fraction(stage, if is_buffer { "distance" } else { "damagePerBlock" }, 0.0).to_f32().to_f64()
+    let what = if is_buffer { "buffer" } else { "amount" }
+    if chosen == (if is_buffer { border.buffer } else { border.damage }) {
+        fail Refusal.new("commands.worldborder.damage.$what.failed")
+    }
+    if is_buffer { border.buffer = chosen } else { border.damage = chosen }
+    protocol.Text.translated("commands.worldborder.damage.$what.success", [decimal(chosen, 2)])
+}
+
+priv fn Border.command_warning(mut border: Border, stage: command.Stage) -> protocol.Text fails { Refusal } {
+    let is_time = stage.said("time")
+    let what = if is_time { "time" } else { "distance" }
+    let chosen: u32 = if stage.find(what) is .Some(value) && value is .Integer(typed) { typed.to_u32() } else { 0 }
+    if chosen == (if is_time { border.warning_time } else { border.warning_distance }) {
+        fail Refusal.new("commands.worldborder.warning.$what.failed")
+    }
+    if is_time { border.warning_time = chosen } else { border.warning_distance = chosen }
+    let shown = if is_time { seconds(chosen) } else { protocol.Text.literal("$chosen") }
+    protocol.Text.translated("commands.worldborder.warning.$what.success", [shown])
+}
