@@ -154,17 +154,15 @@ class Server:
 def play_on_bloodcraft(binary: Path, world: Path, scenarios: list[str]) -> None:
     """Runs test players on Bloodcraft in `world`, and stops it."""
     address = "127.0.0.1:25572"
-    root = Path(__file__).parents[2]
-    subprocess.run([sys.executable, "-m", "tests.players.operators", world.parent.resolve()], cwd=root, check=True)
     server = subprocess.Popen(
-        [binary.resolve(), address, "--offline", "--world", world.resolve()], cwd=world.parent,
+        [binary.resolve(), address, "--offline", "--world", world],
         stderr=subprocess.PIPE, text=True,
     )
     only = [part for name in scenarios for part in ("--only", name)]
     try:
         subprocess.run(
             [sys.executable, "-m", "tests.players", "--wait", "30", *only, address],
-            cwd=root, timeout=TIMEOUT, check=True,
+            cwd=Path(__file__).parents[2], timeout=TIMEOUT, check=True,
         )
     finally:
         server.send_signal(signal.SIGTERM)
