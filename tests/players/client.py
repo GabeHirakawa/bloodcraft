@@ -275,6 +275,9 @@ class Player:
                 async with self._changed:
                     self.received[f"{state}/{name}"] += 1
                     self._changed.notify_all()
+                # Nothing above waits while packets are already buffered. Without this, decoding a
+                # view of chunks holds up every other player for seconds and fails their timeouts.
+                await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
         except BaseException as error:  # Handed to whoever waits next.
