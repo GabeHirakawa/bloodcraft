@@ -23,8 +23,8 @@ Nothing is saved.
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
-is only read, never run. The same seed gives the same land, caves and ores as in vanilla. Plants and
-structures are still to come.
+is only read, never run. The same seed gives the same land, caves, ores and small plants as in vanilla.
+Trees and structures are still to come.
 
 ```sh
 ./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026
