@@ -1,11 +1,17 @@
 #!/bin/sh
 # Plays every scenario on a Bloodcraft that this starts, in parts on several servers at once.
-# Usage: apps/players/run.sh PLAYERS BLOODCRAFT WORK_DIR [PARTS]
+# Usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [PARTS]
+# With --short, plays only a few that everything else rests on, and stops and starts the server between them.
 # Leaves a log for each part in WORK_DIR. Fails if a scenario does, or if a server does not stop well.
 set -eu
 
+is_short=
+if [ "${1:-}" = --short ]; then
+    is_short=yes
+    shift
+fi
 if [ $# -lt 3 ]; then
-    echo "usage: apps/players/run.sh PLAYERS BLOODCRAFT WORK_DIR [PARTS]" >&2
+    echo "usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [PARTS]" >&2
     exit 2
 fi
 players=$(realpath "$1")
@@ -19,20 +25,30 @@ port=25565
 play() (
     name=$1 address=127.0.0.1:$2 mode=$3
     shift 3
-    rm -rf "${work:?}/$name"
-    mkdir "$work/$name"
+    mkdir -p "$work/$name"
     cd "$work/$name"
     "$players" operators .
     "$bloodcraft" "$address" --offline $mode --world world > server.log 2>&1 &
     server=$!
     trap 'kill -TERM $server' INT TERM
     outcome=0
-    "$players" "$address" --wait 60 "$@" > players.log 2>&1 || outcome=$?
+    "$players" "$address" --wait 60 "$@" >> players.log 2>&1 || outcome=$?
     kill -TERM $server
     wait $server || outcome=$?
     grep -q "the world is saved" server.log || outcome=1
     exit $outcome
 )
+
+rm -rf "$work"/part* "$work/survival" "$work/short"
+if [ $is_short ]; then
+    outcome=0
+    # The second time, the server has to load the world that it saved.
+    play short $port "" --only join --only movement --only chat --only block_changes &&
+        play short $port "" --only join --only chunks || outcome=$?
+    cat "$work/short/players.log"
+    if [ $outcome != 0 ]; then tail -n 200 "$work/short/server.log"; fi
+    exit $outcome
+fi
 
 runs=
 for part in $(seq "$parts"); do
