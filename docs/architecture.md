@@ -7,7 +7,7 @@ A package may depend only on packages above it in this table.
 | Package | Holds | I/O | Owner thread |
 |---|---|---|---|
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
-| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
+| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses, and the text form that commands take | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
 | `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
