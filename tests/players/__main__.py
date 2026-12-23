@@ -7,11 +7,21 @@ import asyncio
 import sys
 import time
 
+from .client import wait_until_ready
 from .scenarios import BACKGROUND, SCENARIOS, Target, run_one
 
 
-async def run(names: list[str], target: Target) -> int:
+def parse_address(text: str) -> Target:
+    """HOST:PORT, with IPv6 hosts in brackets."""
+    host, _, port = text.rpartition(":")
+    return Target(host.removeprefix("[").removesuffix("]") or "127.0.0.1", int(port))
+
+
+async def run(names: list[str], target: Target, wait: float) -> int:
     failures = 0
+    if wait and not await wait_until_ready(target.host, target.port, wait):
+        print(f"FAIL the server did not answer within {wait:g} s")
+        return 1
 
     async def report(name: str) -> None:
         nonlocal failures
@@ -38,13 +48,13 @@ def main() -> int:
     parser.add_argument("server", nargs="?", default="127.0.0.1:25565", help="HOST:PORT (default: %(default)s)")
     parser.add_argument("--only", action="append", choices=sorted(SCENARIOS), help="run one scenario; repeat for more")
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
+    parser.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="give the server time to start")
     options = parser.parse_args()
     if options.list:
         for name, check in SCENARIOS.items():
             print(f"{name:24} {(check.__doc__ or '').splitlines()[0]}")
         return 0
-    host, _, port = options.server.rpartition(":")
-    return asyncio.run(run(options.only or list(SCENARIOS), Target(host or "127.0.0.1", int(port))))
+    return asyncio.run(run(options.only or list(SCENARIOS), parse_address(options.server), options.wait))
 
 
 if __name__ == "__main__":

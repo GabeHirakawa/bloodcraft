@@ -1,12 +1,19 @@
 import unittest
 import uuid
 
+from tests.players.__main__ import parse_address
 from tests.players.client import Player
 from tests.players.wire import Reader, Writer
 
 
 def vec3(x: float, y: float, z: float) -> bytes:
     return Writer().f64(x).f64(y).f64(z).bytes()
+
+
+class Addresses(unittest.TestCase):
+    def test_ipv6_hosts_lose_their_brackets(self) -> None:
+        for text, host in {"[::1]:25565": "::1", "example.org:25565": "example.org", ":25565": "127.0.0.1"}.items():
+            self.assertEqual(parse_address(text).host, host)
 
 
 class Entities(unittest.TestCase):

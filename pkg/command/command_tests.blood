@@ -1,0 +1,166 @@
+/// Expected messages and places of errors were read off Mojang's 26.4.1 server.
+namespace command
+
+priv fn sample() -> Tree {
+    let tree = Tree.new()
+    tree.add(0, 2, "gamemode <gamemode:gamemode> [<target:players>]")
+    tree.add(1, 2, "setblock <pos:block_pos> <block:block_state> [{destroy|keep|replace|strict}]")
+    tree.add(2, 2, "teleport <location:vec3>")
+    tree.add(3, 2, "teleport <destination:entity>")
+    tree.add(4, 2, "teleport <targets:entities> <location:vec3> [<rotation:rotation>]")
+    tree.add(5, 2, "teleport <targets:entities> <destination:entity>")
+    tree.add(6, 2, "tp -> teleport")
+    tree.add(7, 2, "execute as <targets:entities> -> execute")
+    tree.add(8, 2, "execute run -> /")
+    tree.add(9, 2, "gamerule random_tick_speed [<value:int(0..)>]")
+    tree.add(10, 2, "time set <time:time(0..)>")
+    tree.add(11, 2, "time set <timemarker:id?>")
+    tree.add(12, 0, "msg <targets:players> <message:message>")
+    tree.add(13, 3, "op <targets:profiles?>")
+    tree.add(14, 2, "gamerule pvp [<value:bool>]")
+    tree.add(15, 2, "execute if entity <entities:entities> [-> execute]")
+    tree
+}
+
+/// What a player with permission level 2 is told about a line: the key, then where it goes wrong.
+priv fn trouble(line: str) -> (str, u64) {
+    let error = SyntaxError { reason: protocol.Text.literal("nothing"), at: 999 }
+    match (try sample().parse(line, 2)) {
+        .Ok(_) => (),
+        .Err(e) => { error = e }
+    }
+    (error.reason.plain { key, _args => key.clone() }, error.at)
+}
+
+test "errors have vanilla's reason and place" {
+    assert trouble("foo") == ("command.unknown.command", 0)
+    assert trouble("gamemode") == ("command.unknown.command", 8)
+    assert trouble("gamemode foo") == ("argument.gamemode.invalid", 12)
+    assert trouble("gamemode creative @e") == ("argument.player.entities", 0)
+    assert trouble("gamemode creative @a[") == ("argument.entity.options.unterminated", 21)
+    assert trouble("gamemode creative @x") == ("argument.entity.selector.unknown", 19)
+    assert trouble("gamemode creative @s extra") == ("command.unknown.argument", 21)
+    assert trouble("gamerule random_tick_speed -1") == ("argument.integer.low", 27)
+    assert trouble("gamerule random_tick_speed x") == ("parsing.int.expected", 27)
+    assert trouble("gamerule pvp maybe") == ("parsing.bool.invalid", 13)
+    assert trouble("tp 0 100 ^1") == ("command.unknown.argument", 5)
+    assert trouble("setblock ~ ~3 ~ foo") == ("argument.block.id.invalid", 16)
+    assert trouble("setblock ~ ~3 ~ oak_log[axis=q]") == ("argument.block.property.invalid", 29)
+    assert trouble("setblock ~ ~3 ~ oak_log[foo=q]") == ("argument.block.property.unknown", 24)
+    assert trouble("setblock ~ ~3 ~ oak_log[axis=x") == ("argument.block.property.unclosed", 30)
+    assert trouble("setblock ~ ~5 ~ oak_stairs[half=top facing=east]") == ("argument.block.property.unclosed", 36)
+    assert trouble("setblock ~ ~5 ~ oak_stairs[ half = top , facing=east, ]") == ("nothing", 999)
+    assert trouble("setblock 0.5 1 1 stone") == ("parsing.int.invalid", 9)
+}
+
+test "commands above someone's level do not exist for them" {
+    let tree = sample()
+    let line = "op Alice"
+    let stages = tree.parse(line, 3) catch { _ => assert false }
+    assert stages.len() == 1
+    assert trouble(line) == ("command.unknown.command", 0)
+}
+
+test "arguments come out as typed" {
+    let tree = sample()
+    let stages = tree.parse("setblock 1 ~2 ~ oak_log[axis=x] keep", 2) catch { _ => assert false }
+    assert stages.len() == 1
+    assert stages[0].route == 1
+    assert stages[0].said("keep")
+    let .Some(.Block(block)) = stages[0].find("block") else { assert false }
+    assert gamedata.property(block.state, "axis") == .Some("x")
+    let .Some(.Place(place)) = stages[0].find("pos") else { assert false }
+    let here = world.Vec3 { x: 10.0, y: 20.0, z: 30.0 }
+    let ahead = world.Rotation { yaw: 0.0, pitch: 0.0 }
+    assert place.resolve(here, ahead) == world.Vec3 { x: 1.0, y: 22.0, z: 30.0 }
+}
+
+test "the best of several usages wins" {
+    let tree = sample()
+    let routes: Vec<u32> = []
+    for line in ["tp 0 100 0", "tp Alice", "tp @s 1 2 3", "tp @s 1 2 3 90 10", "teleport @s Bob", "time set 5", "time set noon"] {
+        let stages = tree.parse(line, 2) catch { _ => assert false }
+        routes.push(stages[stages.len() - 1].route)
+    }
+    assert routes == [2, 3, 4, 4, 5, 10, 11]
+}
+
+test "execute gives one stage for each step" {
+    let tree = sample()
+    let stages = tree.parse("execute as @a if entity @s run execute as @e[limit=1] run tp 0 1 0", 2) catch { _ => assert false }
+    assert [stage.route for stage in stages] == [7, 15, 8, 7, 8, 2]
+    let condition = tree.parse("execute if entity @s", 2) catch { _ => assert false }
+    assert [stage.route for stage in condition] == [15]
+}
+
+test "selectors keep their options" {
+    let r = Reader.new("@e[type=!pig,distance=..5,limit=3,sort=nearest,name=\"a b\",tag=x,x=1.5] rest")
+    let s = r.selector() catch { _ => assert false }
+    assert s.who == .Entities
+    assert s.limit == .Some(3)
+    assert s.sort == .Nearest
+    assert s.x == .Some(1.5)
+    assert s.names[0].value == "a b"
+    assert s.kinds[0].not
+    let .Some(distance) = s.distance else { assert false }
+    assert distance.contains(5.0) && !distance.contains(5.1)
+    assert r.rest() == " rest"
+}
+
+test "local coordinates follow the look" {
+    let r = Reader.new("^1 ^2 ^3")
+    let place = r.place(true) catch { _ => assert false }
+    let origin = world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    // Facing south, left is east.
+    let at = place.resolve(origin, world.Rotation { yaw: 0.0, pitch: 0.0 })
+    assert (at.x - 1.0).abs() < 1e-9 && (at.y - 2.0).abs() < 1e-9 && (at.z - 3.0).abs() < 1e-9
+}
+
+test "times have units" {
+    let ticks: Vec<i32> = []
+    for text in ["7", "1.5s", "1d"] {
+        let r = Reader.new(text)
+        let value = r.argument(.Time(.Some(0))) catch { _ => assert false }
+        if value is .Integer(n) { ticks.push(n) }
+    }
+    assert ticks == [7, 30, 24000]
+}
+
+test "a client gets only what it may use" {
+    let tree = sample()
+    let nodes = tree.for_client(0)
+    // The root, msg, its targets and its message.
+    assert nodes.len() == 4
+    let packets = protocol.Packets.new()
+    packets.commands(nodes)
+    // As Mojang's server sends `msg`, apart from the numbers of the children.
+    let expected: Vec<u8> = [0, 1, 1, 1, 1, 2]
+    expected.push_str("\x03msg")
+    expected.push_bytes([2, 1, 3, 7])
+    expected.push_str("targets")
+    expected.push_bytes([12, 2, 6, 0, 7])
+    expected.push_str("message")
+    expected.push_bytes([33, 0])
+    let wire = packets.wire_view()
+    assert wire[wire.len - expected.len()..wire.len] == expected.view_of()
+}
+
+test "the server completes what only it knows" {
+    let tree = sample()
+    let .Some(found) = tree.completion("op Al", 3) else { assert false }
+    assert found.words == ["op"]
+    assert found.argument == "targets"
+    assert found.start == 3
+    assert found.typed == "Al"
+    let .Some(marker) = tree.completion("execute as @a run time set ", 2) else { assert false }
+    assert marker.argument == "timemarker"
+    assert tree.completion("gamemode ", 2) is .None
+    assert tree.completion("op Al", 2) is .None
+}
+
+test "messages split at selectors" {
+    let parts = message_parts("hi @a, mail me@home") catch { _ => assert false }
+    assert parts.len() == 3
+    let .Words(words) = parts[2] else { assert false }
+    assert words == ", mail me@home"
+}
