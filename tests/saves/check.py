@@ -4,10 +4,10 @@
 
 1. The official server generates a world, builds a few things in it and saves it.
 2. `savecheck read` loads that world, and compares its heightmaps with ours.
-3. `savecheck copy` saves it again as this server does, but leaves the light out of every other chunk.
-4. The official server opens the copy, lights those chunks, answers questions and saves the world.
+3. `savecheck copy` saves it again as this server does, but leaves the light out.
+4. The official server opens the copy, lights it, answers questions and saves the world.
 5. `savecheck compare` checks that the blocks and biomes are still the same.
-6. `savecheck light` compares the light, both the official server's and what it kept of ours.
+6. `savecheck light` compares the official server's light with ours.
 
 The jar is downloaded into WORK_DIR from Mojang and must not be committed. Needs Java 25, from
 $JAVA_HOME or the PATH.
