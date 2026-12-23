@@ -50,17 +50,19 @@ test "no monsters by day, in peace or against the rules" {
         ruled.spawn_mobs()
     }
     for game in [day, peace, ruled] {
-        assert !mobs_around(game).any { found => found.0.category() is .Monster }
+        // Only slimes do not mind the light.
+        assert !mobs_around(game).any { found => found.0.category() is .Monster && found.0 != gamedata.entity.SLIME }
     }
 }
 
 test "animals live on new land, in groups" {
     // The chunks are flat all the same, but the game believes that they are not.
     let game = two_players(true)
-    let animals = mobs_around(game)
+    let animals = mobs_around(game).filter { found => found.0.category() is .Creature }
     assert animals.len() > 10
-    for (kind, _) in animals { assert kind.category() is .Creature }
-    for entity in game.entities.list { assert entity.body.position.y == -60.0 }
+    for entity in game.entities.list {
+        assert !(entity.kind.category() is .Creature) || entity.body.position.y == -60.0
+    }
     assert mobs_around(two_players()).is_empty()
 }
 
@@ -69,4 +71,107 @@ test "mobs in chunks that are gone leave room for others" {
     for _ in 0..100 { let _ = game.spawn_mob(gamedata.entity.ZOMBIE, spot(5000.5, -60.0, 0.5), false) }
     for _ in 0..600 { game.spawn_mobs() }
     assert mobs_around(game).count({ found => found.0.category() is .Monster && found.1 <= 128.0 }) > 5
+}
+
+/// Two players on a land of layers: stone, dark water, a cave, stone, and `top` up to the level of the sea.
+priv fn filled_layers(biome: world.Biome, top: gamedata.Block, time: u64) -> Game {
+    let model = world.Chunk.empty(world.ChunkPos { x: 0, z: 0 }, world.OVERWORLD_HEIGHT, biome)
+    let depths = [(0i32, 10i32, gamedata.block.STONE), (10, 28, gamedata.block.WATER), (28, 34, gamedata.block.STONE),
+        (38, 46, gamedata.block.STONE), (46, 60, top)]
+    for (from_, to, block) in depths {
+        for y in from_..to {
+            for x in 0i32..16 {
+                for z in 0i32..16 { let _ = model.set_block(x, y, z, block.default_state()) }
+            }
+        }
+    }
+    let game = new_game(Config { compression_threshold: THRESHOLD, flat: false })
+    game.rules.set_flag(.SpawnMobs, false)
+    game.rules.set_flag(.AdvanceTime, false)
+    game.clocks[0].ticks = time
+    let messages: Vec<ToGame> = [joining(2, "Alice")]
+    for _ in 0..25 {
+        game.tick(move std.mem.replace(mut messages, []), game.age * 50)
+        for order in move std.mem.replace(mut game.work, []) {
+            let answer = if order.job is .Load { pos } {
+                let chunk = model.clone()
+                chunk.pos = pos
+                let prepared = chunks.Prepared.from_generated(move chunk)
+                ChunkAnswer { dimension: order.dimension, result: .Loaded { prepared, entities: [], portals: [] } }
+            } else {
+                do_flat_job(move order)
+            }
+            game.install_chunk(move answer)
+        }
+        for job in move std.mem.replace(mut game.disk, []) {
+            if job is .LoadPlayer { who, .. } { game.install(.PlayerLoaded { who, player: .None, advancements: .None }) }
+        }
+        messages = [says(2, .TeleportAccepted(1)), says(2, .ChunkBatchReceived(64.0))]
+    }
+    let _ = game.chunks.take_new_land()
+    game.rules.set_flag(.SpawnMobs, true)
+    game.spawn = spot(1000.5, 60.0, 0.5)
+    game.players[0].position = spot(0.5, 60.0, 0.5)
+    game
+}
+
+test "fish and squid appear near the surface, glow squid and bats down in the dark" {
+    let game = filled_layers(gamedata.biome.OCEAN, gamedata.block.WATER, 6000)
+    game.rules.set_flag(.SpawnMonsters, false)
+    for _ in 0..600 { game.spawn_mobs() }
+    let fish: u32 = 0
+    let kinds: Set<u16> = Set.new()
+    for entity in game.entities.list {
+        let there = entity.body.position
+        kinds.insert(entity.kind.id)
+        let (least, most): (f64, f64) = if entity.kind == gamedata.entity.GLOW_SQUID {
+            (10.0, 27.0)
+        } else if entity.kind == gamedata.entity.BAT {
+            (34.0, 34.0)
+        } else {
+            (50.0, 58.0)
+        }
+        assert there.y >= least && there.y <= most
+        if entity.kind.category() is .WaterAmbient {
+            fish += 1
+            assert physics.distance_squared(there, game.players[0].position) <= 64.0 * 64.0
+        }
+    }
+    for kind in [gamedata.entity.COD, gamedata.entity.SQUID, gamedata.entity.GLOW_SQUID, gamedata.entity.BAT] {
+        assert kinds.contains(kind.id)
+    }
+    // Never many more than the limit: the last group may go over it.
+    assert fish > 5 && fish < 30
+}
+
+priv fn slimes_on_grass(game: Game) -> bool {
+    game.entities.list.any { entity => entity.kind == gamedata.entity.SLIME && entity.body.position.y == 60.0 }
+}
+
+test "slimes come to swamps when the moon is full, not when it is new" {
+    let full = filled_layers(gamedata.biome.SWAMP, gamedata.block.GRASS_BLOCK, 18000)
+    let dark = filled_layers(gamedata.biome.SWAMP, gamedata.block.GRASS_BLOCK, 18000 + 4 * 24000)
+    for _ in 0..600 {
+        full.spawn_mobs()
+        dark.spawn_mobs()
+    }
+    assert slimes_on_grass(full) && !slimes_on_grass(dark)
+}
+
+test "slimes live under the same chunks as in vanilla" {
+    // Worked out with Java's own Random.
+    let known: [(i64, i32, i32, Vec<(i32, i32)>); 2] = [
+        (1, 0, 0, [(-6, 3), (-4, 1), (-3, -4), (-3, -3), (-3, 0), (-2, 2), (-2, 4), (0, 3), (2, -1), (3, 4), (5, -3),
+            (5, -1), (5, 2), (5, 5)]),
+        (-7463563512345678901, -20000, 31000, [(-20006, 31002), (-20006, 31003), (-20005, 30994), (-20005, 31000),
+            (-20004, 31003), (-20004, 31004), (-20004, 31005), (-20002, 30996), (-20002, 31002), (-20002, 31004),
+            (-20000, 31005), (-19999, 31005), (-19996, 30994), (-19995, 30998), (-19995, 31000)]),
+    ]
+    for (seed, x, z, expected) in known {
+        let found: Vec<(i32, i32)> = []
+        for i in x - 6..x + 6 {
+            for j in z - 6..z + 6 { if has_slimes(seed, world.ChunkPos { x: i, z: j }) { found.push((i, j)) } }
+        }
+        assert found == expected
+    }
 }
