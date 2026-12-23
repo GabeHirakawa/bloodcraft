@@ -6,3 +6,8 @@ entry when the pinned compiler no longer needs it.
 - The installer cannot find the latest version where the GitHub API is blocked. Pass
   `--version 0.0.19`.
 - `Vec` has no general `resize`. Use `Vec.filled(n, x)`, or `Vec.resize_u8` for bytes.
+- A constant cannot hold a slice (`view_escapes`), and a function cannot return a view into a constant.
+  `gamedata` keeps rows with index ranges into flat constant arrays, and returns copies: cloning a
+  `str` constant does not allocate.
+- A test's title lives in the same namespace as functions, so `test "rows"` clashes with `fn rows`.
+  Titles with spaces avoid this.

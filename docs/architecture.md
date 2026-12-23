@@ -13,6 +13,7 @@ A package may depend only on packages above it in this table.
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
+| `apps/datagen` | Developer tool that writes `gamedata`'s tables from extracted JSON | files | Generate blocks, items and registries |
 | `apps/probe` | Scripted client that joins a server and checks what it sees | sockets | Test the server with automated players |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
@@ -32,6 +33,23 @@ All in `pkg/world`:
 - **`Chunk`** is a column of `Section`s from the bottom of the dimension up. Each section has 4,096
   block states and 4,096 biomes in `Cells`, in y, z, x order with x fastest, which is the order that
   the protocol uses. Biomes are per block since Minecraft 26.4; older descriptions say per 4x4x4. `Cells.to_palette` gives the palette; each codec packs its own bits.
+
+## Game data
+
+`pkg/gamedata` compiles in everything the server knows about Minecraft's content. `Block`, `Item`,
+`EntityType`, `Registry` and `Tag` are small copyable handles around ids, and lookups by id or name
+do not allocate.
+
+- Use the constants where the code knows the entry: `gamedata.state.STONE` (default states),
+  `gamedata.block.STONE`, `gamedata.item.STICK`, `gamedata.entity.ZOMBIE`, `gamedata.biome.PLAINS`,
+  `gamedata.sound.BLOCK_STONE_BREAK`, `gamedata.block_tag.LOGS`.
+- `facts(state)` answers light, collision, piston and heightmap questions about a state.
+  `property` and `with_property` read and change its properties.
+- `synced_registry(i)` lists the registries to send during configuration, in order.
+
+`tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
+its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
+and rerun it.
 
 ## How the server runs
 
