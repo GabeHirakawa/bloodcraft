@@ -1,0 +1,520 @@
+/// The fight for the End: who sees it, when the dragon comes and comes back, and what is won.
+namespace bloodcraft
+
+pub struct DragonFight {
+    /// Whether the End still has to be looked at for a dragon and a portal, as in a new world.
+    is_unknown: bool = true
+    /// No dragon is alive.
+    is_won: bool = false
+    /// A dragon died here before, so there are no more eggs and less experience.
+    was_won: bool = false
+    /// How far the return of the dragon is, and the ticks since that stage began.
+    summoning: Option<Summoning> = .None
+    summoning_for: u32 = 0
+    /// The crystals around the portal that call it.
+    callers: Vec<std.Uuid> = []
+    dragon: Option<std.Uuid> = .None
+    /// The middle of the basin of the exit portal.
+    portal: Option<world.BlockPos> = .None
+    /// The places around the island that still wait for a gateway. The last comes next.
+    gateways: Vec<i32> = []
+    /// Whether they were chosen. Once all are open, none wait anymore.
+    has_gateways: bool = false
+    /// The rest is not saved. The crystals on the pillars, as of the last count.
+    crystals: u64 = 0
+    unseen_for: u32 = 0
+    counted_for: u32 = 0
+    looked_for: u32 = 0
+    /// Who sees the dragon's health, which also keeps the arena loaded.
+    viewers: Vec<u32> = []
+    health: f32 = 1.0
+    title: Option<nbt.Tag> = .None
+    holds_arena: bool = false
+    is_ready: bool = false
+}
+
+/// The stages of a dragon's return.
+@derive(Copy, Eq, Show)
+priv enum Summoning { Starts, Prepares, RaisesPillars, CallsDragon }
+
+priv const SUMMONING_NAMES: [(Summoning, str); 4] = [
+    (.Starts, "start"), (.Prepares, "preparing_to_summon_pillars"), (.RaisesPillars, "summoning_pillars")
+    (.CallsDragon, "summoning_dragon")
+]
+
+/// How many chunks around the middle belong to the arena.
+priv const ARENA: i32 = 8
+/// Where the dragon appears, and the middle of the ball around it in which players take part.
+priv const DRAGON_HOME: world.BlockPos = world.BlockPos { x: 0, y: 128, z: 0 }
+priv const ARENA_REACH: f64 = 192.0
+priv const LOOKS_EVERY: u32 = 20
+priv const COUNTS_EVERY: u32 = 100
+/// Ticks without a sign of the dragon after which it is looked for.
+priv const DRAGON_LOST: u32 = 1200
+priv const GATEWAYS: i32 = 20
+priv const GATEWAY_RING: f64 = 96.0
+priv const GATEWAY_HEIGHT: i32 = 75
+priv const GATEWAY_APPEARS: i32 = 3000
+priv const DRAGON_GROWLS: i32 = 3001
+/// Ticks for each pillar.
+priv const PILLAR_TIME: u32 = 40
+
+/// For a new game with a world's `seed`.
+pub fn DragonFight.start(mut fight: DragonFight, seed: i64) {
+    if fight.has_gateways { return }
+    fight.has_gateways = true
+    fight.gateways = [i for i in 0..GATEWAYS]
+    let random = terrain.Random.legacy(seed)
+    for i in 1..fight.gateways.len() {
+        let last = fight.gateways.len() - i
+        fight.gateways.swap(last, random.next_below((last + 1).to_i32()).to_u64())
+    }
+}
+
+pub fn DragonFight.save(fight: DragonFight) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.push("needs_state_scanning", nbt.Tag.from_bool(fight.is_unknown))
+    out.push("dragon_killed", nbt.Tag.from_bool(fight.is_won))
+    out.push("previously_killed", nbt.Tag.from_bool(fight.was_won))
+    for (stage, name) in SUMMONING_NAMES { if fight.summoning == .Some(stage) { out.push("respawn_stage", .String(name.clone())) } }
+    out.push("respawn_time", .Int(fight.summoning_for.to_i32()))
+    if fight.dragon is .Some(id) { out.push("dragon_uuid", anvil.uuid_tag(id)) }
+    if fight.portal is .Some(at) { out.push("exit_portal_location", .IntArray([at.x, at.y, at.z])) }
+    out.push("gateways", .List([nbt.Tag.Int(i) for i in fight.gateways]))
+    out.push("respawn_crystals", .List([anvil.uuid_tag(id) for id in fight.callers]))
+    out
+}
+
+pub fn DragonFight.load(saved: nbt.Compound) -> DragonFight {
+    let summoning: Option<Summoning> = .None
+    for (stage, name) in SUMMONING_NAMES { if saved.get_str_view("respawn_stage") == .Some(name) { summoning = .Some(stage) } }
+    let gateways: Vec<i32> = []
+    // Vanilla writes a list of one kind of number as an array.
+    let places: Vec<i64> = [part.to_i64() for part in saved.get_ints_view("gateways") ?? []]
+    for tag in saved.get_list_view("gateways") ?? [] { if tag.as_i64() is .Some(place) { places.push(place) } }
+    for place in places {
+        if place >= 0 && place < GATEWAYS.to_i64() && !gateways.contains(place.to_i32()) { gateways.push(place.to_i32()) }
+    }
+    let callers: Vec<std.Uuid> = []
+    for tag in saved.get_list_view("respawn_crystals") ?? [] { if uuid_in(tag) is .Some(id) { callers.push(id) } }
+    DragonFight {
+        is_unknown: saved.get_bool("needs_state_scanning") ?? true
+        is_won: saved.get_bool("dragon_killed") ?? false
+        was_won: saved.get_bool("previously_killed") ?? false
+        summoning
+        summoning_for: (saved_number(saved, "respawn_time", 0.0, 1.0e6) ?? 0.0).to_u32()
+        callers
+        dragon: saved_uuid(saved, "dragon_uuid")
+        portal: block_in(saved, "exit_portal_location")
+        gateways
+        has_gateways: saved.get_view("gateways") is .Some(_)
+    }
+}
+
+/// A tick of the fight. The game is in the End.
+pub fn Game.tick_fight(mut game: Game) {
+    if game.fight.looked_for == 0 { game.look_for_fighters() }
+    game.fight.looked_for = (game.fight.looked_for + 1) % LOOKS_EVERY
+    if game.fight.viewers.is_empty() {
+        game.release_arena()
+        return
+    }
+    if !game.holds_arena() { return }
+    if game.fight.is_unknown {
+        game.survey_end()
+        game.fight.is_unknown = false
+    }
+    if game.fight.summoning is .Some(stage) && !game.summon(stage) { return }
+    if game.fight.is_won { return }
+    game.fight.unseen_for += 1
+    if game.fight.dragon is .None || game.fight.unseen_for >= DRAGON_LOST {
+        game.fight.unseen_for = 0
+        if game.any_dragon() is .Some(id) { game.fight.dragon = .Some(id) } else { game.bring_dragon() }
+    }
+    game.fight.counted_for += 1
+    if game.fight.counted_for >= COUNTS_EVERY { game.count_crystals() }
+}
+
+/// Shows the dragon's health to those who are near, and hides it from the rest.
+priv fn Game.look_for_fighters(mut game: Game) {
+    let middle = physics.corner(DRAGON_HOME)
+    let look = game.dragon_bar()
+    let viewers: Vec<u32> = []
+    for player in mut game.players {
+        let is_near = player.is_here && !player.leaving && !player.vitals.life.is_dead()
+            && physics.distance_squared(player.position, middle) <= ARENA_REACH * ARENA_REACH
+        let sees = game.fight.viewers.contains(player.entity)
+        if is_near { viewers.push(player.entity) }
+        if is_near == sees || game.fight.is_won { continue }
+        if is_near { player.out.add_boss_bar(dragon_bar_id(), look) } else { player.out.remove_boss_bar(dragon_bar_id()) }
+    }
+    game.fight.viewers = viewers
+}
+
+priv fn dragon_bar_id() -> std.Uuid { protocol.offline_id("the dragon's health") }
+
+priv fn Game.dragon_bar(game: Game) -> protocol.BarLook {
+    let title = protocol.Text.translated("entity.minecraft.ender_dragon")
+    if game.fight.title is .Some(name) { title = protocol.Text.saved(name) }
+    protocol.BarLook {
+        title: title.to_nbt(), filled: game.fight.health, color: .Pink, style: .Whole, has_music: true, has_fog: true
+    }
+}
+
+priv fn Game.tell_fighters(mut game: Game, packets: protocol.Packets) {
+    for player in mut game.players {
+        if game.fight.viewers.contains(player.entity) { player.out.append(packets) }
+    }
+}
+
+/// Whether the fight goes on or is over, which shows or hides the bar.
+priv fn Game.settle_fight(mut game: Game, is_won: bool) {
+    if game.fight.is_won == is_won { return }
+    game.fight.is_won = is_won
+    let packets = game.packets()
+    if is_won { packets.remove_boss_bar(dragon_bar_id()) } else { packets.add_boss_bar(dragon_bar_id(), game.dragon_bar()) }
+    game.tell_fighters(packets)
+}
+
+priv fn arena() -> Vec<world.ChunkPos> {
+    let chunks: Vec<world.ChunkPos> = []
+    for x in -ARENA..ARENA + 1 { for z in -ARENA..ARENA + 1 { chunks.push(world.ChunkPos { x, z }) } }
+    chunks
+}
+
+/// Keeps the arena loaded. Answers whether all of it is there.
+priv fn Game.holds_arena(mut game: Game) -> bool {
+    if !game.fight.holds_arena {
+        for chunk in arena() {
+            game.chunks.want(chunk)
+            game.chunks.load(chunk)
+        }
+        game.fight.holds_arena = true
+    }
+    if !game.fight.is_ready && arena().all({ chunk => game.chunks.is_ready(chunk) }) {
+        // Else a dragon that was just loaded would go unnoticed.
+        game.wake_entities()
+        game.fight.is_ready = true
+    }
+    game.fight.is_ready
+}
+
+priv fn Game.release_arena(mut game: Game) {
+    if !game.fight.holds_arena { return }
+    for chunk in arena() { game.chunks.release(chunk) }
+    game.fight.holds_arena = false
+    game.fight.is_ready = false
+}
+
+/// Finds out how the fight stands in an End that says nothing about it.
+priv fn Game.survey_end(mut game: Game) {
+    let portal = game.find_exit_portal()
+    let is_open = portal is .Some(at)
+        && game.chunks.block(world.BlockPos { x: at.x + 1, ..at }) == .Some(gamedata.state.END_PORTAL)
+    game.fight.was_won = is_open
+    if portal is .None { game.build_exit_portal(false) }
+    let dragon = game.any_dragon()
+    // A dragon without an open portal is one from an old fight.
+    if !is_open && dragon is .Some(uuid) {
+        if game.with_uuid(.Some(uuid)) is .Some(id) { game.remove_entity(id) }
+        dragon = .None
+    }
+    game.fight.dragon = dragon
+    game.settle_fight(is_open && dragon is .None)
+}
+
+priv fn Game.any_dragon(game: Game) -> Option<std.Uuid> {
+    for dragon in game.entities.dragons {
+        if game.entities.find(dragon.id) is .Some(at) { return .Some(game.entities.list[at].uuid) }
+    }
+    .None
+}
+
+priv fn Game.bring_dragon(mut game: Game) {
+    let .Some(id) = game.spawn_mob(gamedata.entity.ENDER_DRAGON, physics.corner(DRAGON_HOME)) else { return }
+    let .Some(at) = game.entities.find(id) else { return }
+    game.fight.dragon = .Some(game.entities.list[at].uuid)
+    if game.entities.dragon(id) is .Some(nth) { game.start_phase(nth, .HoldingPattern) }
+}
+
+/// The columns of the pillars, with everything above and below.
+pub fn Game.count_crystals(mut game: Game) {
+    game.fight.counted_for = 0
+    game.fight.crystals = 0
+    for pillar in terrain.end_pillars(game.config.world_seed) {
+        game.fight.crystals += game.entities.crystals_in(column_of(pillar)).len()
+    }
+}
+
+priv fn column_of(pillar: terrain.EndPillar) -> gamedata.Box {
+    let (x, z, reach) = (pillar.x.to_f64(), pillar.z.to_f64(), pillar.radius.to_f64())
+    gamedata.Box {
+        min: .{ x: x - reach, y: -2048.0, z: z - reach }
+        max: .{ x: x + reach, y: 2048.0, z: z + reach }
+    }
+}
+
+/// Whether this is the dragon that everyone fights.
+pub fn Game.has_fight(game: Game, me: Me) -> bool {
+    game.here is .End && game.fight.dragon == .Some(game.entities.list[me.at].uuid)
+}
+
+/// How many crystals protect a dragon.
+pub fn Game.crystals_for(game: Game, me: Me) -> u64 { if game.has_fight(me) { game.fight.crystals } else { 0 } }
+
+pub fn Game.is_first_win(game: Game, me: Me) -> bool { game.has_fight(me) && !game.fight.was_won }
+
+/// Shows how the dragon is doing.
+pub fn Game.watch_dragon(mut game: Game, me: Me) {
+    if !game.has_fight(me) { return }
+    game.fight.unseen_for = 0
+    let life = game.entities.mobs[me.slot].life
+    let health = std.f32.clamp(life.health / life.most_health, 0.0, 1.0)
+    let title = game.entities.list[me.at].name.clone()
+    let packets = game.packets()
+    if title is .Some(_) && title != game.fight.title {
+        game.fight.title = title
+        packets.title_boss_bar(dragon_bar_id(), game.dragon_bar())
+    }
+    if health != game.fight.health {
+        game.fight.health = health
+        packets.fill_boss_bar(dragon_bar_id(), game.dragon_bar())
+    }
+    if !game.fight.is_won && !packets.is_empty() { game.tell_fighters(packets) }
+}
+
+/// The dragon is dead: the way home opens, a gateway appears, and the first time there is an egg.
+pub fn Game.win_fight(mut game: Game, me: Me) {
+    if !game.has_fight(me) { return }
+    game.fight.health = 0.0
+    game.settle_fight(true)
+    game.build_exit_portal(true)
+    game.open_gateway()
+    if !game.fight.was_won { let _ = game.change_block(game.dragon_perch(.MotionBlocking), gamedata.state.DRAGON_EGG) }
+    game.fight.was_won = true
+}
+
+/// The next of the gateways to the outer islands.
+priv fn Game.open_gateway(mut game: Game) {
+    let place = game.fight.gateways.pop() ?? return
+    let angle = 2.0 * (-std.f64.PI + std.f64.PI / GATEWAYS.to_f64() * place.to_f64())
+    let at = world.BlockPos {
+        x: (GATEWAY_RING * angle.cos()).floor().to_i32(), y: GATEWAY_HEIGHT, z: (GATEWAY_RING * angle.sin()).floor().to_i32()
+    }
+    game.show_level_event(GATEWAY_APPEARS, at, 0)
+    for (pos, state) in terrain.end_gateway(at) { let _ = game.change_block(pos, state) }
+}
+
+/// The highest exit portal in the middle of the End, open or not, by the middle of its basin.
+priv fn Game.find_exit_portal(mut game: Game) -> Option<world.BlockPos> {
+    let top = game.dragon_perch(.MotionBlocking).y
+    for y in game.here.height().min_y()..top + 1 {
+        let at = world.BlockPos { x: 0, y: top - (y - game.here.height().min_y()), z: 0 }
+        if !game.is_exit_portal(at) { continue }
+        if game.fight.portal is .None { game.fight.portal = .Some(at) }
+        return .Some(at)
+    }
+    .None
+}
+
+/// The bedrock of an exit portal, seen from the middle of its basin.
+priv fn exit_portal_bones() -> Vec<world.BlockPos> {
+    let bones: Vec<world.BlockPos> = [world.BlockPos { x: 0, y, z: 0 } for y in 0i32..4]
+    for x in -3..4i32 {
+        for z in -3..4i32 {
+            let far = x * x + z * z
+            if far > 6 && far <= 10 { bones.push(world.BlockPos { x, y: 0, z }) }
+            if far <= 5 { bones.push(world.BlockPos { x, y: -1, z }) }
+        }
+    }
+    bones
+}
+
+pub fn Game.is_exit_portal(game: Game, at: world.BlockPos) -> bool {
+    exit_portal_bones().all { bone =>
+        let pos = world.BlockPos { x: at.x + bone.x, y: at.y + bone.y, z: at.z + bone.z }
+        game.chunks.block(pos) == .Some(gamedata.state.BEDROCK)
+    }
+}
+
+/// Builds the exit portal, or opens or closes the one that is there. What was in the way of an open one
+/// drops.
+priv fn Game.build_exit_portal(mut game: Game, is_open: bool) {
+    let low = game.here.height().min_y()
+    let at = game.fight.portal ?? {
+        let ground = game.dragon_perch().y - 1
+        while ground > 63 && game.chunks.block(.{ x: 0, y: ground, z: 0 }) == .Some(gamedata.state.BEDROCK) { ground -= 1 }
+        world.BlockPos { x: 0, y: std.num.max(low + 1, ground), z: 0 }
+    }
+    game.fight.portal = .Some(at)
+    for (pos, state) in terrain.end_podium(at, is_open) {
+        if game.chunks.block(pos) == .Some(state) { continue }
+        if is_open && state != gamedata.state.BEDROCK { let _ = game.destroy_block(pos, true) }
+        let _ = game.change_block(pos, state)
+    }
+}
+
+/// Someone broke a crystal in the End, which the dragon notices.
+pub fn Game.lose_crystal(mut game: Game, at: u64, by: Option<u32>) {
+    let Entity { id, uuid, body, .. } = game.entities.list[at]
+    if game.fight.summoning is .Some(_) && game.fight.callers.contains(uuid) {
+        game.stop_summoning()
+        return
+    }
+    game.count_crystals()
+    let .Some(dragon) = game.with_uuid(game.fight.dragon) else { return }
+    let .Some(place) = game.entities.find(dragon) else { return }
+    let .Some(me) = game.mob_at(place) else { return }
+    let is_player = by is .Some(someone) && game.find_player(someone) is .Some(_)
+    let blamed: Option<u32> = if is_player {
+        by
+    } else if game.nearest_prey(body.position) is .Some(who) {
+        .Some(game.players[who].entity)
+    } else {
+        .None
+    }
+    game.anger_dragon(me, id, blamed)
+}
+
+/// Brings the dragon back if there is a crystal on each side of the exit portal.
+pub fn Game.call_dragon(mut game: Game) {
+    if !game.fight.is_won || game.fight.summoning is .Some(_) { return }
+    if game.fight.portal is .None && game.find_exit_portal() is .None { game.build_exit_portal(true) }
+    let .Some(middle) = game.fight.portal else { return }
+    let callers: Vec<std.Uuid> = []
+    for face in world.HORIZONTAL_FACES {
+        let pos = middle.neighbor(.Up)
+        for _ in 0..3 { pos = pos.neighbor(face) }
+        let corner = physics.corner(pos)
+        let box = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+        let found = game.entities.crystals_in(box)
+        if found.is_empty() { return }
+        for at in found { callers.push(game.entities.list[at].uuid) }
+    }
+    while game.find_exit_portal() is .Some(old) {
+        for y in -1..4i32 {
+            for x in -3..4i32 {
+                for z in -3..4i32 {
+                    let pos = world.BlockPos { x: old.x + x, y: old.y + y, z: old.z + z }
+                    let state = game.chunks.block(pos)
+                    if state == .Some(gamedata.state.BEDROCK) || state == .Some(gamedata.state.END_PORTAL) {
+                        let _ = game.change_block(pos, gamedata.state.END_STONE)
+                    }
+                }
+            }
+        }
+        // Outside the world nothing changes, and the search would never end.
+        if game.is_exit_portal(old) { break }
+    }
+    game.build_exit_portal(false)
+    game.fight.callers = callers
+    game.start_stage(.Starts)
+}
+
+pub fn Game.start_stage(mut game: Game, stage: Summoning) {
+    game.fight.summoning = .Some(stage)
+    game.fight.summoning_for = 0
+}
+
+/// The places in the list of the crystals that call the dragon.
+priv fn Game.callers(game: Game) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for uuid in game.fight.callers {
+        let .Some(id) = game.with_uuid(.Some(uuid)) else { continue }
+        if game.entities.find(id) is .Some(at) { found.push(at) }
+    }
+    found
+}
+
+priv fn Game.stop_summoning(mut game: Game) {
+    game.fight.summoning = .None
+    game.fight.summoning_for = 0
+    game.calm_crystals()
+    game.build_exit_portal(true)
+}
+
+/// The crystals on the pillars are like any others again.
+priv fn Game.calm_crystals(mut game: Game) {
+    for pillar in terrain.end_pillars(game.config.world_seed) {
+        for at in game.entities.crystals_in(column_of(pillar)) {
+            game.aim_crystal(at, .None)
+            if game.entities.list[at].what is .Crystal(crystal) {
+                game.entities.list[at].what = .Crystal(Crystal { is_protected: false, ..crystal })
+            }
+        }
+    }
+}
+
+/// A tick of the dragon's return. False if that is off, because the crystals are gone.
+priv fn Game.summon(mut game: Game, stage: Summoning) -> bool {
+    let callers = game.callers()
+    if callers.is_empty() {
+        game.stop_summoning()
+        return false
+    }
+    let ticks = game.fight.summoning_for
+    game.fight.summoning_for += 1
+    match stage {
+        .Starts => {
+            for at in callers { game.aim_crystal(at, .Some(DRAGON_HOME)) }
+            game.start_stage(.Prepares)
+        }
+        .Prepares => if ticks >= 100 {
+            game.start_stage(.RaisesPillars)
+        } else if ticks == 0 || ticks >= 50 && ticks <= 52 || ticks >= 95 {
+            game.show_level_event(DRAGON_GROWLS, DRAGON_HOME, 0)
+        },
+        .RaisesPillars => {
+            let pillars = terrain.end_pillars(game.config.world_seed)
+            let nth = (ticks / PILLAR_TIME).to_u64()
+            if nth >= pillars.len() {
+                game.start_stage(.CallsDragon)
+            } else if ticks % PILLAR_TIME == 0 {
+                for at in callers { game.aim_crystal(at, .Some(pillars[nth].top())) }
+            } else if ticks % PILLAR_TIME == PILLAR_TIME - 1 {
+                game.raise_pillar(pillars[nth])
+            }
+        }
+        .CallsDragon => if ticks >= 100 {
+            game.fight.summoning = .None
+            game.fight.summoning_for = 0
+            game.fight.health = 1.0
+            game.settle_fight(false)
+            game.bring_dragon()
+            game.calm_crystals()
+            for at in callers {
+                let Entity { id, body, .. } = game.entities.list[at]
+                game.entities.list[at].gone = true
+                game.explode(Blast {
+                    at: body.position, power: CRYSTAL_POWER, kind: .Crystal, source: .Some(id), spares_blocks: true
+                })
+            }
+        } else if ticks == 0 {
+            for at in callers { game.aim_crystal(at, .Some(DRAGON_HOME)) }
+        } else if ticks < 5 || ticks >= 80 {
+            game.show_level_event(DRAGON_GROWLS, DRAGON_HOME, 0)
+        },
+    }
+    true
+}
+
+/// Clears the place of a pillar with a bang and puts a new one there, with a crystal that nobody can break
+/// yet.
+priv fn Game.raise_pillar(mut game: Game, pillar: terrain.EndPillar) {
+    for y in pillar.height - 10..pillar.height + 11 {
+        for x in pillar.x - 10..pillar.x + 11 {
+            for z in pillar.z - 10..pillar.z + 11 {
+                let pos = world.BlockPos { x, y, z }
+                if game.chunks.block(pos) is .Some(state) && !state.is_air() { let _ = game.change_block(pos, world.AIR) }
+            }
+        }
+    }
+    let middle = bottom_center(pillar.top().neighbor(.Down))
+    game.explode(Blast { at: middle, power: 5.0, kind: .Crystal })
+    for (pos, state) in pillar.blocks(game.here.height().min_y()) {
+        if game.chunks.block(pos) != .Some(state) { let _ = game.change_block(pos, state) }
+    }
+    let _ = game.add_entity(gamedata.entity.END_CRYSTAL, bottom_center(pillar.top()), physics.ZERO, .Crystal(Crystal {
+        beam: .Some(DRAGON_HOME), is_protected: true
+    }))
+}

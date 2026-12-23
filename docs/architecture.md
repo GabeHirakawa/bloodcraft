@@ -609,3 +609,15 @@ Each system has a file of its own and touches the shared ones with a line or two
 - An End gateway is a journey within the End. Its exit is searched for once and saved in its block entity.
 - `player.in_credits` means that they watch the end of the game: they are in no dimension until their
   client asks to come back, and `is_here` is false.
+
+### The dragon fight
+
+- `DragonFight` is what the End knows about its fight: whether the dragon was beaten, where the exit portal
+  is, which gateways are left to open, and how far a summoning has come. It is saved as vanilla does, in
+  `minecraft:ender_dragon_fight`. A world without it is searched for a portal and a dragon first.
+- The dragon is a mob without the usual mind and legs: `Dragon` in `game.entities.dragons` has its phase,
+  its target and the crystal that heals it. `dragon_phases.blood` decides, `dragon.blood` moves and bites.
+- Players hit its parts, not the dragon. Each has an entity id after the dragon's own, which nothing else may
+  use. `Game.kind_of` and `Game.target_box` know them.
+- Terrain says where the pillars, the portal and the gateways are (`pkg/terrain/end.blood`), so what a
+  summoning builds equals what the world began with.
