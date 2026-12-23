@@ -853,7 +853,10 @@ async def full_chests_give_a_signal(target: Target) -> None:
         await _clear(player)
         x, ground, z = await _clearing(player)
         await _fly_to(player, x + 0.5, ground + 3, z + 1.5)
+        # Sneaking keeps it from joining a chest that an earlier scenario left.
+        player.sneak(True)
         chest = await _put(player, "chest", (x - 1, ground, z))
+        player.sneak(False)
         lamp = await _put(player, "redstone_lamp", (x + 1, ground, z))
         # It reads what is behind it as seen by who places it, so look east.
         player.look(-90, 0)
