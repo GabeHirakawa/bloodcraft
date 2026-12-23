@@ -1,0 +1,190 @@
+/// Stopping boxes at blocks.
+namespace physics
+
+/// Where physics reads the world.
+pub trait Blocks {
+    /// The block at `pos`, or `.None` where nothing is loaded, which does not stop anything.
+    fn state_at(blocks: Self, pos: world.BlockPos) -> Option<world.BlockState>
+}
+
+/// Something that moves and is stopped by blocks.
+@derive(Copy, Eq, Show)
+pub struct Body {
+    /// The middle of its feet.
+    pub position: world.Vec3
+    /// In blocks per tick.
+    pub velocity: world.Vec3
+    pub width: f64
+    pub height: f64
+    /// The highest ledge that it walks up without a jump.
+    pub step_height: f64
+    pub on_ground: bool
+    /// Whether the last move ran into something, sideways and up or down.
+    pub hit_side: bool
+    pub hit_vertically: bool
+}
+
+pub fn Body.at(position: world.Vec3, width: f64, height: f64) -> Body {
+    Body {
+        position
+        velocity: ZERO
+        width
+        height
+        step_height: 0.0
+        on_ground: false
+        hit_side: false
+        hit_vertically: false
+    }
+}
+
+pub fn Body.bounds(body: Body) -> gamedata.Box { box_at(body.position, body.width, body.height) }
+
+/// Moves the body by its velocity as far as the blocks allow, stops it on the axes where it ran into
+/// one, and applies what soul sand and the like do to speed.
+pub fn Body.advance<B: Blocks>(mut body: Body, blocks: B) {
+    let wanted = body.velocity
+    let moved = reach(blocks, body.bounds(), wanted, body.step_height, body.on_ground)
+    body.position = add(body.position, moved)
+    let hit_x = (wanted.x - moved.x).abs() >= HIT_TOLERANCE
+    let hit_z = (wanted.z - moved.z).abs() >= HIT_TOLERANCE
+    body.hit_side = hit_x || hit_z
+    if wanted.y != 0.0 {
+        body.hit_vertically = wanted.y != moved.y
+        body.on_ground = body.hit_vertically && wanted.y < 0.0
+    }
+    if hit_x { body.velocity.x = 0.0 }
+    if hit_z { body.velocity.z = 0.0 }
+    if body.hit_vertically && wanted.y != 0.0 { body.velocity.y = 0.0 }
+    let slow = body.speed_factor(blocks)
+    body.velocity.x *= slow
+    body.velocity.z *= slow
+}
+
+/// Vanilla compares positions as 32-bit numbers with this much slack.
+priv const HIT_TOLERANCE: f64 = 0.00001
+
+/// How far a box can really go when it wants to go `wanted`. Ledges up to `step_height` do not stop
+/// one that stands or lands on the ground.
+pub fn reach<B: Blocks>(
+    blocks: B,
+    box: gamedata.Box,
+    wanted: world.Vec3,
+    step_height: f64,
+    on_ground: bool,
+) -> world.Vec3 {
+    if wanted == ZERO { return ZERO }
+    let obstacles: Vec<gamedata.Box> = []
+    push_obstacles(blocks, swept(box, wanted), mut obstacles)
+    let direct = slide(obstacles, box, wanted)
+    let blocked_side = direct.x != wanted.x || direct.z != wanted.z
+    let lands = direct.y != wanted.y && wanted.y < 0.0
+    if step_height <= 0.0 || !blocked_side || !(lands || on_ground) { return direct }
+
+    let ground = if lands { shifted(box, world.Vec3 { x: 0.0, y: direct.y, z: 0.0 }) } else { box }
+    let space = swept(ground, world.Vec3 { x: wanted.x, y: step_height, z: wanted.z })
+    if !lands { space.min.y -= 0.00001 }
+    obstacles.clear()
+    push_obstacles(blocks, space, mut obstacles)
+    // Every edge within reach may be the top of a step. The lowest that helps wins.
+    let heights: Vec<f64> = []
+    for obstacle in obstacles {
+        for edge in [obstacle.min.y, obstacle.max.y] {
+            let height = edge - ground.min.y
+            if height >= 0.0 && height <= step_height && height != direct.y { heights.push(height) }
+        }
+    }
+    heights.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    for height in heights {
+        let stepped = slide(obstacles, ground, world.Vec3 { x: wanted.x, y: height, z: wanted.z })
+        if stepped.x * stepped.x + stepped.z * stepped.z > direct.x * direct.x + direct.z * direct.z {
+            return world.Vec3 { y: stepped.y + ground.min.y - box.min.y, ..stepped }
+        }
+    }
+    direct
+}
+
+/// Whether nothing solid is inside the box.
+pub fn is_free<B: Blocks>(blocks: B, box: gamedata.Box) -> bool {
+    let obstacles: Vec<gamedata.Box> = []
+    push_obstacles(blocks, inflated(box, world.Vec3 { x: -EPSILON, y: -EPSILON, z: -EPSILON }), mut obstacles)
+    obstacles.is_empty()
+}
+
+/// Adds the solid parts of all blocks that overlap `space`.
+priv fn push_obstacles<B: Blocks>(blocks: B, space: gamedata.Box, mut out: Vec<gamedata.Box>) {
+    let low = space.min.block()
+    let high = space.max.block()
+    // Fences and walls stand half a block higher than their own block.
+    for y in low.y - 1..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let .Some(state) = blocks.state_at(pos) else { continue }
+                if state.is_air() { continue }
+                let shape = gamedata.facts(state).collision
+                for i in 0..shape.len() {
+                    let part = shifted(shape.box_at(i), corner(pos))
+                    if overlaps(part, space) { out.push(part) }
+                }
+            }
+        }
+    }
+}
+
+/// Goes up or down first, then along the longer way, and stops at obstacles on each axis alone.
+priv fn slide(obstacles: [gamedata.Box], start: gamedata.Box, wanted: world.Vec3) -> world.Vec3 {
+    let box = start
+    let y = stop(obstacles, box, .Y, wanted.y)
+    box = shifted(box, world.Vec3 { x: 0.0, y, z: 0.0 })
+    if wanted.x.abs() < wanted.z.abs() {
+        let z = stop(obstacles, box, .Z, wanted.z)
+        box = shifted(box, world.Vec3 { x: 0.0, y: 0.0, z })
+        return world.Vec3 { x: stop(obstacles, box, .X, wanted.x), y, z }
+    }
+    let x = stop(obstacles, box, .X, wanted.x)
+    box = shifted(box, world.Vec3 { x, y: 0.0, z: 0.0 })
+    world.Vec3 { x, y, z: stop(obstacles, box, .Z, wanted.z) }
+}
+
+@derive(Copy)
+priv enum Axis { X, Y, Z }
+
+/// How far `box` gets along one axis.
+priv fn stop(obstacles: [gamedata.Box], box: gamedata.Box, axis: Axis, wanted: f64) -> f64 {
+    let left = wanted
+    for obstacle in obstacles {
+        if left.abs() < EPSILON { return 0.0 }
+        let beside = match axis {
+            .X => within_y(obstacle, box) && within_z(obstacle, box),
+            .Y => within_x(obstacle, box) && within_z(obstacle, box),
+            .Z => within_x(obstacle, box) && within_y(obstacle, box),
+        }
+        if !beside { continue }
+        let (near, far, low, high) = match axis {
+            .X => (obstacle.min.x, obstacle.max.x, box.min.x, box.max.x),
+            .Y => (obstacle.min.y, obstacle.max.y, box.min.y, box.max.y),
+            .Z => (obstacle.min.z, obstacle.max.z, box.min.z, box.max.z),
+        }
+        // An obstacle that the box is already in lets it out.
+        if left > 0.0 {
+            let gap = near - high
+            if gap >= -EPSILON { left = std.f64.min(left, gap) }
+        } else {
+            let gap = far - low
+            if gap <= EPSILON { left = std.f64.max(left, gap) }
+        }
+    }
+    left
+}
+
+priv fn within_x(a: gamedata.Box, b: gamedata.Box) -> bool {
+    a.min.x < b.max.x - EPSILON && a.max.x > b.min.x + EPSILON
+}
+
+priv fn within_y(a: gamedata.Box, b: gamedata.Box) -> bool {
+    a.min.y < b.max.y - EPSILON && a.max.y > b.min.y + EPSILON
+}
+
+priv fn within_z(a: gamedata.Box, b: gamedata.Box) -> bool {
+    a.min.z < b.max.z - EPSILON && a.max.z > b.min.z + EPSILON
+}

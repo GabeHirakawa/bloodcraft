@@ -201,6 +201,28 @@ async def block_changes(target: Target) -> None:
 
 
 @scenario
+async def dropped_items(target: Target) -> None:
+    """A thrown stack flies, lands and lies where everyone sees it, until someone walks over it."""
+    async with target.player("catcher") as catcher:
+        async with target.player("thrower") as thrower:
+            assert thrower.position is not None
+            x, y, z = thrower.position
+            find = lambda: next((e for e in catcher.entities.values() if e.kind == protocol.ITEM_ENTITY and e.stack), None)
+            thrower.throw(protocol.ITEMS["stone"], 5)
+            item = await catcher.wait_for(find, "the thrown item to appear")
+            expect(item.stack == (5, protocol.ITEMS["stone"]), f"the item shows as {item.stack}")
+            # Yaw 0 looks along z. Flat ground, no water: the throw lands two to four blocks ahead.
+            await catcher.wait_for(lambda: item.position[1] <= y + 0.01, "the item to land")
+            await catcher.settle(2.5)  # It slides a little, and nobody may take it for two seconds.
+            landed = item.position
+            print(f"  the item landed {landed[0] - x:+.2f}, {landed[1] - y:+.2f}, {landed[2] - z:+.2f} from the thrower")
+            await catcher.walk_to(landed[0], y, landed[2])
+            await thrower.wait_for(lambda: thrower.pickups, "the pickup")
+            expect(thrower.pickups[0] == (item.id, catcher.entity_id, 5), f"the pickup shows as {thrower.pickups[0]}")
+            await thrower.wait_for(lambda: item.id not in thrower.entities, "the item to vanish")
+
+
+@scenario
 async def stays_connected(target: Target) -> None:
     """An idle player is kept alive for longer than a server's time-out."""
     async with target.player("idle") as player:
