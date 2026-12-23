@@ -1,0 +1,154 @@
+/// Tools for structures that the game builds block by block, such as mineshafts.
+namespace terrain
+
+/// One room or corridor of a structure and what may be changed for it. Places are counted from its
+/// corner, as seen by someone who comes in at the front.
+pub struct Site {
+    bounds: Bounds
+    /// Which way leads in. Without it, places are those of the world.
+    facing: Option<world.Face>
+    stance: Stance
+    /// The chunk that is being decorated.
+    chunk: Bounds
+    /// Blocks of the structure itself, which stay.
+    kept: Vec<gamedata.Block>
+}
+
+pub fn Site.new(bounds: Bounds, facing: Option<world.Face>, chunk: Bounds, move kept: Vec<gamedata.Block>) -> Site {
+    // Vanilla draws them for a front that faces north, and mirrors them for the south and west.
+    let stance = match facing {
+        .Some(.South) => Stance { mirror: .LeftRight }
+        .Some(.West) => Stance { mirror: .LeftRight, turn: .Right }
+        .Some(.East) => Stance { turn: .Right }
+        _ => Stance {}
+    }
+    Site { bounds, facing, stance, chunk, kept: move kept }
+}
+
+pub fn Site.place(s: Site, x: i32, y: i32, z: i32) -> world.BlockPos {
+    let (low, high) = (s.bounds.min, s.bounds.max)
+    let .Some(facing) = s.facing else { return world.BlockPos { x, y, z } }
+    match facing {
+        .South => world.BlockPos { x: low.x + x, y: low.y + y, z: low.z + z }
+        .West => world.BlockPos { x: high.x - z, y: low.y + y, z: low.z + x }
+        .East => world.BlockPos { x: low.x + z, y: low.y + y, z: low.z + x }
+        _ => world.BlockPos { x: low.x + x, y: low.y + y, z: high.z - z }
+    }
+}
+
+/// The block at a place of the building. Air in other chunks.
+pub fn Site.block(s: Site, land: Region, x: i32, y: i32, z: i32) -> u16 {
+    let at = s.place(x, y, z)
+    if s.chunk.contains(at) { land.block(at) } else { AIR }
+}
+
+pub fn Site.is_air(s: Site, land: Region, x: i32, y: i32, z: i32) -> bool {
+    gamedata.facts(world.BlockState { id: s.block(land, x, y, z) }).has(.Air)
+}
+
+/// Whether there is ground above the place, or was before any decoration.
+pub fn Site.is_inside(s: Site, land: Region, x: i32, y: i32, z: i32) -> bool {
+    let above = s.place(x, y + 1, z)
+    s.chunk.contains(above) && above.y < land.height_of(.Before { map: .OceanFloor }, above.x, above.z)
+}
+
+/// Puts a block in its place, turned as the building is.
+pub fn Site.put(s: Site, mut land: Region, state: world.BlockState, x: i32, y: i32, z: i32) {
+    s.put_turned(mut land, s.stance.move_state(state.id), s.place(x, y, z))
+}
+
+pub fn Site.put_some(s: Site, mut land: Region, mut r: Random, chance: f32, state: world.BlockState, x: i32, y: i32, z: i32) {
+    if r.next_f32() < chance { s.put(mut land, state, x, y, z) }
+}
+
+pub fn Site.put_turned(s: Site, mut land: Region, state: u16, at: world.BlockPos) {
+    if !s.chunk.contains(at) { return }
+    if !s.kept.is_empty() {
+        let there = gamedata.block_of(world.BlockState { id: land.block(at) })
+        if s.kept.any({ block => block == there }) { return }
+    }
+    land.set(at, state)
+    if looks_around(state) { land.loose.push(at) }
+}
+
+/// Fills a box from one corner to the other, with one block for its outside and another within.
+pub fn Site.fill(s: Site, mut land: Region, from: (i32, i32, i32), to: (i32, i32, i32), edge: world.BlockState, inner: world.BlockState) {
+    let (edge, inner) = (s.stance.move_state(edge.id), s.stance.move_state(inner.id))
+    for y in from.1..to.1 + 1 {
+        for x in from.0..to.0 + 1 {
+            for z in from.2..to.2 + 1 {
+                s.put_turned(mut land, if is_edge(from, to, x, y, z) { edge } else { inner }, s.place(x, y, z))
+            }
+        }
+    }
+}
+
+/// Like `fill` for some of the blocks, and only under ground if `inside`.
+pub fn Site.fill_some(
+    s: Site, mut land: Region, mut r: Random, chance: f32, from: (i32, i32, i32), to: (i32, i32, i32), edge: world.BlockState,
+    inner: world.BlockState, inside: bool,
+) {
+    let (edge, inner) = (s.stance.move_state(edge.id), s.stance.move_state(inner.id))
+    for y in from.1..to.1 + 1 {
+        for x in from.0..to.0 + 1 {
+            for z in from.2..to.2 + 1 {
+                if r.next_f32() > chance || inside && !s.is_inside(land, x, y, z) { continue }
+                s.put_turned(mut land, if is_edge(from, to, x, y, z) { edge } else { inner }, s.place(x, y, z))
+            }
+        }
+    }
+}
+
+priv fn is_edge(from: (i32, i32, i32), to: (i32, i32, i32), x: i32, y: i32, z: i32) -> bool {
+    x == from.0 || x == to.0 || y == from.1 || y == to.1 || z == from.2 || z == to.2
+}
+
+/// Fills the upper half of a ball that has been stretched to fit a box.
+pub fn Site.fill_dome(s: Site, mut land: Region, from: (i32, i32, i32), to: (i32, i32, i32), state: world.BlockState) {
+    let state = s.stance.move_state(state.id)
+    let (wide, high, deep) = ((to.0 - from.0 + 1).to_f32(), (to.1 - from.1 + 1).to_f32(), (to.2 - from.2 + 1).to_f32())
+    let middle_x = from.0.to_f32() + wide / 2.0
+    let middle_z = from.2.to_f32() + deep / 2.0
+    for y in from.1..to.1 + 1 {
+        let up = (y - from.1).to_f32() / high
+        for x in from.0..to.0 + 1 {
+            let across = (x.to_f32() - middle_x) / (wide * 0.5)
+            for z in from.2..to.2 + 1 {
+                let along = (z.to_f32() - middle_z) / (deep * 0.5)
+                if across * across + up * up + along * along <= 1.05 { s.put_turned(mut land, state, s.place(x, y, z)) }
+            }
+        }
+    }
+}
+
+/// Whether structures may stand on top of what is below this block, as if it were not there.
+priv fn yields_to_posts(state: u16) -> bool {
+    let state = world.BlockState { id: state }
+    let facts = gamedata.facts(state)
+    let block = gamedata.block_of(state)
+    facts.has(.Air) || facts.has(.Liquid) || block == gamedata.block.GLOW_LICHEN || block == gamedata.block.SEAGRASS
+        || block == gamedata.block.TALL_SEAGRASS
+}
+
+/// Blocks that connect to what is beside them, or fall off, once everything stands.
+const LOOKING_AROUND: [gamedata.Block; 12] = [
+    gamedata.block.NETHER_BRICK_FENCE, gamedata.block.TORCH, gamedata.block.WALL_TORCH, gamedata.block.OAK_FENCE, gamedata.block.SPRUCE_FENCE
+    gamedata.block.DARK_OAK_FENCE, gamedata.block.PALE_OAK_FENCE, gamedata.block.ACACIA_FENCE, gamedata.block.BIRCH_FENCE
+    gamedata.block.JUNGLE_FENCE, gamedata.block.LADDER, gamedata.block.IRON_BARS
+]
+
+priv fn looks_around(state: u16) -> bool {
+    let block = gamedata.block_of(world.BlockState { id: state })
+    LOOKING_AROUND.any { other => other == block }
+}
+
+/// Lets fences and torches of structures look at what is around them. Vanilla does it when a chunk is
+/// done, with all that its neighbors put into it.
+priv fn settle_loose(mut land: Region) {
+    if land.loose.is_empty() { return }
+    let rules = blocks.Rules.new(blocks.Options {}, 0)
+    for at in std.mem.take(mut land.loose) {
+        let there = world.BlockState { id: land.block(at) }
+        if looks_around(there.id) { land.set(at, rules.settle(land, at, there).id) }
+    }
+}

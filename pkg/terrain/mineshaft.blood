@@ -1,0 +1,361 @@
+/// Mineshafts: corridors, crossings and stairs that branch off from one room.
+namespace terrain
+
+@derive(Copy)
+pub enum ShaftPart {
+    Room
+    Corridor { sections: i32, has_rails: bool, has_spiders: bool }
+    Crossing
+    Stairs
+}
+
+/// How many turns away from the room a mineshaft can go, and how many blocks.
+const SHAFT_DEPTH: i32 = 8
+const SHAFT_REACH: i32 = 80
+/// The height at which vanilla plans the room, before the whole mineshaft moves.
+const SHAFT_Y: i32 = 50
+
+/// Adds the mineshaft for the chunk at `corner`. Answers false if the biome does not have any.
+priv fn plan_mineshaft(
+    t: WorldGenerator, mut s: Scratch, is_mesa: bool, biomes: Vec<bool>, corner: world.BlockPos, mut r: Random, mut pieces: Vec<StructurePiece>,
+) -> bool {
+    let _ = r.next_f64()
+    let low = world.BlockPos { x: corner.x + 2, y: SHAFT_Y, z: corner.z + 2 }
+    let (wide, high, deep) = (r.next_below(6), r.next_below(6), r.next_below(6))
+    let room = Bounds { min: low, max: moved(low, 7 + wide, 4 + high, 7 + deep) }
+    pieces.push(shaft_piece(room, .North, .Room))
+    for face in [world.Face.North, .South, .West, .East] { dig_from_room(room, face, mut pieces, mut r) }
+    let all = room
+    for piece in pieces { all = all.joined(piece.bounds) }
+    let sea = t.seas.sea_level
+    let tall = all.max.y - all.min.y + 1
+    let up = if is_mesa {
+        let (x, z) = (all.min.x + (all.max.x - all.min.x + 1) / 2, all.min.z + (all.max.z - all.min.z + 1) / 2)
+        let ground = first_free_height(t, mut s, x, z, true)
+        (if ground <= sea { sea } else { r.next_between(sea, ground) }) - (all.min.y + tall / 2)
+    } else {
+        let top = tall + t.height.min_y() + 1
+        let highest = sea - 10
+        if top < highest { top += r.next_below(highest - top) }
+        top - all.max.y
+    }
+    if !biomes[biome_at(t, mut s, corner.x + 8, SHAFT_Y + up, corner.z).id.to_u64()] { return false }
+    for i in 0..pieces.len() {
+        pieces[i].bounds = pieces[i].bounds.shifted(0, up, 0)
+        pieces[i].at = pieces[i].bounds.min
+        for k in 0..pieces[i].openings.len() { pieces[i].openings[k] = pieces[i].openings[k].shifted(0, up, 0) }
+    }
+    true
+}
+
+priv fn shaft_piece(bounds: Bounds, facing: world.Face, part: ShaftPart) -> StructurePiece {
+    StructurePiece { element: NOTHING, at: bounds.min, turn: .None, bounds, how: .Mineshaft { facing, part }, ground: 0 }
+}
+
+/// The place right outside a box on one side, `along` blocks from the side's lower end.
+priv fn beside(b: Bounds, side: world.Face, along: i32, y: i32) -> world.BlockPos {
+    match side {
+        .South => world.BlockPos { x: b.min.x + along, y, z: b.max.z + 1 }
+        .West => world.BlockPos { x: b.min.x - 1, y, z: b.min.z + along }
+        .East => world.BlockPos { x: b.max.x + 1, y, z: b.min.z + along }
+        _ => world.BlockPos { x: b.min.x + along, y, z: b.min.z - 1 }
+    }
+}
+
+/// How long a box is on this side of it.
+priv fn side_length(b: Bounds, side: world.Face) -> i32 {
+    if side is .North | .South { b.max.x - b.min.x + 1 } else { b.max.z - b.min.z + 1 }
+}
+
+/// A box that goes on from `foot` for `length` blocks, with more to its left and right.
+priv fn box_ahead(foot: world.BlockPos, facing: world.Face, length: i32, lower: i32, upper: i32, bottom: i32, top: i32) -> Bounds {
+    let far = length - 1
+    let (min_x, min_z, max_x, max_z): (i32, i32, i32, i32) = match facing {
+        .South => (lower, 0, upper, far)
+        .West => (-far, lower, 0, upper)
+        .East => (0, lower, far, upper)
+        _ => (lower, -far, upper, 0)
+    }
+    Bounds { min: moved(foot, min_x, bottom, min_z), max: moved(foot, max_x, top, max_z) }
+}
+
+priv fn dig_from_room(room: Bounds, side: world.Face, mut pieces: Vec<StructurePiece>, mut r: Random) {
+    let length = side_length(room, side)
+    let room_above = std.num.max(1, room.max.y - room.min.y - 3)
+    let along: i32 = 0
+    while along < length {
+        along += r.next_below(length)
+        if along + 3 > length { break }
+        let y = room.min.y + r.next_below(room_above) + 1
+        if dig(beside(room, side, along, y), side, 0, mut pieces, mut r) is .Some(child) {
+            let opening = match side {
+                .South => Bounds { min: world.BlockPos { z: room.max.z - 1, ..child.min }, max: world.BlockPos { z: room.max.z, ..child.max } }
+                .West => Bounds { min: world.BlockPos { x: room.min.x, ..child.min }, max: world.BlockPos { x: room.min.x + 1, ..child.max } }
+                .East => Bounds { min: world.BlockPos { x: room.max.x - 1, ..child.min }, max: world.BlockPos { x: room.max.x, ..child.max } }
+                _ => Bounds { min: world.BlockPos { z: room.min.z, ..child.min }, max: world.BlockPos { z: room.min.z + 1, ..child.max } }
+            }
+            pieces[0].openings.push(opening)
+        }
+        along += 4
+    }
+}
+
+/// Adds a drawn part at `foot` with all that follows from it, if there is room. Answers its box.
+priv fn dig(foot: world.BlockPos, facing: world.Face, depth: i32, mut pieces: Vec<StructurePiece>, mut r: Random) -> Option<Bounds> {
+    let start = pieces[0].bounds.min
+    if depth > SHAFT_DEPTH || distance_1d(foot.x, start.x) > SHAFT_REACH || distance_1d(foot.z, start.z) > SHAFT_REACH { return .None }
+    let choice = r.next_below(100)
+    let (bounds, part): (Bounds, ShaftPart) = if choice >= 80 {
+        let top = if r.next_below(4) == 0 { 6 } else { 2 }
+        (box_ahead(foot, facing, 5, -1, 3, 0, top), .Crossing)
+    } else if choice >= 70 { (box_ahead(foot, facing, 9, 0, 2, -5, 2), .Stairs) } else {
+        let sections = r.next_below(3) + 2
+        while sections > 0 && is_taken(pieces, box_ahead(foot, facing, sections * 5, 0, 2, 0, 2)) { sections -= 1 }
+        if sections == 0 { return .None }
+        let has_rails = r.next_below(3) == 0
+        let has_spiders = !has_rails && r.next_below(23) == 0
+        (box_ahead(foot, facing, sections * 5, 0, 2, 0, 2), .Corridor { sections, has_rails, has_spiders })
+    }
+    if !(part is .Corridor { .. }) && is_taken(pieces, bounds) { return .None }
+    pieces.push(shaft_piece(bounds, facing, part))
+    let next = depth + 1
+    match part {
+        .Corridor { .. } => dig_from_corridor(bounds, facing, next, mut pieces, mut r)
+        .Crossing => dig_from_crossing(bounds, facing, next, mut pieces, mut r)
+        _ => { let _ = dig(beside(bounds, facing, 0, bounds.min.y), facing, next, mut pieces, mut r) }
+    }
+    .Some(bounds)
+}
+
+priv fn is_taken(pieces: Vec<StructurePiece>, bounds: Bounds) -> bool { pieces.any { piece => piece.bounds.touches(bounds) } }
+
+/// The two sides of a corridor, the lower one first.
+priv fn sides_of(facing: world.Face) -> [world.Face; 2] {
+    if facing is .North | .South { [.West, .East] } else { [.North, .South] }
+}
+
+priv fn dig_from_corridor(b: Bounds, facing: world.Face, depth: i32, mut pieces: Vec<StructurePiece>, mut r: Random) {
+    let sides = sides_of(facing)
+    let length = side_length(b, sides[0])
+    let choice = r.next_below(4)
+    let y = b.min.y - 1 + r.next_below(3)
+    if choice <= 1 { let _ = dig(beside(b, facing, 0, y), facing, depth, mut pieces, mut r) } else {
+        let at_end = if facing is .South | .East { length - 4 } else { 0 }
+        let side = if choice == 2 { sides[0] } else { sides[1] }
+        let _ = dig(beside(b, side, at_end, y), side, depth, mut pieces, mut r)
+    }
+    if depth >= SHAFT_DEPTH { return }
+    let along: i32 = 3
+    while along + 3 < length {
+        let choice = r.next_below(5)
+        if choice < 2 { let _ = dig(beside(b, sides[choice.to_u64()], along, b.min.y), sides[choice.to_u64()], depth + 1, mut pieces, mut r) }
+        along += 5
+    }
+}
+
+priv fn dig_from_crossing(b: Bounds, facing: world.Face, depth: i32, mut pieces: Vec<StructurePiece>, mut r: Random) {
+    let low = b.min.y
+    let ways: [world.Face; 3] = match facing {
+        .South => [.South, .West, .East]
+        .West => [.North, .South, .West]
+        .East => [.North, .South, .East]
+        _ => [.North, .West, .East]
+    }
+    for way in ways { let _ = dig(beside(b, way, 1, low), way, depth, mut pieces, mut r) }
+    if b.max.y - low < 3 { return }
+    for way in [world.Face.North, .West, .East, .South] {
+        if r.next_bool() { let _ = dig(beside(b, way, 1, low + 4), way, depth, mut pieces, mut r) }
+    }
+}
+
+/// The wood that a mineshaft is held up with.
+@derive(Copy)
+priv struct ShaftWood { log: world.BlockState, planks: world.BlockState, fence: world.BlockState }
+
+priv fn place_mineshaft(
+    is_mesa: bool, piece: StructurePiece, facing: world.Face, part: ShaftPart, chunk: Bounds, mut land: Region, mut r: Random,
+) {
+    let b = piece.bounds
+    if is_flooded(b, chunk, land) { return }
+    let wood = if is_mesa {
+        ShaftWood { log: gamedata.state.DARK_OAK_LOG, planks: gamedata.state.DARK_OAK_PLANKS, fence: gamedata.state.DARK_OAK_FENCE }
+    } else { ShaftWood { log: gamedata.state.OAK_LOG, planks: gamedata.state.OAK_PLANKS, fence: gamedata.state.OAK_FENCE } }
+    let kept: Vec<gamedata.Block> = [gamedata.block_of(wood.planks), gamedata.block_of(wood.log), gamedata.block_of(wood.fence), gamedata.block.IRON_CHAIN]
+    let turned = part is .Corridor { .. } | .Stairs
+    let site = Site.new(b, if turned { .Some(facing) } else { .None }, chunk, move kept)
+    let air = gamedata.state.CAVE_AIR
+    match part {
+        .Room => {
+            let top = std.num.min(b.min.y + 3, b.max.y)
+            site.fill(mut land, (b.min.x, b.min.y + 1, b.min.z), (b.max.x, top, b.max.z), air, air)
+            for o in piece.openings { site.fill(mut land, (o.min.x, o.max.y - 2, o.min.z), (o.max.x, o.max.y, o.max.z), air, air) }
+            site.fill_dome(mut land, (b.min.x, b.min.y + 4, b.min.z), (b.max.x, b.max.y, b.max.z), air)
+        }
+        .Corridor { sections, has_rails, has_spiders } => place_corridor(site, wood, sections, has_rails, has_spiders, mut land, mut r)
+        .Crossing => place_crossing(site, wood, mut land)
+        .Stairs => {
+            site.fill(mut land, (0, 5, 0), (2, 7, 1), air, air)
+            site.fill(mut land, (0, 0, 7), (2, 2, 8), air, air)
+            for i in 0..5i32 { site.fill(mut land, (0, 5 - i - (if i < 4 { 1 } else { 0 }), 2 + i), (2, 7 - i, 2 + i), air, air) }
+        }
+    }
+}
+
+/// Mineshafts stay out of water, lava and the deep dark: a part is left out of the chunks where it
+/// would meet them.
+priv fn is_flooded(b: Bounds, chunk: Bounds, land: Region) -> bool {
+    let around = b.grown(1)
+    let (x0, y0, z0) = (std.num.max(around.min.x, chunk.min.x), std.num.max(around.min.y, chunk.min.y), std.num.max(around.min.z, chunk.min.z))
+    let (x1, y1, z1) = (std.num.min(around.max.x, chunk.max.x), std.num.min(around.max.y, chunk.max.y), std.num.min(around.max.z, chunk.max.z))
+    // Java's division, which goes toward zero.
+    let middle = world.BlockPos { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2 }
+    if land.biome(middle) is .Some(biome) && gamedata.biome_tag.MINESHAFT_BLOCKING.contains(biome) { return true }
+    for x in x0..x1 + 1 { for z in z0..z1 + 1 { if is_liquid(land, x, y0, z) || is_liquid(land, x, y1, z) { return true } } }
+    for x in x0..x1 + 1 { for y in y0..y1 + 1 { if is_liquid(land, x, y, z0) || is_liquid(land, x, y, z1) { return true } } }
+    for z in z0..z1 + 1 { for y in y0..y1 + 1 { if is_liquid(land, x0, y, z) || is_liquid(land, x1, y, z) { return true } } }
+    false
+}
+
+priv fn is_liquid(land: Region, x: i32, y: i32, z: i32) -> bool {
+    gamedata.facts(world.BlockState { id: land.block(world.BlockPos { x, y, z }) }).has(.Liquid)
+}
+
+priv fn place_corridor(site: Site, wood: ShaftWood, sections: i32, has_rails: bool, has_spiders: bool, mut land: Region, mut r: Random) {
+    let end = sections * 5 - 1
+    let (air, web) = (gamedata.state.CAVE_AIR, gamedata.state.COBWEB)
+    site.fill(mut land, (0, 0, 0), (2, 1, end), air, air)
+    site.fill_some(mut land, mut r, 0.8, (0, 2, 0), (2, 2, end), air, air, false)
+    if has_spiders { site.fill_some(mut land, mut r, 0.6, (0, 0, 0), (2, 1, end), web, air, true) }
+    // Vanilla puts the only spawner into the chunk that is made first. Here it is the one in the middle.
+    let has_spawner = site.chunk.contains(site.place(1, 0, end / 2))
+    let is_placed = false
+    for section in 0..sections {
+        let z = 2 + section * 5
+        place_support(site, wood, z, mut land, mut r)
+        for (chance, x, dz) in [(0.1f32, 0i32, -1i32), (0.1, 2, -1), (0.1, 0, 1), (0.1, 2, 1), (0.05, 0, -2), (0.05, 2, -2), (0.05, 0, 2), (0.05, 2, 2)] {
+            hang_web(site, chance, x, z + dz, mut land, mut r)
+        }
+        if r.next_below(100) == 0 { place_cart(site, 2, z - 1, mut land, mut r) }
+        if r.next_below(100) == 0 { place_cart(site, 0, z + 1, mut land, mut r) }
+        if has_spiders && !is_placed {
+            let along = z - 1 + r.next_below(3)
+            if site.is_inside(land, 1, 0, along) && site.chunk.contains(site.place(1, 0, along)) {
+                is_placed = true
+                if has_spawner { land.set(site.place(1, 0, along), gamedata.state.SPAWNER.id) }
+            }
+        }
+    }
+    for x in 0..3i32 { for z in 0..end + 1 { lay_planks(site, wood, site.place(x, -1, z), site.is_inside(land, x, -1, z), mut land) } }
+    prop_up(site, wood, 2, mut land)
+    if sections > 1 { prop_up(site, wood, end - 2, mut land) }
+    if !has_rails { return }
+    for z in 0..end + 1 {
+        if is_opaque(site.block(land, 1, -1, z)) {
+            site.put_some(mut land, mut r, if site.is_inside(land, 1, 0, z) { 0.7 } else { 0.9 }, gamedata.state.RAIL, 1, 0, z)
+        }
+    }
+}
+
+/// Two posts with a beam, where there is a ceiling to hold up.
+priv fn place_support(site: Site, wood: ShaftWood, z: i32, mut land: Region, mut r: Random) {
+    for x in 0..3i32 { if site.is_air(land, x, 3, z) { return } }
+    let air = gamedata.state.CAVE_AIR
+    site.fill(mut land, (0, 0, z), (0, 1, z), blocks.with_on(wood.fence, .West, true), air)
+    site.fill(mut land, (2, 0, z), (2, 1, z), blocks.with_on(wood.fence, .East, true), air)
+    if r.next_below(4) == 0 {
+        site.put(mut land, wood.planks, 0, 2, z)
+        site.put(mut land, wood.planks, 2, 2, z)
+        return
+    }
+    site.fill(mut land, (0, 2, z), (2, 2, z), wood.planks, air)
+    site.put_some(mut land, mut r, 0.05, blocks.with_facing(gamedata.state.WALL_TORCH, .South), 1, 2, z - 1)
+    site.put_some(mut land, mut r, 0.05, blocks.with_facing(gamedata.state.WALL_TORCH, .North), 1, 2, z + 1)
+}
+
+/// Hangs a cobweb under the ceiling where it has two blocks to hold on to.
+priv fn hang_web(site: Site, chance: f32, x: i32, z: i32, mut land: Region, mut r: Random) {
+    if !site.is_inside(land, x, 2, z) || r.next_f32() >= chance { return }
+    let at = site.place(x, 2, z)
+    let holds: i32 = 0
+    for face in world.FACES {
+        let there = at.neighbor(face)
+        if site.chunk.contains(there) && land.is_sturdy(there, face.opposite()) { holds += 1 }
+    }
+    if holds >= 2 { site.put(mut land, gamedata.state.COBWEB, x, 2, z) }
+}
+
+/// The rail under a minecart with a chest. The cart itself needs entities from generation.
+priv fn place_cart(site: Site, x: i32, z: i32, mut land: Region, mut r: Random) {
+    let at = site.place(x, 0, z)
+    if !site.chunk.contains(at) || !land.is_air(at) || land.is_air(at.neighbor(.Down)) { return }
+    let way = if r.next_bool() { "north_south" } else { "east_west" }
+    site.put(mut land, gamedata.with_property(gamedata.state.RAIL, "shape", way) ?? gamedata.state.RAIL, x, 0, z)
+    let _loot = r.next_i64()
+}
+
+/// A floor where the ground does not have one.
+priv fn lay_planks(site: Site, wood: ShaftWood, at: world.BlockPos, is_inside: bool, mut land: Region) {
+    if is_inside && site.chunk.contains(at) && !land.is_sturdy(at, .Up) { land.set(at, wood.planks.id) }
+}
+
+/// Holds up the floor on both sides where it is made of planks.
+priv fn prop_up(site: Site, wood: ShaftWood, z: i32, mut land: Region) {
+    for x in [0i32, 2] { if site.block(land, x, -1, z) == wood.planks.id { hold_floor(site, wood, site.place(x, -1, z), mut land) } }
+}
+
+const POST_HEIGHT: i32 = 20
+const CHAIN_HEIGHT: i32 = 50
+
+/// Looks up and down at once, for ground to stand on or a ceiling to hang from.
+priv fn hold_floor(site: Site, wood: ShaftWood, at: world.BlockPos, mut land: Region) {
+    if !site.chunk.contains(at) { return }
+    let (min_y, max_y) = (land.height.min_y(), land.height.end_y() - 1)
+    let distance: i32 = 1
+    let (looks_down, looks_up) = (true, true)
+    while looks_down || looks_up {
+        if looks_down {
+            let there = moved(at, 0, -distance, 0)
+            let state = land.block(there)
+            let is_free = yields_to_posts(state) && gamedata.block_of(world.BlockState { id: state }) != gamedata.block.LAVA
+            if !is_free && land.is_sturdy(there, .Up) {
+                for y in there.y + 1..at.y { land.set(world.BlockPos { y, ..at }, wood.log.id) }
+                return
+            }
+            looks_down = distance <= POST_HEIGHT && is_free && there.y > min_y + 1
+        }
+        if looks_up {
+            let there = moved(at, 0, distance, 0)
+            let state = world.BlockState { id: land.block(there) }
+            let is_free = yields_to_posts(state.id)
+            if !is_free && blocks.holds_center(state, .Down) && !(blocks.kind_of(state) is .Sand | .ColoredFalling | .ConcretePowder | .Anvil | .DragonEgg) {
+                land.set(at.neighbor(.Up), wood.fence.id)
+                for y in at.y + 2..there.y { land.set(world.BlockPos { y, ..at }, gamedata.state.IRON_CHAIN.id) }
+                return
+            }
+            looks_up = distance <= CHAIN_HEIGHT && is_free && there.y < max_y
+        }
+        distance += 1
+    }
+}
+
+priv fn place_crossing(site: Site, wood: ShaftWood, mut land: Region) {
+    let air = gamedata.state.CAVE_AIR
+    let (x0, y0, z0) = (site.bounds.min.x, site.bounds.min.y, site.bounds.min.z)
+    let (x1, y1, z1) = (site.bounds.max.x, site.bounds.max.y, site.bounds.max.z)
+    if y1 - y0 >= 3 {
+        site.fill(mut land, (x0 + 1, y0, z0), (x1 - 1, y0 + 2, z1), air, air)
+        site.fill(mut land, (x0, y0, z0 + 1), (x1, y0 + 2, z1 - 1), air, air)
+        site.fill(mut land, (x0 + 1, y1 - 2, z0), (x1 - 1, y1, z1), air, air)
+        site.fill(mut land, (x0, y1 - 2, z0 + 1), (x1, y1, z1 - 1), air, air)
+        site.fill(mut land, (x0 + 1, y0 + 3, z0 + 1), (x1 - 1, y0 + 3, z1 - 1), air, air)
+    } else {
+        site.fill(mut land, (x0 + 1, y0, z0), (x1 - 1, y1, z1), air, air)
+        site.fill(mut land, (x0, y0, z0 + 1), (x1, y1, z1 - 1), air, air)
+    }
+    for (x, z) in [(x0 + 1, z0 + 1), (x0 + 1, z1 - 1), (x1 - 1, z0 + 1), (x1 - 1, z1 - 1)] {
+        if !site.is_air(land, x, y1 + 1, z) { site.fill(mut land, (x, y0, z), (x, y1, z), wood.planks, air) }
+    }
+    for x in x0..x1 + 1 {
+        for z in z0..z1 + 1 { lay_planks(site, wood, world.BlockPos { x, y: y0 - 1, z }, site.is_inside(land, x, y0 - 1, z), mut land) }
+    }
+}
