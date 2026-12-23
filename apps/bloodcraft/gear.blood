@@ -1,0 +1,179 @@
+/// What animals wear: saddles and armor. Players put it on them and shear it off.
+namespace bloodcraft
+
+pub struct Gear {
+    pub worn: Vec<Worn>
+    /// In the order of `BARDING`: how likely each thing falls when its wearer dies. What players put on
+    /// always does, and says so with a number above 1.
+    pub odds: [f32; 2]
+}
+
+/// A thing in its slot. Each slot has one at most.
+pub struct Worn { pub place: gamedata.EquipmentSlot, pub stack: items.ItemStack }
+
+/// The slots that only animals have, and what saves call them.
+priv const BARDING: [gamedata.EquipmentSlot; 2] = [.Body, .Saddle]
+priv const BARDING_NAMES: [str; 2] = ["body", "saddle"]
+priv const USUAL_ODDS: f32 = 0.085
+priv const ALWAYS_DROPS: f32 = 2.0
+
+pub fn Gear.new() -> Gear { Gear { worn: [], odds: [USUAL_ODDS; 2] } }
+
+pub fn Gear.at(gear: Gear, slot: gamedata.EquipmentSlot) -> Option<view items.ItemStack> from { gear } {
+    for i in 0..gear.worn.len() { if gear.worn[i].place == slot { return .Some(gear.worn[i].stack) } }
+    .None
+}
+
+pub fn Gear.copy_of(gear: Gear, slot: gamedata.EquipmentSlot) -> Option<items.ItemStack> {
+    if gear.at(slot) is .Some(stack) { .Some(stack.to_owned()) } else { .None }
+}
+
+pub fn Gear.put(mut gear: Gear, slot: gamedata.EquipmentSlot, move stack: Option<items.ItemStack>) {
+    gear.worn.retain { each => each.place != slot }
+    if move stack is .Some(given) { gear.worn.push(Worn { place: slot, stack: given }) }
+}
+
+pub fn Gear.has_saddle(gear: Gear) -> bool { gear.at(.Saddle) is .Some(_) }
+
+/// What the things that it wears add to one of an animal's numbers.
+priv fn Gear.adds(gear: Gear, attribute: u16) -> f64 {
+    let sum = 0.0
+    for each in gear.worn {
+        for i in 0..each.stack.item.modifier_count() {
+            let modifier = each.stack.item.modifier_at(i)
+            if modifier.attribute == attribute && modifier.slot == each.place { sum += modifier.amount }
+        }
+    }
+    sum
+}
+
+/// How well an animal is protected: by its skin and by what it wears.
+pub fn Mob.protection(mob: Mob) -> (f32, f32) {
+    let Traits { armor, toughness, .. } = mob.traits
+    let worn = mob.gear.adds(gamedata.attribute.ARMOR)
+    ((armor + worn).to_f32(), (toughness + mob.gear.adds(gamedata.attribute.ARMOR_TOUGHNESS)).to_f32())
+}
+
+/// Where this kind wears an item, if it can.
+priv fn barding_slot(kind: gamedata.EntityType, item: gamedata.Item) -> Option<gamedata.EquipmentSlot> {
+    let slot = item.equipment_slot()?
+    let fits = if slot is .Saddle {
+        gamedata.entity_tag.CAN_EQUIP_SADDLE.contains(kind.id)
+    } else if slot is .Body {
+        item.name().ends_with("_horse_armor") && gamedata.entity_tag.CAN_WEAR_HORSE_ARMOR.contains(kind.id)
+    } else {
+        false
+    }
+    if fits { .Some(slot) } else { .None }
+}
+
+/// Whether an animal lets anyone saddle it. Horses have to be tame.
+priv fn Mob.takes_saddle(mob: Mob, kind: gamedata.EntityType) -> bool {
+    mob.youth == 0 && (!is_steed(kind) || mob.pet.steed.tame)
+}
+
+/// Puts what a player holds on an animal, if it fits and nothing is there yet. Answers whether it did.
+pub fn Game.put_on_animal(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let kind = game.entities.list[me.at].kind
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    let stack = items.ItemStack { count: 1, ..held.clone() }
+    let .Some(slot) = barding_slot(kind, stack.item) else { return false }
+    if game.entities.mobs[me.slot].gear.at(slot) is .Some(_) { return false }
+    if slot is .Saddle && !game.entities.mobs[me.slot].takes_saddle(kind) { return false }
+    game.take_held(who, hand)
+    game.wear_on_animal(me, slot, .Some(stack))
+    game.entities.mobs[me.slot].gear.odds[BARDING.find_index({ each => each == slot }) ?? 0] = ALWAYS_DROPS
+    true
+}
+
+/// Changes what an animal has on, for everybody to see and hear.
+pub fn Game.wear_on_animal(mut game: Game, me: Me, slot: gamedata.EquipmentSlot, move stack: Option<items.ItemStack>) {
+    let Entity { id, kind, body, .. } = game.entities.list[me.at]
+    let heard = equip_sound(slot, game.entities.mobs[me.slot].gear.copy_of(slot), stack)
+    if heard is .Some(usual) {
+        let sound = if slot is .Saddle { saddle_sound(kind) ?? usual } else { usual }
+        game.play_sound(protocol.Sound { sound, source: .Neutral, at: body.position })
+    }
+    let packets = game.packets()
+    packets.equipment(id, slot, stack)
+    game.send_to_watchers(id, packets)
+    game.entities.mobs[me.slot].gear.put(slot, stack)
+}
+
+/// The sound of a saddle on those that have one of their own for it.
+priv fn saddle_sound(kind: gamedata.EntityType) -> Option<u16> {
+    if kind == gamedata.entity.PIG { return .Some(gamedata.sound.ENTITY_PIG_SADDLE) }
+    if kind == gamedata.entity.STRIDER { return .Some(gamedata.sound.ENTITY_STRIDER_SADDLE) }
+    .None
+}
+
+/// Shears off one thing that an animal wears, armor before saddles. Answers whether there was any.
+pub fn Game.unsaddle(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if !game.entities.list[me.at].riders.is_empty() || game.players[who].posture.sneaking { return false }
+    for i in 0..BARDING.len {
+        let slot = BARDING[i]
+        let .Some(stack) = game.entities.mobs[me.slot].gear.copy_of(slot) else { continue }
+        let is_bound = stack.enchantment_level(gamedata.enchantment.BINDING_CURSE) > 0
+        if is_bound && !(game.players[who].mode is .Creative) { continue }
+        game.wear_item(who, worn_slot(hand), 1)
+        game.wear_on_animal(me, slot, .None)
+        let sound = if slot is .Saddle { gamedata.sound.ITEM_SADDLE_UNEQUIP } else { gamedata.sound.ITEM_HORSE_ARMOR_UNEQUIP }
+        let body = game.entities.list[me.at].body
+        game.play_sound(protocol.Sound { sound, source: .Neutral, at: body.position })
+        let velocity = game.scatter()
+        let _ = game.drop_item(world.Vec3 { y: body.position.y + body.height, ..body.position }, velocity, stack, USUAL_PICKUP_DELAY)
+        return true
+    }
+    false
+}
+
+/// What a dead animal leaves of its things.
+pub fn Game.drop_gear(mut game: Game, me: Me, by_player: bool) {
+    let position = game.entities.list[me.at].body.position
+    for i in 0..BARDING.len {
+        let odds = game.entities.mobs[me.slot].gear.odds[i]
+        let .Some(stack) = game.entities.mobs[me.slot].gear.copy_of(BARDING[i]) else { continue }
+        if stack.enchantment_level(gamedata.enchantment.VANISHING_CURSE) > 0 { continue }
+        if odds <= 1.0 && !by_player || game.entities.random.unit_f32() >= odds { continue }
+        let velocity = game.scatter()
+        let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
+        game.entities.mobs[me.slot].gear.put(BARDING[i], .None)
+    }
+}
+
+/// All that a mob has on, for someone who sees it for the first time.
+pub fn Mob.write_equipment(mob: Mob, id: u32, mut out: protocol.Packets) {
+    if mob.in_hand() is .Some(held) { out.equipment(id, .Mainhand, .Some(held)) }
+    for each in mob.gear.worn { out.equipment(id, each.place, .Some(each.stack.clone())) }
+}
+
+/// Adds what an animal wears to its save. Slots that this server does not know stay as they were.
+pub fn Gear.add_fields(gear: Gear, mut out: nbt.Compound) {
+    let worn = nbt.Compound.new()
+    let odds = nbt.Compound.new()
+    if out.get_compound_view("equipment") is .Some(saved) { worn = saved.to_owned() }
+    if out.get_compound_view("drop_chances") is .Some(saved) { odds = saved.to_owned() }
+    for i in 0..BARDING.len {
+        let _ = worn.remove(BARDING_NAMES[i])
+        let _ = odds.remove(BARDING_NAMES[i])
+        if gear.odds[i] != USUAL_ODDS { odds.insert(BARDING_NAMES[i].clone(), .Float(gear.odds[i])) }
+        if gear.at(BARDING[i]) is .Some(stack) { worn.insert(BARDING_NAMES[i].clone(), .Compound(stack.to_nbt())) }
+    }
+    let _ = out.remove("equipment")
+    let _ = out.remove("drop_chances")
+    if !worn.is_empty() { out.insert("equipment", .Compound(worn)) }
+    if !odds.is_empty() { out.insert("drop_chances", .Compound(odds)) }
+}
+
+pub fn Gear.from_nbt(saved: nbt.Compound) -> Gear {
+    let gear = Gear.new()
+    for i in 0..BARDING.len {
+        if saved.get_compound_view("equipment") is .Some(worn) && worn.get_compound_view(BARDING_NAMES[i]) is .Some(tag) {
+            gear.put(BARDING[i], items.ItemStack.from_nbt(tag))
+        }
+        if saved.get_compound_view("drop_chances") is .Some(odds) {
+            gear.odds[i] = (saved_number(odds, BARDING_NAMES[i], 0.0, 100.0) ?? USUAL_ODDS.to_f64()).to_f32()
+        }
+    }
+    gear
+}
