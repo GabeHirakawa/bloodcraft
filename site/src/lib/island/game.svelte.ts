@@ -158,11 +158,13 @@ export class Game {
 		const hit = view.hit(world, x, y);
 		if (!hit) return;
 		const { item } = tools[this.tool];
+		const { charge } = world;
 		if (hit.kind === Kind.lever) {
 			world.use(hit.cell, hit.face);
-			if (!world.charged) this.blown = true;
+			if (world.charge < charge) this.blown = true;
 		} else if (hit.kind === Kind.tnt && item !== 'tnt') {
 			world.use(hit.cell, hit.face, true);
+			if (world.charge < charge) this.blown = true;
 		} else if (item) {
 			world.place(hit.cell, hit.face, item, 180 - (view.yaw * 180) / Math.PI);
 		} else if (hit.kind !== Kind.fluid) {

@@ -24,7 +24,8 @@ interface Rules {
 
 const GROUND = 20;
 const LAKE = [21, 30];
-const MOST_LOOSE = 600;
+// Far more sand and TNT than the island holds.
+const MOST_LOOSE = 4000;
 const MOST_BLASTS = 100;
 
 /** The island. It builds the land, and Bloodcraft's own rules, compiled from Blood, do the rest. */
@@ -35,6 +36,7 @@ export class World {
 	/** The lever that blows the dam. */
 	readonly lever: Cell = [27, GROUND + 1, 39];
 
+	readonly #charge = [-7, -6, -5].flatMap((a) => [-2, -3].map((b): Cell => [this.lever[0] + a, this.lever[1] + b, this.lever[2]]));
 	#rules: Rules;
 	#island: bigint | null = null;
 	#version = -1;
@@ -73,10 +75,9 @@ export class World {
 		return true;
 	}
 
-	/** Whether the TNT in the dam still waits for the lever. */
-	get charged(): boolean {
-		const [x, y, z] = this.lever;
-		return kindOf(this.at(x - 6, y - 2, z)) === Kind.tnt;
+	/** How much TNT in the dam still waits for the lever. */
+	get charge(): number {
+		return this.#charge.filter((cell) => kindOf(this.at(...cell)) === Kind.tnt).length;
 	}
 
 	/** How the block there looks. Air is 0. */
@@ -229,11 +230,8 @@ export class World {
 
 	/** TNT in the dam, and a line of redstone from there to the lever. */
 	#chargeDam() {
-		const [x, y, z] = [this.lever[0] - 6, GROUND - 1, this.lever[2]];
-		for (let a = -1; a < 2; a++) {
-			this.#put(x + a, y, z, this.#id.tnt);
-			this.#put(x + a, y - 1, z, this.#id.tnt);
-		}
+		const [x, z] = [this.lever[0] - 6, this.lever[2]];
+		for (const cell of this.#charge) this.#put(...cell, this.#id.tnt);
 		for (let a = 0; a < 6; a++) {
 			this.#put(x + a, GROUND, z, this.#id.stone);
 			this.#put(x + a, GROUND + 1, z, this.#id.wire, true);
