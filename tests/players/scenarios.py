@@ -369,6 +369,27 @@ async def nether_portal(target: Target) -> None:
 
 
 @scenario
+async def portal_mob(target: Target) -> None:
+    """A mob goes through a portal by itself, and is the same one at the other end."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, y, z = await _light_portal(chief, bob)
+        await _pass_portal(chief, bob, (x + 2, y + 1, z + 0.5), "minecraft:the_nether")
+        await bob.wait_for(lambda: _is_in_portal(bob), "the portal in the Nether", timeout=30)
+        chief.command(f"summon cow {x + 2}.0 {y + 1} {z + 0.5}")
+        # Other cows live on the ground, far below.
+        find = lambda: next(
+            (e for e in chief.entities.values() if e.kind == protocol.COW_ENTITY and e.position[1] > y - 2), None
+        )
+        cow = await chief.wait_for(find, "the cow to appear")
+        across = lambda: next((e for e in bob.entities.values() if e.uuid == cow.uuid), None)
+        arrived = await bob.wait_for(across, "the cow in the Nether", timeout=30)
+        expect(arrived.kind == protocol.COW_ENTITY and arrived.id != cow.id, f"{arrived} came out")
+        expect(math.dist(arrived.position, bob.position) < 6, f"it came out at {arrived.position}, not {bob.position}")
+        await chief.wait_for(lambda: cow.id not in chief.entities, "the cow to leave")
+        await _clear_portal(chief, (x, y, z))
+
+
+@scenario
 async def respawn_anchor(target: Target) -> None:
     """A charge in an anchor brings a player who died back to the Nether, once."""
     async with target.operator() as chief, target.player("bob") as bob:

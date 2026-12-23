@@ -1,0 +1,126 @@
+namespace bloodcraft
+
+/// A game with Alice at the spawn point, and a lit portal of 2 by 3 around 4, -60, 0.
+priv fn with_portal() -> Game {
+    let game = new_game(Config { compression_threshold: THRESHOLD, mode: .Creative })
+    game.rules.set_flag(.SpawnMobs, false)
+    step(mut game, [joining(2, "Alice")])
+    for _ in 0..5 { step(mut game, [says(2, .ChunkBatchReceived(64.0))]) }
+    for x in 3..7i32 {
+        for y in -61..-56i32 {
+            let is_frame = x == 3 || x == 6 || y == -61 || y == -57
+            if is_frame { let _ = game.change_block(.{ x, y, z: 0 }, gamedata.state.OBSIDIAN) }
+        }
+    }
+    assert game.change_block(.{ x: 4, y: -60, z: 0 }, gamedata.state.FIRE)
+    game
+}
+
+/// Lets time pass until something of this kind is in a dimension, and answers its place in the list there.
+priv fn wait_for(mut game: Game, kind: gamedata.EntityType, dimension: world.Dimension) -> Option<u64> {
+    for _ in 0..60 {
+        step(mut game, [says(2, .ChunkBatchReceived(64.0))])
+        game.enter(dimension)
+        for at in 0..game.entities.list.len() {
+            let entity = game.entities.list[at]
+            if entity.kind == kind && !entity.gone { return .Some(at) }
+        }
+        game.enter(.Overworld)
+    }
+    .None
+}
+
+test "an item crosses with all that it is, and lives on there without a player" {
+    let game = with_portal()
+    let stack = dirt(7)
+    let id = game.add_entity(
+        gamedata.entity.ITEM, .{ x: 5.0, y: -59.5, z: 0.4 }, physics.ZERO,
+        .Item(DroppedItem { stack, pickup_delay: 40, age: 100, owner: .None })
+    )
+    let uuid = game.entities.list[game.entities.find(id) ?? 0].uuid
+    let .Some(at) = wait_for(mut game, gamedata.entity.ITEM, .Nether) else { assert false; return }
+    let item = game.entities.list[at]
+    assert item.id != id && item.uuid == uuid && item.passage.cooldown > 250 && !item.passage.is_leaving
+    assert item.what is .Item(what) && what.stack.count == 7 && what.age >= 100
+    assert blocks.is_nether_portal(game.chunks.block(item.body.position.block()) ?? world.AIR)
+    game.enter(.Overworld)
+    assert game.entities.find(id) is .None && game.players[0].dimension is .Overworld
+
+    // It ages while its ticket lasts, and leaves with its chunk after that.
+    for _ in 0..200 { step(mut game, []) }
+    game.enter(.Nether)
+    assert game.tickets.len() == 1 && game.entities.list.len() == 1 && game.entities.list[0].ticks > 190
+    for _ in 0..200 { step(mut game, []) }
+    assert game.tickets.is_empty()
+}
+
+test "a mob crosses, and nobody else notices where it waits" {
+    let game = with_portal()
+    let .Some(id) = game.spawn_mob(gamedata.entity.COW, .{ x: 5.0, y: -60.0, z: 0.5 }) else { assert false; return }
+    let at = game.entities.find(id) ?? 0
+    let .Some(me) = game.mob_at(at) else { assert false; return }
+    game.entities.mobs[me.slot].life.health = 4.0
+    let .Some(there) = wait_for(mut game, gamedata.entity.COW, .Nether) else { assert false; return }
+    let .Some(cow) = game.mob_at(there) else { assert false; return }
+    assert game.entities.mobs[cow.slot].life.health == 4.0
+    game.enter(.Overworld)
+    step(mut game, [])
+    assert game.entities.list.is_empty()
+}
+
+test "the dead stay" {
+    let game = with_portal()
+    let .Some(id) = game.spawn_mob(gamedata.entity.COW, .{ x: 5.0, y: -60.0, z: 0.5 }) else { assert false; return }
+    let _ = game.hurt(id, Damage { kind: gamedata.damage.GENERIC_KILL, amount: 1000.0 })
+    assert wait_for(mut game, gamedata.entity.COW, .Nether) is .None
+}
+
+test "nothing flies past a portal, however fast it is" {
+    let game = with_portal()
+    // In one tick from one side to the other.
+    let shooter = Shooter { id: .Some(game.players[0].entity), is_past: true }
+    let what = Thrown { shooter, stack: items.ItemStack.new(gamedata.item.SNOWBALL) }
+    let _ = game.launch(gamedata.entity.SNOWBALL, .{ x: 5.0, y: -58.5, z: -1.5 }, .{ x: 0.0, y: 0.0, z: 4.0 }, .Thrown(what))
+    let .Some(at) = wait_for(mut game, gamedata.entity.SNOWBALL, .Nether) else { assert false; return }
+    assert game.entities.list[at].what is .Thrown(thrown) && thrown.shooter.id == shooter.id
+    assert game.entities.list[at].body.velocity.z > 3.0
+}
+
+test "whatever falls into an End portal lands on the platform, and comes home to the spawn point" {
+    let game = with_portal()
+    let portal = world.BlockPos { x: 8, y: -60, z: 3 }
+    let _ = game.change_block(portal, gamedata.state.END_PORTAL)
+    let _ = game.spawn_mob(gamedata.entity.COW, .{ x: 8.5, y: -59.5, z: 3.5 })
+    let .Some(at) = wait_for(mut game, gamedata.entity.COW, .End) else { assert false; return }
+    let cow = game.entities.list[at].body.position
+    assert cow.x == 100.5 && cow.z == 0.5 && cow.y >= 49.0 && cow.y <= 50.0
+    assert game.chunks.block(PLATFORM.neighbor(.Down)) == .Some(gamedata.state.OBSIDIAN)
+    let _ = game.change_block(PLATFORM, gamedata.state.END_PORTAL)
+    game.entities.list[at].passage.cooldown = 0
+    game.enter(.Overworld)
+    let .Some(home) = wait_for(mut game, gamedata.entity.COW, .Overworld) else { assert false; return }
+    assert physics.length_squared(physics.subtract(game.entities.list[home].body.position, game.spawn)) < 4.0
+}
+
+test "a pearl fetches its thrower from another dimension" {
+    let game = with_portal()
+    game.players[0].mode = .Survival
+    game.players[0].vitals.loading = 0
+    let owner = game.players[0].entity
+    let what = Thrown { shooter: Shooter { id: .Some(owner), is_past: true }, stack: items.ItemStack.new(gamedata.item.ENDER_PEARL) }
+    let _ = game.launch(gamedata.entity.ENDER_PEARL, .{ x: 5.0, y: -58.5, z: -0.5 }, .{ x: 0.0, y: 0.0, z: 0.5 }, .Thrown(what))
+    for _ in 0..60 { step(mut game, [says(2, .ChunkBatchReceived(64.0))]) }
+    assert game.players[0].dimension is .Nether
+    game.enter(.Nether)
+    assert game.entities.list.all { entity => entity.kind != gamedata.entity.ENDER_PEARL }
+}
+
+test "the rest between two portals is saved" {
+    let game = with_portal()
+    let .Some(id) = game.spawn_mob(gamedata.entity.COW, .{ x: 0.5, y: -60.0, z: 5.5 }) else { assert false; return }
+    let at = game.entities.find(id) ?? 0
+    game.entities.list[at].passage.cooldown = 123
+    let saved = game.entities.saved(at)
+    let .Some(copy) = game.wake_entity(saved) else { assert false; return }
+    assert game.entities.list[game.entities.find(copy) ?? 0].passage.cooldown == 123
+}
