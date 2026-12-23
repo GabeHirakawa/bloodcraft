@@ -1,0 +1,127 @@
+/// Redstone power: which block gives how much to which side, and what comparators measure.
+///
+/// As in the original, `toward` is always the direction from the block that asks to the one that
+/// may give power.
+namespace blocks
+
+pub const FULL_POWER: i32 = 15
+
+/// How strong a block that can give power is by itself, whatever the side.
+priv fn own_power<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, state: world.BlockState,
+) -> i32 {
+    match kind_of(state) {
+        .Powered => FULL_POWER,
+        .RedstoneTorch | .RedstoneWallTorch => if is_on(state, .Lit) { FULL_POWER } else { 0 },
+        .RedstoneWire | .WeightedPressurePlate | .Target | .DaylightDetector | .SculkSensor
+        | .CalibratedSculkSensor => number_of(state, .Power),
+        .Comparator => if is_on(state, .Powered) { rules.comparator_output(pos) } else { 0 },
+        .TrappedChest | .Jukebox => level.activity(pos).to_i32(),
+        .Button | .Lever | .PressurePlate | .Repeater | .Observer | .DetectorRail | .TripWireHook
+        | .Lectern | .LightningRod => if is_on(state, .Powered) { FULL_POWER } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The power that `state` gives to the block that it touches.
+priv fn Rules.weak_power<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, state: world.BlockState, toward: world.Face,
+) -> i32 {
+    let gives = match kind_of(state) {
+        .RedstoneWire => {
+            if rules.wire_is_silent || toward is .Down || number_of(state, .Power) == 0 { return 0 }
+            toward is .Up || wire_side(wire_shape(level, pos, state), toward.opposite()) != WIRE_NONE
+        }
+        .RedstoneTorch => !(toward is .Up),
+        .RedstoneWallTorch => facing_of(state) != toward,
+        .Repeater | .Comparator | .Observer => facing_of(state) == toward,
+        .CalibratedSculkSensor => facing_of(state) != toward,
+        _ => true,
+    }
+    if gives { own_power(rules, level, pos, state) } else { 0 }
+}
+
+/// The power that also goes through the block that it touches, if that conducts.
+priv fn strong_power<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, state: world.BlockState, toward: world.Face,
+) -> i32 {
+    let gives = match kind_of(state) {
+        .RedstoneWire | .Repeater | .Comparator | .Observer => true,
+        .RedstoneTorch | .RedstoneWallTorch => toward is .Down,
+        .Button | .Lever => attached_to(state).opposite() == toward,
+        .TripWireHook | .LightningRod => facing_of(state) == toward,
+        .PressurePlate | .WeightedPressurePlate | .DetectorRail | .Lectern | .TrappedChest | .SculkSensor
+        | .CalibratedSculkSensor => toward is .Up,
+        _ => false,
+    }
+    if gives { rules.weak_power(level, pos, state, toward) } else { 0 }
+}
+
+priv fn is_source_of_power(state: world.BlockState) -> bool { gamedata.facts(state).has(.SignalSource) }
+
+/// The power that the block at `pos` gives or passes on.
+priv fn power_from<L: Level>(
+    rules: Rules, level: L, pos: world.BlockPos, toward: world.Face,
+) -> i32 {
+    let state = level.get_block(pos)
+    let power = if is_source_of_power(state) { rules.weak_power(level, pos, state, toward) } else { 0 }
+    if power >= FULL_POWER || !conducts(state) { return power }
+    for face in world.FACES {
+        let behind = pos.neighbor(face)
+        let source = level.get_block(behind)
+        if !is_source_of_power(source) { continue }
+        power = std.num.max(power, strong_power(rules, level, behind, source, face))
+        if power >= FULL_POWER { return power }
+    }
+    power
+}
+
+/// Whether anything around powers the block at `pos`.
+pub fn Rules.is_powered<L: Level>(rules: Rules, level: L, pos: world.BlockPos) -> bool {
+    for face in world.FACES {
+        if power_from(rules, level, pos.neighbor(face), face) > 0 { return true }
+    }
+    false
+}
+
+/// The most power that anything around gives to the block at `pos`.
+pub fn Rules.power_at<L: Level>(rules: Rules, level: L, pos: world.BlockPos) -> i32 {
+    let most: i32 = 0
+    for face in world.FACES {
+        most = std.num.max(most, power_from(rules, level, pos.neighbor(face), face))
+        if most >= FULL_POWER { break }
+    }
+    most
+}
+
+/// What a comparator reads from the block, or `.None` if it reads its power instead.
+priv fn measure<L: Level>(level: L, pos: world.BlockPos, state: world.BlockState) -> Option<i32> {
+    if !gamedata.facts(state).has(.AnalogOutput) { return .None }
+    .Some(match kind_of(state) {
+        .Cake => (7 - number_of(state, .Bites)) * 2,
+        .CandleCake => 14,
+        .Composter | .LayeredCauldron => number_of(state, .Level),
+        .LavaCauldron => 3,
+        .Cauldron => 0,
+        .EndPortalFrame => if is_on(state, .Eye) { FULL_POWER } else { 0 },
+        .RespawnAnchor => number_of(state, .Charges) * FULL_POWER / 4,
+        .Beehive => number_of(state, .HoneyLevel),
+        .CopperBulb => if is_on(state, .Lit) { FULL_POWER } else { 0 },
+        .CopperGolemStatue => index_of(state, .CopperGolemPose).to_i32() + 1,
+        _ => (level.container_signal(pos) ?? 0).to_i32(),
+    })
+}
+
+/// What a comparator puts out while it is on. The world saves it.
+pub fn Rules.comparator_output(rules: Rules, pos: world.BlockPos) -> i32 {
+    (rules.comparators.get(pos) ?? 0).to_i32()
+}
+
+/// Restores what the world saved.
+pub fn Rules.set_comparator_output(mut rules: Rules, pos: world.BlockPos, power: i32) {
+    if power == 0 {
+        let _ = rules.comparators.remove(pos)
+    } else {
+        rules.comparators.insert(pos, power.to_u8())
+    }
+}

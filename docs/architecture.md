@@ -13,6 +13,7 @@ A package may depend only on packages above it in this table.
 | `pkg/combat` | Health, hunger, damage and melee: what a blow, a fall or a meal does to a body | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
+| `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
@@ -23,7 +24,7 @@ A package may depend only on packages above it in this table.
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks` and `loot` from extracted JSON | files | Generate blocks, items and registries |
 | `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
@@ -71,6 +72,24 @@ do not allocate.
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
 and rerun it.
+
+## Blocks
+
+`pkg/blocks` decides what blocks do, in vanilla's order, against any `Level`. The app implements that
+trait over its chunks and keeps one `Rules` per dimension.
+
+- `Rules.set_block` is the one way to change a block with all that follows: neighbors, shapes,
+  comparators, ticks. `CHANGE` is what a player or `/setblock` does. `SILENT` sets nothing off.
+- A click goes to `use_block`, then to whatever opens a screen, then to `use_item`, then to `place`.
+- `Rules.tick` runs what is due and the random ticks. `tick_moving` moves what pistons carry, after
+  the entities.
+- What the rules want from the rest of the server waits in `rules.effects`, in order: items to drop,
+  sounds, falling blocks, trees. Carry them out after every call and empty the list.
+- `kind_of(state)` names the group of blocks that share rules, and `Prop` a property without
+  comparing strings.
+
+`traces_tests.blood` replays [recordings of the official server](../pkg/blocks/traces/README.md). To
+settle how vanilla behaves, add a scenario and run `tools/trace/run.sh`.
 
 ## Light
 
@@ -153,7 +172,15 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
 - To change what a player has, change `player.inventory`, or call `Game.give`, `Game.take_items` or
   `Game.take_held`. Nobody sends slot packets: `Game.send_slots` compares every slot with what the
   client knows at the end of the tick, and `Game.show_equipment` does the same for the others nearby.
+- `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
+
+## Mining
+
+`apps/bloodcraft/mining.blood` decides when a survival player has broken a block. The client only says
+when it began and when it thinks that it is done; the server counts ticks with the tool, enchantments,
+water and footing. `Game.wear_item` damages a tool or armor and shows it break. `finished` turns what a
+loot table gives into a stack.
 
 ## Loot
 
@@ -244,6 +271,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 |---|---|---|
 | Commands | `commands.blood` | `Game.run_command`, called for every command |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
+| Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |

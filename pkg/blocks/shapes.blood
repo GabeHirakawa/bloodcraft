@@ -1,0 +1,619 @@
+/// What a block turns into when the block on one of its sides changes.
+namespace blocks
+
+/// The state of the block at `pos` now that its neighbor on `face` is `other`. Air if it breaks.
+/// Some blocks only ask for a tick and change then.
+priv fn reshape<L: Level>(
+    mut rules: Rules,
+    level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    face: world.Face,
+    other: world.BlockState,
+) -> world.BlockState {
+    if state.is_air() { return state }
+    if is_waterlogged(state) || kind_of(state) is .Kelp | .KelpPlant | .Seagrass | .BubbleColumn {
+        rules.schedule_fluid(pos, state)
+    }
+    match support_of(state) {
+        .Unchecked => (),
+        .AnySide => {
+            // Two halves of a plant look at each other first, but they break all the same.
+            if !survives(level, pos, state) { return world.AIR }
+        }
+        .Side(side) => {
+            if side == face && !survives(level, pos, state) { return world.AIR }
+        }
+        .AnySideLater => {
+            if !survives(level, pos, state) { rules.schedule(pos, state, 1) }
+        }
+        .SideLater(side) => {
+            if side == face && !survives(level, pos, state) { rules.schedule(pos, state, 1) }
+        }
+    }
+    let side = side_prop(face)
+    let flat = face.is_horizontal()
+    match kind_of(state) {
+        .Fence => if flat { with_on(state, side, fence_joins(state, other, face)) } else { state },
+        .IronBars | .CopperBars | .StainedGlassPane => {
+            if flat { with_on(state, side, bars_join(other, face)) } else { state }
+        }
+        .Wall => match face {
+            .Down => state,
+            .Up => wall_shape(state, wall_sides(state), other),
+            _ => {
+                let sides = wall_sides(state)
+                sides[side_number(face)] = wall_joins(other, face)
+                wall_shape(state, sides, level.get_block(pos.neighbor(.Up)))
+            }
+        },
+        .FenceGate => {
+            if facing_of(state).clockwise().axis() != face.axis() { return state }
+            let across = level.get_block(pos.neighbor(face.opposite()))
+            with_on(state, .InWall, is_wall(other) || is_wall(across))
+        }
+        .Stair | .CopperStair => {
+            if flat { with_index(state, .Shape, stair_shape(level, pos, state)) } else { state }
+        }
+        .Door | .CopperDoor => {
+            // The halves of a door open together.
+            if face != other_half(state) { return state }
+            if kind_of(other) is .Door | .CopperDoor && is_upper(other) != is_upper(state) {
+                with_index(other, .Half, index_of(state, .Half))
+            } else {
+                world.AIR
+            }
+        }
+        .DoublePlant | .TallFlower | .TallSeagrass | .SmallDripleaf | .PitcherCrop => {
+            if kind_of(state) is .PitcherCrop && number_of(state, .Age) < PITCHER_IS_TALL { return state }
+            let whole = same_block(other, state) && is_upper(other) != is_upper(state)
+            if face == other_half(state) && !whole { world.AIR } else { state }
+        }
+        .Bed | .StrawBed => {
+            if face != bed_other(state) { return state }
+            if same_block(other, state) && index_of(other, .Part) != index_of(state, .Part) {
+                with_on(state, .Occupied, is_on(other, .Occupied))
+            } else {
+                world.AIR
+            }
+        }
+        .Chest | .TrappedChest | .CopperChest => join_chests(state, face, other),
+        .Grass | .Mycelium | .Snowy => {
+            if face is .Up { with_on(state, .Snowy, has_tag(other, gamedata.block_tag.SNOW)) } else { state }
+        }
+        .HugeMushroom => if same_block(other, state) { with_on(state, side, false) } else { state },
+        .Note => if flat { state } else { with_instrument(level, pos, state) },
+        .Campfire => {
+            if face is .Down { with_on(state, .SignalFire, is_block(other, gamedata.block.HAY_BLOCK)) } else { state }
+        }
+        .Fire => reshape_fire(level, pos, state),
+        .NetherPortal => {
+            let across = flat && (face.axis() is .X) != (index_of(state, .Axis) == PORTAL_AXIS_X)
+            if across || same_block(other, state) || is_whole_portal(level, pos, state) { state } else { world.AIR }
+        }
+        .Bell => reshape_bell(level, pos, state, face, other),
+        .RedstoneWire => reshape_wire(level, pos, state, face, other),
+        .Repeater => {
+            if face.axis() == facing_of(state).axis() { return state }
+            with_on(state, .Locked, rules.is_locked(level, pos, state))
+        }
+        .TripWire => if flat { with_on(state, side, tripwire_joins(other, face)) } else { state },
+        .Observer => {
+            if facing_of(state) == face && !is_on(state, .Powered) && !rules.is_scheduled(pos, state) {
+                rules.schedule(pos, state, 2)
+            }
+            state
+        }
+        .Multiface | .GlowLichen | .SculkVein => {
+            let kept = state
+            if is_on(state, side) && !covers_side(other, face.opposite()) { kept = with_on(state, side, false) }
+            if !has_face(state) { world.AIR } else if has_face(kept) { kept } else { world.AIR }
+        }
+        .Vine => {
+            if face is .Down { return state }
+            let kept = supported_vine(level, pos, state)
+            if has_vine(kept) { kept } else { world.AIR }
+        }
+        .MossyCarpet => {
+            let kept = moss_shape(level, pos, state, false)
+            if is_on(kept, .Bottom) || has_moss_side(kept) { kept } else { world.AIR }
+        }
+        .ChorusPlant => {
+            if !survives(level, pos, state) { return state }
+            with_on(state, side, chorus_joins(state, other, face))
+        }
+        .ChorusFlower => {
+            if !(face is .Up) && !survives(level, pos, state) { rules.schedule(pos, state, 1) }
+            state
+        }
+        .BambooSapling => {
+            if face is .Up && kind_of(other) is .BambooStalk { gamedata.state.BAMBOO } else { state }
+        }
+        .BambooStalk => {
+            let thicker = face is .Up && kind_of(other) is .BambooStalk
+                && number_of(other, .Age) > number_of(state, .Age)
+            if thicker { with_number(state, .Age, 1 - number_of(state, .Age)) } else { state }
+        }
+        .BigDripleaf => {
+            if face is .Up && same_block(other, state) {
+                as_block(state, gamedata.block.BIG_DRIPLEAF_STEM)
+            } else {
+                state
+            }
+        }
+        .BigDripleafStem => {
+            if !flat && !survives(level, pos, state) { rules.schedule(pos, state, 1) }
+            state
+        }
+        .HangingMoss => with_on(state, .Tip, !same_block(level.get_block(pos.neighbor(.Down)), state)),
+        .Kelp | .TwistingVines | .WeepingVines | .CaveVines => rules.reshape_vine_tip(level, pos, state, face, other),
+        .KelpPlant | .TwistingVinesPlant | .WeepingVinesPlant | .CaveVinesPlant => {
+            rules.reshape_vine_body(level, pos, state, face, other)
+        }
+        .AttachedStem => {
+            let fruit = turns_into(state) is .Some(block) && is_block(other, block)
+            if fruit || face != facing_of(state) { return state }
+            let .Some(stem) = partner_of(state) else { return state }
+            with_number(stem.default_state(), .Age, 7)
+        }
+        .PointedDripstone | .Icicle | .SulfurSpike => rules.reshape_spike(level, pos, state, face),
+        .Leaves | .TintedParticleLeaves | .UntintedParticleLeaves | .MangroveLeaves => {
+            if number_of(state, .Distance) != wood_distance(other) + 1 { rules.schedule(pos, state, 1) }
+            state
+        }
+        .Coral | .CoralPlant | .CoralFan | .CoralWallFan => {
+            watch_coral(mut rules, level, pos, state)
+            state
+        }
+        .Sand | .ColoredFalling | .Anvil | .Brushable => {
+            rules.schedule(pos, state, 2)
+            state
+        }
+        .DragonEgg => {
+            rules.schedule(pos, state, 5)
+            state
+        }
+        .ConcretePowder => {
+            if touches_water(level, pos) {
+                if turns_into(state) is .Some(concrete) { return concrete.default_state() }
+            }
+            rules.schedule(pos, state, 2)
+            state
+        }
+        .Scaffolding | .CreakingHeart => {
+            rules.schedule(pos, state, 1)
+            state
+        }
+        .Liquid => {
+            if is_any_source(state) || is_any_source(other) { rules.schedule_fluid(pos, state) }
+            if face is .Down && is_water_source(state) && starts_bubbles(other) { rules.schedule(pos, state, 20) }
+            state
+        }
+        .BubbleColumn => {
+            if !survives(level, pos, state) || face is .Down
+                || (face is .Up && !same_block(other, state) && can_bubble(other))
+            {
+                rules.schedule(pos, state, 5)
+            }
+            state
+        }
+        .PotentSulfur => sulfur_state(level, pos, state),
+        _ => state,
+    }
+}
+
+/// `state` as if it had just looked at all its neighbors, which is how a block that arrives with a
+/// piston or falls into place settles in. Air if it cannot stay.
+pub fn Rules.settle<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, arriving: world.BlockState,
+) -> world.BlockState {
+    let state = arriving
+    for face in SHAPE_ORDER {
+        state = reshape(mut rules, level, pos, state, face, level.get_block(pos.neighbor(face)))
+    }
+    state
+}
+
+/// A pitcher crop has two halves from this age on.
+priv const PITCHER_IS_TALL: i32 = 3
+
+priv fn other_half(state: world.BlockState) -> world.Face { if is_upper(state) { .Down } else { .Up } }
+
+priv const BED_HEAD: u16 = 0
+priv const BED_FOOT: u16 = 1
+
+/// The direction from one half of a bed to the other.
+priv fn bed_other(state: world.BlockState) -> world.Face {
+    let facing = facing_of(state)
+    if index_of(state, .Part) == BED_FOOT { facing } else { facing.opposite() }
+}
+
+/// Blocks that fences, walls and panes do not join although their side is full.
+priv fn is_shunned(state: world.BlockState) -> bool {
+    is_leaves(state) || has_tag(state, gamedata.block_tag.SHULKER_BOXES) || kind_of(state) is .Barrier | .CarvedPumpkin | .Pumpkin
+        || is_block(state, gamedata.block.MELON)
+}
+
+priv fn is_leaves(state: world.BlockState) -> bool {
+    kind_of(state) is .Leaves | .TintedParticleLeaves | .UntintedParticleLeaves | .MangroveLeaves
+}
+
+/// Whether a gate on side `face` of a fence or wall lies in line with it.
+priv fn is_gate_in_line(gate: world.BlockState, face: world.Face) -> bool {
+    kind_of(gate) is .FenceGate && facing_of(gate).axis() == face.clockwise().axis()
+}
+
+priv fn fence_joins(fence: world.BlockState, other: world.BlockState, face: world.Face) -> bool {
+    if is_gate_in_line(other, face) { return true }
+    // Wooden fences join each other, and nether brick fences only their own kind.
+    if has_tag(other, gamedata.block_tag.FENCES) && has_tag(other, gamedata.block_tag.WOODEN_FENCES) == has_tag(fence, gamedata.block_tag.WOODEN_FENCES) {
+        return true
+    }
+    is_sturdy(other, face.opposite()) && !is_shunned(other)
+}
+
+priv fn is_bars(state: world.BlockState) -> bool {
+    kind_of(state) is .IronBars | .CopperBars | .StainedGlassPane
+}
+
+priv fn is_wall(state: world.BlockState) -> bool { has_tag(state, gamedata.block_tag.WALLS) }
+
+priv fn bars_join(other: world.BlockState, face: world.Face) -> bool {
+    is_bars(other) || is_wall(other) || (is_sturdy(other, face.opposite()) && !is_shunned(other))
+}
+
+priv fn wall_joins(other: world.BlockState, face: world.Face) -> bool {
+    is_wall(other) || is_bars(other) || is_gate_in_line(other, face)
+        || (is_sturdy(other, face.opposite()) && !is_shunned(other))
+}
+
+priv const WALL_NONE: u16 = 0
+priv const WALL_LOW: u16 = 1
+priv const WALL_TALL: u16 = 2
+
+/// The place of a horizontal face in `world.HORIZONTAL_FACES`.
+priv fn side_number(face: world.Face) -> u64 {
+    match face {
+        .North => 0,
+        .East => 1,
+        .South => 2,
+        _ => 3,
+    }
+}
+
+/// On which sides a wall is joined, clockwise from north.
+priv fn wall_sides(state: world.BlockState) -> [bool; 4] {
+    let sides = [false; 4]
+    for face in world.HORIZONTAL_FACES {
+        sides[side_number(face)] = index_of(state, side_prop(face)) != WALL_NONE
+    }
+    sides
+}
+
+/// A wall joined on `sides` under `above`, which makes the sides tall that it rests on.
+priv fn wall_shape(
+    state: world.BlockState, sides: [bool; 4], above: world.BlockState,
+) -> world.BlockState {
+    let facts = gamedata.facts(above)
+    let shape = if has_tag(above, gamedata.block_tag.WALL_SIDE_SHAPE_OVERRIDE) { facts.outline } else { facts.collision }
+    let cover = side_cover(shape, .Down)
+    let heights: [u16; 4] = [WALL_NONE; 4]
+    if sides[0] { heights[0] = if cover.fills(7, 9, 0, 9) { WALL_TALL } else { WALL_LOW } }
+    if sides[1] { heights[1] = if cover.fills(7, 16, 7, 9) { WALL_TALL } else { WALL_LOW } }
+    if sides[2] { heights[2] = if cover.fills(7, 9, 7, 16) { WALL_TALL } else { WALL_LOW } }
+    if sides[3] { heights[3] = if cover.fills(0, 9, 7, 9) { WALL_TALL } else { WALL_LOW } }
+    let joined = state
+    for face in world.HORIZONTAL_FACES {
+        joined = with_index(joined, side_prop(face), heights[side_number(face)])
+    }
+    let north_south_differ = sides[0] != sides[2]
+    let east_west_differ = sides[1] != sides[3]
+    let alone = !sides[0] && !sides[1] && !sides[2] && !sides[3]
+    let post = if is_wall(above) && is_on(above, .Up) {
+        true
+    } else if alone || north_south_differ || east_west_differ {
+        true
+    } else if (heights[0] == WALL_TALL && heights[2] == WALL_TALL)
+        || (heights[1] == WALL_TALL && heights[3] == WALL_TALL)
+    {
+        false
+    } else {
+        has_tag(above, gamedata.block_tag.WALL_POST_OVERRIDE) || cover.fills(7, 9, 7, 9)
+    }
+    with_on(joined, .Up, post)
+}
+
+priv const STAIR_STRAIGHT: u16 = 0
+priv const STAIR_INNER_LEFT: u16 = 1
+priv const STAIR_INNER_RIGHT: u16 = 2
+priv const STAIR_OUTER_LEFT: u16 = 3
+priv const STAIR_OUTER_RIGHT: u16 = 4
+
+priv fn is_stair(state: world.BlockState) -> bool { kind_of(state) is .Stair | .CopperStair }
+
+/// How a stair bends around the stairs behind and in front of it.
+priv fn stair_shape<L: Level>(level: L, pos: world.BlockPos, state: world.BlockState) -> u16 {
+    let facing = facing_of(state)
+    let behind = level.get_block(pos.neighbor(facing))
+    if is_stair(behind) && is_upper(behind) == is_upper(state) {
+        let turn = facing_of(behind)
+        if turn.axis() != facing.axis() && !continues_stair(level, pos, state, turn.opposite()) {
+            return if turn == facing.counter_clockwise() { STAIR_OUTER_LEFT } else { STAIR_OUTER_RIGHT }
+        }
+    }
+    let front = level.get_block(pos.neighbor(facing.opposite()))
+    if is_stair(front) && is_upper(front) == is_upper(state) {
+        let turn = facing_of(front)
+        if turn.axis() != facing.axis() && !continues_stair(level, pos, state, turn) {
+            return if turn == facing.counter_clockwise() { STAIR_INNER_LEFT } else { STAIR_INNER_RIGHT }
+        }
+    }
+    STAIR_STRAIGHT
+}
+
+/// Whether the stair on this side is the same, so that the two form a straight edge.
+priv fn continues_stair<L: Level>(
+    level: L, pos: world.BlockPos, state: world.BlockState, face: world.Face,
+) -> bool {
+    let beside = level.get_block(pos.neighbor(face))
+    is_stair(beside) && facing_of(beside) == facing_of(state) && is_upper(beside) == is_upper(state)
+}
+
+priv const CHEST_SINGLE: u16 = 0
+priv const CHEST_LEFT: u16 = 1
+priv const CHEST_RIGHT: u16 = 2
+
+priv fn is_chest(state: world.BlockState) -> bool { kind_of(state) is .Chest | .TrappedChest | .CopperChest }
+
+/// Whether two chests can become one large chest.
+priv fn chests_match(a: world.BlockState, b: world.BlockState) -> bool {
+    if kind_of(a) is .CopperChest { kind_of(b) is .CopperChest } else { same_block(a, b) }
+}
+
+/// Where the other half of a large chest is.
+pub fn chest_partner(state: world.BlockState) -> world.Face {
+    let facing = facing_of(state)
+    if index_of(state, .Type) == CHEST_LEFT { facing.clockwise() } else { facing.counter_clockwise() }
+}
+
+priv fn join_chests(
+    chest: world.BlockState, face: world.Face, other: world.BlockState,
+) -> world.BlockState {
+    let state = chest
+    if is_chest(other) && chests_match(state, other) && face.is_horizontal() {
+        let kind = index_of(other, .Type)
+        let joins = index_of(state, .Type) == CHEST_SINGLE && kind != CHEST_SINGLE
+            && facing_of(state) == facing_of(other) && chest_partner(other) == face.opposite()
+        if joins { state = with_index(state, .Type, if kind == CHEST_LEFT { CHEST_RIGHT } else { CHEST_LEFT }) }
+    } else if index_of(state, .Type) != CHEST_SINGLE && chest_partner(state) == face {
+        state = with_index(state, .Type, CHEST_SINGLE)
+    }
+    // Halves of a copper chest rust together.
+    let is_half = kind_of(state) is .CopperChest && kind_of(other) is .CopperChest
+        && index_of(state, .Type) != CHEST_SINGLE && chest_partner(state) == face
+    if is_half { as_block(state, gamedata.block_of(other)) } else { state }
+}
+
+/// The note block's sound: heads above it come first, then the block below.
+priv fn with_instrument<L: Level>(
+    level: L, pos: world.BlockPos, state: world.BlockState,
+) -> world.BlockState {
+    let above = row_of(level.get_block(pos.neighbor(.Up))).instrument.to_u16()
+    if above >= FIRST_HEAD_INSTRUMENT { return with_index(state, .Instrument, above) }
+    let below = row_of(level.get_block(pos.neighbor(.Down))).instrument.to_u16()
+    with_index(state, .Instrument, if below >= FIRST_HEAD_INSTRUMENT { 0 } else { below })
+}
+
+/// Instruments from this one on come from a head on top of the note block.
+priv const FIRST_HEAD_INSTRUMENT: u16 = 20
+
+priv fn reshape_bell<L: Level>(
+    level: L, pos: world.BlockPos, state: world.BlockState, face: world.Face, other: world.BlockState,
+) -> world.BlockState {
+    let held_by = index_of(state, .Attachment)
+    let side = bell_side(state)
+    if side == face && held_by != BELL_TWO_WALLS && !survives(level, pos, state) { return world.AIR }
+    if face.axis() != facing_of(state).axis() { return state }
+    if held_by == BELL_TWO_WALLS && !is_sturdy(other, face) {
+        return with_facing(with_index(state, .Attachment, BELL_ONE_WALL), face.opposite())
+    }
+    if held_by == BELL_ONE_WALL && side.opposite() == face && is_sturdy(other, facing_of(state)) {
+        return with_index(state, .Attachment, BELL_TWO_WALLS)
+    }
+    state
+}
+
+priv fn has_face(state: world.BlockState) -> bool {
+    for face in world.FACES {
+        if is_on(state, side_prop(face)) { return true }
+    }
+    false
+}
+
+
+
+
+priv const MOSS_NONE: u16 = 0
+priv const MOSS_LOW: u16 = 1
+priv const MOSS_TALL: u16 = 2
+
+priv fn has_moss_side(state: world.BlockState) -> bool {
+    for face in world.HORIZONTAL_FACES {
+        if index_of(state, side_prop(face)) != MOSS_NONE { return true }
+    }
+    false
+}
+
+/// Pale moss climbs the walls around it, two blocks high where moss lies above.
+priv fn moss_shape<L: Level>(
+    level: L, pos: world.BlockPos, carpet: world.BlockState, all_sides: bool,
+) -> world.BlockState {
+    let state = carpet
+    let is_bottom = is_on(state, .Bottom)
+    let above = level.get_block(pos.neighbor(.Up))
+    let below = level.get_block(pos.neighbor(.Down))
+    for face in world.HORIZONTAL_FACES {
+        let side = side_prop(face)
+        let height = MOSS_NONE
+        if covers_side(level.get_block(pos.neighbor(face)), face.opposite()) {
+            height = if all_sides || is_bottom { MOSS_LOW } else { index_of(state, side) }
+        }
+        if height == MOSS_LOW {
+            if same_block(above, state) && index_of(above, side) != MOSS_NONE && !is_on(above, .Bottom) {
+                height = MOSS_TALL
+            }
+            if !is_bottom && same_block(below, state) && index_of(below, side) == MOSS_NONE { height = MOSS_NONE }
+        }
+        state = with_index(state, side, height)
+    }
+    state
+}
+
+priv fn chorus_joins(plant: world.BlockState, other: world.BlockState, face: world.Face) -> bool {
+    same_block(other, plant) || kind_of(other) is .ChorusFlower
+        || (face is .Down && has_tag(other, gamedata.block_tag.SUPPORTS_CHORUS_PLANT))
+}
+
+/// Something grew on from the tip of a vine, so it is a tip no more.
+priv fn Rules.reshape_vine_tip<L: Level>(
+    mut rules: Rules,
+    level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    face: world.Face,
+    other: world.BlockState,
+) -> world.BlockState {
+    let growth = growth_of(state)
+    let grew = face == growth && same_vine(state, other)
+    if face == growth.opposite() {
+        if !survives(level, pos, state) {
+            rules.schedule(pos, state, 1)
+        } else if same_vine(state, level.get_block(pos.neighbor(growth))) {
+            grew = true
+        }
+    }
+    if grew { if turns_into(state) is .Some(body) { return as_block(state, body) } }
+    state
+}
+
+priv fn Rules.reshape_vine_body<L: Level>(
+    mut rules: Rules,
+    level: L,
+    pos: world.BlockPos,
+    state: world.BlockState,
+    face: world.Face,
+    other: world.BlockState,
+) -> world.BlockState {
+    let growth = growth_of(state)
+    if face == growth.opposite() && !survives(level, pos, state) { rules.schedule(pos, state, 1) }
+    if face == growth && !same_vine(state, other) {
+        if partner_of(state) is .Some(tip) {
+            return with_number(as_block(state, tip), .Age, rules.random.below(25).to_i32())
+        }
+    }
+    state
+}
+
+priv const SPIKE_MERGED: u16 = 0
+priv const SPIKE_TIP: u16 = 1
+priv const SPIKE_FRUSTUM: u16 = 2
+priv const SPIKE_MIDDLE: u16 = 3
+priv const SPIKE_BASE: u16 = 4
+
+priv fn Rules.reshape_spike<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, state: world.BlockState, face: world.Face,
+) -> world.BlockState {
+    if face.is_horizontal() { return state }
+    let tip = face_in(state, .VerticalDirection)
+    if tip is .Down && rules.is_scheduled(pos, state) { return state }
+    if face == tip.opposite() && !survives(level, pos, state) {
+        rules.schedule(pos, state, if tip is .Down { 2 } else { 1 })
+        return state
+    }
+    let merges = index_of(state, .Thickness) == SPIKE_MERGED
+    with_index(state, .Thickness, spike_thickness(level, pos, state, tip, merges))
+}
+
+/// How thick a spike that points to `tip` is here, by what is in front of and behind it.
+priv fn spike_thickness<L: Level>(
+    level: L, pos: world.BlockPos, state: world.BlockState, tip: world.Face, merges: bool,
+) -> u16 {
+    let front = level.get_block(pos.neighbor(tip))
+    let thickness = index_of(front, .Thickness)
+    if is_spike(front, tip.opposite()) && same_block(front, state) {
+        return if merges || thickness == SPIKE_MERGED { SPIKE_MERGED } else { SPIKE_TIP }
+    }
+    if !is_spike(front, tip) { return SPIKE_TIP }
+    if thickness == SPIKE_TIP || thickness == SPIKE_MERGED { return SPIKE_FRUSTUM }
+    if is_spike(level.get_block(pos.neighbor(tip.opposite())), tip) { SPIKE_MIDDLE } else { SPIKE_BASE }
+}
+
+/// Leaves this far from wood decay.
+priv const LEAVES_REACH: i32 = 7
+
+/// How far the block is from wood, counted through leaves.
+priv fn wood_distance(state: world.BlockState) -> i32 {
+    if has_tag(state, gamedata.block_tag.PREVENTS_NEARBY_LEAF_DECAY) { return 0 }
+    if is_leaves(state) { number_of(state, .Distance) } else { LEAVES_REACH }
+}
+
+priv fn leaves_state<L: Level>(
+    level: L, pos: world.BlockPos, state: world.BlockState,
+) -> world.BlockState {
+    let distance = LEAVES_REACH
+    for face in world.FACES {
+        distance = std.num.min(distance, wood_distance(level.get_block(pos.neighbor(face))) + 1)
+    }
+    with_number(state, .Distance, distance)
+}
+
+/// Coral out of the water dies soon.
+priv fn watch_coral<L: Level>(
+    mut rules: Rules, level: L, pos: world.BlockPos, state: world.BlockState,
+) {
+    if !is_coral_wet(level, pos, state) { rules.schedule(pos, state, 60 + rules.random.below(40)) }
+}
+
+priv fn is_coral_wet<L: Level>(level: L, pos: world.BlockPos, state: world.BlockState) -> bool {
+    if is_waterlogged(state) { return true }
+    for face in world.FACES {
+        if holds_water(level.get_block(pos.neighbor(face))) { return true }
+    }
+    false
+}
+
+/// Whether water reaches concrete powder. Water below does not.
+priv fn touches_water<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    if holds_water(level.get_block(pos)) { return true }
+    for face in world.FACES {
+        if face is .Down { continue }
+        let beside = level.get_block(pos.neighbor(face))
+        if holds_water(beside) && !is_sturdy(beside, face.opposite()) { return true }
+    }
+    false
+}
+
+priv const SULFUR_DRY: u16 = 0
+priv const SULFUR_WET: u16 = 1
+priv const SULFUR_DORMANT: u16 = 2
+priv const SULFUR_ERUPTING: u16 = 3
+priv const SULFUR_CONTINUOUS: u16 = 4
+
+/// Potent sulfur under water erupts by what heats it from below.
+priv fn sulfur_state<L: Level>(
+    level: L, pos: world.BlockPos, state: world.BlockState,
+) -> world.BlockState {
+    let now = index_of(state, .PotentSulfurState)
+    let below = level.get_block(pos.neighbor(.Down))
+    let is_steady = fluid_of(below) is .None || is_any_source(below)
+    let next = if !is_water_source(level.get_block(pos.neighbor(.Up))) {
+        SULFUR_DRY
+    } else if is_steady && has_tag(below, gamedata.block_tag.CAUSES_CONTINUOUS_GEYSER_ERUPTIONS) {
+        SULFUR_CONTINUOUS
+    } else if is_steady && has_tag(below, gamedata.block_tag.CAUSES_PERIODIC_GEYSER_ERUPTIONS) {
+        if now == SULFUR_ERUPTING { SULFUR_ERUPTING } else { SULFUR_DORMANT }
+    } else {
+        SULFUR_WET
+    }
+    with_index(state, .PotentSulfurState, next)
+}
