@@ -6,6 +6,8 @@ pub struct Atlas {
     sheets: Map<u32, Sheet>
     /// How many there are. The numbers of maps count up from 0.
     pub count: u32
+    /// Crafters that wait for the disk task to read a map in their cells.
+    waiting: Vec<world.BlockPos>
 }
 
 priv struct Sheet {
@@ -13,13 +15,15 @@ priv struct Sheet {
     chart: Option<maps.Chart>
     readers: Map<std.Uuid, maps.Reader>
     unsaved: bool
+    /// Whether the disk task still has to answer.
+    asked: bool = false
 }
 
 /// A player with a map.
 @derive(Copy)
 priv struct Carrier { who: u64, map: u32, in_hand: bool }
 
-pub fn Atlas.new(count: u32) -> Atlas { Atlas { sheets: [], count } }
+pub fn Atlas.new(count: u32) -> Atlas { Atlas { sheets: [], count, waiting: [] } }
 
 /// Adds a map and answers its number.
 priv fn Atlas.add(mut atlas: Atlas, move chart: maps.Chart) -> u32 {
@@ -31,8 +35,9 @@ priv fn Atlas.add(mut atlas: Atlas, move chart: maps.Chart) -> u32 {
 
 /// Takes in what the disk task read.
 pub fn Atlas.install(mut atlas: Atlas, number: u32, saved: Option<nbt.Compound>) {
-    let .Some(tag) = saved else { return }
     let _ = atlas.sheets.modify(number) { mut sheet =>
+        sheet.asked = false
+        let .Some(tag) = saved else { return }
         if sheet.chart is .None { sheet.chart = maps.Chart.from_nbt(tag) }
     }
 }
@@ -161,10 +166,11 @@ pub fn Game.tick_maps(mut game: Game) {
     let numbers: Set<u32> = []
     for carrier in carriers {
         if !numbers.insert(carrier.map) { continue }
-        // Creative players can make up numbers.
-        if carrier.map >= game.atlas.count || game.atlas.sheets.get_view(carrier.map) is .Some(_) { continue }
-        game.atlas.sheets.insert(carrier.map, Sheet { chart: .None, readers: [], unsaved: false })
-        game.disk.push(.LoadMap { number: carrier.map })
+        game.need_map(carrier.map)
+    }
+    for pos in std.mem.replace(mut game.atlas.waiting, []) {
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        if gamedata.block_of(state) == gamedata.block.CRAFTER { game.fire_crafter(pos, state) }
     }
     for number in [number for number in game.atlas.sheets.keys()] {
         let .Some(sheet) = game.atlas.sheets.remove(number) else { continue }
@@ -175,6 +181,28 @@ pub fn Game.tick_maps(mut game: Game) {
         }
         game.atlas.sheets.insert(number, sheet)
     }
+}
+
+/// Has a map read if it is not in memory.
+priv fn Game.need_map(mut game: Game, number: u32) {
+    // Creative players can make up numbers.
+    if number >= game.atlas.count || game.atlas.sheets.get_view(number) is .Some(_) { return }
+    game.atlas.sheets.insert(number, Sheet { chart: .None, readers: [], unsaved: false, asked: true })
+    game.disk.push(.LoadMap { number })
+}
+
+/// Whether the crafter at `pos` can go on with the maps in its cells. If not, it is told to once they are
+/// read.
+pub fn Game.has_read_maps(mut game: Game, pos: world.BlockPos, cells: [Option<items.ItemStack>]) -> bool {
+    let is_ready = true
+    for cell in cells {
+        let .Some(stack) = cell else { continue }
+        let .Some(number) = map_number(stack) else { continue }
+        game.need_map(number)
+        if game.atlas.sheets.get_view(number) is .Some(sheet) && sheet.asked { is_ready = false }
+    }
+    if !is_ready { game.atlas.waiting.push(pos) }
+    is_ready
 }
 
 /// Adds the maps that a player carries to `out`, each once.

@@ -1,0 +1,197 @@
+/// Snowballs, eggs, ender pearls and bottles of experience, from the hand to where they break.
+namespace bloodcraft
+
+pub struct Thrown {
+    pub shooter: Shooter
+    pub stack: items.ItemStack
+}
+
+/// How an item is thrown.
+@derive(Copy)
+priv struct Throw {
+    kind: gamedata.EntityType
+    sound: u16
+    power: f64 = 1.5
+    /// Degrees by which it goes higher than the thrower looks.
+    lift: f32 = 0.0
+}
+
+priv const THROWN_GRAVITY: f64 = 0.03
+priv const BOTTLE_GRAVITY: f64 = 0.07
+priv const THROWN_DRAG: f64 = 0.99
+priv const THROWN_DRAG_IN_WATER: f64 = 0.8
+/// How far below the eyes things leave the hand or the bow.
+pub const HAND_BELOW_EYES: f64 = 0.1
+/// Ticks before a player can throw the next pearl.
+priv const PEARL_COOLDOWN: u32 = 20
+priv const PEARL_HARM: f32 = 5.0
+/// The particles and the noise of a breaking potion, and the color of experience.
+priv const POTION_BREAKS: i32 = 2002
+priv const EXPERIENCE_COLOR: i32 = -13083194
+
+priv fn throw_of(item: gamedata.Item) -> Option<Throw> {
+    if item == gamedata.item.SNOWBALL {
+        return .Some(Throw { kind: gamedata.entity.SNOWBALL, sound: gamedata.sound.ENTITY_SNOWBALL_THROW })
+    }
+    if gamedata.item_tag.EGGS.contains(item.id) {
+        return .Some(Throw { kind: gamedata.entity.EGG, sound: gamedata.sound.ENTITY_EGG_THROW })
+    }
+    if item == gamedata.item.ENDER_PEARL {
+        return .Some(Throw { kind: gamedata.entity.ENDER_PEARL, sound: gamedata.sound.ENTITY_ENDER_PEARL_THROW })
+    }
+    if item == gamedata.item.EXPERIENCE_BOTTLE {
+        return .Some(Throw {
+            kind: gamedata.entity.EXPERIENCE_BOTTLE
+            sound: gamedata.sound.ENTITY_EXPERIENCE_BOTTLE_THROW
+            power: 0.7
+            lift: -20.0
+        })
+    }
+    .None
+}
+
+/// Throws what a player holds. False if it is not made for that.
+pub fn Game.throw_held_item(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    let .Some(throw) = throw_of(held.item) else { return false }
+    if game.players[who].is_cooling(held.item, game.age) { return true }
+    let stack = held.clone()
+    stack.count = 1
+    let player = game.players[who]
+    let at = player.position
+    let from_ = world.Vec3 { y: at.y + player.eye_height() - HAND_BELOW_EYES, ..at }
+    let way = look_along(player.rotation, throw.lift)
+    let shooter = Shooter { id: .Some(player.entity), is_past: false }
+    let pitch = 0.4 / (game.entities.random.unit_f32() * 0.4 + 0.8)
+    game.play_sound(protocol.Sound { sound: throw.sound, source: .Neutral, at, volume: 0.5, pitch })
+    let velocity = physics.add(game.shot_velocity(way, throw.power, 1.0), game.speed_of(who))
+    if stack.item == gamedata.item.ENDER_PEARL { game.cool_down(who, stack.item, PEARL_COOLDOWN) }
+    let _ = game.launch(throw.kind, from_, velocity, .Thrown(Thrown { shooter, stack }))
+    game.take_held(who, hand)
+    true
+}
+
+pub fn Game.tick_thrown(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Thrown(thrown) {
+        game.sail(at, mut thrown)
+        game.entities.list[at].what = .Thrown(thrown)
+    }
+}
+
+priv fn Game.sail(mut game: Game, at: u64, mut thrown: Thrown) {
+    let Entity { kind, body, .. } = game.entities.list[at]
+    let is_wet = body.depth(game.chunks, 0.0).water > 0.0
+    let gravity = if kind == gamedata.entity.EXPERIENCE_BOTTLE { BOTTLE_GRAVITY } else { THROWN_GRAVITY }
+    let way = physics.scale(
+        world.Vec3 { y: body.velocity.y - gravity, ..body.velocity },
+        if is_wet { THROWN_DRAG_IN_WATER } else { THROWN_DRAG },
+    )
+    game.entities.list[at].body.velocity = way
+    let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
+    let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
+    let met = game.in_the_way(at, thrown.shooter, physics.subtract(end, body.position))
+    let victim: Option<InTheWay> = if met.is_empty() { .None } else { .Some(met[0]) }
+    if victim is .Some(being) { end = being.at }
+    game.entities.list[at].body.position = end
+    game.entities.list[at].turn_along(way)
+    game.leave_shooter(at, mut thrown.shooter)
+    if victim is .Some(being) {
+        game.throw_at(at, thrown, being.id)
+    } else if hit is .Some(block) {
+        game.shoot_block(block, thrown.shooter, false, false)
+    } else {
+        return
+    }
+    game.entities.list[at].gone = true
+    game.break_open(at, thrown, body.position)
+}
+
+/// Hits someone, which rarely hurts but always annoys.
+priv fn Game.throw_at(mut game: Game, at: u64, thrown: Thrown, victim: u32) {
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    if kind == gamedata.entity.EXPERIENCE_BOTTLE { return }
+    let is_blaze = game.kind_of(victim) == .Some(gamedata.entity.BLAZE)
+    let from_: Option<world.Vec3> = match game.being(victim) {
+        .Some(being) => .Some(physics.subtract(being.position, world.Vec3 { y: 0.0, ..body.velocity })),
+        .None => .None,
+    }
+    let _ = game.hurt(victim, Damage {
+        kind: gamedata.damage.THROWN
+        amount: if kind == gamedata.entity.SNOWBALL && is_blaze { 3.0 } else { 0.0 }
+        cause: thrown.shooter.id
+        direct: .Some(id)
+        from_
+    })
+}
+
+/// What comes out of it when it hits something. `before` is where it was a tick ago.
+priv fn Game.break_open(mut game: Game, at: u64, thrown: Thrown, before: world.Vec3) {
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    if kind == gamedata.entity.ENDER_PEARL {
+        if thrown.shooter.id is .Some(owner) { game.land_pearl(owner, before) }
+        return
+    }
+    if kind == gamedata.entity.EXPERIENCE_BOTTLE {
+        let packets = game.packets()
+        let pos = body.position.block()
+        packets.level_event(POTION_BREAKS, pos, EXPERIENCE_COLOR)
+        game.send_to_viewers(pos.chunk(), packets)
+        let points = 3 + game.entities.random.below(5) + game.entities.random.below(5)
+        game.spawn_experience(body.position, points.to_u32())
+        return
+    }
+    if kind == gamedata.entity.EGG && game.entities.random.below(8) == 0 {
+        let chicks: u32 = if game.entities.random.below(32) == 0 { 4 } else { 1 }
+        for _ in 0u32..chicks { let _ = game.spawn_mob(gamedata.entity.CHICKEN, body.position, true) }
+    }
+    let packets = game.packets()
+    packets.entity_event(id, .Shatter)
+    game.send_to_watchers(id, packets)
+}
+
+/// Takes whoever threw a pearl to where it came down.
+priv fn Game.land_pearl(mut game: Game, owner: u32, to: world.Vec3) {
+    let .Some(who) = game.find_player(owner) else { return }
+    if !game.players[who].is_present() { return }
+    let was = game.players[who].position
+    let is_unlucky = game.entities.random.unit() < 0.05
+    if is_unlucky && game.rules.on(.SpawnMonsters) && !(game.difficulty is .Peaceful) {
+        let _ = game.spawn_mob(gamedata.entity.ENDERMITE, was)
+    }
+    game.players[who].teleport_to(to)
+    game.players[who].vitals.life.fallen = 0.0
+    game.update_view(who)
+    let _ = game.hurt_player(who, Damage { kind: gamedata.damage.ENDER_PEARL, amount: PEARL_HARM })
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_PLAYER_TELEPORT, source: .Players, at: to })
+}
+
+/// Keeps a player from using an item for a while, which clients show on its picture.
+pub fn Game.cool_down(mut game: Game, who: u64, item: gamedata.Item, ticks: u32) {
+    let now = game.age
+    let others = [each for each in game.players[who].vitals.cooldowns if each.1 > now && each.0 != item]
+    others.push((item, now + ticks.to_u64()))
+    game.players[who].vitals.cooldowns = others
+    game.players[who].out.cooldown(item, ticks)
+}
+
+pub fn Player.is_cooling(player: Player, item: gamedata.Item, now: u64) -> bool {
+    player.vitals.cooldowns.any { each => each.0 == item && each.1 > now }
+}
+
+/// `.None` for entities that nobody throws.
+pub fn Thrown.from_nbt(kind: gamedata.EntityType, saved: nbt.Compound) -> Option<Thrown> {
+    let usual = if kind == gamedata.entity.SNOWBALL {
+        gamedata.item.SNOWBALL
+    } else if kind == gamedata.entity.EGG {
+        gamedata.item.EGG
+    } else if kind == gamedata.entity.ENDER_PEARL {
+        gamedata.item.ENDER_PEARL
+    } else if kind == gamedata.entity.EXPERIENCE_BOTTLE {
+        gamedata.item.EXPERIENCE_BOTTLE
+    } else {
+        return .None
+    }
+    let known = items.ItemStack.from_nbt(saved.get_compound_view("Item") ?? nbt.Compound.new())
+    .Some(Thrown { shooter: Shooter { id: .None, is_past: true }, stack: known ?? items.ItemStack.new(usual) })
+}

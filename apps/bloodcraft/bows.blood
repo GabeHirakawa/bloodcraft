@@ -1,0 +1,203 @@
+/// Bows and crossbows in the hands of players.
+namespace bloodcraft
+
+/// For how long a bow can stay drawn, which is an hour.
+priv const DRAWN_FOR: u32 = 72000
+priv const FULL_DRAW: f32 = 20.0
+/// Bows that were hardly drawn do not shoot.
+priv const WEAKEST_DRAW: f32 = 0.1
+priv const BOW_POWER: f64 = 3.0
+priv const CROSSBOW_POWER: f64 = 3.15
+/// Seconds to load a crossbow, and how many of them each level of Quick Charge saves.
+priv const LOADING_TIME_OF_CROSSBOW: f32 = 1.25
+priv const QUICK_CHARGE_SAVES: f32 = 0.25
+/// Degrees between the arrows of a crossbow with Multishot.
+priv const MULTISHOT_ANGLE: f32 = 10.0
+
+/// Starts to draw a bow or load a crossbow, or shoots a loaded one. False if the player holds neither.
+pub fn Game.use_bow(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(weapon) = game.players[who].item_in(hand) else { return false }
+    if !is_bow(weapon.item) { return false }
+    if weapon.components.get_view(gamedata.component.CHARGED_PROJECTILES) is .Some(.ChargedProjectiles(loaded)) && !loaded.is_empty() {
+        let arrows = loaded.clone()
+        game.shoot_crossbow(who, hand, arrows)
+        return true
+    }
+    let item = weapon.item
+    if game.players[who].arrow_slot() is .None && !(game.players[who].mode is .Creative) { return true }
+    game.start_using(who, Use { hand, item, ticks_left: DRAWN_FOR })
+    true
+}
+
+pub fn is_bow(item: gamedata.Item) -> bool { item == gamedata.item.BOW || item == gamedata.item.CROSSBOW }
+
+/// A tick of holding a bow drawn or loading a crossbow.
+pub fn Game.keep_drawing(mut game: Game, who: u64, use_: Use) {
+    let left = use_.ticks_left - 1
+    if left == 0 {
+        game.stop_using(who)
+        return
+    }
+    game.players[who].vitals.using = .Some(Use { ticks_left: left, ..use_ })
+    if use_.item != gamedata.item.CROSSBOW { return }
+    let slot = hand_slot(game.players[who], use_.hand)
+    let .Some(weapon) = game.players[who].inventory[slot] else { return }
+    let quick = weapon.enchantment_level(gamedata.enchantment.QUICK_CHARGE)
+    let whole = ((LOADING_TIME_OF_CROSSBOW - QUICK_CHARGE_SAVES * quick.to_f32()) * 20.0).floor()
+    let before = (DRAWN_FOR - use_.ticks_left).to_f32() / whole
+    let now = (DRAWN_FOR - left).to_f32() / whole
+    if before < 0.2 && now >= 0.2 {
+        game.bow_sound(who, match quick {
+            0 => gamedata.sound.ITEM_CROSSBOW_LOADING_START,
+            1 => gamedata.sound.ITEM_CROSSBOW_QUICK_CHARGE_1,
+            2 => gamedata.sound.ITEM_CROSSBOW_QUICK_CHARGE_2,
+            _ => gamedata.sound.ITEM_CROSSBOW_QUICK_CHARGE_3,
+        }, 0.5, 1.0)
+    }
+    if quick == 0 && before < 0.5 && now >= 0.5 { game.bow_sound(who, gamedata.sound.ITEM_CROSSBOW_LOADING_MIDDLE, 0.5, 1.0) }
+    if before < 1.0 && now >= 1.0 { game.load_crossbow(who, use_.hand) }
+}
+
+/// Lets go of a drawn bow.
+pub fn Game.release_bow(mut game: Game, who: u64, use_: Use) {
+    if use_.item != gamedata.item.BOW { return }
+    let drawn = (DRAWN_FOR - use_.ticks_left).to_f32() / FULL_DRAW
+    let power = std.f32.min((drawn * drawn + drawn * 2.0) / 3.0, 1.0)
+    let slot = hand_slot(game.players[who], use_.hand)
+    if power < WEAKEST_DRAW { return }
+    let .Some(held) = game.players[who].inventory[slot] else { return }
+    let bow = held.clone()
+    let .Some(arrow) = game.take_arrow(who, bow) else { return }
+    let way = look_along(game.players[who].rotation)
+    game.shoot_arrow(who, bow, arrow, way, power.to_f64() * BOW_POWER, power == 1.0)
+    game.wear_item(who, worn_slot(use_.hand), 1)
+    let pitch = 1.0 / (game.entities.random.unit_f32() * 0.4 + 1.2) + power * 0.5
+    game.bow_sound(who, gamedata.sound.ENTITY_ARROW_SHOOT, 1.0, pitch)
+}
+
+priv fn worn_slot(hand: protocol.Hand) -> gamedata.EquipmentSlot { if hand is .Main { .Mainhand } else { .Offhand } }
+
+/// Where the player has arrows: in a hand, and then anywhere.
+priv fn Player.arrow_slot(player: Player) -> Option<u64> {
+    let places: Vec<u64> = [menus.OFFHAND_SLOT, hand_slot(player, .Main)]
+    for (start, end) in [(menus.HOTBAR_START, menus.OFFHAND_SLOT), (9, menus.HOTBAR_START)] {
+        for slot in start..end { places.push(slot) }
+    }
+    for slot in places {
+        if player.inventory[slot] is .Some(stack) && gamedata.item_tag.ARROWS.contains(stack.item.id) { return .Some(slot) }
+    }
+    .None
+}
+
+/// Takes the next arrow for a bow. Those that cost nothing are marked, so that nobody can collect them.
+priv fn Game.take_arrow(mut game: Game, who: u64, bow: items.ItemStack) -> Option<items.ItemStack> {
+    let is_creative = game.players[who].mode is .Creative
+    let arrow = items.ItemStack.new(gamedata.item.ARROW)
+    let slot = game.players[who].arrow_slot()
+    if slot is .Some(place) && game.players[who].inventory[place] is .Some(stack) { arrow = stack.clone() }
+    if slot is .None && !is_creative { return .None }
+    arrow.count = 1
+    let is_endless = arrow.item == gamedata.item.ARROW && bow.enchantment_level(gamedata.enchantment.INFINITY) > 0
+    if is_creative || is_endless {
+        arrow.mark_free()
+    } else if slot is .Some(place) {
+        let _ = items.take_from(mut game.players[who].inventory[place], 1)
+    }
+    .Some(arrow)
+}
+
+priv fn items.ItemStack.mark_free(mut stack: items.ItemStack) {
+    stack.components.set(.Other { component: gamedata.component.INTANGIBLE_PROJECTILE, value: .Compound(nbt.Compound.new()) })
+}
+
+priv fn Game.shoot_arrow(
+    mut game: Game,
+    who: u64,
+    weapon: items.ItemStack,
+    move stack: items.ItemStack,
+    way: world.Vec3,
+    power: f64,
+    is_critical: bool,
+) {
+    let player = game.players[who]
+    let from_ = world.Vec3 { y: player.position.y + player.eye_height() - HAND_BELOW_EYES, ..player.position }
+    let shooter = Shooter { id: .Some(player.entity), is_past: false }
+    let is_free = stack.components.get_view(gamedata.component.INTANGIBLE_PROJECTILE) is .Some(_)
+    stack.components.reset(gamedata.component.INTANGIBLE_PROJECTILE)
+    let strength = weapon.enchantment_level(gamedata.enchantment.POWER)
+    let velocity = physics.add(game.shot_velocity(way, power, 1.0), game.speed_of(who))
+    let kind = arrow_kind(stack)
+    let _ = game.launch(kind, from_, velocity, .Arrow(Arrow {
+        shooter
+        stack
+        pickup: if is_free { .Creative } else { .Anyone }
+        damage: ARROW_DAMAGE + (if strength > 0 { strength.to_f64() * 0.5 + 0.5 } else { 0.0 })
+        is_critical
+        weapon: .Some(weapon.clone())
+        pierces: weapon.enchantment_level(gamedata.enchantment.PIERCING)
+        burns: weapon.enchantment_level(gamedata.enchantment.FLAME) > 0
+    }))
+}
+
+priv fn Game.load_crossbow(mut game: Game, who: u64, hand: protocol.Hand) {
+    let slot = hand_slot(game.players[who], hand)
+    let .Some(held) = game.players[who].inventory[slot] else { return }
+    let weapon = held.clone()
+    let .Some(arrow) = game.take_arrow(who, weapon) else { return }
+    let loaded: Vec<items.ItemStack> = [arrow]
+    if weapon.enchantment_level(gamedata.enchantment.MULTISHOT) > 0 {
+        // Two more for free.
+        for _ in 0..2 {
+            let extra = loaded[0].clone()
+            extra.mark_free()
+            loaded.push(extra)
+        }
+    }
+    weapon.components.set(.ChargedProjectiles(loaded))
+    game.players[who].inventory[slot] = .Some(weapon)
+    let pitch = 1.0 / (game.entities.random.unit_f32() * 0.5 + 1.0) + 0.2
+    game.bow_sound(who, gamedata.sound.ITEM_CROSSBOW_LOADING_END, 1.0, pitch)
+}
+
+priv fn Game.shoot_crossbow(mut game: Game, who: u64, hand: protocol.Hand, move arrows: Vec<items.ItemStack>) {
+    let slot = hand_slot(game.players[who], hand)
+    let .Some(held) = game.players[who].inventory[slot] else { return }
+    let weapon = held.clone()
+    weapon.components.reset(gamedata.component.CHARGED_PROJECTILES)
+    game.players[who].inventory[slot] = .Some(weapon.clone())
+    let rotation = game.players[who].rotation
+    let ahead = look_along(rotation)
+    let up = look_along(world.Rotation { pitch: rotation.pitch - 90.0, ..rotation })
+    let nth: u32 = 0
+    for arrow in move arrows {
+        // Straight ahead, then left and right.
+        let side: f32 = if nth == 0 { 0.0 } else if nth % 2 == 1 { -1.0 } else { 1.0 }
+        let angle = side * ((nth + 1) / 2).to_f32() * MULTISHOT_ANGLE
+        game.shoot_arrow(who, weapon, arrow, spun(ahead, up, angle), CROSSBOW_POWER, true)
+        game.wear_item(who, worn_slot(hand), 1)
+        let pitch: f32 = if nth == 0 {
+            1.0
+        } else {
+            1.0 / (game.entities.random.unit_f32() * 0.5 + 1.8) + (if nth % 2 == 1 { 0.63 } else { 0.43 })
+        }
+        game.bow_sound(who, gamedata.sound.ITEM_CROSSBOW_SHOOT, 1.0, pitch)
+        // The other arrows are lost if the crossbow breaks.
+        if game.players[who].inventory[slot] is .None { break }
+        nth += 1
+    }
+}
+
+/// `way` turned by some degrees around `axis`, which must be at a right angle to it.
+priv fn spun(way: world.Vec3, axis: world.Vec3, degrees: f32) -> world.Vec3 {
+    let angle = radians(degrees)
+    let aside = world.Vec3 {
+        x: axis.y * way.z - axis.z * way.y
+        y: axis.z * way.x - axis.x * way.z
+        z: axis.x * way.y - axis.y * way.x
+    }
+    physics.add(physics.scale(way, angle.cos()), physics.scale(aside, angle.sin()))
+}
+
+priv fn Game.bow_sound(mut game: Game, who: u64, sound: u16, volume: f32, pitch: f32) {
+    game.play_sound(protocol.Sound { sound, source: .Players, at: game.players[who].position, volume, pitch })
+}
