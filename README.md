@@ -22,7 +22,7 @@ The address is optional. Players can join, move, chat, and break and place block
 
 The world is saved in the directory `world`, or in the one that `--world` names, in Minecraft's own
 format: the official server of the same version can open it, and Bloodcraft can open its worlds. What
-players carry is not saved yet. Stop the server with Ctrl-C or SIGTERM, so that it saves everything.
+players carry is saved with it. Stop the server with Ctrl-C or SIGTERM, so that it saves everything.
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
