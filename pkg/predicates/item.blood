@@ -1,0 +1,321 @@
+/// Questions about a stack of items.
+namespace predicates
+
+pub struct ItemTest {
+    pub kinds: Option<Entries> = Option.None
+    pub count: Bounds = Bounds {}
+    pub components: ComponentTest
+}
+
+/// What the components of a stack, block entity or entity have to be like.
+pub struct ComponentTest {
+    /// Equal to these.
+    exact: items.Components = items.Components.new()
+    parts: Vec<ComponentPart> = []
+}
+
+pub enum ComponentPart {
+    /// There is one with this id in `minecraft:data_component_type`.
+    Present(u16)
+    Damage { left: Bounds, taken: Bounds }
+    Enchanted(Vec<EnchantmentTest>)
+    Stores(Vec<EnchantmentTest>)
+    Potion { kinds: Option<Entries>, effects: Option<CollectionTest<EffectTest>> }
+    CustomData(nbt.Tag)
+    /// A disc with one of these songs, or with any.
+    Plays(Option<Entries>)
+    Contents { component: u16, items: Option<CollectionTest<ItemTest>> }
+    Trim { material: Option<Entries>, pattern: Option<Entries> }
+}
+
+priv struct EnchantmentTest { kinds: Option<Entries>, level: Option<Bounds> }
+
+priv struct Counted<T> { what: T, range: Bounds }
+
+/// What a list of things has to hold.
+pub struct CollectionTest<T> {
+    /// Each of these matches something.
+    contains: Vec<T>
+    /// This many match.
+    counts: Vec<Counted<T>>
+    size: Bounds
+}
+
+pub fn read_item_test(tag: nbt.Tag) -> ItemTest fails { Malformed } {
+    let fields = read_compound(tag, "an item predicate")?
+    ItemTest {
+        kinds: optional<Entries, Malformed>(fields, "items") { it => read_entries(it, gamedata.registry.ITEM)? }?
+        count: bounds_in(fields, "count")?
+        components: read_component_test(fields)?
+    }
+}
+
+/// Reads the fields `components` and `predicates`.
+pub fn read_component_test(fields: nbt.Compound) -> ComponentTest fails { Malformed } {
+    let rule = ComponentTest {}
+    if fields.get_view("components") is .Some(tag) { rule.exact = read_exact(tag)? }
+    if fields.get_view("predicates") is .Some(tag) { rule.parts = read_component_parts(tag)? }
+    rule
+}
+
+priv fn read_exact(tag: nbt.Tag) -> items.Components fails { Malformed } {
+    let fields = read_compound(tag, "components")?
+    let named = nbt.Compound.new()
+    for entry in fields.entries_view() {
+        let name = full_name(entry.name)
+        if gamedata.registry.DATA_COMPONENT_TYPE.id_of(name) is .None { fail malformed("there is no component $name") }
+        named.insert(name, entry.tag.clone())
+    }
+    let components = items.Components.from_nbt(named)
+    if components.changed_view().len != named.len() { fail malformed("components have values that they cannot have") }
+    components
+}
+
+priv fn read_component_parts(tag: nbt.Tag) -> Vec<ComponentPart> fails { Malformed } {
+    let parts: Vec<ComponentPart> = []
+    for entry in read_compound(tag, "predicates")?.entries_view() {
+        parts.push(read_component_part(full_name(entry.name), entry.tag)?)
+    }
+    parts
+}
+
+priv fn read_component_part(name: str, tag: nbt.Tag) -> ComponentPart fails { Malformed } {
+    match name {
+        "minecraft:damage" => {
+            let fields = read_compound(tag, name)?
+            .Damage { left: bounds_in(fields, "durability")?, taken: bounds_in(fields, "damage")? }
+        }
+        "minecraft:enchantments" => .Enchanted(read_enchantment_tests(tag)?)
+        "minecraft:stored_enchantments" => .Stores(read_enchantment_tests(tag)?)
+        "minecraft:potion_contents" => read_potion_test(tag)?
+        "minecraft:custom_data" => {
+            if tag is .String(text) {
+                let (parsed, _) = nbt.read_snbt(text) catch {
+                    nbt.SyntaxError { .. } => fail malformed("custom data cannot be read")
+                }
+                return .CustomData(parsed)
+            }
+            .CustomData(tag.clone())
+        }
+        "minecraft:container" | "minecraft:bundle_contents" => {
+            let fields = read_compound(tag, name)?
+            let component = if name == "minecraft:container" {
+                gamedata.component.CONTAINER
+            } else {
+                gamedata.component.BUNDLE_CONTENTS
+            }
+            .Contents {
+                component
+                items: optional<CollectionTest<ItemTest>, Malformed>(fields, "items") { it => read_collection_test<ItemTest, Malformed>(it, { one => read_item_test(one)? })? }?
+            }
+        }
+        "minecraft:jukebox_playable" => .Plays(
+            optional<Entries, Malformed>(read_compound(tag, name)?, "song") { it => read_entries(it, gamedata.registry.JUKEBOX_SONG)? }?
+        )
+        "minecraft:trim" => {
+            let fields = read_compound(tag, name)?
+            .Trim {
+                material: optional<Entries, Malformed>(fields, "material") { it => read_entries(it, gamedata.registry.TRIM_MATERIAL)? }?
+                pattern: optional<Entries, Malformed>(fields, "pattern") { it => read_entries(it, gamedata.registry.TRIM_PATTERN)? }?
+            }
+        }
+        "minecraft:attribute_modifiers" | "minecraft:firework_explosion" | "minecraft:fireworks"
+            | "minecraft:villager/variant" | "minecraft:writable_book_content"
+            | "minecraft:written_book_content" => fail malformed("this server cannot check $name yet")
+        _ => match gamedata.registry.DATA_COMPONENT_TYPE.id_of(name) {
+            .Some(id) => .Present(id)
+            .None => fail malformed("there is no predicate for components called $name")
+        }
+    }
+}
+
+priv fn read_enchantment_tests(tag: nbt.Tag) -> Vec<EnchantmentTest> fails { Malformed } {
+    let tests: Vec<EnchantmentTest> = []
+    for one in read_list(tag, "enchantments")? {
+        let fields = read_compound(one, "an enchantment predicate")?
+        tests.push(EnchantmentTest {
+            kinds: optional<Entries, Malformed>(fields, "enchantments") { it => read_entries(it, gamedata.registry.ENCHANTMENT)? }?
+            level: optional<Bounds, Malformed>(fields, "levels") { it => read_bounds(it)? }?
+        })
+    }
+    tests
+}
+
+/// Reads what the potion in an item has to be.
+pub fn read_potion_test(tag: nbt.Tag) -> ComponentPart fails { Malformed } {
+    let fields = read_compound(tag, "a potion predicate")?
+    .Potion {
+        kinds: optional<Entries, Malformed>(fields, "potions") { it => read_entries(it, gamedata.registry.POTION)? }?
+        effects: optional<CollectionTest<EffectTest>, Malformed>(fields, "effects") { it => read_collection_test<EffectTest, Malformed>(it, { one => read_effect_test(one)? })? }?
+    }
+}
+
+pub fn read_collection_test<T, E>(tag: nbt.Tag, read: |nbt.Tag| -> T fails E) -> CollectionTest<T>
+    fails { Malformed, E }
+{
+    let fields = read_compound(tag, "a predicate for a collection")?
+    let rule = CollectionTest<T> { contains: [], counts: [], size: bounds_in(fields, "size")? }
+    if fields.get_view("contains") is .Some(list) {
+        for one in read_list(list, "contains")? { rule.contains.push(read(one)?) }
+    }
+    if fields.get_view("count") is .Some(list) {
+        for one in read_list(list, "count")? {
+            let entry = read_compound(one, "an entry of count")?
+            let .Some(what) = entry.get_view("test") else { fail malformed("an entry of count lacks a test") }
+            rule.counts.push(Counted { what: read(what)?, range: bounds_in(entry, "count")? })
+        }
+    }
+    rule
+}
+
+priv fn CollectionTest.matches<T, V>(rule: CollectionTest<T>, values: [V], fits: |T, V| -> bool) -> bool {
+    for one in rule.contains {
+        let found = false
+        for value in values { if fits(one, value) { found = true } }
+        if !found { return false }
+    }
+    for counted in rule.counts {
+        let count: u64 = 0
+        for value in values { if fits(counted.what, value) { count += 1 } }
+        if !counted.range.has_count(count) { return false }
+    }
+    rule.size.has_count(values.len)
+}
+
+pub fn ItemTest.matches(rule: ItemTest, stack: items.ItemStack) -> bool {
+    if rule.kinds is .Some(kinds) && !kinds.has(stack.item.id) { return false }
+    rule.count.has_count(stack.count.to_u64()) && rule.components.matches_stack(stack)
+}
+
+/// Whether the slot has something in it that matches.
+pub fn ItemTest.matches_slot(rule: ItemTest, slot: Option<items.ItemStack>) -> bool {
+    match slot {
+        .Some(stack) => rule.matches(stack)
+        .None => {
+            // In Minecraft, an empty slot is a stack of no air.
+            if rule.kinds is .Some(kinds) && !kinds.has(gamedata.item.AIR.id) { return false }
+            rule.count.has_count(0) && rule.components.is_empty()
+        }
+    }
+}
+
+pub fn ComponentTest.is_empty(rule: ComponentTest) -> bool { rule.exact.is_empty() && rule.parts.is_empty() }
+
+priv fn ComponentTest.matches_stack(rule: ComponentTest, stack: items.ItemStack) -> bool {
+    for wanted in rule.exact.changed_view() { if !stack_has(stack, wanted) { return false } }
+    for part in rule.parts {
+        let fits = match part {
+            .Damage { left, taken } => match stack.max_damage() {
+                .Some(limit) => {
+                    let damage = stack.damage()
+                    left.has((limit - damage).to_f64()) && taken.has(damage.to_f64())
+                }
+                .None => false
+            }
+            .Plays(songs) => match stack.song() {
+                .Some(song) => match songs { .Some(wanted) => wanted.has(song), .None => true }
+                .None => false
+            }
+            .Present(id) => match id {
+                _ if id == gamedata.component.MAX_DAMAGE || id == gamedata.component.DAMAGE => stack.max_damage() is .Some(_)
+                _ if id == gamedata.component.MAX_STACK_SIZE => !stack.components.is_removed(id)
+                _ => stack.components.get_view(id) is .Some(_)
+            }
+            _ => part.matches(stack.components)
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Knows the defaults of only those components that `ItemStack` answers for.
+priv fn stack_has(stack: items.ItemStack, wanted: items.Component) -> bool {
+    if stack.components.get_view(wanted.id()) is .Some(found) { return found == wanted }
+    if stack.components.is_removed(wanted.id()) { return false }
+    match wanted {
+        .MaxStackSize(size) => stack.max_stack() == size
+        .MaxDamage(limit) => stack.max_damage() == Option.Some(limit)
+        .Damage(points) => points == 0 && stack.max_damage() is .Some(_)
+        _ => false
+    }
+}
+
+/// For what is no stack and so has no defaults.
+pub fn ComponentTest.matches(rule: ComponentTest, components: items.Components) -> bool {
+    for wanted in rule.exact.changed_view() {
+        let .Some(found) = components.get_view(wanted.id()) else { return false }
+        if found != wanted { return false }
+    }
+    rule.parts.all({ part => part.matches(components) })
+}
+
+priv fn ComponentPart.matches(part: ComponentPart, components: items.Components) -> bool {
+    match part {
+        .Present(id) => components.get_view(id) is .Some(_)
+        // Only stacks wear out or are discs.
+        .Damage { .. } | .Plays(_) => false
+        .Enchanted(tests) => {
+            let list: Vec<items.Enchantment> = []
+            if components.get_view(gamedata.component.ENCHANTMENTS) is .Some(found) && found is .Enchantments(has) {
+                list = has.clone()
+            }
+            tests.all({ rule => rule.matches(list) })
+        }
+        .Stores(tests) => {
+            let list: Vec<items.Enchantment> = []
+            if components.get_view(gamedata.component.STORED_ENCHANTMENTS) is .Some(found)
+                && found is .StoredEnchantments(has)
+            {
+                list = has.clone()
+            }
+            tests.all({ rule => rule.matches(list) })
+        }
+        .Potion { kinds, effects } => {
+            let .Some(found) = components.get_view(gamedata.component.POTION_CONTENTS) else { return false }
+            let .Potion(contents) = found else { return false }
+            if kinds is .Some(wanted) {
+                let .Some(potion) = contents.potion else { return false }
+                if !wanted.has(potion) { return false }
+            }
+            match effects {
+                .Some(rule) => rule.matches(contents.doses(), { wanted, one => wanted.matches_dose(one) })
+                .None => true
+            }
+        }
+        .CustomData(wanted) => {
+            let .Some(found) = components.get_view(gamedata.component.CUSTOM_DATA) else { return false }
+            let .Other { value, .. } = found else { return false }
+            nbt_has(value, wanted)
+        }
+        .Contents { component, items: wanted } => {
+            let .Some(found) = components.get_view(component) else { return false }
+            let stacks: Vec<items.ItemStack> = match found {
+                .BundleContents(all) => all.clone()
+                .Container(slots) => {
+                    let full: Vec<items.ItemStack> = []
+                    for slot in slots { if slot is .Some(stack) { full.push(stack.clone()) } }
+                    full
+                }
+                _ => return false
+            }
+            match wanted {
+                .Some(rule) => rule.matches(stacks, { one, stack => one.matches(stack) })
+                .None => true
+            }
+        }
+        .Trim { material, pattern } => {
+            let .Some(found) = components.get_view(gamedata.component.TRIM) else { return false }
+            let .Trim(trim) = found else { return false }
+            if material is .Some(wanted) && !wanted.has(trim.material) { return false }
+            if pattern is .Some(wanted) && !wanted.has(trim.pattern) { return false }
+            true
+        }
+    }
+}
+
+priv fn EnchantmentTest.matches(rule: EnchantmentTest, list: [items.Enchantment]) -> bool {
+    list.any({ one =>
+        (match rule.kinds { .Some(kinds) => kinds.has(one.id), .None => true })
+            && (match rule.level { .Some(level) => level.has(one.level.to_f64()), .None => true })
+    })
+}

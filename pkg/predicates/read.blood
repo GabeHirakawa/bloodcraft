@@ -1,0 +1,153 @@
+/// What all predicates are read with.
+namespace predicates
+
+/// A predicate that Minecraft would refuse, or one that this server does not know.
+@derive(Eq, Show)
+pub struct Malformed { pub message: str }
+
+pub fn malformed(message: str) -> Malformed { Malformed { message: message.clone() } }
+
+pub fn read_compound(tag: nbt.Tag, what: str) -> nbt.Compound fails { Malformed } {
+    let .Compound(fields) = tag else { fail malformed("$what has to be an object") }
+    fields.clone()
+}
+
+/// The elements of a list. Alone, one element stands for a list of itself where `lone` allows it.
+pub fn read_list(tag: nbt.Tag, what: str, lone: bool = false) -> Vec<nbt.Tag> fails { Malformed } {
+    if tag is .List(list) { return list.clone() }
+    if !lone { fail malformed("$what has to be a list") }
+    [tag.clone()]
+}
+
+pub fn read_str(tag: nbt.Tag, what: str) -> str fails { Malformed } {
+    let .String(text) = tag else { fail malformed("$what has to be text") }
+    text.clone()
+}
+
+pub fn read_flag(fields: nbt.Compound, name: str) -> Option<bool> fails { Malformed } {
+    let .Some(tag) = fields.get_view(name) else { return .None }
+    match tag.as_i64() {
+        .Some(number) => .Some(number != 0)
+        .None => fail malformed("$name has to be true or false")
+    }
+}
+
+/// The name of something, with the namespace that goes without saying.
+pub fn full_name(name: str) -> str {
+    let full = ""
+    if !name.contains(":") { full.push("minecraft:") }
+    full.push(name)
+    full
+}
+
+/// Reads the field `name` with `read`, if it is there.
+priv fn optional<T, E>(fields: nbt.Compound, name: str, read: |nbt.Tag| -> T fails E) -> Option<T> fails E {
+    match fields.get_view(name) {
+        .Some(tag) => .Some(read(tag)?)
+        .None => .None
+    }
+}
+
+/// Some entries of a registry, by name or by tag.
+@derive(Eq)
+pub enum Entries { Tagged(gamedata.Tag), Listed(Vec<u16>) }
+
+pub fn Entries.has(entries: Entries, id: u16) -> bool {
+    match entries {
+        .Tagged(tag) => tag.contains(id)
+        .Listed(ids) => ids.contains(id)
+    }
+}
+
+/// The ids of all entries.
+pub fn Entries.ids(entries: Entries) -> Vec<u16> {
+    match entries {
+        .Tagged(tag) => [tag.at(i) for i in 0..tag.len()]
+        .Listed(ids) => ids.clone()
+    }
+}
+
+/// Reads one name, one tag with a `#`, or a list of names.
+pub fn read_entries(tag: nbt.Tag, registry: gamedata.Registry) -> Entries fails { Malformed } {
+    if tag is .String(name) && name.starts_with("#") {
+        let known = full_name(name[1..name.len()])
+        return match registry.tag(known) {
+            .Some(found) => .Tagged(found)
+            .None => fail malformed("${registry.name()} has no tag $known")
+        }
+    }
+    let ids: Vec<u16> = []
+    for one in read_list(tag, registry.name(), true)? { ids.push(read_entry(one, registry)?) }
+    .Listed(ids)
+}
+
+pub fn read_entry(tag: nbt.Tag, registry: gamedata.Registry) -> u16 fails { Malformed } {
+    let name = full_name(read_str(tag, registry.name())?)
+    match registry.id_of(name) {
+        .Some(id) => id
+        .None => fail malformed("${registry.name()} has no $name")
+    }
+}
+
+/// A range of numbers, both ends included. Whole numbers fit in it exactly.
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub min: Option<f64> = Option.None, pub max: Option<f64> = Option.None }
+
+pub fn Bounds.has(bounds: Bounds, value: f64) -> bool {
+    if bounds.min is .Some(min) && value < min { return false }
+    if bounds.max is .Some(max) && value > max { return false }
+    true
+}
+
+pub fn Bounds.has_count(bounds: Bounds, value: u64) -> bool { bounds.has(value.to_f64()) }
+
+/// Whether the root of `square` is in the range.
+pub fn Bounds.has_root(bounds: Bounds, square: f64) -> bool {
+    if bounds.min is .Some(min) && square < min * min { return false }
+    if bounds.max is .Some(max) && square > max * max { return false }
+    true
+}
+
+/// Reads one number, or an object with `min`, `max` or both.
+pub fn read_bounds(tag: nbt.Tag) -> Bounds fails { Malformed } {
+    if tag.as_f64() is .Some(only) { return Bounds { min: .Some(only), max: .Some(only) } }
+    let fields = read_compound(tag, "a range")?
+    let bounds = Bounds { min: fields.get_f64("min"), max: fields.get_f64("max") }
+    if (fields.contains("min") && bounds.min is .None) || (fields.contains("max") && bounds.max is .None) {
+        fail malformed("the ends of a range have to be numbers")
+    }
+    if bounds.min is .Some(min) && bounds.max is .Some(max) && min > max {
+        fail malformed("a range ends before it begins")
+    }
+    bounds
+}
+
+/// The range in the field `name`, or one that has every number.
+pub fn bounds_in(fields: nbt.Compound, name: str) -> Bounds fails { Malformed } {
+    match fields.get_view(name) {
+        .Some(tag) => read_bounds(tag)?
+        .None => Bounds {}
+    }
+}
+
+/// Whether `found` has all that `wanted` has, as in Minecraft: more fields do not matter, and every element
+/// of a list has to match some element of the other.
+pub fn nbt_has(found: nbt.Tag, wanted: nbt.Tag) -> bool {
+    match wanted {
+        .Compound(fields) => {
+            let .Compound(others) = found else { return false }
+            for entry in fields.entries_view() {
+                let .Some(other) = others.get_view(entry.name) else { return false }
+                if !nbt_has(other, entry.tag) { return false }
+            }
+            true
+        }
+        .List(list) => {
+            let .List(others) = found else { return false }
+            if list.is_empty() || others.len() < list.len() { return list.is_empty() && others.is_empty() }
+            for one in list { if !others.any({ other => nbt_has(other, one) }) { return false } }
+            true
+        }
+        _ => found == wanted
+    }
+}
