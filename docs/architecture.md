@@ -157,8 +157,9 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   room's entrance, boxes, and fences that connect once everything stands. `mineshaft.blood`,
   `stronghold.blood` and `fortress.blood` plan which room connects to which, with the rooms of the last
   two in `stronghold_rooms.blood` and `fortress_rooms.blood`. `temple.blood` places what is a single
-  building: desert pyramids, jungle temples and swamp huts. Ocean monuments and mansions are missing
-  (`Plan.Unknown`), and so are the villagers and what is in the chests.
+  building: desert pyramids, jungle temples and swamp huts. `monument.blood` lays out the maze in an ocean
+  monument, and `monument_rooms.blood` has its parts. Woodland mansions are missing (`Plan.Unknown`), and
+  so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 

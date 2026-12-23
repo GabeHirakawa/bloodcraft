@@ -1,0 +1,254 @@
+/// Ocean monuments: a maze of rooms filled with water, on a grid of three floors inside a fixed hull.
+namespace terrain
+
+const MONUMENT_WIDTH: i32 = 58
+/// How far around its middle there must be nothing but sea and rivers.
+const MONUMENT_REACH: i32 = 29
+const MONUMENT_Y: i32 = 39
+
+/// One part of a monument, which can take up several rooms of the grid.
+@derive(Copy)
+priv struct MonumentRoom {
+    kind: MonumentPart
+    facing: world.Face
+    /// Whether there are rooms below.
+    is_upstairs: bool = false
+    /// The first room, the one beside it, and those above them.
+    doors: [RoomDoors; 4] = [RoomDoors {}, RoomDoors {}, RoomDoors {}, RoomDoors {}]
+}
+
+/// Parts are wide or deep if they join two rooms beside or behind each other, and high if two are above each other.
+@derive(Copy, Eq)
+pub enum MonumentPart {
+    /// The hull.
+    Outside
+    Entry, Core, Wide, WideHigh, Deep, DeepHigh, High, Sponges
+    Single { design: i32 }
+    Wing { is_tower: bool }
+    Penthouse
+}
+
+/// How many rooms a part takes up to the right, up and to the back.
+pub fn MonumentPart.rooms(p: MonumentPart) -> (i32, i32, i32) {
+    match p {
+        .Core => (2, 2, 2)
+        .Wide => (2, 1, 1)
+        .WideHigh => (2, 2, 1)
+        .Deep => (1, 1, 2)
+        .DeepHigh => (1, 2, 2)
+        .High => (1, 2, 1)
+        _ => (1, 1, 1)
+    }
+}
+
+@derive(Copy)
+pub struct RoomDoors {
+    /// A bit for each side, by its number.
+    open: u8 = 0
+    /// Whether no room is above.
+    is_top: bool = false
+}
+
+@inline
+pub fn RoomDoors.has(d: RoomDoors, side: world.Face) -> bool { d.open & 1u8 << side.index().to_u8() != 0 }
+
+/// Whether there are at least two.
+pub fn RoomDoors.are_several(d: RoomDoors) -> bool { d.open != 0 && d.open & d.open - 1 != 0 }
+
+/// The rooms on a grid 5 wide, 5 deep and 3 high, then the penthouse and the wings, which only have a
+/// door to the grid.
+priv struct Maze {
+    /// By room and side.
+    beside: Vec<[u8; 6]> = []
+    open: Vec<u8> = []
+    taken: Vec<bool> = []
+    rooms: Vec<u8> = []
+}
+
+const NO_ROOM: u8 = 255
+const GRID_ROOMS: u8 = 75
+const PENTHOUSE_ROOM: u8 = 75
+const LEFT_WING: u8 = 76
+const RIGHT_WING: u8 = 77
+/// The room behind the door.
+const FIRST_ROOM: u8 = 2
+
+@inline
+priv fn room_at(x: i32, y: i32, z: i32) -> u8 { (y * 25 + z * 5 + x).to_u8() }
+
+/// The upper floor is smaller, and the last row belongs to the hull.
+priv fn is_room(x: i32, y: i32, z: i32) -> bool {
+    if y == 2 { x >= 1 && x < 4 && z >= 0 && z < 2 } else { y >= 0 && y < 2 && x >= 0 && x < 5 && z >= 0 && z < 4 }
+}
+
+priv fn Maze.new() -> Maze {
+    let maze = Maze {}
+    for _ in 0..78u64 {
+        maze.beside.push([NO_ROOM; 6])
+        maze.open.push(0)
+        maze.taken.push(false)
+    }
+    for y in 0..3i32 {
+        for z in 0..5i32 {
+            for x in 0..5i32 {
+                if !is_room(x, y, z) { continue }
+                let room = room_at(x, y, z)
+                maze.rooms.push(room)
+                // North is at the back.
+                if is_room(x + 1, y, z) { maze.join(room, .East, room_at(x + 1, y, z)) }
+                if is_room(x, y, z + 1) { maze.join(room, .North, room_at(x, y, z + 1)) }
+                if is_room(x, y + 1, z) { maze.join(room, .Up, room_at(x, y + 1, z)) }
+            }
+        }
+    }
+    maze.join(room_at(2, 2, 0), .Up, PENTHOUSE_ROOM)
+    maze.join(room_at(0, 1, 0), .South, LEFT_WING)
+    maze.join(room_at(4, 1, 0), .South, RIGHT_WING)
+    for room in [PENTHOUSE_ROOM, LEFT_WING, RIGHT_WING] { maze.taken[room.to_u64()] = true }
+    maze
+}
+
+priv fn Maze.join(mut m: Maze, room: u8, side: world.Face, other: u8) {
+    m.beside[room.to_u64()][side.index()] = other
+    m.beside[other.to_u64()][side.opposite().index()] = room
+    m.set_door(room, side, true)
+}
+
+priv fn Maze.next(m: Maze, room: u8, side: world.Face) -> u8 { m.beside[room.to_u64()][side.index()] }
+
+priv fn Maze.has_door(m: Maze, room: u8, side: world.Face) -> bool { m.open[room.to_u64()] & 1u8 << side.index().to_u8() != 0 }
+
+/// Opens or closes a door, on both sides.
+priv fn Maze.set_door(mut m: Maze, room: u8, side: world.Face, is_open: bool) {
+    let other = m.next(room, side)
+    for (at, face) in [(room, side), (other, side.opposite())] {
+        let bit = 1u8 << face.index().to_u8()
+        let doors = m.open[at.to_u64()]
+        m.open[at.to_u64()] = if is_open { doors | bit } else { doors & ~bit }
+    }
+}
+
+/// Whether there is a way from a room to the entrance.
+priv fn Maze.leads_out(m: Maze, room: u8) -> bool {
+    let seen: Vec<bool> = std.Vec.filled(m.open.len(), false)
+    let ahead: Vec<u8> = [room]
+    seen[room.to_u64()] = true
+    while ahead.try_pop() is .Some(at) {
+        if at == FIRST_ROOM { return true }
+        for side in world.FACES {
+            if !m.has_door(at, side) { continue }
+            let other = m.next(at, side)
+            if seen[other.to_u64()] { continue }
+            seen[other.to_u64()] = true
+            ahead.push(other)
+        }
+    }
+    false
+}
+
+/// Closes up to two doors of each room, as long as every room can still be reached.
+priv fn Maze.close_doors(mut m: Maze, mut r: Random) {
+    for room in m.rooms.clone() {
+        let closed = 0i32
+        for _ in 0..5i32 {
+            if closed == 2 { break }
+            let side = world.FACES[r.next_below(6).to_u64()]
+            if !m.has_door(room, side) { continue }
+            m.set_door(room, side, false)
+            if m.leads_out(room) && m.leads_out(m.next(room, side)) { closed += 1 } else { m.set_door(room, side, true) }
+        }
+    }
+}
+
+/// The room on a side, if a door leads there and no part has it yet.
+priv fn Maze.free_beside(m: Maze, room: u8, side: world.Face) -> Option<u8> {
+    if !m.has_door(room, side) { return .None }
+    let other = m.next(room, side)
+    if m.taken[other.to_u64()] { .None } else { .Some(other) }
+}
+
+/// Whether both the room on a side and the one above that are free.
+priv fn Maze.is_free_above(m: Maze, room: u8, side: world.Face) -> bool {
+    if m.free_beside(room, side) is .Some(other) { m.free_beside(other, .Up) is .Some(_) } else { false }
+}
+
+/// The largest part that fits from this room on.
+priv fn Maze.part_for(m: Maze, room: u8, mut r: Random) -> MonumentPart {
+    let above = m.free_beside(room, .Up)
+    if above is .Some(_) && m.is_free_above(room, .East) { return .WideHigh }
+    if above is .Some(_) && m.is_free_above(room, .North) { return .DeepHigh }
+    if m.free_beside(room, .North) is .Some(_) { return .Deep }
+    if m.free_beside(room, .East) is .Some(_) { return .Wide }
+    if above is .Some(_) { return .High }
+    if m.open[room.to_u64()] & ~(1u8 << world.Face.Down.index().to_u8()) == 0 { return .Sponges }
+    .Single { design: r.next_below(3) }
+}
+
+/// Takes the rooms of a part and says which doors they have.
+priv fn Maze.take(mut m: Maze, room: u8, kind: MonumentPart, facing: world.Face) -> MonumentRoom {
+    let (across, up, along) = kind.rooms()
+    let part = MonumentRoom { kind, facing, is_upstairs: room >= 25 }
+    for y in 0..up {
+        for z in 0..along {
+            for x in 0..across {
+                let at = room.to_i32() + (y * 25 + z * 5 + x)
+                m.taken[at.to_u64()] = true
+                // The core has no doors to know of.
+                if kind == .Core { continue }
+                part.doors[(y * 2 + z + x).to_u64()] = RoomDoors { open: m.open[at.to_u64()], is_top: m.next(at.to_u8(), .Up) == NO_ROOM }
+            }
+        }
+    }
+    part
+}
+
+/// Whether the sea is all around, which the biomes of its middle do not say.
+priv fn is_in_open_sea(t: WorldGenerator, mut s: Scratch, waters: gamedata.Tag, corner: world.BlockPos) -> bool {
+    let middle = moved(corner, 9, t.seas.sea_level - corner.y, 9)
+    for z in middle.z - MONUMENT_REACH >> 2..(middle.z + MONUMENT_REACH >> 2) + 1 {
+        for x in middle.x - MONUMENT_REACH >> 2..(middle.x + MONUMENT_REACH >> 2) + 1 {
+            for y in middle.y - MONUMENT_REACH >> 2..(middle.y + MONUMENT_REACH >> 2) + 1 {
+                if !waters.contains(biome_at(t, mut s, x * 4, y * 4, z * 4).id) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn plan_monument(corner: world.BlockPos, mut r: Random) -> Vec<StructurePiece> {
+    let facing = world.HORIZONTAL_FACES[r.next_below(4).to_u64()]
+    let low = world.BlockPos { x: corner.x - MONUMENT_REACH, y: MONUMENT_Y, z: corner.z - MONUMENT_REACH }
+    let hull = Site.new(Bounds { min: low, max: moved(low, MONUMENT_WIDTH - 1, 22, MONUMENT_WIDTH - 1) }, .Some(facing), Bounds { min: low, max: low }, [])
+    let pieces: Vec<StructurePiece> = [part_of(hull, (0, 0, 0), (57, 22, 57), MonumentRoom { kind: .Outside, facing })]
+    let maze = Maze.new()
+    let core = room_at(r.next_below(4), 0, 2)
+    let core_part = maze.take(core, .Core, facing)
+    shuffle(mut maze.rooms, mut r)
+    maze.close_doors(mut r)
+    pieces.push(part_in_grid(hull, FIRST_ROOM, maze.take(FIRST_ROOM, .Entry, facing)))
+    pieces.push(part_in_grid(hull, core, core_part))
+    for room in maze.rooms.clone() {
+        if maze.taken[room.to_u64()] { continue }
+        let kind = maze.part_for(room, mut r)
+        pieces.push(part_in_grid(hull, room, maze.take(room, kind, facing)))
+    }
+    let is_tower = r.next_i32() & 1 == 1
+    pieces.push(part_of(hull, (1, 1, 1), (23, 8, 21), MonumentRoom { kind: .Wing { is_tower }, facing }))
+    pieces.push(part_of(hull, (34, 1, 1), (56, 8, 21), MonumentRoom { kind: .Wing { is_tower: !is_tower }, facing }))
+    pieces.push(part_of(hull, (22, 13, 22), (35, 17, 35), MonumentRoom { kind: .Penthouse, facing }))
+    pieces
+}
+
+/// A part of the grid, whose rooms are 8 blocks wide and 4 high.
+priv fn part_in_grid(hull: Site, room: u8, part: MonumentRoom) -> StructurePiece {
+    let (across, up, along) = part.kind.rooms()
+    let at = room.to_i32()
+    let (x, y, z) = (9 + at % 5 * 8, at / 25 * 4, 22 + at / 5 % 5 * 8)
+    part_of(hull, (x, y, z), (x + across * 8 - 1, y + up * 4 - 1, z + along * 8 - 1), part)
+}
+
+/// A part between two places of the hull.
+priv fn part_of(hull: Site, from: (i32, i32, i32), to: (i32, i32, i32), part: MonumentRoom) -> StructurePiece {
+    let bounds = Bounds.around(hull.place(from.0, from.1, from.2), hull.place(to.0, to.1, to.2))
+    StructurePiece { element: NOTHING, at: bounds.min, turn: .None, bounds, how: .Monument { room: part }, ground: 0 }
+}
