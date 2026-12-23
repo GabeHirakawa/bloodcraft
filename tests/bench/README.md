@@ -44,9 +44,14 @@ Use `--server paper-tuned` for the natural scenario. By default Paper generates 
 cores, and on one thread if there are three or fewer, so there it would lose for its settings rather
 than its speed.
 
+Add `--players 20 --warmup 45` to measure later in the flight, when players no longer share land. Paper
+26.4.1 build 83, an alpha, then stops sending chunks with either setting. Say so instead of presenting
+that as its speed.
+
 What cannot be turned off, so that **the Java servers still do more**:
 
-- they run their full chunk generator even for flat chunks, and natural terrain has structures;
+- they run their full chunk generator even for flat chunks, and their natural terrain has the
+  structures that Bloodcraft still lacks;
 - they check each move against blocks, let players push each other, and send footsteps;
 - they keep the Nether and the End running.
 
