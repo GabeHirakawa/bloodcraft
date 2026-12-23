@@ -1,0 +1,226 @@
+/// Tridents: how they are thrown, what they do to whom they hit, how they come back, and how they pull
+/// players along.
+namespace bloodcraft
+
+/// A player whom a trident with Riptide pulls along. They hit the first one they touch.
+pub struct Spin {
+    ticks_left: u32
+    pub weapon: items.ItemStack
+    pub hand: protocol.Hand
+}
+
+/// Ticks for which a trident has to be raised before it flies.
+priv const TRIDENT_AIM: u32 = 10
+priv const TRIDENT_POWER: f64 = 2.5
+priv const TRIDENT_DAMAGE: f32 = 8.0
+priv const SPIN_TIME: u32 = 20
+/// Ticks in the ground after which a loyal trident comes back.
+priv const RESTS_FOR: u32 = 4
+
+/// Raises a trident to throw it. False if the player holds none.
+pub fn Game.raise_trident(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    if held.item != gamedata.item.TRIDENT { return false }
+    if is_worn_out(held) || held.enchantment_level(gamedata.enchantment.RIPTIDE) > 0 && !game.is_soaked(who) {
+        return true
+    }
+    game.start_using(who, Use { hand, item: gamedata.item.TRIDENT, ticks_left: DRAWN_FOR })
+    true
+}
+
+/// Whether the next use would break it.
+priv fn is_worn_out(stack: items.ItemStack) -> bool {
+    stack.max_damage() is .Some(limit) && stack.damage() + 1 >= limit
+}
+
+/// Whether the player is in water or in the rain.
+priv fn Game.is_soaked(game: Game, who: u64) -> bool {
+    let kind = gamedata.entity.PLAYER
+    let body = physics.Body.at(game.players[who].position, kind.width().to_f64(), kind.height().to_f64())
+    body.depth(game.chunks, 0.0).water > 0.0 || game.is_rained_on(body)
+}
+
+/// What the player hits others with: the trident that pulls them along, or whatever is in their main hand.
+pub fn Player.fights_with(player: Player) -> Option<items.ItemStack> {
+    if player.vitals.spin is .Some(spin) { return .Some(spin.weapon.clone()) }
+    match player.item_in(.Main) {
+        .Some(held) => .Some(held.clone()),
+        .None => .None,
+    }
+}
+
+/// Lets go of a raised trident.
+pub fn Game.release_trident(mut game: Game, who: u64, use_: Use) {
+    if DRAWN_FOR - use_.ticks_left < TRIDENT_AIM { return }
+    let .Some(held) = game.players[who].item_in(use_.hand) else { return }
+    if is_worn_out(held) { return }
+    let riptide = held.enchantment_level(gamedata.enchantment.RIPTIDE)
+    if riptide > 0 && !game.is_soaked(who) { return }
+    game.wear_item(who, worn_slot(use_.hand), 1)
+    let .Some(worn) = game.players[who].item_in(use_.hand) else { return }
+    let trident = worn.clone()
+    if riptide > 0 {
+        game.players[who].vitals.spin = .Some(Spin { ticks_left: SPIN_TIME, weapon: trident, hand: use_.hand })
+        game.show_spin(who)
+        // The player's client does the moving.
+        game.trident_sound(game.players[who].position, match riptide {
+            1 => gamedata.sound.ITEM_TRIDENT_RIPTIDE_1,
+            2 => gamedata.sound.ITEM_TRIDENT_RIPTIDE_2,
+            _ => gamedata.sound.ITEM_TRIDENT_RIPTIDE_3,
+        }, .Players)
+        return
+    }
+    trident.count = 1
+    game.take_held(who, use_.hand)
+    let player = game.players[who]
+    let from_ = world.Vec3 { y: player.position.y + player.eye_height() - HAND_BELOW_EYES, ..player.position }
+    let shooter = Shooter { id: .Some(player.entity), is_past: false }
+    let owner = player.profile.id
+    let pickup: Pickup = if player.mode is .Creative { .Creative } else { .Anyone }
+    let way = look_along(player.rotation)
+    let velocity = physics.add(game.shot_velocity(way, TRIDENT_POWER, 1.0), game.speed_of(who))
+    let _ = game.launch(gamedata.entity.TRIDENT, from_, velocity, .Arrow(Arrow {
+        shooter, stack: trident, pickup, damage: 0.0, is_critical: false, owner: .Some(owner)
+    }))
+    game.trident_sound(from_, gamedata.sound.ITEM_TRIDENT_THROW, .Players)
+}
+
+priv fn Game.trident_sound(
+    mut game: Game, at: world.Vec3, sound: u16, source: protocol.SoundSource, volume: f32 = 1.0,
+) {
+    game.play_sound(protocol.Sound { sound, source, at, volume })
+}
+
+priv fn Game.show_spin(mut game: Game, who: u64) {
+    game.show_use(who)
+    let packets = game.packets()
+    packets.posture(game.players[who].entity, game.players[who].stance())
+    game.show_to_all(who, packets)
+}
+
+/// A tick of being pulled along, which ends when the player hits someone.
+pub fn Game.keep_spinning(mut game: Game, who: u64) {
+    let .Some(spin) = game.players[who].vitals.spin else { return }
+    let weapon = spin.weapon.clone()
+    let hand = spin.hand
+    let left = spin.ticks_left - 1
+    let own = game.players[who].entity
+    let met: Option<(u32, Being)> = .None
+    for id in game.entities_touching(game.players[who].bounds()) {
+        if id == own { continue }
+        let .Some(being) = game.being(id) else { continue }
+        met = .Some((id, being))
+        break
+    }
+    if met is .Some((id, being)) {
+        let extra = match game.kind_of(id) {
+            .Some(kind) => combat.extra_damage(weapon, kind),
+            .None => 0.0,
+        }
+        game.land_blow(who, id, being, TRIDENT_DAMAGE, extra)
+        left = 0
+    }
+    if left > 0 {
+        game.players[who].vitals.spin = .Some(Spin { ticks_left: left, weapon, hand })
+        return
+    }
+    game.players[who].vitals.spin = .None
+    game.show_spin(who)
+}
+
+/// How well a trident finds its way back.
+pub fn Arrow.loyalty(arrow: Arrow) -> u8 {
+    if arrow.stack.item != gamedata.item.TRIDENT { return 0 }
+    arrow.stack.enchantment_level(gamedata.enchantment.LOYALTY)
+}
+
+/// A tick on the way back to the owner. False if the trident does not return, or not yet.
+pub fn Game.call_back(mut game: Game, at: u64, mut arrow: Arrow) -> bool {
+    if arrow.is_stuck && arrow.age > RESTS_FOR { arrow.is_spent = true }
+    let loyalty = arrow.loyalty().to_f64()
+    if loyalty == 0.0 || !arrow.is_spent && !arrow.returns { return false }
+    let .Some(owner) = game.with_uuid(arrow.owner) else {
+        // It waits where it is until they come back.
+        arrow.returns = false
+        return false
+    }
+    let body = game.entities.list[at].body
+    let is_watching = game.find_player(owner) is .Some(who) && game.players[who].mode is .Spectator
+    let being = game.being(owner)
+    if being is .None || is_watching {
+        if arrow.pickup is .Anyone {
+            let velocity = game.scatter()
+            let _ = game.drop_item(body.position, velocity, arrow.stack.clone(), USUAL_PICKUP_DELAY)
+        }
+        game.entities.list[at].gone = true
+        return true
+    }
+    if !arrow.returns {
+        arrow.returns = true
+        arrow.is_stuck = false
+        game.entities.list[at].changed = true
+        game.trident_sound(body.position, gamedata.sound.ITEM_TRIDENT_RETURN, .Neutral, 10.0)
+    }
+    if arrow.shake > 0 { arrow.shake -= 1 }
+    let way = physics.subtract((being ?? return true).eyes, body.position)
+    let velocity = physics.add(
+        physics.scale(body.velocity, 0.95),
+        physics.scale(physics.normalize(way), 0.05 * loyalty),
+    )
+    let lifted = world.Vec3 { y: body.position.y + way.y * 0.015 * loyalty, ..body.position }
+    // It flies with its shaft ahead.
+    game.entities.list[at].turn_along(world.Vec3 { x: -velocity.x, y: velocity.y, z: -velocity.z })
+    game.entities.list[at].body.position = physics.add(lifted, velocity)
+    game.entities.list[at].body.velocity = physics.scale(velocity, 0.99)
+    game.entities.list[at].needs_sync = true
+    true
+}
+
+/// A trident hits someone and falls down in front of them.
+pub fn Game.impale(mut game: Game, at: u64, mut arrow: Arrow, victim: u32) {
+    let Entity { id, body, rotation, .. } = game.entities.list[at]
+    let .Some(kind) = game.kind_of(victim) else { return }
+    let .Some(being) = game.being(victim) else {
+        arrow.is_spent = true
+        return
+    }
+    arrow.is_spent = true
+    let hit = Damage {
+        kind: gamedata.damage.TRIDENT
+        amount: TRIDENT_DAMAGE + combat.extra_damage(arrow.stack, kind)
+        cause: game.with_uuid(arrow.owner)
+        direct: .Some(id)
+        from_: .Some(physics.subtract(being.position, world.Vec3 { y: 0.0, ..body.velocity }))
+    }
+    if game.hurt(victim, hit) {
+        game.after_blow(victim, hit)
+        if game.sees_sky(being.position.block()) { game.channel(arrow, being.position) }
+    }
+    game.trident_sound(body.position, gamedata.sound.ITEM_TRIDENT_HIT, .Neutral)
+    let turn = 170.0 + game.entities.random.unit_f32() * 20.0
+    game.entities.list[at].body.velocity = world.Vec3 {
+        x: body.velocity.x * -0.01, y: body.velocity.y * -0.1, z: body.velocity.z * -0.01
+    }
+    game.entities.list[at].rotation = world.Rotation { yaw: wrapped(rotation.yaw + turn), ..rotation }
+}
+
+/// A trident hits a block, which may be a lightning rod.
+pub fn Game.rattle(mut game: Game, at: u64, arrow: Arrow, met: physics.Hit) {
+    game.trident_sound(game.entities.list[at].body.position, gamedata.sound.ITEM_TRIDENT_HIT_GROUND, .Neutral)
+    let struck = gamedata.block_of(game.chunks.block(met.pos) ?? world.AIR)
+    if !gamedata.block_tag.LIGHTNING_RODS.contains(struck.id) || !game.sees_sky(met.pos) { return }
+    // Just inside of the rod, so that the lightning finds it.
+    let corner = physics.corner(met.pos)
+    game.channel(arrow, world.Vec3 {
+        x: met.at.x.clamp(corner.x + 0.00001, corner.x + 0.99999)
+        y: met.at.y.clamp(corner.y + 0.00001, corner.y + 0.99999)
+        z: met.at.z.clamp(corner.z + 0.00001, corner.z + 0.99999)
+    })
+}
+
+/// A trident with Channeling calls lightning down during thunderstorms.
+priv fn Game.channel(mut game: Game, arrow: Arrow, to: world.Vec3) {
+    if arrow.stack.enchantment_level(gamedata.enchantment.CHANNELING) == 0 || !game.weather.is_thundering() { return }
+    let _ = game.spawn_bolt(to)
+    game.trident_sound(to, gamedata.sound.ITEM_TRIDENT_THUNDER, .Neutral, 5.0)
+}
