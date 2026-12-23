@@ -151,7 +151,10 @@ server and the official one. Older or newer saves are refused with `WrongVersion
 
 ## Loaded chunks
 
-The game task owns a `ChunkMap` for each dimension. `want` and `release` follow what players see.
+The game task owns a `ChunkMap` for each dimension. `want` and `release` follow what players see,
+and `load` asks for what is missing. The game asks for the nearest chunks of each player in turn, and only
+for as many as the workers finish in about two ticks: players move, and a long queue would hold chunks that
+they have flown past.
 `next_job` gives work for the workers: `Load` a chunk with `anvil.load_chunk`, or generate it, and
 `install` the `Prepared` result; `Save` one with `anvil.save_chunk`. Change blocks only with `set_block`,
 which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
