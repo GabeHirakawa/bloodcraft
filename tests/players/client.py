@@ -9,7 +9,7 @@ import time
 import uuid
 import zlib
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, TypeVar
 
 from . import protocol
@@ -203,6 +203,22 @@ class Stack:
     layers: tuple[tuple[int, int], ...] = ()
     #: What is in a bundle, the newest first.
     contents: tuple["Stack", ...] = ()
+    #: The number of a map.
+    map: int | None = None
+    #: What a cartography table is about to do to a map: 0 locks it and 1 enlarges it.
+    map_work: int | None = None
+
+
+@dataclass
+class Map:
+    """What the client shows of a map."""
+
+    scale: int = 0
+    locked: bool = False
+    #: By rows from the north, 128 to a row.
+    colors: bytearray = field(default_factory=lambda: bytearray(128 * 128))
+    #: The kind of each marker, and its place in half pixels from the middle.
+    marks: list[tuple[int, int, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -255,6 +271,7 @@ class Player:
         self.book_settings: list[tuple[bool, bool]] = []
         #: The item that the recipe shown in the grid would make.
         self.ghost: int | None = None
+        self.maps: dict[int, Map] = {}
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
         self._sequence = 0
@@ -797,6 +814,10 @@ class Player:
                 stack = replace(stack, layers=tuple(r.many(lambda: (r.varint() - 1, r.varint()))))
             elif component == known["bundle_contents"]:
                 stack = replace(stack, contents=tuple(r.many(lambda: self._stack(r, r.varint(), r.varint()))))
+            elif component == known["map_id"]:
+                stack = replace(stack, map=r.varint())
+            elif component == known["map_post_processing"]:
+                stack = replace(stack, map_work=r.varint())
             else:
                 raise WireError(f"test players cannot read component {component}")
         for _ in range(removed):
@@ -808,6 +829,27 @@ class Player:
         self.window_states[window] = r.varint()
         self.windows[window] = r.many(lambda: self._item(r))
         self.carried = self._item(r)
+
+    def _play_map_item_data(self, r: Reader) -> None:
+        shown = self.maps.setdefault(r.varint(), Map())
+        shown.scale, shown.locked = r.u8(), r.boolean()
+        if r.boolean():
+            shown.marks = r.many(lambda: self._map_mark(r))
+        width = r.u8()
+        if width == 0:
+            return
+        height, left, top = r.u8(), r.u8(), r.u8()
+        colors = r.raw(r.count(1 << 14))
+        for row in range(height):
+            start = (top + row) * 128 + left
+            shown.colors[start : start + width] = colors[row * width : (row + 1) * width]
+
+    def _map_mark(self, r: Reader) -> tuple[int, int, int]:
+        kind, x, y = r.varint(), r.i8(), r.i8()
+        r.u8()  # Where it points.
+        if r.boolean():
+            r.nbt()
+        return kind, x, y
 
     def _play_container_set_slot(self, r: Reader) -> None:
         window = r.varint()
