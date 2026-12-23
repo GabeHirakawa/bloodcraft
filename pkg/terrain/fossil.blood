@@ -1,0 +1,117 @@
+/// Features that come from structure files: fossils, desert wells and sulfur springs.
+namespace terrain
+
+pub struct TemplateFeature {
+    total: i32
+    options: Vec<(i32, TemplateOption)>
+    processors: Vec<Processor>
+}
+
+pub struct TemplateOption { template: Template, turns: Vec<QuarterTurn> }
+
+/// Bones under the ground, with ore in some of them.
+pub struct Fossil {
+    bones: Vec<Template>
+    /// The ore for each of `bones`.
+    ores: Vec<Template>
+    bone_processors: Vec<Processor>
+    ore_processors: Vec<Processor>
+    /// How many corners of it may be in the open.
+    most_open_corners: i32
+}
+
+priv fn place_option(f: TemplateFeature, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let left = r.next_below(f.total)
+    for (weight, option) in f.options {
+        left -= weight
+        if left >= 0 { continue }
+        let turn = option.turns[r.next_below(option.turns.len().to_i32()).to_u64()]
+        let stance = Stance { turn }
+        // The middle of the building goes to `at`.
+        let middle = stance.move_place(world.BlockPos { x: option.template.width / 2, y: 0, z: option.template.depth / 2 })
+        let how = Placing { stance, min: land.lowest(), max: land.highest() }
+        return place_template(option.template, how, f.processors, mut land, mut r, moved(at, -middle.x, 0, -middle.z))
+    }
+    false
+}
+
+priv fn place_fossil(f: Fossil, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let stance = Stance { turn: TURNS[r.next_below(4).to_u64()] }
+    let kind = r.next_below(f.bones.len().to_i32()).to_u64()
+    let bones = f.bones[kind]
+    let (width, depth) = if stance.turn == .Right || stance.turn == .Left { (bones.depth, bones.width) } else { (bones.width, bones.depth) }
+    let (min_x, min_z) = (at.x - width / 2, at.z - depth / 2)
+    let ground = at.y
+    for x in min_x..min_x + width {
+        for z in min_z..min_z + depth { ground = std.num.min(ground, land.height_of(.Before { map: .OceanFloor }, x, z)) }
+    }
+    let y = std.num.max(ground - 15 - r.next_below(10), land.height.min_y() + 10)
+    // Where the building's corner has to go for the turned building to start at `min_x` and `min_z`.
+    let corner = match stance.turn {
+        .None => world.BlockPos { x: min_x, y, z: min_z }
+        .Right => world.BlockPos { x: min_x + bones.depth - 1, y, z: min_z }
+        .Around => world.BlockPos { x: min_x + bones.width - 1, y, z: min_z + bones.depth - 1 }
+        .Left => world.BlockPos { x: min_x, y, z: min_z + bones.width - 1 }
+    }
+    let open: i32 = 0
+    for x in [min_x, min_x + width - 1] {
+        for z in [min_z, min_z + depth - 1] {
+            for top in [y, y + bones.height - 1] { if is_open_corner(land.block(world.BlockPos { x, y: top, z })) { open += 1 } }
+        }
+    }
+    if open > f.most_open_corners { return false }
+    let how = Placing { stance, min: land.lowest(), max: land.highest() }
+    let _ = place_template(bones, how, f.bone_processors, mut land, mut r, corner)
+    let _ = place_template(f.ores[kind], how, f.ore_processors, mut land, mut r, corner)
+    true
+}
+
+priv fn is_open_corner(state: u16) -> bool {
+    let block = gamedata.block_of(world.BlockState { id: state })
+    gamedata.facts(world.BlockState { id: state }).has(.Air) || block == gamedata.block.LAVA || block == gamedata.block.WATER
+}
+
+/// Reads a feature that comes from structure files, or nothing if it needs what this server lacks.
+priv fn read_template_feature(data: WorldgenData, json: std.json.Cursor) -> Option<Feature> fails { std.json.Bad, DataError } {
+    let processors: Vec<Processor> = []
+    if json.opt_field("processors")? is .Some(list) {
+        let .Some(all) = read_processors(data, list)? else { return .None }
+        processors = all
+    }
+    let options: Vec<(i32, TemplateOption)> = []
+    let total: i32 = 0
+    let items = json.field("templates")?
+    while items.next_elem()? is .Some(item) {
+        let entry = item.field("data")?
+        let turns: Vec<QuarterTurn> = []
+        if entry.opt_field("rotations")? is .Some(names) {
+            while names.next_elem()? is .Some(name) {
+                turns.push(match name.as_str()? {
+                    "none" => .None
+                    "clockwise_90" => .Right
+                    "180" => .Around
+                    "counterclockwise_90" => .Left
+                    _ => fail unsupported("unknown rotation")
+                })
+            }
+            if turns.is_empty() { fail unsupported("a template without rotations") }
+        } else { for turn in TURNS { turns.push(turn) } }
+        let template = load_template(data, entry.field("id")?.as_str()?)?
+        options.push((read_weight(item, mut total)?, TemplateOption { template, turns }))
+    }
+    some_weight(total)?
+    .Some(.FromTemplate { template: TemplateFeature { total, options, processors } })
+}
+
+priv fn read_fossil(data: WorldgenData, json: std.json.Cursor) -> Option<Feature> fails { std.json.Bad, DataError } {
+    let .Some(bone_processors) = read_processors(data, json.field("fossil_processors")?)? else { return .None }
+    let .Some(ore_processors) = read_processors(data, json.field("overlay_processors")?)? else { return .None }
+    let (bones, ores): (Vec<Template>, Vec<Template>) = ([], [])
+    let names = json.field("fossil_structures")?
+    while names.next_elem()? is .Some(name) { bones.push(load_template(data, name.as_str()?)?) }
+    let ore_names = json.field("overlay_structures")?
+    while ore_names.next_elem()? is .Some(name) { ores.push(load_template(data, name.as_str()?)?) }
+    if bones.is_empty() || bones.len() != ores.len() { fail unsupported("fossils and their ores have to be as many") }
+    let most_open_corners = read_ranged(json.field("max_empty_corners_allowed")?, 0, 7)?
+    .Some(.Fossil { fossil: Fossil { bones, ores, bone_processors, ore_processors, most_open_corners } })
+}

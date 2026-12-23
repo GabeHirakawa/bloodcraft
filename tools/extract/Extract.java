@@ -42,14 +42,19 @@ import net.minecraft.server.WorldLoader;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.tags.TagNetworkSerialization;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.StandingAndWallBlockItem;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -95,6 +100,7 @@ public final class Extract {
         write(out, "registries.json", builtInRegistries());
         write(out, "synced_registries.json", syncedRegistries(registries));
         write(out, "tags.json", tags(registries));
+        write(out, "spawns.json", spawns(registries));
         System.exit(0); // The loader's worker threads are not daemons.
     }
 
@@ -230,6 +236,7 @@ public final class Extract {
             flag(flags, "sturdy_" + side.getSerializedName(), state.isFaceSturdy(VOID, ORIGIN, side));
         }
         flag(flags, "walk_through", state.isPathfindable(PathComputationType.LAND));
+        flag(flags, "mobs_appear_on", state.isValidSpawn(VOID, ORIGIN, EntityTypes.ZOMBIE));
         var fluid = state.getFluidState();
         JsonObject o = new JsonObject();
         o.add("flags", flags);
@@ -373,6 +380,37 @@ public final class Extract {
             items.add(o);
         }
         return items;
+    }
+
+    /** Which mobs appear by themselves in each biome. */
+    private static JsonArray spawns(LayeredRegistryAccess<RegistryLayer> registries) {
+        JsonArray biomes = new JsonArray();
+        var registry = registries.compositeAccess().lookupOrThrow(Registries.BIOME);
+        for (Biome biome : registry) {
+            JsonObject o = new JsonObject();
+            o.addProperty("biome", registry.getKey(biome).toString());
+            var attributes = biome.getAttributes();
+            o.addProperty("animals", attributes.applyModifier(
+                EnvironmentAttributes.CREATURE_WORLD_GEN_SPAWN_PROBABILITY,
+                EnvironmentAttributes.CREATURE_WORLD_GEN_SPAWN_PROBABILITY.defaultValue()));
+            MobSpawnSettings settings = attributes.applyModifier(
+                EnvironmentAttributes.NATURAL_MOB_SPAWNS, EnvironmentAttributes.NATURAL_MOB_SPAWNS.defaultValue());
+            JsonArray mobs = new JsonArray();
+            for (MobCategory category : MobCategory.values()) {
+                for (var entry : settings.getMobsToSpawn(category).unwrap()) {
+                    JsonObject mob = new JsonObject();
+                    mob.addProperty("entity", EntityType.getKey(entry.value().type()).toString());
+                    mob.addProperty("category", category.getName());
+                    mob.addProperty("weight", entry.weight());
+                    mob.addProperty("least", entry.value().count().minInclusive());
+                    mob.addProperty("most", entry.value().count().maxInclusive());
+                    mobs.add(mob);
+                }
+            }
+            o.add("mobs", mobs);
+            biomes.add(o);
+        }
+        return biomes;
     }
 
     private static JsonArray entities() {

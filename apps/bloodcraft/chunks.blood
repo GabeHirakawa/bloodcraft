@@ -6,12 +6,18 @@ priv const MIN_AHEAD: u64 = 8
 /// Every chunk with changes is saved within this many ticks.
 priv const AUTOSAVE_TICKS: u64 = 30 * TICKS_PER_SECOND
 
+/// Sections of sky light and of block light that changed in a chunk, a bit for each, the lowest first.
+@derive(Copy)
+pub struct LightChange { pub pos: world.ChunkPos, sky: u64, block: u64 }
+
 pub struct ChunkStore {
     priv map: chunks.ChunkMap
     /// The last packet of each chunk that someone asked for.
     priv packets: Map<world.ChunkPos, ChunkPacket>
     /// Chunks whose packet a worker is building.
     priv encoding: Set<world.ChunkPos>
+    /// Chunks that were made just now, not loaded from a save.
+    priv new_land: Vec<world.ChunkPos>
     /// Loads that came back since the last `queue_work`, and about how many come back in a tick.
     priv arrived: u64
     priv pace: u64
@@ -19,6 +25,8 @@ pub struct ChunkStore {
     /// Jobs for the workers. The game loop sends them on.
     pub jobs: Vec<ChunkJob>
     priv threshold: u32
+    /// For each chunk what a `LightChange` holds.
+    light_changes: Map<world.ChunkPos, (u64, u64)>
 }
 
 priv struct ChunkPacket {
@@ -64,11 +72,13 @@ pub fn ChunkStore.new(threshold: u32, move rules: blocks.Rules) -> ChunkStore {
         map: chunks.ChunkMap.new(world.OVERWORLD_HEIGHT)
         packets: []
         encoding: []
+        new_land: []
         arrived: 0
         pace: 0
         systems: ChunkSystems { rules: .Some(rules), growing: [], containers: Containers.new() }
         jobs: []
         threshold
+        light_changes: []
     }
 }
 
@@ -79,6 +89,18 @@ pub fn ChunkStore.block(store: ChunkStore, pos: world.BlockPos) -> Option<world.
 
 /// Whether the chunk is here, so that things in it can move.
 pub fn ChunkStore.is_loaded(store: ChunkStore, pos: world.ChunkPos) -> bool { store.map.get_view(pos) is .Some(_) }
+
+/// The y above the highest block of a column that counts for `kind`. `.None` while its chunk is not
+/// loaded.
+pub fn ChunkStore.surface(store: ChunkStore, x: i32, z: i32, kind: world.HeightmapKind) -> Option<i32> {
+    let .Some(entry) = store.map.get_view(world.ChunkPos { x: x >> 4, z: z >> 4 }) else { return .None }
+    .Some(entry.heightmaps.at(kind, x & 15, z & 15))
+}
+
+/// The chunks that appeared for the first time since the last call.
+pub fn ChunkStore.take_new_land(mut store: ChunkStore) -> Vec<world.ChunkPos> {
+    std.mem.replace(mut store.new_land, [])
+}
 
 /// Whether blocks in the chunk can change. That takes its neighbors too, which may have to be lit.
 pub fn ChunkStore.is_ready(store: ChunkStore, pos: world.ChunkPos) -> bool { store.map.is_ready(pos) }
@@ -215,10 +237,33 @@ pub fn ChunkStore.mark_unsaved(mut store: ChunkStore, pos: world.ChunkPos) { sto
 /// Every place where a block changed since the last call, each once.
 pub fn ChunkStore.take_changes(mut store: ChunkStore) -> Vec<world.BlockPos> {
     let blocks: Vec<world.BlockPos> = []
-    for change in store.map.take_changes() { blocks.append_copy(change.blocks) }
+    for change in store.map.take_changes() {
+        blocks.append_copy(change.blocks)
+        if change.sky_light | change.block_light == 0 { continue }
+        let before = store.light_changes.get_cloned(change.pos) ?? (0, 0)
+        store.light_changes.insert(change.pos, (before.0 | change.sky_light, before.1 | change.block_light))
+    }
     blocks.sort_by_key { pos => (section_order(pos), pos) }
     blocks.dedup()
     blocks
+}
+
+/// The chunks whose light changed since the last call, up to the last `take_changes`.
+pub fn ChunkStore.take_light(mut store: ChunkStore) -> Vec<LightChange> {
+    let changes = std.mem.replace(mut store.light_changes, [])
+    let out: Vec<LightChange> = []
+    for at in 0..changes.len() {
+        let sections = changes.values_view()[at]
+        out.push(LightChange { pos: changes.keys_view()[at], sky: sections.0, block: sections.1 })
+    }
+    out
+}
+
+/// The packet for clients that cannot work out the change by themselves.
+pub fn ChunkStore.light_packet(store: ChunkStore, change: LightChange) -> protocol.Packets {
+    let out = protocol.Packets.new(.Some(store.threshold))
+    if store.map.get_view(change.pos) is .Some(entry) { out.light(change.pos, entry.light, change.sky, change.block) }
+    out
 }
 
 /// The section that a block is in, for sorting.
@@ -258,6 +303,7 @@ pub fn ChunkStore.packet(mut store: ChunkStore, pos: world.ChunkPos) -> Option<V
 pub fn ChunkStore.install(mut store: ChunkStore, move result: ChunkResult) {
     match move result {
         .Loaded(prepared) => {
+            if prepared.is_new { store.new_land.push(prepared.chunk.pos) }
             store.arrived += 1
             let pos = prepared.chunk.pos
             store.map.install(move prepared)

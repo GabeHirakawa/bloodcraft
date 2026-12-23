@@ -1,0 +1,121 @@
+/// Turning and mirroring buildings from the game's structure files.
+namespace terrain
+
+/// Quarter turns clockwise, seen from above, in the order in which vanilla draws them.
+@derive(Copy, Eq)
+pub enum QuarterTurn { None, Right, Around, Left }
+
+@derive(Copy, Eq)
+pub enum Mirror {
+    None
+    /// Swaps north and south.
+    LeftRight
+    /// Swaps east and west.
+    FrontBack
+}
+
+const TURNS: [QuarterTurn; 4] = [.None, .Right, .Around, .Left]
+
+/// How a building stands: first mirrored, then turned, both around `pivot`, a place in the building.
+@derive(Copy)
+pub struct Stance { turn: QuarterTurn = .None, mirror: Mirror = .None, pivot: world.BlockPos = world.BlockPos { x: 0, y: 0, z: 0 } }
+
+priv fn QuarterTurn.quarters(t: QuarterTurn) -> u64 {
+    match t { .None => 0, .Right => 1, .Around => 2, .Left => 3 }
+}
+
+/// Where a place in the building comes to be, as seen from the building's own corner.
+pub fn Stance.move_place(s: Stance, at: world.BlockPos) -> world.BlockPos {
+    let (x, z) = match s.mirror { .None => (at.x, at.z), .LeftRight => (at.x, -at.z), .FrontBack => (-at.x, at.z) }
+    let (px, pz) = (s.pivot.x, s.pivot.z)
+    match s.turn {
+        .None => world.BlockPos { x, y: at.y, z }
+        .Right => world.BlockPos { x: px + pz - z, y: at.y, z: pz - px + x }
+        .Around => world.BlockPos { x: px + px - x, y: at.y, z: pz + pz - z }
+        .Left => world.BlockPos { x: px - pz + z, y: at.y, z: px + pz - x }
+    }
+}
+
+const COMPASS: [str; 4] = ["north", "east", "south", "west"]
+
+/// A side's name after mirroring and turning. Up and down stay.
+priv fn Stance.move_side(s: Stance, side: str) -> str {
+    let from: u64 = match side { "north" => 0, "east" => 1, "south" => 2, "west" => 3, _ => return side.clone() }
+    let index = match s.mirror {
+        .None => from
+        .LeftRight => (6 - from) % 4
+        .FrontBack => (4 - from) % 4
+    }
+    COMPASS[(index + s.turn.quarters()) % 4].clone()
+}
+
+/// The state of a block after mirroring and turning.
+pub fn Stance.move_state(s: Stance, state: u16) -> u16 {
+    let old = world.BlockState { id: state }
+    let block = gamedata.block_of(old)
+    // Vanilla never turns these two.
+    if (s.turn == .None && s.mirror == .None) || block == gamedata.block.FIRE || block == gamedata.block.CHORUS_PLANT { return state }
+    let mirrored = s.mirror != .None
+    // Anvils look the same from both ends, so vanilla does not mirror them.
+    let how = if mirrored && gamedata.block_tag.ANVIL.contains(block.id) { Stance { turn: s.turn } } else { s }
+    let new = old
+    for i in 0..block.property_count() {
+        let name = block.property_at(i).name()
+        let value = gamedata.property(old, name) ?? ""
+        let (to, moved_value) = match name {
+            "facing" => (name.clone(), how.move_side(value))
+            "north" | "east" | "south" | "west" => (how.move_side(name), value)
+            "axis" => (name.clone(), move_axis(s.turn, value))
+            "rotation" => (name.clone(), move_rotation(s, value))
+            "orientation" => {
+                let (front, top) = move_pair(s, value)
+                (name.clone(), "${front}_$top")
+            }
+            "hinge" => (name.clone(), if mirrored { if value == "left" { "right" } else { "left" } } else { value })
+            "shape" => (name.clone(), move_shape(s, old, value))
+            _ => continue
+        }
+        new = gamedata.with_property(new, to, moved_value) ?? new
+    }
+    new.id
+}
+
+priv fn move_axis(turn: QuarterTurn, axis: str) -> str {
+    if turn != .Right && turn != .Left { return axis.clone() }
+    match axis { "x" => "z", "z" => "x", _ => axis.clone() }
+}
+
+/// Signs and heads stand in one of 16 directions.
+priv fn move_rotation(s: Stance, value: str) -> str {
+    let from = std.num.parse_i64(value) ?? 0
+    let mirrored = match s.mirror { .None => from, .LeftRight => 24 - from, .FrontBack => 16 - from }
+    "${(mirrored + s.turn.quarters().to_i64() * 4) % 16}"
+}
+
+/// Two sides joined by an underscore, of which either may be up or down.
+priv fn move_pair(s: Stance, value: str) -> (str, str) {
+    let at = value.find("_") catch { std.NotFound { .. } => return (value.clone(), "") }
+    let (first, second) = ("${value[0..at]}", "${value[at + 1..]}")
+    (s.move_side(first), s.move_side(second))
+}
+
+/// The shape of rails, or of stairs, which only mirrors change.
+priv fn move_shape(s: Stance, state: world.BlockState, shape: str) -> str {
+    if gamedata.block_tag.RAILS.contains(gamedata.block_of(state).id) {
+        let (first, second) = move_pair(s, shape)
+        // North and south come first in the names of rails, and in straight ones east comes before west.
+        let is_named = shape.starts_with("ascending") || first == "north" || first == "south" && second != "north" || first == "east" && second == "west"
+        return if is_named { "${first}_$second" } else { "${second}_$first" }
+    }
+    let faces_x = gamedata.property(state, "facing") is .Some("east" | "west")
+    let is_flipped = match s.mirror { .None => false, .LeftRight => !faces_x, .FrontBack => faces_x }
+    if !is_flipped { return shape.clone() }
+    match shape {
+        "outer_left" => "outer_right"
+        "outer_right" => "outer_left"
+        // Vanilla forgets to swap these for stairs that it mirrors front to back.
+        "inner_left" => if s.mirror == .LeftRight { "inner_right" } else { "inner_left" }
+        "inner_right" => if s.mirror == .LeftRight { "inner_left" } else { "inner_right" }
+        _ => shape.clone()
+    }
+}
