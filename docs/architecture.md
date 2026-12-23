@@ -9,12 +9,13 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
+| `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
-| `apps/datagen` | Developer tool that writes `gamedata`'s tables from extracted JSON | files | Generate blocks, items and registries |
-| `apps/probe` | Scripted client that joins a server and checks what it sees | sockets | Test the server with automated players |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata` and `loot` from extracted JSON | files | Generate blocks, items and registries |
+| `tests/players` | Scripted Python clients that join a server and check what they see; [independent of `pkg/protocol`](../tests/players/README.md) | sockets | Test the server with automated players |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
 appear as they merge.
@@ -52,6 +53,9 @@ do not allocate.
   `gamedata.sound.BLOCK_STONE_BREAK`, `gamedata.block_tag.LOGS`.
 - `facts(state)` answers light, collision, piston and heightmap questions about a state.
   `property` and `with_property` read and change its properties.
+- `Item` knows what a plain stack does: stack size, wear, food, mining speed, attribute modifiers,
+  fuel. `Recipe` lists crafting, cooking, stonecutting and smithing recipes, and `brew` answers for
+  brewing stands. Matching a crafting grid is a game rule, so it is not here.
 - `synced_registry(i)` lists the registries to send during configuration, in order.
 
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
@@ -71,6 +75,16 @@ server and the official one. Older or newer saves are refused with `WrongVersion
   players and the files in `data`.
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
+
+## Loot
+
+`loot.Table.roll(event, random)` says what drops. The caller describes what happened in an
+`Event`: the block as it was, the tool, the entity that died, who killed it, and so on. Conditions on
+parts that are missing do not hold, so fill in all that the event has.
+
+Each `Drop` is a stack that fits a slot, with `finishes` for the caller to apply in order. Those need
+more than the tables know: choosing enchantments that suit an item, finding a structure for a map, or
+copying components from a block entity.
 
 ## How the server runs
 
