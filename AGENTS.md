@@ -15,6 +15,9 @@ blood build bloodcraft.main -o /tmp/bloodcraft  # what CI builds
 
 - Branch from `main` and keep pull requests small. Squash-merge once CI is green, Cursor Bugbot has
   finished, and every review comment is fixed or answered and its thread resolved.
+- Right before merging, merge the latest `main` locally and run `blood check`: two changes can each be
+  green and still not build together. If it passes and GitHub shows no conflict, merge on the checks
+  you have. Do not push that update only to run them again.
 - Commit as the project's owner, `Gabriel <7664963+GabeHirakawa@users.noreply.github.com>`, with no co-author or tool lines.
 - Squash-merge through GitHub, with the pull request's title and an empty body. GitHub then signs the
   commit on `main` as verified, with the owner as its author.
