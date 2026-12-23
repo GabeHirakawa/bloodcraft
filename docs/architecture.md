@@ -143,9 +143,11 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   `structure_start.blood` finds the plans that reach into a chunk, up to 8 chunks away, and places the
   chunk's own part of them, while `beard.blood` shapes the ground around them as the rock is filled in.
   The pool keeps plans, so the chunks of a village share one.
-- Only structures that data packs describe with jigsaw blocks are made. Those that vanilla builds in
-  code, such as strongholds and mineshafts, are missing (`Plan.Unknown`), and so are the villagers and
-  what is in the chests.
+- `landmark.blood` plans and places structures of one or a few buildings that vanilla's code puts
+  together, such as igloos and shipwrecks. Their height comes from the land when they are placed, and
+  `landmark_load.blood` names their buildings.
+- Structures that vanilla builds block by block, such as strongholds and mineshafts, are missing
+  (`Plan.Unknown`), and so are the villagers and what is in the chests.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
