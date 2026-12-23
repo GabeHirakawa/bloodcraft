@@ -153,6 +153,42 @@ async def chat(target: Target) -> None:
 
 
 @scenario
+async def commands(target: Target) -> None:
+    """A player without permissions is offered, and may run, only everyone's commands."""
+    async with target.player("alice") as alice, target.player("bob") as bob:
+        tree = await alice.wait_for(lambda: alice.commands, "the list of commands")
+        expect({"help", "list", "me", "msg"} <= tree.names(), f"commands are missing: {tree.names()}")
+        expect(not {"op", "gamemode", "stop"} & tree.names(), f"a player is offered {tree.names()}")
+        # Clients complete such an argument with the names in their tab list.
+        expect(tree.find("msg", "targets").argument == "entity", "msg does not take a player")
+        expect(tree.find("tell", "targets", "message").executable, "tell does not lead to msg")
+
+        def system_lines() -> list[str]:
+            return [line.text for line in alice.chat if line.kind == "system"]
+
+        alice.command("list")
+        await alice.wait_for(lambda: [text for text in system_lines() if alice.name in text and bob.name in text], "the list")
+        before = len(system_lines())
+        alice.command("gamemode survival")
+        await alice.wait_for(lambda: len(system_lines()) > before, "a refusal")
+        await alice.settle(0.2)
+        expect(alice.game_mode == 1, "a player without permissions changed their game mode")
+
+
+@scenario
+async def private_message(target: Target) -> None:
+    """A private message reaches its target and nobody else."""
+    async with target.player("alice") as alice, target.player("bob") as bob, target.player("eve") as eve:
+        text = f"secret {secrets.token_hex(4)}"
+        alice.command(f"msg {bob.name} {text}")
+        lines = await bob.wait_for(lambda: [line for line in bob.chat if text in line.text], "the message")
+        expect(alice.name in lines[0].sender + lines[0].text, f"message has no sender: {lines[0]}")
+        await alice.wait_for(lambda: [line for line in alice.chat if text in line.text], "a copy for the sender")
+        await eve.settle(0.3)
+        expect(not any(text in line.text for line in eve.chat), "a private message reached someone else")
+
+
+@scenario
 async def players_see_each_other(target: Target) -> None:
     """Joining, moving and leaving all show up for another player."""
     async with target.player("watcher") as watcher:

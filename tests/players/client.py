@@ -14,6 +14,7 @@ from typing import Any, Callable, TypeVar
 
 from . import protocol
 from .chunk import OVERWORLD_SECTIONS, Chunk, read_chunk
+from .commands import Commands
 from .wire import Reader, WireError, Writer, plain_text
 
 T = TypeVar("T")
@@ -212,6 +213,7 @@ class Player:
         self.entities: dict[int, Entity] = {}
         self.tab_list: dict[uuid.UUID, str] = {}
         self.chat: list[ChatLine] = []
+        self.commands: Commands | None = None
         self.block_changes: list[tuple[Position, int]] = []
         self.acknowledged = -1
         self.windows: dict[int, list[Stack | None]] = {}
@@ -439,6 +441,11 @@ class Player:
         r.varint(), r.varint()  # Portal cooldown, sea level.
         r.boolean(), r.boolean()  # Online mode, secure chat.
 
+    def _play_game_event(self, r: Reader) -> None:
+        event, value = r.u8(), r.f32()
+        if event == 3:
+            self.game_mode = int(value)
+
     def _play_player_position(self, r: Reader) -> None:
         teleport = r.varint()
         change = r.vec3()
@@ -642,6 +649,9 @@ class Player:
         text = plain_text(r.nbt())
         r.boolean()
         self.chat.append(ChatLine("system", "", text))
+
+    def _play_commands(self, r: Reader) -> None:
+        self.commands = Commands(r)
 
     # Acting
 

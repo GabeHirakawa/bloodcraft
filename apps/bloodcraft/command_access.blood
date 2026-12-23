@@ -1,0 +1,271 @@
+/// Commands about who may join and who may do what.
+namespace bloodcraft
+
+/// The accounts that an argument names. A name that nobody here has belongs to the lists, or in offline
+/// mode to whoever joins with it.
+priv fn Game.accounts(mut game: Game, source: Source, stage: command.Stage) -> Vec<admin.Account> fails { Refusal } {
+    let .Some(value) = stage.find("targets") else { return [] }
+    let .Targets(selector) = value else { return [] }
+    let found = game.select(source, selector)?
+    if !found.is_empty() {
+        return [admin.Account {
+            id: game.players[i].profile.id
+            name: game.players[i].profile.name.clone()
+        } for i in found]
+    }
+    match selector.who {
+        .Named(name) => {
+            // Offline mode gives every spelling of a name an id of its own.
+            let known = game.access.find_name(name, game.config.online_mode)
+            if known is .Some(account) { return [account] }
+            if game.config.online_mode { fail Refusal.new("argument.player.unknown") }
+            [admin.Account { id: protocol.offline_id(name), name: name.clone() }]
+        }
+        .Exactly(id) => {
+            let .Some(account) = game.access.find_id(id) else { fail Refusal.new("argument.player.unknown") }
+            [account]
+        }
+        _ => fail Refusal.new("argument.entity.notfound.player"),
+    }
+}
+
+pub fn Game.command_op(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let changed = false
+    for account in game.accounts(source, stage)? {
+        if game.access.is_operator(account.id) { continue }
+        changed = true
+        let level = game.config.operator_level
+        game.access.add_operator(admin.Operator { account: account.clone(), level, bypasses_limit: false })
+        game.level_changed(account.id)
+        game.report(source, protocol.Text.translated("commands.op.success", [protocol.Text.literal(account.name)]))
+    }
+    if !changed { fail Refusal.new("commands.op.failed") }
+    game.keep_operators()
+}
+
+pub fn Game.command_deop(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let changed = false
+    for account in game.accounts(source, stage)? {
+        if !game.access.remove_operator(account.id) { continue }
+        changed = true
+        game.level_changed(account.id)
+        game.report(source, protocol.Text.translated("commands.deop.success", [protocol.Text.literal(account.name)]))
+    }
+    if !changed { fail Refusal.new("commands.deop.failed") }
+    game.keep_operators()
+    game.kick_unlisted()
+}
+
+priv fn Game.level_changed(mut game: Game, id: std.Uuid) {
+    let level = game.access.level_of(id)
+    for i in 0..game.players.len() {
+        if game.players[i].profile.id == id && !game.players[i].leaving { game.set_level(i, level) }
+    }
+}
+
+priv fn Game.keep_operators(mut game: Game) {
+    game.files.push(.Write { name: OPERATORS, text: game.access.operators_json() })
+    game.tell_access()
+}
+
+/// Lets the network task know who may join.
+priv fn Game.tell_access(mut game: Game) { game.outbox.push(.Access(game.access.clone())) }
+
+pub fn Game.command_ban(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let accounts = game.accounts(source, stage)?
+    let reason = game.typed_reason(source, stage)?
+    let changed = false
+    for account in accounts {
+        if game.access.ban_of(account.id, game.now) is .Some(_) { continue }
+        changed = true
+        let ban = game.new_ban(source, account.name, reason)
+        game.report(source, protocol.Text.translated("commands.ban.success", [
+            protocol.Text.literal(account.name), ban_reason(ban),
+        ]))
+        game.access.ban(account.id, ban)
+        for i in 0..game.players.len() {
+            if game.players[i].profile.id == account.id {
+                game.kick(i, protocol.Text.translated("multiplayer.disconnect.banned"))
+            }
+        }
+    }
+    if !changed { fail Refusal.new("commands.ban.failed") }
+    game.keep_banned_players()
+}
+
+priv fn Game.typed_reason(mut game: Game, source: Source, stage: command.Stage) -> Option<str> fails { Refusal } {
+    if !stage.has("reason") { return .None }
+    .Some(game.said_text(source, stage, "reason")?.plain({ key, _ => key.clone() }))
+}
+
+priv fn Game.new_ban(game: Game, source: Source, subject: str, reason: Option<str>) -> admin.Ban {
+    admin.Ban {
+        subject: subject.clone()
+        created: game.now
+        source: if source.who is .Some(i) { game.players[i].profile.name.clone() } else { CONSOLE }
+        expires: .None
+        reason: reason.clone()
+    }
+}
+
+pub fn Game.command_pardon(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let changed = false
+    for account in game.accounts(source, stage)? {
+        if game.access.ban_of(account.id, game.now) is .None { continue }
+        changed = game.access.pardon(account.id)
+        game.report(source, protocol.Text.translated("commands.pardon.success", [protocol.Text.literal(account.name)]))
+    }
+    if !changed { fail Refusal.new("commands.pardon.failed") }
+    game.keep_banned_players()
+}
+
+priv fn Game.keep_banned_players(mut game: Game) {
+    game.files.push(.Write { name: BANNED_PLAYERS, text: game.access.banned_players_json(game.now) })
+    game.tell_access()
+}
+
+/// Bans an address, or that of a player who is here.
+pub fn Game.command_ban_address(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let typed = typed_text(stage, "target")
+    let address = match read_address(typed) {
+        .Some(address) => address,
+        .None => {
+            let wanted = std.text.ascii_lower_str(typed)
+            let found = game.players.find_index { player => std.text.ascii_lower_str(player.profile.name) == wanted }
+            let .Some(i) = found else { fail Refusal.new("commands.banip.invalid") }
+            // The system may not say where a player is.
+            if game.players[i].address.is_empty() { fail Refusal.new("commands.banip.invalid") }
+            game.players[i].address.clone()
+        }
+    }
+    if game.access.ban_of_address(address, game.now) is .Some(_) { fail Refusal.new("commands.banip.failed") }
+    let reason = game.typed_reason(source, stage)?
+    let ban = game.new_ban(source, address, reason)
+    game.report(source, protocol.Text.translated("commands.banip.success", [
+        protocol.Text.literal(address), ban_reason(ban),
+    ]))
+    game.access.ban_address(ban)
+    let hit: Vec<u64> = []
+    for i in 0..game.players.len() {
+        if game.players[i].address == address && !game.players[i].leaving { hit.push(i) }
+    }
+    if !hit.is_empty() {
+        game.report(source, protocol.Text.translated("commands.banip.info", [
+            protocol.Text.literal("${hit.len()}"), game.names(hit),
+        ]))
+    }
+    for i in hit { game.kick(i, protocol.Text.translated("multiplayer.disconnect.ip_banned")) }
+    game.keep_banned_addresses()
+}
+
+pub fn Game.command_pardon_address(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let .Some(address) = read_address(typed_text(stage, "target")) else {
+        fail Refusal.new("commands.pardonip.invalid")
+    }
+    if game.access.ban_of_address(address, game.now) is .None { fail Refusal.new("commands.pardonip.failed") }
+    let _ = game.access.pardon_address(address)
+    game.report(source, protocol.Text.translated("commands.pardonip.success", [protocol.Text.literal(address)]))
+    game.keep_banned_addresses()
+}
+
+priv fn Game.keep_banned_addresses(mut game: Game) {
+    game.files.push(.Write { name: BANNED_ADDRESSES, text: game.access.banned_addresses_json(game.now) })
+    game.tell_access()
+}
+
+/// An address the way `NewPlayer.address` spells it.
+priv fn read_address(typed: str) -> Option<str> {
+    let address = std.sys.IpAddr.parse(typed) catch { std.Malformed { .. } => return .None }
+    .Some(address.text())
+}
+
+pub fn Game.command_ban_list(mut game: Game, source: Source, stage: command.Stage) {
+    let bans: Vec<admin.Ban> = []
+    if !stage.said("ips") { for (_, ban) in game.access.banned_players(game.now) { bans.push(ban.clone()) } }
+    if !stage.said("players") { for ban in game.access.banned_addresses(game.now) { bans.push(ban.clone()) } }
+    if bans.is_empty() {
+        game.answer(source, protocol.Text.translated("commands.banlist.none"))
+        return
+    }
+    game.answer(source, protocol.Text.translated("commands.banlist.list", [protocol.Text.literal("${bans.len()}")]))
+    for ban in bans {
+        game.answer(source, protocol.Text.translated("commands.banlist.entry", [
+            protocol.Text.literal(ban.subject), protocol.Text.literal(ban.source), ban_reason(ban),
+        ]))
+    }
+}
+
+pub fn Game.command_whitelist(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    if stage.said("add") {
+        let changed = false
+        for account in game.accounts(source, stage)? {
+            if game.access.is_listed(account.id) { continue }
+            changed = true
+            game.access.add_to_whitelist(account.clone())
+            game.report(source, protocol.Text.translated("commands.whitelist.add.success", [
+                protocol.Text.literal(account.name),
+            ]))
+        }
+        if !changed { fail Refusal.new("commands.whitelist.add.failed") }
+        game.keep_whitelist()
+    } else if stage.said("remove") {
+        let changed = false
+        for account in game.accounts(source, stage)? {
+            if !game.access.remove_from_whitelist(account.id) { continue }
+            changed = true
+            game.report(source, protocol.Text.translated("commands.whitelist.remove.success", [
+                protocol.Text.literal(account.name),
+            ]))
+        }
+        if !changed { fail Refusal.new("commands.whitelist.remove.failed") }
+        game.keep_whitelist()
+        game.kick_unlisted()
+    } else if stage.said("list") {
+        let names = [account.name.clone() for account in game.access.whitelist()]
+        if names.is_empty() {
+            game.answer(source, protocol.Text.translated("commands.whitelist.none"))
+        } else {
+            game.answer(source, protocol.Text.translated("commands.whitelist.list", [
+                protocol.Text.literal("${names.len()}"), protocol.Text.literal(std.text.join(names, ", ")),
+            ]))
+        }
+    } else if stage.said("reload") {
+        game.files.push(.ReloadWhitelist)
+        game.report(source, protocol.Text.translated("commands.whitelist.reloaded"))
+    } else {
+        let on = stage.said("on")
+        if game.access.is_whitelist_on == on {
+            fail Refusal.new(if on { "commands.whitelist.alreadyOn" } else { "commands.whitelist.alreadyOff" })
+        }
+        game.access.is_whitelist_on = on
+        game.properties.set("white-list", "$on")
+        game.files.push(.Write { name: PROPERTIES, text: game.properties.text(game.now) })
+        game.tell_access()
+        game.report(source, protocol.Text.translated(
+            if on { "commands.whitelist.enabled" } else { "commands.whitelist.disabled" },
+        ))
+        game.kick_unlisted()
+    }
+}
+
+/// Takes over the whitelist that the owner edited.
+pub fn Game.replace_whitelist(mut game: Game, move accounts: Vec<admin.Account>) {
+    game.access.replace_whitelist(move accounts)
+    game.tell_access()
+    game.kick_unlisted()
+}
+
+priv fn Game.keep_whitelist(mut game: Game) {
+    game.files.push(.Write { name: WHITELIST, text: game.access.whitelist_json() })
+    game.tell_access()
+}
+
+/// Sends away whoever is no longer on the whitelist, if the owner wants that.
+priv fn Game.kick_unlisted(mut game: Game) {
+    if !game.config.enforce_whitelist { return }
+    for i in 0..game.players.len() {
+        if !game.access.is_welcome(game.players[i].profile.id) {
+            game.kick(i, protocol.Text.translated("multiplayer.disconnect.not_whitelisted"))
+        }
+    }
+}

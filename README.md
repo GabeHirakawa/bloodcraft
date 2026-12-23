@@ -30,6 +30,13 @@ structures are still to come.
 ./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026
 ```
 
+Options win over `server.properties`, which the server reads where it starts and writes there if it is
+missing. It understands the names and values of the original. `ops.json`, `whitelist.json`,
+`banned-players.json` and `banned-ips.json` have the original's format too, so you can copy them over.
+
+Type commands in the server's terminal, without the slash. `op NAME` makes a player an operator, who
+can then use commands in the game.
+
 Without `--seed`, the server picks one and prints it.
 
 Mojang's session server confirms every player's account, and connections are encrypted. `--offline`

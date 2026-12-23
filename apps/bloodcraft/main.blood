@@ -13,11 +13,17 @@ priv const MAX_BEHIND_NS: u64 = 2_000_000_000
 pub fn main() -> u8
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio
-        std.sys.Dns, std.sys.TlsRoots, std.sys.Fs
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.os.Libc
     }
 {
     let config = Config { seed: random_seed().cast_unsigned() }
-    let address = "0.0.0.0:25565"
+    let files = load_files(mut config) catch {
+        BadFile { name, why } => {
+            std.sys.Stdio.eprintln("bloodcraft: $name: $why")
+            return 1
+        }
+    }
+    let address: Option<str> = .None
     let server_jar: Option<str> = .None
     let seed: Option<i64> = .None
     let next: u64 = 0
@@ -43,15 +49,22 @@ pub fn main() -> u8
             seed = .Some(parse_seed(text))
             next += 1
         } else if !argument.starts_with("-") {
-            address = argument
+            address = .Some(argument)
         } else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
     }
-    let bind_to = std.sys.SocketAddr.parse(address) catch {
+    let bind_to = try {
+        match address {
+            .Some(typed) => std.sys.SocketAddr.parse(typed)?,
+            .None if config.address.is_empty() => std.sys.SocketAddr.unspecified(config.port.to_u16()),
+            .None => std.sys.SocketAddr.parse_ip(config.address, config.port.to_u16())?,
+        }
+    } catch {
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("bloodcraft: $address is not an address like 0.0.0.0:25565")
+            let wrong = address ?? config.address
+            std.sys.Stdio.eprintln("bloodcraft: $wrong is not an address like 0.0.0.0:25565")
             return 2
         }
     }
@@ -61,7 +74,7 @@ pub fn main() -> u8
     }
     let source: ChunkSource = .Flat
     if server_jar is .Some(path) {
-        let known = seed ?? random_seed()
+        let known = seed ?? if config.level_seed.is_empty() { random_seed() } else { parse_seed(config.level_seed) }
         std.sys.Stdio.eprintln("bloodcraft: making terrain for seed $known")
         let jar = std.sys.Fs.read_regular_bounded(path, MOST_SERVER_JAR) catch {
             std.sys.IoError { kind, .. } => {
@@ -83,11 +96,11 @@ pub fn main() -> u8
     let custom = config.session_server != Config {}.session_server
     let asking = http.ClientFetchConfig { allow_http: custom, allow_private_ips: custom }
     provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(asking) } {
-        let outcome = try run_server(bind_to, move config, source)
+        let outcome = try run_server(bind_to, move config, move files, source)
         match outcome {
             .Ok(_) => 0,
             .Err(e) => {
-                std.sys.Stdio.eprintln("bloodcraft: cannot serve on $address: $e")
+                std.sys.Stdio.eprintln("bloodcraft: cannot serve on ${bind_to.text()}: $e")
                 1
             }
         }
@@ -101,10 +114,10 @@ priv fn random_seed() -> i64 needs { std.sys.Random, std.sys.Clock } {
 }
 
 /// Starts the tasks and runs the game loop until the network task fails.
-priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: ChunkSource)
+priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, move files: Files, source: ChunkSource)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
-        http.Client
+        std.sys.Fs, std.os.Libc, http.Client
     }
     fails { std.sys.IoError }
 {
@@ -120,6 +133,16 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
     defer std.sync.Channel.release(move jobs)
     let results: std.sync.Channel<ChunkResult> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move results)
+
+    let file_jobs: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move file_jobs)
+    let whitelists: std.sync.Channel<Vec<admin.Account>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move whitelists)
+
+    let typed: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move typed)
+    let shown: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move shown)
 
     let claims: std.sync.Channel<Claim> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move claims)
@@ -138,16 +161,20 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
     if !config.online_mode {
         std.sys.Stdio.eprintln("bloodcraft: offline mode: anyone can join under any name")
     }
-    let game = Game.new(config)
+    let Files { properties, access } = move files
+    let game = Game.new(config, access.clone(), move properties)
     std.sys.Stdio.eprintln("bloodcraft: Minecraft ${protocol.MINECRAFT_VERSION} server on ${bind_to.text()}")
     scope {
         let network = fork {
-            run_network(listener, config, to_network, to_game.sink(), claims.sink(), ready.sink())?
+            run_network(listener, config, access.clone(), to_network, to_game.sink(), claims.sink(), ready.sink())?
         }
         let pool: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..workers {
             pool.push_linear(fork { run_worker(jobs, results.sink(), threshold, source, unfinished) })
         }
+        let reader = fork { run_console_reader(typed.sink(), shown) }
+        let writer = fork { run_console_writer(shown) }
+        let storage = fork { run_storage(file_jobs, whitelists.sink()) }
         match (try ready.recv()) {
             .Ok(waker) => {
                 scope {
@@ -157,7 +184,7 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
                             fork { run_accounts(claims, to_network.sink(), waker, session_server) },
                         )
                     }
-                    run_game(mut game, to_game, to_network, waker, jobs, results)
+                    run_game(mut game, to_game, to_network, waker, jobs, results, file_jobs, whitelists, typed, shown)
                     to_network.close()
                     claims.close()
                     waker.wake()
@@ -169,6 +196,11 @@ priv fn run_server(bind_to: std.sys.SocketAddr, move config: Config, source: Chu
             .Err(_) => (),
         }
         jobs.close()
+        file_jobs.close()
+        std.tasks.Task.join_ok(move storage)
+        shown.close()
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move writer)
         pool.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
         match std.tasks.Task.join(move network) {
             .Ok(_) => (),
@@ -185,6 +217,10 @@ priv fn run_game(
     waker: std.sys.Waker,
     jobs: std.sync.Channel<ChunkJob>,
     results: std.sync.Channel<ChunkResult>,
+    file_jobs: std.sync.Channel<FileJob>,
+    whitelists: std.sync.Channel<Vec<admin.Account>>,
+    typed: std.sync.Channel<str>,
+    shown: std.sync.Channel<str>,
 ) needs { std.sys.Clock } {
     let next = std.sys.Clock.now() + TICK_NS
     while !to_game.is_closed() {
@@ -199,6 +235,13 @@ priv fn run_game(
         let finished: Vec<ChunkResult> = []
         let _ = results.drain(mut finished)
         for result in move finished { game.chunks.install(move result) }
+        let reloaded: Vec<Vec<admin.Account>> = []
+        let _ = whitelists.drain(mut reloaded)
+        for accounts in move reloaded { game.replace_whitelist(move accounts) }
+        game.now = wall_seconds()
+        let lines: Vec<str> = []
+        let _ = typed.drain(mut lines)
+        for line in lines { game.run_console(line) }
         let messages: Vec<ToGame> = []
         let _ = to_game.drain(mut messages)
         game.tick(move messages, std.sys.Clock.now() / 1_000_000)
@@ -206,6 +249,12 @@ priv fn run_game(
         let work: Vec<ChunkJob> = []
         std.mem.swap(mut work, mut game.chunks.jobs)
         for job in move work { let _ = jobs.try_send(move job) }
+        let news: Vec<str> = []
+        std.mem.swap(mut news, mut game.console)
+        for line in move news { let _ = shown.try_send(move line) }
+        let writes: Vec<FileJob> = []
+        std.mem.swap(mut writes, mut game.files)
+        for job in move writes { let _ = file_jobs.try_send(move job) }
         let orders: Vec<ToNetwork> = []
         std.mem.swap(mut orders, mut game.outbox)
         if orders.is_empty() { continue }

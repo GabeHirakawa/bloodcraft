@@ -12,12 +12,21 @@ priv const PING_EVERY: u64 = 15 * TICKS_PER_SECOND
 priv const UNLOAD_EVERY: u64 = 10 * TICKS_PER_SECOND
 
 pub struct Game {
-    config: Config
+    pub config: Config
     pub chunks: ChunkStore
     pub players: Vec<Player>
     pub entities: Entities
     /// For the network task, in order.
     pub outbox: Vec<ToNetwork>
+    /// Who may join and who may do what.
+    pub access: admin.Access
+    pub properties: admin.Properties
+    /// For the storage task, in order.
+    pub files: Vec<FileJob>
+    /// Lines for the console.
+    pub console: Vec<str>
+    /// The time in seconds since 1970. The game loop sets it before every tick.
+    pub now: i64
     pub rules: world.GameRules
     pub difficulty: world.Difficulty
     /// Where players appear who have no place of their own.
@@ -34,13 +43,22 @@ pub struct Game {
     next_entity: u32
 }
 
-pub fn Game.new(config: Config) -> Game {
+pub fn Game.new(
+    config: Config,
+    move access: admin.Access = admin.Access.new(),
+    move properties: admin.Properties = admin.Properties.new(),
+) -> Game {
     Game {
         config: config.clone()
         chunks: ChunkStore.new(config.compression_threshold)
         players: []
         entities: Entities.new(config.seed)
         outbox: []
+        access
+        properties
+        files: []
+        console: []
+        now: 0
         rules: world.GameRules.new()
         difficulty: config.difficulty
         spawn: config.spawn
@@ -107,6 +125,7 @@ pub fn Game.kick(mut game: Game, who: u64, reason: protocol.Text) {
 
 /// Shows a line in everybody's chat.
 pub fn Game.announce(mut game: Game, text: protocol.Text) {
+    game.log(text)
     let packets = game.packets()
     packets.message(text)
     for player in mut game.players { player.out.append(packets) }
@@ -132,11 +151,12 @@ priv fn Game.join(mut game: Game, move who: NewPlayer) {
             game.kick(i, protocol.Text.translated("multiplayer.disconnect.duplicate_login"))
         }
     }
-    // The network task refuses most of these sooner, but it hears of new players late, so several who
-    // log in at once all come this far.
-    if game.players.count({ player => !player.leaving }) >= game.config.max_players.to_u64() {
+    // The network task refuses most of these sooner, but it hears of new players and bans late, so some
+    // come this far.
+    let is_full = game.players.count({ player => !player.leaving }) >= game.config.max_players.to_u64()
+    if game.access.refusal(who.profile.id, who.address, is_full, game.now) is .Some(reason) {
         let refusal = game.packets()
-        refusal.disconnect(protocol.Text.translated("multiplayer.disconnect.server_full"))
+        refusal.disconnect(refusal_text(reason))
         game.outbox.push(.Send { to: who.connection, wire: refusal.take_wire() })
         game.outbox.push(.Close(who.connection))
         return
@@ -182,8 +202,8 @@ priv fn Game.join(mut game: Game, move who: NewPlayer) {
     player.out.append(arrival)
     let name = player.profile.name.clone()
     game.players.push(move player)
-    // Nobody is an operator until the server has a list of them.
-    game.set_level(game.players.len() - 1, 0)
+    let last = game.players.len() - 1
+    game.set_level(last, game.access.level_of(game.players[last].profile.id))
     game.announce(protocol.Text.translated("multiplayer.player.joined", [protocol.Text.literal(name)])
         .with_color(.Yellow))
     game.outbox.push(.Online(game.players.len().to_u32()))
