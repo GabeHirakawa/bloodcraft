@@ -1,0 +1,317 @@
+/// Breaking blocks: how long it takes, what it does to the tool, and what falls out.
+namespace bloodcraft
+
+/// What a player is breaking.
+@derive(Copy)
+pub struct Mining {
+    /// The block and the tick when the player began.
+    pub now: Option<(world.BlockPos, u64)>
+    /// A block that the client says is broken, but that takes a little longer here.
+    pub late: Option<(world.BlockPos, u64)>
+    /// How far the cracks have come that others see.
+    pub cracks: Option<u8>
+}
+
+/// A client may be this far ahead with a block, since its ticks and ours do not line up.
+priv const NEARLY_DONE: f32 = 0.7
+/// Others see cracks this near to them.
+priv const CRACKS_RANGE: f64 = 32.0
+
+pub fn Mining.new() -> Mining { Mining { now: .None, late: .None, cracks: .None } }
+
+pub fn Game.mine(mut game: Game, who: u64, action: protocol.BlockAction, pos: world.BlockPos, sequence: u32) {
+    game.players[who].acknowledge(sequence)
+    match action {
+        .StartBreaking => game.start_mining(who, pos),
+        .FinishBreaking => game.finish_mining(who, pos),
+        .AbortBreaking => game.stop_mining(who),
+        .ChangeFace => (),
+    }
+}
+
+priv fn Game.start_mining(mut game: Game, who: u64, pos: world.BlockPos) {
+    let mode = game.players[who].mode
+    if !game.players[who].can_reach(pos) || !(mode is .Creative | .Survival) {
+        game.show_real_block(who, pos)
+        return
+    }
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if state.is_air() { return }
+    // Creative players break blocks at the first touch.
+    let progress = if mode is .Creative { 1.0 } else { game.mining_progress(who, state) }
+    if progress >= 1.0 {
+        game.break_block(who, pos)
+        return
+    }
+    if game.players[who].mining.now is .Some((other, _)) { game.show_real_block(who, other) }
+    game.stop_mining(who)
+    game.players[who].mining.now = .Some((pos, game.age))
+    game.show_cracks(who, pos, .Some(progress))
+}
+
+priv fn Game.finish_mining(mut game: Game, who: u64, pos: world.BlockPos) {
+    let .Some((started_at, since)) = game.players[who].mining.now else { return }
+    if started_at != pos || !game.players[who].can_reach(pos) {
+        game.show_real_block(who, pos)
+        return
+    }
+    let .Some(state) = game.chunks.block(pos) else { return }
+    // Someone else was faster, perhaps in this very tick.
+    if state.is_air() { return }
+    if game.progress_since(who, state, since) >= NEARLY_DONE {
+        game.stop_mining(who)
+        game.break_block(who, pos)
+    } else if game.players[who].mining.late is .None {
+        game.players[who].mining.now = .None
+        game.players[who].mining.late = .Some((pos, since))
+    }
+}
+
+pub fn Game.stop_mining(mut game: Game, who: u64) {
+    if game.players[who].mining.now is .Some((pos, _)) { game.show_cracks(who, pos, .None) }
+    game.players[who].mining.now = .None
+}
+
+/// Moves the cracks on, and breaks blocks whose time has come after all.
+pub fn Game.tick_mining(mut game: Game) {
+    for who in 0..game.players.len() {
+        let mining = game.players[who].mining
+        if mining.late is .Some((pos, since)) {
+            let state = game.chunks.block(pos) ?? world.AIR
+            if state.is_air() || !game.players[who].can_reach(pos) {
+                game.players[who].mining.late = .None
+                game.show_cracks(who, pos, .None)
+                game.show_real_block(who, pos)
+                continue
+            }
+            let progress = game.progress_since(who, state, since)
+            game.show_cracks(who, pos, .Some(progress))
+            if progress >= 1.0 {
+                game.players[who].mining.late = .None
+                game.show_cracks(who, pos, .None)
+                game.break_block(who, pos)
+            }
+        } else if mining.now is .Some((pos, since)) {
+            let state = game.chunks.block(pos) ?? world.AIR
+            if state.is_air() {
+                game.stop_mining(who)
+            } else {
+                game.show_cracks(who, pos, .Some(game.progress_since(who, state, since)))
+            }
+        }
+    }
+}
+
+/// How much of the block is mined by now, where 1 is all.
+priv fn Game.progress_since(game: Game, who: u64, state: world.BlockState, since: u64) -> f32 {
+    game.mining_progress(who, state) * (game.age - since + 1).to_f32()
+}
+
+/// How much of a block the player mines in one tick, where 1 is all.
+priv fn Game.mining_progress(game: Game, who: u64, state: world.BlockState) -> f32 {
+    let block = gamedata.block_of(state)
+    let hardness = block.hardness()
+    if hardness < 0.0 { return 0.0 }
+    if hardness == 0.0 { return 1.0 }
+    let player = game.players[who]
+    let speed: f32 = match player.item_in(.Main) {
+        .Some(tool) => tool.mining_speed(block),
+        .None => 1.0,
+    }
+    let body = physics.Body.at(
+        player.position, gamedata.entity.PLAYER.width().to_f64(), gamedata.entity.PLAYER.height().to_f64(),
+    )
+    if body.depth(game.chunks, EYE_HEIGHT).eyes_in_water {
+        let helmet_level = match player.worn(.Head) {
+            .Some(helmet) => helmet.enchantment_level(gamedata.enchantment.AQUA_AFFINITY),
+            .None => 0,
+        }
+        speed *= 0.2 * (1.0 + 4.0 * helmet_level.to_f32())
+    }
+    if !player.on_ground { speed /= 5.0 }
+    speed / hardness / (if player.gets_drops(state) { 30.0 } else { 100.0 })
+}
+
+priv fn Player.gets_drops(player: Player, state: world.BlockState) -> bool {
+    if !gamedata.facts(state).has(.NeedsTool) { return true }
+    match player.item_in(.Main) {
+        .Some(tool) => tool.item.is_correct_tool(gamedata.block_of(state)),
+        .None => false,
+    }
+}
+
+/// Shows the others how far a player has come with a block; `.None` ends it.
+priv fn Game.show_cracks(mut game: Game, who: u64, pos: world.BlockPos, progress: Option<f32>) {
+    let stage = match progress {
+        // Clients take a tenth stage away, as they do for a block that is done.
+        .Some(part) => Option<u8>.Some((std.f32.min(part, 1.0) * 10.0).to_u8()),
+        .None => Option<u8>.None,
+    }
+    if stage == game.players[who].mining.cracks { return }
+    game.players[who].mining.cracks = stage
+    let packets = game.packets()
+    packets.block_cracks(game.players[who].entity, pos, stage)
+    let corner = physics.corner(pos)
+    for i in 0..game.players.len() {
+        if i == who { continue }
+        if physics.distance_squared(game.players[i].position, corner) < CRACKS_RANGE * CRACKS_RANGE {
+            game.players[i].out.append(packets)
+        }
+    }
+}
+
+/// Takes a block away as its player broke it, with all that follows.
+priv fn Game.break_block(mut game: Game, who: u64, pos: world.BlockPos) {
+    let .Some(old) = game.chunks.block(pos) else { return }
+    let creative = game.players[who].mode is .Creative
+    if creative && game.players[who].item_in(.Main) is .Some(held) && !held.item.breaks_in_creative() {
+        game.show_real_block(who, pos)
+        return
+    }
+    let above = game.chunks.block(pos.neighbor(.Up))
+    let below = game.chunks.block(pos.neighbor(.Down))
+    if game.chunks.set_block(pos, world.AIR) is .None {
+        game.show_real_block(who, pos)
+        return
+    }
+    // The one who broke it saw and heard it already.
+    let packets = game.packets()
+    packets.block_break_effect(pos, old)
+    for i in 0..game.players.len() {
+        if i != who && game.players[i].view.has(pos.chunk()) { game.players[i].out.append(packets) }
+    }
+    if creative { return }
+
+    // The tool counts as it was before this block wore it.
+    let gets_drops = game.players[who].gets_drops(old)
+    let tool = game.players[who].item_in(.Main).to_owned()
+    if tool is .Some(used) && gamedata.block_of(old).hardness() != 0.0 {
+        game.wear_item(who, .Mainhand, used.item.mining_wear().to_u32())
+    }
+    if gets_drops { game.drop_loot(who, pos, old, above, below, tool) }
+}
+
+/// Damages something that a player holds or wears. Creative players' things last forever.
+pub fn Game.wear_item(mut game: Game, who: u64, slot: gamedata.EquipmentSlot, points: u32) {
+    if points == 0 || game.players[who].mode is .Creative { return }
+    let .Some(at) = menus.equipment_index(slot, game.players[who].slot) else { return }
+    if !items.wear(mut game.players[who].inventory[at], points, mut game.entities.random) { return }
+    // Everyone nearby sees and hears it break, the owner included.
+    let packets = game.packets()
+    packets.item_breaks(game.players[who].entity, slot)
+    game.players[who].out.append(packets)
+    game.send_to_watchers(game.players[who].entity, packets)
+}
+
+/// Drops what the loot table gives for a block that a player broke, and its experience.
+priv fn Game.drop_loot(
+    mut game: Game,
+    who: u64,
+    pos: world.BlockPos,
+    old: world.BlockState,
+    above: Option<world.BlockState>,
+    below: Option<world.BlockState>,
+    tool: Option<items.ItemStack>,
+) {
+    if !game.rules.on(.BlockDrops) { return }
+    let block = gamedata.block_of(old)
+    let with = tool_for_loot(tool)
+    let silk = match with {
+        .Some(used) => used.level(gamedata.enchantment.SILK_TOUCH) > 0,
+        .None => false,
+    }
+    if block.loot_table() is .Some(name) && loot.Table.from_name(name) is .Some(table) {
+        let event = loot.Event {
+            block: .Some(old)
+            above
+            below
+            tool: with
+            this: .Some(loot.Entity { kind: gamedata.entity.PLAYER })
+        }
+        let found = table.roll(event, mut game.entities.random)
+        for drop in found.drops { game.drop_from_block(pos, finished(drop, .Some(old))) }
+    }
+    if silk { return }
+    let points = game.block_experience(block)
+    if points > 0 { game.drop_experience(pos, points) }
+}
+
+priv fn tool_for_loot(tool: Option<items.ItemStack>) -> Option<loot.Tool> {
+    let .Some(stack) = tool else { return .None }
+    let enchantments: Vec<(u16, u8)> = []
+    for each in stack.enchantments() { enchantments.push((each.id, each.level)) }
+    .Some(loot.Tool { item: stack.item, enchantments })
+}
+
+/// The experience in a block. It is in Minecraft's code rather than its data.
+priv fn Game.block_experience(mut game: Game, block: gamedata.Block) -> u32 {
+    if block == gamedata.block.SPAWNER {
+        return 15 + game.entities.random.below(15).to_u32() + game.entities.random.below(15).to_u32()
+    }
+    for (kind, least, most) in EXPERIENCE {
+        if kind == block { return least + game.entities.random.below((most - least + 1).to_u64()).to_u32() }
+    }
+    0
+}
+
+priv const EXPERIENCE: [(gamedata.Block, u32, u32); 17] = [
+    (gamedata.block.COAL_ORE, 0, 2),
+    (gamedata.block.DEEPSLATE_COAL_ORE, 0, 2),
+    (gamedata.block.NETHER_GOLD_ORE, 0, 1),
+    (gamedata.block.LAPIS_ORE, 2, 5),
+    (gamedata.block.DEEPSLATE_LAPIS_ORE, 2, 5),
+    (gamedata.block.NETHER_QUARTZ_ORE, 2, 5),
+    (gamedata.block.REDSTONE_ORE, 1, 5),
+    (gamedata.block.DEEPSLATE_REDSTONE_ORE, 1, 5),
+    (gamedata.block.DIAMOND_ORE, 3, 7),
+    (gamedata.block.DEEPSLATE_DIAMOND_ORE, 3, 7),
+    (gamedata.block.EMERALD_ORE, 3, 7),
+    (gamedata.block.DEEPSLATE_EMERALD_ORE, 3, 7),
+    (gamedata.block.SCULK, 1, 1),
+    (gamedata.block.SCULK_SENSOR, 5, 5),
+    (gamedata.block.CALIBRATED_SCULK_SENSOR, 5, 5),
+    (gamedata.block.SCULK_CATALYST, 5, 5),
+    (gamedata.block.SCULK_SHRIEKER, 5, 5),
+]
+
+/// A dropped stack with what its loot table does to it. Random enchantments, maps to structures and
+/// what block entities hold have to wait until the server knows those.
+pub fn finished(drop: loot.Drop, block: Option<world.BlockState>) -> items.ItemStack {
+    let stack = items.ItemStack.new(drop.item, drop.count)
+    for finish in drop.finishes {
+        match finish {
+            .Damage(points) => stack.set_damage(points.to_u32()),
+            .Potion(potion) => stack.components.set(.Potion(items.PotionContents { potion: .Some(potion) })),
+            .Enchant(id, level) => {
+                let list = stack.enchantments()
+                list.push(items.Enchantment { id, level })
+                stack.set_enchantments(list)
+            }
+            .StewEffect(effect) => stack.components.set(
+                .StewEffects([items.StewEffect { id: effect.effect, ticks: effect.ticks.to_u32() }])
+            ),
+            .Name(key) => {
+                let text = nbt.Compound.new()
+                text.insert("translate", .String(key.clone()))
+                stack.components.set(.ItemName(.Compound(text)))
+            }
+            .Instrument(id) => stack.components.set(.Instrument(id)),
+            .BottleAmplifier(amplifier) => stack.components.set(.OminousBottle(amplifier)),
+            .Trim(material, pattern) => stack.components.set(.Trim(items.Trim { material, pattern })),
+            .FromBlockState(name) => {
+                let .Some(state) = block else { continue }
+                let .Some(value) = gamedata.property(state, name) else { continue }
+                let properties: Vec<(str, str)> = []
+                if stack.components.get_view(gamedata.component.BLOCK_STATE) is .Some(found)
+                    && found is .BlockState(earlier)
+                {
+                    properties = earlier.clone()
+                }
+                properties.push((name.clone(), value))
+                stack.components.set(.BlockState(properties))
+            }
+            .EnchantRandomly(_) | .EnchantWithLevels(_, _) | .Map(_) | .DiscardWithoutMap | .FromBlockEntity(_) => (),
+        }
+    }
+    stack
+}
