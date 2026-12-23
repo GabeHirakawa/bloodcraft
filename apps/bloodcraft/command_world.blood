@@ -1,0 +1,217 @@
+/// Commands that change the world and its rules.
+namespace bloodcraft
+
+/// How far from the middle a block can be, as in vanilla.
+priv const WORLD_EDGE: i32 = 30_000_000
+
+/// Reads or changes a game rule.
+pub fn Game.command_rule(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    // The tree only has names of rules here.
+    let .Some(rule) = world.GameRule.from_name(command.full_name(stage.words[1])) else { return }
+    let shown = protocol.Text.literal(rule.name().replace("minecraft:", ""))
+    let .Some(value) = stage.find("value") else {
+        let now = protocol.Text.literal(game.rules.text(rule))
+        game.answer(source, protocol.Text.translated("commands.gamerule.query", [shown, now]))
+        return
+    }
+    let before = game.rules.text(rule)
+    match value {
+        .Flag(on) => game.rules.set_flag(rule, on),
+        .Integer(number) => game.rules.set_number(rule, number),
+        _ => return,
+    }
+    if game.rules.text(rule) == before {
+        fail Refusal.new("commands.gamerule.not_set", [shown, protocol.Text.literal(before)])
+    }
+    // Clients count time themselves until they hear that it stands still.
+    if rule == .AdvanceTime { game.send_time() }
+    let now = protocol.Text.literal(game.rules.text(rule))
+    game.report(source, protocol.Text.translated("commands.gamerule.set", [shown, now]))
+}
+
+priv fn difficulty_text(difficulty: world.Difficulty) -> protocol.Text {
+    protocol.Text.translated("options.difficulty.${difficulty.name()}")
+}
+
+pub fn Game.command_difficulty(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    if stage.words.len() == 1 {
+        game.answer(source, protocol.Text.translated("commands.difficulty.query", [difficulty_text(game.difficulty)]))
+        return
+    }
+    let .Some(difficulty) = world.Difficulty.from_name(stage.words[1]) else { return }
+    if difficulty == game.difficulty { fail Refusal.new("commands.difficulty.failure", [difficulty_text(difficulty)]) }
+    game.difficulty = difficulty
+    let packets = game.packets()
+    packets.difficulty(difficulty)
+    for player in mut game.players { player.out.append(packets) }
+    game.report(source, protocol.Text.translated("commands.difficulty.success", [difficulty_text(difficulty)]))
+}
+
+/// The block that an argument means, somewhere that is loaded.
+pub fn Game.loaded_block(
+    game: Game,
+    source: Source,
+    stage: command.Stage,
+    name: str,
+) -> world.BlockPos fails { Refusal } {
+    let pos = source.block(stage, name)
+    if game.chunks.block(pos) is .None { fail Refusal.new("argument.pos.unloaded") }
+    if !world.OVERWORLD_HEIGHT.contains(pos.y) || !is_across_world(pos.x) || !is_across_world(pos.z) {
+        fail Refusal.new("argument.pos.outofworld")
+    }
+    pos
+}
+
+/// Whether a block's x or z is in the world, which ends just before the positive edge.
+priv fn is_across_world(at: i32) -> bool { at >= -WORLD_EDGE && at < WORLD_EDGE }
+
+/// The point that an argument means, or where the command runs if it ended before.
+pub fn Source.point(source: Source, stage: command.Stage, name: str) -> world.Vec3 {
+    if stage.find(name) is .Some(value) && value is .Place(place) {
+        return place.resolve(source.anchor(place), source.rotation)
+    }
+    source.position
+}
+
+pub fn Source.block(source: Source, stage: command.Stage, name: str) -> world.BlockPos {
+    source.point(stage, name).block()
+}
+
+/// Only `^` coordinates count from the eyes.
+priv fn Source.anchor(source: Source, place: command.Place) -> world.Vec3 {
+    if place is .Local { .. } && source.from_eyes { source.eyes() } else { source.position }
+}
+
+pub fn Source.eyes(source: Source) -> world.Vec3 {
+    world.Vec3 { y: source.position.y + source.eye_height, ..source.position }
+}
+
+pub fn Source.turn(source: Source, stage: command.Stage, name: str) -> Option<world.Rotation> {
+    if stage.find(name) is .Some(value) && value is .Turn(turn) { return .Some(turn.resolve(source.rotation)) }
+    .None
+}
+
+pub fn Game.command_set_block(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let pos = game.loaded_block(source, stage, "pos")?
+    let .Some(value) = stage.find("block") else { return }
+    let .Block(pattern) = value else { return }
+    let old = game.chunks.block(pos) ?? world.AIR
+    if stage.said("keep") && !old.is_air() || old == pattern.state { fail Refusal.new("commands.setblock.failed") }
+    if stage.said("destroy") { game.show_break(pos, old) }
+    let _ = game.chunks.set_block(pos, pattern.state)
+    game.report(source, protocol.Text.translated("commands.setblock.success", shown_block(pos)))
+}
+
+/// Lets everyone nearby see and hear a block break.
+priv fn Game.show_break(mut game: Game, pos: world.BlockPos, old: world.BlockState) {
+    if old.is_air() { return }
+    let packets = game.packets()
+    packets.block_break_effect(pos, old)
+    for player in mut game.players {
+        if player.view.has(pos.chunk()) { player.out.append(packets) }
+    }
+}
+
+priv fn shown_block(pos: world.BlockPos) -> Vec<protocol.Text> {
+    [protocol.Text.literal("${pos.x}"), protocol.Text.literal("${pos.y}"), protocol.Text.literal("${pos.z}")]
+}
+
+pub fn Game.command_fill(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let a = game.loaded_block(source, stage, "from")?
+    let b = game.loaded_block(source, stage, "to")?
+    let .Some(value) = stage.find("block") else { return }
+    let .Block(pattern) = value else { return }
+    let low = world.BlockPos { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+    let high = world.BlockPos { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    // Both corners are inside the world, so this cannot overflow.
+    let count = (high.x - low.x + 1).to_i64() * (high.y - low.y + 1).to_i64() * (high.z - low.z + 1).to_i64()
+    let most = game.rules.number(.MaxBlockModifications)
+    if count > most.to_i64() {
+        fail Refusal.new("commands.fill.toobig", [protocol.Text.literal("$most"), protocol.Text.literal("$count")])
+    }
+    // Nothing changes unless all of it can.
+    for z in low.z >> 4..(high.z >> 4) + 1 {
+        for x in low.x >> 4..(high.x >> 4) + 1 {
+            let corner = world.BlockPos { x: x * 16, y: low.y, z: z * 16 }
+            if game.chunks.block(corner) is .None { fail Refusal.new("argument.pos.unloaded") }
+        }
+    }
+    let filled: u64 = 0
+    for y in low.y..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let .Some(old) = game.chunks.block(pos) else { continue }
+                if stage.said("keep") && !old.is_air() { continue }
+                if stage.find("filter") is .Some(wanted) && wanted is .Block(filter) && !filter.matches(old) { continue }
+                let inside = x > low.x && x < high.x && y > low.y && y < high.y && z > low.z && z < high.z
+                if inside && stage.said("outline") { continue }
+                let state = if inside && stage.said("hollow") { world.AIR } else { pattern.state }
+                if state == old { continue }
+                if stage.said("destroy") { game.show_break(pos, old) }
+                let _ = game.chunks.set_block(pos, state)
+                filled += 1
+            }
+        }
+    }
+    if filled == 0 { fail Refusal.new("commands.fill.failed") }
+    game.report(source, protocol.Text.translated("commands.fill.success", [protocol.Text.literal("$filled")]))
+}
+
+pub fn Game.command_world_spawn(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let pos = source.spawnable(stage)?
+    let turn = source.spawn_turn(stage)
+    game.spawn = middle(pos)
+    game.spawn_turn = turn
+    let packets = game.packets()
+    packets.default_spawn(OVERWORLD, pos, turn)
+    for player in mut game.players { player.out.append(packets) }
+    game.report(source, protocol.Text.translated("commands.setworldspawn.success", shown_spawn(source, stage, pos)))
+}
+
+pub fn Game.command_spawn_point(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.targets(source, stage, "targets", .Some(source.who))?
+    let pos = source.spawnable(stage)?
+    for i in who {
+        game.players[i].respawn = .Some(middle(pos))
+        game.players[i].respawn_turn = source.spawn_turn(stage)
+    }
+    let words = shown_spawn(source, stage, pos)
+    words.push(game.name_or_count(who))
+    let key = single_or_multiple("commands.spawnpoint.success", who.len())
+    game.report(source, protocol.Text.translated(key, words))
+}
+
+/// Whether vanilla lets anything be put there. That reaches far above and below the blocks.
+pub fn is_spawnable(at: world.Vec3) -> bool {
+    at.x >= -MAX_HORIZONTAL && at.x < MAX_HORIZONTAL && at.z >= -MAX_HORIZONTAL && at.z < MAX_HORIZONTAL
+        && at.y >= -MAX_VERTICAL && at.y < MAX_VERTICAL
+}
+
+/// A block that players may appear at. Vanilla asks no more than that they can be there at all.
+priv fn Source.spawnable(source: Source, stage: command.Stage) -> world.BlockPos fails { Refusal } {
+    let at = source.point(stage, "pos")
+    if !is_spawnable(at) { fail Refusal.new("argument.pos.outofbounds") }
+    at.block()
+}
+
+/// Where someone looks who appears.
+priv fn Source.spawn_turn(source: Source, stage: command.Stage) -> world.Rotation {
+    let turn = source.turn(stage, "rotation") ?? world.Rotation { yaw: 0.0, pitch: 0.0 }
+    // Unlike a teleport, this does not take a pitch past 180 degrees for one from the other side.
+    world.Rotation { pitch: std.num.clamp(turn.pitch, -90.0, 90.0), ..turn_within_reach(turn) }
+}
+
+/// Where someone stands who appears at a block.
+priv fn middle(pos: world.BlockPos) -> world.Vec3 {
+    world.Vec3 { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 }
+}
+
+priv fn shown_spawn(source: Source, stage: command.Stage, pos: world.BlockPos) -> Vec<protocol.Text> {
+    let turn = source.spawn_turn(stage)
+    let words = shown_block(pos)
+    words.push(protocol.Text.literal(std.text.fmt_f32_fixed(turn.yaw, 1)))
+    words.push(protocol.Text.literal(std.text.fmt_f32_fixed(turn.pitch, 1)))
+    words.push(protocol.Text.literal(OVERWORLD))
+    words
+}
