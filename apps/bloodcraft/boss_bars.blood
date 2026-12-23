@@ -1,0 +1,275 @@
+/// `/bossbar`: bars at the top of the screen that operators make for their own purposes.
+namespace bloodcraft
+
+pub struct BossBar {
+    /// What commands call it, with its namespace.
+    pub name: str
+    /// What clients call it.
+    pub id: std.Uuid
+    pub title: nbt.Tag
+    pub value: u32
+    pub max: u32
+    pub color: protocol.BarColor
+    pub style: protocol.BarStyle
+    pub visible: bool
+    /// Who sees it, whether they are here or not.
+    pub players: Vec<std.Uuid>
+}
+
+/// In vanilla's order, as commands and saves spell them.
+priv const BAR_COLORS: [str; 7] = ["pink", "blue", "red", "green", "yellow", "purple", "white"]
+priv const BAR_STYLES: [str; 5] = ["progress", "notched_6", "notched_10", "notched_12", "notched_20"]
+priv const COLORS_OF_BARS: [protocol.BarColor; 7] = [.Pink, .Blue, .Red, .Green, .Yellow, .Purple, .White]
+priv const STYLES_OF_BARS: [protocol.BarStyle; 5] = [.Whole, .Notched6, .Notched10, .Notched12, .Notched20]
+
+priv fn color_named(name: str) -> Option<protocol.BarColor> {
+    for i in 0..BAR_COLORS.len { if BAR_COLORS[i] == name { return .Some(COLORS_OF_BARS[i]) } }
+    .None
+}
+
+priv fn style_named(name: str) -> Option<protocol.BarStyle> {
+    for i in 0..BAR_STYLES.len { if BAR_STYLES[i] == name { return .Some(STYLES_OF_BARS[i]) } }
+    .None
+}
+
+priv fn BossBar.new(name: str, move title: nbt.Tag) -> BossBar {
+    // Any id does that no other bar has.
+    let id = protocol.offline_id("bossbar $name")
+    BossBar {
+        name: name.clone(), id, title, value: 0, max: 100, color: .White, style: .Whole, visible: true, players: []
+    }
+}
+
+priv fn BossBar.look(bar: BossBar) -> protocol.BarLook {
+    protocol.BarLook {
+        title: bar.title.clone()
+        filled: std.f32.min(bar.value.to_f32() / bar.max.to_f32(), 1.0)
+        color: bar.color
+        style: bar.style
+    }
+}
+
+/// How messages show a bar. Pointing at it tells the name that commands use.
+priv fn BossBar.text(bar: BossBar) -> protocol.Text {
+    let color: protocol.Color = match bar.color {
+        .Pink => .Red,
+        .Blue => .Blue,
+        .Red => .DarkRed,
+        .Green => .Green,
+        .Yellow => .Yellow,
+        .Purple => .DarkBlue,
+        .White => .White,
+    }
+    protocol.Text.translated("chat.square_brackets", [protocol.Text.saved(bar.title)])
+        .with_color(color)
+        .with_hover(.ShowText(Box.new(protocol.Text.literal(bar.name))))
+        .with_insertion(bar.name)
+}
+
+/// Takes over the bars that make sense.
+pub fn load_boss_bars(saved: nbt.Compound) -> Vec<BossBar> {
+    let bars: Vec<BossBar> = []
+    for entry in saved.entries_view() {
+        let .Some(row) = entry.tag.as_compound_view() else { continue }
+        let .Some(found) = row.get_view("Name") else { continue }
+        let .Some(title) = protocol.read_markup(found, { _ => false }) else { continue }
+        let new = BossBar.new(entry.name, title)
+        let players: Vec<std.Uuid> = []
+        for tag in row.get_list_view("Players") ?? [] {
+            if anvil.read_uuid(tag) is .Some(id) && !players.contains(id) { players.push(id) }
+        }
+        bars.push(BossBar {
+            value: count_in(row, "Value") ?? new.value
+            max: std.num.max(count_in(row, "Max") ?? new.max, 1)
+            color: color_named(row.get_str_view("Color") ?? "") ?? new.color
+            style: style_named(row.get_str_view("Overlay") ?? "") ?? new.style
+            visible: row.get_bool("Visible") ?? new.visible
+            players
+            ..new
+        })
+    }
+    bars
+}
+
+pub fn save_boss_bars(bars: [BossBar]) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    for bar in bars {
+        let row = nbt.Compound.new()
+        row.push("Name", bar.title.clone())
+        row.push("Value", .Int(bar.value.to_i32()))
+        row.push("Max", .Int(bar.max.to_i32()))
+        row.push("Color", .String(BAR_COLORS[bar.color.index()].clone()))
+        row.push("Overlay", .String(BAR_STYLES[bar.style.index()].clone()))
+        row.push("Visible", nbt.Tag.from_bool(bar.visible))
+        let players: Vec<nbt.Tag> = [anvil.uuid_tag(id) for id in bar.players]
+        row.push("Players", .List(players))
+        out.push(bar.name.clone(), .Compound(row))
+    }
+    out
+}
+
+/// The bars of a player who just came.
+pub fn Game.show_boss_bars(game: Game, player: Player, mut out: protocol.Packets) {
+    for bar in game.boss_bars {
+        if bar.visible && bar.players.contains(player.profile.id) { out.add_boss_bar(bar.id, bar.look()) }
+    }
+}
+
+/// Sends something about a bar to everyone who sees it.
+priv fn Game.tell_viewers(mut game: Game, at: u64, packets: protocol.Packets) {
+    for i in 0..game.players.len() {
+        if game.boss_bars[at].players.contains(game.players[i].profile.id) { game.players[i].out.append(packets) }
+    }
+}
+
+pub fn Game.command_boss_bar(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let what = stage.words[1].clone()
+    if what == "list" {
+        let names = [bar.text() for bar in game.boss_bars]
+        game.answer(source, if names.is_empty() { protocol.Text.translated("commands.bossbar.list.bars.none") } else {
+            protocol.Text.translated("commands.bossbar.list.bars.some", [
+                protocol.Text.literal("${names.len()}"), with_commas(names),
+            ])
+        })
+        return
+    }
+    let name = command.full_name(typed_text(stage, "id"))
+    let found = game.boss_bars.find_index({ bar => bar.name == name })
+    if what == "add" {
+        if found is .Some(_) { fail Refusal.new("commands.bossbar.create.failed", [protocol.Text.literal(name)]) }
+        let title = game.resolved_text(source, stage, "name")?
+        let bar = BossBar.new(name, title)
+        let shown = bar.text()
+        game.boss_bars.push(bar)
+        game.report(source, protocol.Text.translated("commands.bossbar.create.success", [shown]))
+        return
+    }
+    let at = found ?? { fail Refusal.new("commands.bossbar.unknown", [protocol.Text.literal(name)]) }
+    match what {
+        "remove" => {
+            let shown = game.boss_bars[at].text()
+            game.hide_boss_bar(at)
+            let _ = game.boss_bars.remove(at) catch { std.NotFound { .. } => assert false }
+            game.report(source, protocol.Text.translated("commands.bossbar.remove.success", [shown]))
+        }
+        "get" => game.tell_boss_bar(source, stage, at),
+        _ => game.change_boss_bar(source, stage, at)?,
+    }
+}
+
+priv fn Game.hide_boss_bar(mut game: Game, at: u64) {
+    let packets = game.packets()
+    packets.remove_boss_bar(game.boss_bars[at].id)
+    game.tell_viewers(at, packets)
+}
+
+/// The players in the game who see a bar.
+priv fn Game.viewers(game: Game, at: u64) -> Vec<u64> {
+    [i for i in 0..game.players.len() if game.boss_bars[at].players.contains(game.players[i].profile.id)]
+}
+
+priv fn Game.tell_boss_bar(mut game: Game, source: Source, stage: command.Stage, at: u64) {
+    let shown = game.boss_bars[at].text()
+    let key = "commands.bossbar.get.${stage.words[2]}"
+    game.answer(source, match stage.words[2].clone() {
+        "max" => protocol.Text.translated(key, [shown, protocol.Text.literal("${game.boss_bars[at].max}")]),
+        "value" => protocol.Text.translated(key, [shown, protocol.Text.literal("${game.boss_bars[at].value}")]),
+        "visible" => {
+            protocol.Text.translated("$key.${if game.boss_bars[at].visible { "visible" } else { "hidden" }}", [shown])
+        }
+        _ => {
+            let who = game.viewers(at)
+            if who.is_empty() { protocol.Text.translated("$key.none", [shown]) } else {
+                protocol.Text.translated("$key.some", [shown, protocol.Text.literal("${who.len()}"), game.names(who)])
+            }
+        }
+    })
+}
+
+/// Changes one thing about a bar, or fails if it is like that already.
+priv fn Game.change_boss_bar(mut game: Game, source: Source, stage: command.Stage, at: u64) fails { Refusal } {
+    let what = stage.words[2].clone()
+    let key = "commands.bossbar.set.$what"
+    let packets = game.packets()
+    let args: Vec<protocol.Text> = []
+    match what {
+        "players" => {
+            game.set_viewers(source, stage, at)?
+            return
+        }
+        "visible" => {
+            let on = stage.find("visible") is .Some(value) && value is .Flag(asked) && asked
+            let state = if on { "visible" } else { "hidden" }
+            if game.boss_bars[at].visible == on { fail Refusal.new("commands.bossbar.set.visibility.unchanged.$state") }
+            game.boss_bars[at].visible = on
+            if on { packets.add_boss_bar(game.boss_bars[at].id, game.boss_bars[at].look()) } else {
+                packets.remove_boss_bar(game.boss_bars[at].id)
+            }
+            game.tell_viewers(at, packets)
+            game.report(source, protocol.Text.translated("$key.success.$state", [game.boss_bars[at].text()]))
+            return
+        }
+        "name" => {
+            let title = game.resolved_text(source, stage, "name")?
+            if game.boss_bars[at].title == title { fail Refusal.new("$key.unchanged") }
+            game.boss_bars[at].title = title
+            packets.title_boss_bar(game.boss_bars[at].id, game.boss_bars[at].look())
+        }
+        "color" | "style" => {
+            let color = color_named(stage.words[3]) ?? game.boss_bars[at].color
+            let style = style_named(stage.words[3]) ?? game.boss_bars[at].style
+            if color == game.boss_bars[at].color && style == game.boss_bars[at].style { fail Refusal.new("$key.unchanged") }
+            game.boss_bars[at].color = color
+            game.boss_bars[at].style = style
+            packets.style_boss_bar(game.boss_bars[at].id, game.boss_bars[at].look())
+        }
+        _ => {
+            let amount = (stage.whole(what) ?? 1).to_u32()
+            let before = if what == "max" {
+                std.mem.replace(mut game.boss_bars[at].max, amount)
+            } else {
+                std.mem.replace(mut game.boss_bars[at].value, amount)
+            }
+            if before == amount { fail Refusal.new("$key.unchanged") }
+            args.push(protocol.Text.literal("$amount"))
+            packets.fill_boss_bar(game.boss_bars[at].id, game.boss_bars[at].look())
+        }
+    }
+    if game.boss_bars[at].visible { game.tell_viewers(at, packets) }
+    let words: Vec<protocol.Text> = [game.boss_bars[at].text()]
+    words.append_move(args)
+    game.report(source, protocol.Text.translated("$key.success", words))
+}
+
+/// Shows a bar to these players and nobody else.
+priv fn Game.set_viewers(mut game: Game, source: Source, stage: command.Stage, at: u64) fails { Refusal } {
+    let who: Vec<u64> = []
+    if stage.find("targets") is .Some(value) && value is .Targets(selector) {
+        who = game.select_players(source, selector)?
+    }
+    let wanted = [game.players[i].profile.id for i in who]
+    let before = game.boss_bars[at].players.clone()
+    if wanted.len() == before.len() && wanted.all({ id => before.contains(id) }) {
+        fail Refusal.new("commands.bossbar.set.players.unchanged")
+    }
+    if game.boss_bars[at].visible {
+        for i in 0..game.players.len() {
+            let id = game.players[i].profile.id
+            if wanted.contains(id) == before.contains(id) { continue }
+            if wanted.contains(id) {
+                game.players[i].out.add_boss_bar(game.boss_bars[at].id, game.boss_bars[at].look())
+            } else {
+                game.players[i].out.remove_boss_bar(game.boss_bars[at].id)
+            }
+        }
+    }
+    game.boss_bars[at].players = wanted
+    let shown = game.boss_bars[at].text()
+    game.report(source, if who.is_empty() {
+        protocol.Text.translated("commands.bossbar.set.players.success.none", [shown])
+    } else {
+        protocol.Text.translated("commands.bossbar.set.players.success.some", [
+            shown, protocol.Text.literal("${who.len()}"), game.names(who),
+        ])
+    })
+}

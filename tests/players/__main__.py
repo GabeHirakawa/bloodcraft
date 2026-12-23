@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 import time
 
@@ -18,7 +19,7 @@ def parse_address(text: str) -> Target:
     return Target(host.removeprefix("[").removesuffix("]") or "127.0.0.1", int(port))
 
 
-async def run(names: list[str], scenarios: dict[str, Scenario], target: Target, wait: float) -> int:
+async def run(names: list[str], scenarios: dict[str, Scenario], target: Target, wait: float, tidies: bool) -> int:
     failures = 0
     if wait and not await wait_until_ready(target.host, target.port, wait):
         print(f"FAIL the server did not answer within {wait:g} s")
@@ -35,7 +36,7 @@ async def run(names: list[str], scenarios: dict[str, Scenario], target: Target, 
             failures += 1
             print(f"FAIL {name} ({took}): {type(error).__name__}: {error}", flush=True)
 
-    async with Caretaker(target.host, target.port) as caretaker:
+    async with Caretaker(target.host, target.port) if tidies else contextlib.nullcontext() as caretaker:
         background = [asyncio.create_task(report(name)) for name in names if name in BACKGROUND]
         for name in names:
             if name not in BACKGROUND:
@@ -54,13 +55,17 @@ def main() -> int:
     )
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
     parser.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="give the server time to start")
+    parser.add_argument(
+        "--no-tidying", action="store_true",
+        help="leave items where they lie, for a world that has to stay as it is; needs no operators",
+    )
     options = parser.parse_args()
     scenarios = MODES[options.mode]
     if options.list:
         for name, check in scenarios.items():
             print(f"{name:24} {(check.__doc__ or '').splitlines()[0]}")
         return 0
-    return asyncio.run(run(options.only or list(scenarios), scenarios, parse_address(options.server), options.wait))
+    return asyncio.run(run(options.only or list(scenarios), scenarios, parse_address(options.server), options.wait, not options.no_tidying))
 
 
 if __name__ == "__main__":

@@ -960,7 +960,7 @@ async def death_and_return(target: Target) -> None:
 BACKGROUND = {"stays_connected"}
 
 
-async def run_one(name: str, run: Scenario, target: Target, caretaker: Caretaker) -> BaseException | None:
+async def run_one(name: str, run: Scenario, target: Target, caretaker: Caretaker | None) -> BaseException | None:
     target = replace(target, guests=set())
     failure: BaseException | None = None
     try:
@@ -968,7 +968,7 @@ async def run_one(name: str, run: Scenario, target: Target, caretaker: Caretaker
     except Exception as error:
         failure = error
     # Another scenario may still need its items when one in the background ends.
-    if name not in BACKGROUND:
+    if caretaker and name not in BACKGROUND:
         try:
             await caretaker.tidy(target.guests)
         except Exception as error:
