@@ -296,6 +296,23 @@ async def redstone_lamp(target: Target) -> None:
         # Without its lamp, the lever falls off.
         builder.dig(lamp)
         await watcher.wait_for(lambda: watcher.block(lamp) == watcher.block(lever) == 0, "both blocks to go")
+        # Later scenarios would pick it up, and count one item too many.
+        lying = lambda: [
+            e
+            for e in builder.entities.values()
+            if e.stack == (1, protocol.ITEMS["lever"]) and math.dist(e.position, lamp) < 6
+        ]
+        await builder.wait_for(lying, "the lever to drop")
+        for _ in range(10):
+            # It may still slide a little while the builder comes.
+            await builder.settle(0.7)
+            if not lying():
+                break
+            # In the middle of its block, there is room beside whatever it lies against.
+            x, y, z = lying()[0].position
+            await builder.walk_to(x // 1 + 0.5, lamp[1] + 3, z // 1 + 0.5)
+            await builder.walk_to(x // 1 + 0.5, y, z // 1 + 0.5)
+        expect(not lying(), "the builder cannot pick the lever up")
 
 
 @scenario
