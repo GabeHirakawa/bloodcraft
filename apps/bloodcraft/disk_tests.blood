@@ -72,7 +72,7 @@ test "what the disk refuses is tried again and not forgotten" {
 }
 
 /// Runs a tick and then does the other tasks' jobs, on a disk that remembers.
-priv fn step_on_disk(mut game: Game, regions: str, move messages: Vec<ToGame>)
+priv fn step_on_disk(mut game: Game, regions: Folders, move messages: Vec<ToGame>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     let source: ChunkSource = .Flat
@@ -85,7 +85,7 @@ priv fn step_on_disk(mut game: Game, regions: str, move messages: Vec<ToGame>)
     write_all(mut game, regions)
 }
 
-priv fn write_all(mut game: Game, regions: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn write_all(mut game: Game, regions: Folders) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let disk = Disk.new(DIR, regions)
     for job in move std.mem.replace(mut game.disk, []) {
         if disk.do_job(move job) is .Some(result) { game.install(move result) }
@@ -207,4 +207,129 @@ test "nobody whose save is damaged gets in" {
     game.install(.PlayerDamaged(ConnectionId { raw: 2 }))
     assert game.players.is_empty()
     assert sent_to(mut game, 2) == [number(.Disconnect)]
+}
+
+priv const OWNER: std.Uuid = std.Uuid { hi: 0x0123_4567_89ab_cdef, lo: 0xfedc_ba98_7654_3210 }
+
+/// Puts a cow that lost health, a hurt baby zombie, a stack and an orb around the spawn.
+priv fn populate(mut game: Game) {
+    let y = -60.0
+    let .Some(cow) = game.spawn_mob(gamedata.entity.COW, .{ x: 4.5, y, z: 4.5 }, false) else { assert false }
+    let .Some(at) = game.entities.find(cow) else { assert false }
+    game.entities.list[at].name = .Some("Bessie")
+    if game.entities.list[at].what is .Mob { slot } {
+        game.entities.mobs[slot].life.health = 3.5
+        game.entities.mobs[slot].parent_rest = 6000
+    }
+    assert game.spawn_mob(gamedata.entity.ZOMBIE, .{ x: 6.5, y, z: 4.5 }, true) is .Some(_)
+    let _ = game.add_entity(gamedata.entity.ITEM, .{ x: -20.5, y, z: 9.5 }, physics.ZERO, .Item(DroppedItem {
+        stack: items.ItemStack.new(gamedata.item.DIAMOND, 5), pickup_delay: 0, age: 40, owner: .Some(OWNER)
+    }))
+    let _ = game.add_entity(gamedata.entity.EXPERIENCE_ORB, .{ x: -20.5, y, z: -20.5 }, physics.ZERO, .Experience(Orb {
+        value: 7, count: 2, age: 0
+    }))
+}
+
+/// Finds the only entity of a kind.
+priv fn only(game: Game, kind: gamedata.EntityType) -> u64 {
+    let found: Vec<u64> = []
+    for at in 0..game.entities.list.len() {
+        if game.entities.list[at].kind == kind && !game.entities.list[at].gone { found.push(at) }
+    }
+    assert found.len() == 1
+    found[0]
+}
+
+priv fn is_as_populated(game: Game, cow_id: std.Uuid) {
+    let cow = game.entities.list[only(game, gamedata.entity.COW)]
+    assert cow.uuid == cow_id && cow.name == .Some("Bessie")
+    if cow.what is .Mob { slot } {
+        assert game.entities.mobs[slot].life.health == 3.5
+        let left = game.entities.mobs[slot].parent_rest
+        assert left > 5000 && left < 6000
+    }
+    let zombie = game.entities.list[only(game, gamedata.entity.ZOMBIE)]
+    if zombie.what is .Mob { slot } { assert game.entities.mobs[slot].youth > 0 }
+    match game.entities.list[only(game, gamedata.entity.ITEM)].what {
+        .Item(item) => { assert item.stack.count == 5 && item.age >= 40 && item.owner == .Some(OWNER) }
+        _ => { assert false }
+    }
+    match game.entities.list[only(game, gamedata.entity.EXPERIENCE_ORB)].what {
+        .Experience(orb) => { assert orb.value == 7 && orb.count == 2 }
+        _ => { assert false }
+    }
+}
+
+priv fn quiet_game(opened: OpenedWorld) -> Game {
+    let game = Game.new(Config { compression_threshold: THRESHOLD, flat: true }, opened.state.clone())
+    game.rules.set_flag(.SpawnMobs, false)
+    game
+}
+
+test "mobs, items and orbs are there after a restart, and so are kinds from elsewhere" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let opened = open_world(DIR, flat(5))?
+        let cart = nbt.Compound.new()
+        cart.insert("id", .String("mymod:cart"))
+        cart.insert("Pos", .List([.Double(1.0), .Double(-60.0), .Double(1.0)]))
+        let game = quiet_game(opened)
+        step_on_disk(mut game, opened.regions, [joining(2, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, opened.regions, []) }
+        populate(mut game)
+        game.entities.archive.strangers.insert(.{ x: 0, z: 0 }, [cart.clone()])
+        step_on_disk(mut game, opened.regions, [])
+        let cow = game.entities.list[only(game, gamedata.entity.COW)].uuid
+        game.players[0].vitals.life.health = 11.0
+        game.players[0].vitals.hunger.food = 9
+        game.stop()
+        write_all(mut game, opened.regions)
+        assert anvil.load_entities(opened.regions.entities, .{ x: 0, z: 0 })?.any { saved => saved == cart }
+
+        let again = open_world(DIR, flat(6))?
+        let game = quiet_game(again)
+        step_on_disk(mut game, again.regions, [joining(3, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, again.regions, []) }
+        is_as_populated(game, cow)
+        assert game.players[0].vitals.life.health == 11.0 && game.players[0].vitals.hunger.food == 9
+
+        // What is gone from the world is gone from the save too.
+        game.entities.list[only(game, gamedata.entity.COW)].gone = true
+        step_on_disk(mut game, again.regions, [])
+        game.stop()
+        write_all(mut game, again.regions)
+        assert !anvil.load_entities(again.regions.entities, .{ x: 0, z: 0 })?.any { saved =>
+            saved.get_str_view("id") == .Some("minecraft:cow")
+        }
+    }
+}
+
+test "entities leave with their chunks and come back with them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let opened = open_world(DIR, flat(5))?
+        let game = quiet_game(opened)
+        step_on_disk(mut game, opened.regions, [joining(2, "Alice")])
+        for _ in 0..4 { step_on_disk(mut game, opened.regions, []) }
+        populate(mut game)
+        step_on_disk(mut game, opened.regions, [])
+        let cow = game.entities.list[only(game, gamedata.entity.COW)].uuid
+        let home = game.players[0].position
+        game.players[0].position = world.Vec3 { x: 5000.5, y: -60.0, z: 0.5 }
+        game.update_view(0)
+        for _ in 0..(UNLOAD_EVERY * 2) { step_on_disk(mut game, opened.regions, []) }
+        assert game.entities.list.is_empty()
+        game.players[0].position = home
+        game.update_view(0)
+        for _ in 0..10 { step_on_disk(mut game, opened.regions, []) }
+        is_as_populated(game, cow)
+    }
+}
+
+test "a sheep whose save names no color is white" {
+    let game = two_players()
+    let sheep = nbt.Compound.new()
+    sheep.insert("id", .String("minecraft:sheep"))
+    sheep.insert("Pos", .List([.Double(4.5), .Double(-60.0), .Double(4.5)]))
+    // Enough for a gray one if the color were drawn.
+    for _ in 0..40 { assert game.wake_entity(sheep) }
+    for mob in game.entities.mobs { assert mob.color == 0 }
 }
