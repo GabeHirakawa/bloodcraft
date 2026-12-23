@@ -1,0 +1,130 @@
+namespace bloodcraft
+
+/// What vanilla saves for a block at `TARGET`, with these stacks in its slots.
+priv fn saved_block(id: str, stacks: [(i8, str, i32)]) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.insert("id", .String(id.clone()))
+    out.insert("x", .Int(TARGET.x))
+    out.insert("y", .Int(TARGET.y))
+    out.insert("z", .Int(TARGET.z))
+    let list: Vec<nbt.Tag> = []
+    for (slot, item, count) in stacks {
+        let entry = nbt.Compound.new()
+        entry.insert("Slot", .Byte(slot))
+        entry.insert("id", .String(item.clone()))
+        entry.insert("count", .Int(count))
+        list.push(.Compound(entry))
+    }
+    out.insert("Items", .List(list))
+    out
+}
+
+/// Has the game take in block entities as if their chunk had just been loaded.
+priv fn load(mut game: Game, move saved: Vec<nbt.Tag>) {
+    game.chunks.systems.containers.forget_chunk(TARGET.chunk())
+    game.chunks.load_containers(TARGET.chunk(), .List(saved))
+}
+
+test "a chest from a save has its items, and unknown fields stay" {
+    let game = beside(gamedata.state.CHEST)
+    let chest = saved_block("minecraft:chest", [(3, "minecraft:stone", 5), (99, "minecraft:dirt", 1)])
+    chest.insert("CustomName", .String("Loot"))
+    chest.insert("PaperThing", .Int(4))
+    let sign = saved_block("minecraft:sign", [])
+    sign.insert("x", .Int(TARGET.x + 1))
+    load(mut game, [.Compound(sign.clone()), .Compound(chest)])
+    assert stored(game, TARGET, 3) == holding(gamedata.item.STONE, 5)
+
+    let .Some(.List(list)) = game.chunks.systems.containers.save_chunk(TARGET.chunk()) else { assert false; return }
+    assert list.len() == 2 && list[0] == .Compound(sign)
+    let .Some(again) = list[1].as_compound_view() else { assert false; return }
+    assert again.get_i64("PaperThing") == .Some(4) && again.get_view("CustomName") is .Some(.String(_))
+    assert again.get_list_view("Items") is .Some(items) && items.len == 1
+
+    // A block that is gone is not saved, whoever kept it.
+    let _ = game.block_removed(TARGET, gamedata.state.CHEST)
+    let _ = game.block_removed(world.BlockPos { x: TARGET.x + 1, ..TARGET }, gamedata.state.OAK_SIGN)
+    assert game.chunks.systems.containers.save_chunk(TARGET.chunk()) is .None
+}
+
+test "a save that does not match its block is dropped" {
+    let game = beside(gamedata.state.HOPPER)
+    load(mut game, [.Compound(saved_block("minecraft:chest", [(20, "minecraft:stone", 5)])), .Int(3)])
+    assert game.chunks.systems.containers.save_chunk(TARGET.chunk()) is .None
+    step(mut game, [uses(2, TARGET)])
+    assert game.players[0].window.menu.slots.len() == 5
+}
+
+test "a furnace goes on where it was" {
+    let game = beside(gamedata.state.FURNACE)
+    let furnace = saved_block("minecraft:furnace", [(0, "minecraft:raw_iron", 2), (2, "minecraft:iron_ingot", 1)])
+    furnace.insert("cooking_time_spent", .Int(198))
+    furnace.insert("cooking_total_time", .Int(200))
+    furnace.insert("lit_time_remaining", .Int(500))
+    furnace.insert("lit_total_time", .Int(1600))
+    let used = nbt.Compound.new()
+    used.insert("minecraft:iron_ingot_from_smelting_raw_iron", .Int(1))
+    furnace.insert("RecipesUsed", .Compound(used))
+    load(mut game, [.Compound(furnace)])
+    step(mut game, [])
+    assert stored(game, TARGET, 2) == holding(gamedata.item.IRON_INGOT, 1)
+    step(mut game, [])
+    assert stored(game, TARGET, 2) == holding(gamedata.item.IRON_INGOT, 2)
+
+    let .Some(.List(list)) = game.chunks.systems.containers.save_chunk(TARGET.chunk()) else { assert false; return }
+    let .Some(now) = list[0].as_compound_view() else { assert false; return }
+    assert now.get_i64("lit_time_remaining") == .Some(498) && now.get_i64("cooking_time_spent") == .Some(0)
+    let .Some(count) = now.get_compound_view("RecipesUsed") else { assert false; return }
+    assert count.get_i64("minecraft:iron_ingot_from_smelting_raw_iron") == .Some(2)
+}
+
+test "a dungeon chest fills up for the first who opens it" {
+    let game = beside(gamedata.state.CHEST)
+    let chest = saved_block("minecraft:chest", [])
+    chest.insert("LootTable", .String("minecraft:chests/simple_dungeon"))
+    chest.insert("LootTableSeed", .Long(77))
+    load(mut game, [.Compound(chest.clone())])
+    // Spectators would spoil it.
+    game.players[1].mode = .Spectator
+    step(mut game, [uses(3, TARGET)])
+    assert game.players[1].window.number == 0
+    step(mut game, [uses(2, TARGET)])
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    let found = storage.slots.clone()
+    assert found.any({ slot => slot is .Some(_) }) && !storage.rest.contains("LootTable")
+
+    // The seed decides what is in it, also for who breaks it.
+    let other = beside(gamedata.state.CHEST)
+    load(mut other, [.Compound(chest)])
+    other.unpack_loot(TARGET)
+    for i in 0..CHEST_SLOTS { assert stored(other, TARGET, i) == found[i] }
+}
+
+test "a locked chest stays shut" {
+    let game = beside(gamedata.state.CHEST)
+    let chest = saved_block("minecraft:chest", [])
+    chest.insert("lock", .Compound(nbt.Compound.new()))
+    load(mut game, [.Compound(chest)])
+    step(mut game, [uses(2, TARGET)])
+    assert game.players[0].window.number == 0
+    assert times(sent_to(mut game, 2), .SystemChat) == 1
+}
+
+test "players keep their things when they leave, even what the cursor held" {
+    let game = beside(gamedata.state.CHEST)
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 5)
+    game.players[0].inventory[6] = holding(gamedata.item.IRON_CHESTPLATE, 1)
+    game.players[0].ender_chest[4] = holding(gamedata.item.DIRT, 2)
+    step(mut game, [clicks(0, 36, .Pickup)])
+    assert game.players[0].inventory[36] is .None
+    let disk: Vec<DiskJob> = []
+    game.kick(0, protocol.Text.literal("bye"))
+    std.mem.swap(mut disk, mut game.disk)
+    let saved: Option<anvil.SavedPlayer> = .None
+    for job in move disk { if job is .SavePlayer { player, .. } { saved = .Some(player) } }
+    let .Some(player) = saved else { assert false; return }
+    game.players[1].restore(player)
+    assert game.players[1].inventory[36] == holding(gamedata.item.STONE, 5)
+    assert game.players[1].inventory[6] == holding(gamedata.item.IRON_CHESTPLATE, 1)
+    assert game.players[1].ender_chest[4] == holding(gamedata.item.DIRT, 2)
+}

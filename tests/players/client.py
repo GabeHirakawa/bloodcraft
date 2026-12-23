@@ -220,6 +220,8 @@ class Player:
         self.window = 0
         self.window_kind: int | None = None
         self.window_states: dict[int, int] = {}
+        #: What a furnace or brewing stand shows of its progress, by index.
+        self.numbers: dict[int, int] = {}
         self.carried: Stack | None = None
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
@@ -756,6 +758,12 @@ class Player:
     def _play_open_screen(self, r: Reader) -> None:
         self.window, self.window_kind = r.varint(), r.varint()
         plain_text(r.nbt())
+        self.numbers.clear()
+
+    def _play_container_set_data(self, r: Reader) -> None:
+        window, index, value = r.varint(), r.i16(), r.i16()
+        if window == self.window:
+            self.numbers[index] = value
 
     def _play_container_close(self, r: Reader) -> None:
         r.varint()

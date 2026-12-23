@@ -1,0 +1,139 @@
+/// Blocks with items in Minecraft's save format. Vanilla calls them block entities.
+namespace bloodcraft
+
+/// The block entities of a chunk.
+priv struct ChunkContents {
+    /// Where `Containers.blocks` has some.
+    containers: Vec<world.BlockPos>
+    /// Signs and all else that no system here takes for itself, as they were saved.
+    others: Vec<nbt.Compound>
+}
+
+/// Gives a block its slots, in place of any it had.
+pub fn Containers.put(mut all: Containers, pos: world.BlockPos, move storage: Storage) {
+    if all.blocks.replace(pos, storage) is .None { all.note(pos) }
+}
+
+/// Makes sure that the block has slots, and answers where they are in `blocks`.
+pub fn Containers.ensure(mut all: Containers, pos: world.BlockPos, kind: StorageKind) -> u64 {
+    if !all.blocks.contains(pos) { all.put(pos, Storage.new(kind)) }
+    all.blocks.index_of_opt(pos) ?? 0
+}
+
+/// Forgets a block that is gone. Gives back what was in it.
+pub fn Containers.take(mut all: Containers, pos: world.BlockPos) -> Option<Storage> {
+    let _ = all.chunks.modify(pos.chunk(), { mut contents => contents.forget(pos) })
+    all.blocks.remove(pos)
+}
+
+priv fn ChunkContents.forget(mut contents: ChunkContents, pos: world.BlockPos) {
+    contents.containers.retain { each => each != pos }
+    contents.others.retain { each => saved_pos(each) != .Some(pos) }
+}
+
+priv fn Containers.note(mut all: Containers, pos: world.BlockPos) {
+    let at = all.chunks.ensure(pos.chunk(), ChunkContents { containers: [], others: [] })
+    all.chunks.with_value_mut(at) { mut contents => contents.containers.push(pos) }
+}
+
+/// Takes in the `block_entities` of a chunk that was loaded.
+pub fn Containers.load_chunk(mut all: Containers, pos: world.ChunkPos, saved: nbt.Tag, map: chunks.ChunkMap) {
+    let others: Vec<nbt.Compound> = []
+    for tag in saved.as_list_view() ?? [] {
+        let .Some(entry) = tag.as_compound_view() else { continue }
+        let .Some(at) = saved_pos(entry) else { continue }
+        if at.chunk() != pos { continue }
+        let block = gamedata.block_of(map.block_at(at) ?? world.AIR)
+        let .Some(kind) = storage_kind(block) else {
+            others.push(entry.to_owned())
+            continue
+        }
+        // Vanilla drops what does not belong to the block that is there, too.
+        if saved_kind(entry) != block.block_entity() { continue }
+        all.put(at, Storage.from_saved(entry, kind))
+        all.wake(at)
+    }
+    if others.is_empty() { return }
+    let at = all.chunks.ensure(pos, ChunkContents { containers: [], others: [] })
+    all.chunks.with_value_mut(at) { mut contents => std.mem.swap(mut contents.others, mut others) }
+}
+
+/// The `block_entities` to save with a chunk, or `.None` if it has none.
+pub fn Containers.save_chunk(all: Containers, pos: world.ChunkPos) -> Option<nbt.Tag> {
+    let contents = all.chunks.get_view(pos)?
+    let list: Vec<nbt.Tag> = [.Compound(other.clone()) for other in contents.others]
+    for at in contents.containers {
+        if all.blocks.get_view(at) is .Some(storage) { list.push(.Compound(storage.to_saved(at))) }
+    }
+    if list.is_empty() { .None } else { .Some(.List(list)) }
+}
+
+pub fn Containers.forget_chunk(mut all: Containers, pos: world.ChunkPos) {
+    let .Some(contents) = all.chunks.remove(pos) else { return }
+    for at in contents.containers { let _ = all.blocks.remove(at) }
+}
+
+priv fn saved_pos(saved: nbt.Compound) -> Option<world.BlockPos> {
+    let x = saved.get_i64("x")?
+    let y = saved.get_i64("y")?
+    let z = saved.get_i64("z")?
+    let most: i64 = 30_000_000
+    if x < -most || x > most || y < -most || y > most || z < -most || z > most { return .None }
+    .Some(world.BlockPos { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() })
+}
+
+priv fn saved_kind(saved: nbt.Compound) -> Option<u16> {
+    gamedata.registry.BLOCK_ENTITY_TYPE.id_of(saved.get_str_view("id")?)
+}
+
+priv fn Storage.from_saved(saved: nbt.Compound, kind: StorageKind) -> Storage {
+    let storage = Storage.new(kind)
+    storage.rest = saved.clone()
+    let _ = storage.rest.remove("Items")
+    if storage.rest.remove("CustomName") is .Some(name) { storage.name = .Some(name) }
+    storage.slots = load_slots(saved, "Items", kind.size)
+    storage.machine = match kind.works_as {
+        .Store | .ShulkerBox => .None,
+        .Furnace(which) => .Furnace(machines.Furnace.from_saved(which, saved, storage.slots[machines.INPUT])),
+        .BrewingStand => .BrewingStand(machines.BrewingStand.from_saved(saved, storage.slots[machines.REAGENT])),
+    }
+    storage
+}
+
+priv fn Storage.to_saved(storage: Storage, pos: world.BlockPos) -> nbt.Compound {
+    let out = storage.rest.clone()
+    out.insert("id", .String(gamedata.registry.BLOCK_ENTITY_TYPE.entry_name(storage.kind)))
+    out.insert("x", .Int(pos.x))
+    out.insert("y", .Int(pos.y))
+    out.insert("z", .Int(pos.z))
+    out.insert("Items", save_slots(storage.slots))
+    if storage.name is .Some(name) { out.insert("CustomName", name.clone()) }
+    match storage.machine {
+        .None => (),
+        .Furnace(furnace) => furnace.add_fields(mut out),
+        .BrewingStand(stand) => stand.add_fields(mut out),
+    }
+    out
+}
+
+/// Reads a list of stacks that each say their slot, as in chests and `EnderItems`.
+pub fn load_slots(saved: nbt.Compound, name: str, size: u64) -> Vec<Option<items.ItemStack>> {
+    let slots: Vec<Option<items.ItemStack>> = Vec.filled(size, .None)
+    for tag in saved.get_list_view(name) ?? [] {
+        let .Some(entry) = tag.as_compound_view() else { continue }
+        let slot = entry.get_i64("Slot") ?? 0
+        if slot >= 0 && slot.to_u64() < size { slots[slot.to_u64()] = items.ItemStack.from_nbt(entry) }
+    }
+    slots
+}
+
+pub fn save_slots(slots: Vec<Option<items.ItemStack>>) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for i in 0..slots.len() {
+        let .Some(stack) = slots[i] else { continue }
+        let entry = stack.to_nbt()
+        entry.push("Slot", .Byte(i.to_i8()))
+        list.push(.Compound(entry))
+    }
+    .List(list)
+}

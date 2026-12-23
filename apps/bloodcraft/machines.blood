@@ -1,0 +1,125 @@
+/// Has furnaces and brewing stands work, and shows how far they are.
+namespace bloodcraft
+
+/// What a machine did in a tick.
+priv struct Worked {
+    /// Whether it has more to do.
+    busy: bool
+    brewed: bool
+    fallen: Vec<items.ItemStack>
+}
+
+/// Call this when something may have changed the items in the block at `pos`, to have them saved. A
+/// machine that had nothing to do looks at them again.
+pub fn Game.slots_changed(mut game: Game, pos: world.BlockPos) {
+    game.chunks.mark_unsaved(pos.chunk())
+    game.chunks.systems.containers.wake(pos)
+}
+
+pub fn Containers.wake(mut all: Containers, pos: world.BlockPos) {
+    let is_machine = match all.blocks.get_view(pos) {
+        .Some(storage) => !(storage.machine is .None),
+        .None => false,
+    }
+    if is_machine && !all.busy.contains(pos) { all.busy.push(pos) }
+}
+
+/// Has every machine work for a tick.
+pub fn Game.tick_machines(mut game: Game) {
+    let positions: Vec<world.BlockPos> = []
+    std.mem.swap(mut positions, mut game.chunks.systems.containers.busy)
+    for pos in positions {
+        // Those in chunks that were unloaded wake up again with them.
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        // At the edge of the loaded world they wait, because blocks cannot change there.
+        if !game.chunks.is_ready(pos.chunk()) {
+            game.chunks.systems.containers.busy.push(pos)
+            continue
+        }
+        let worked = Worked { busy: false, brewed: false, fallen: [] }
+        if !game.chunks.systems.containers.blocks.modify(pos, { mut storage => storage.work(mut worked) }) { continue }
+        game.chunks.mark_unsaved(pos.chunk())
+        if worked.busy { game.chunks.systems.containers.busy.push(pos) }
+        for stack in move worked.fallen { game.spill(pos, stack) }
+        if worked.brewed {
+            let packets = game.packets()
+            packets.potions_brewed(pos)
+            game.send_to_viewers_of(pos.chunk(), packets)
+        }
+        game.show_work(pos, state)
+    }
+}
+
+priv fn Storage.work(mut storage: Storage, mut worked: Worked) {
+    let machine: Machine = .None
+    std.mem.swap(mut machine, mut storage.machine)
+    match move machine {
+        .None => (),
+        .Furnace(furnace) => {
+            worked.busy = furnace.tick(mut storage.slots, mut worked.fallen)
+            storage.machine = .Furnace(furnace)
+        }
+        .BrewingStand(stand) => {
+            let result = stand.tick(mut storage.slots, mut worked.fallen)
+            worked.busy = result != .Idle
+            worked.brewed = result == .Done
+            storage.machine = .BrewingStand(stand)
+        }
+    }
+}
+
+/// Lights or puts out a furnace, and shows the bottles on a brewing stand.
+priv fn Game.show_work(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let now = state
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return }
+    match storage.machine {
+        .None => (),
+        .Furnace(furnace) => { now = with_flag(now, "lit", furnace.is_lit()) }
+        .BrewingStand(_) => {
+            for i in 0..machines.BOTTLES { now = with_flag(now, "has_bottle_$i", storage.slots[i] is .Some(_)) }
+        }
+    }
+    if now != state { let _ = game.chunks.set_block(pos, now) }
+}
+
+priv fn with_flag(state: world.BlockState, name: str, on: bool) -> world.BlockState {
+    gamedata.with_property(state, name, if on { "true" } else { "false" }) ?? state
+}
+
+/// The experience of what a furnace made, if this is one.
+pub fn Storage.take_experience(mut storage: Storage, mut random: std.rand.Rng) -> Vec<u32> {
+    let machine: Machine = .None
+    std.mem.swap(mut machine, mut storage.machine)
+    let amounts: Vec<u32> = []
+    if move machine is .Furnace(furnace) {
+        amounts = furnace.take_experience(mut random)
+        storage.machine = .Furnace(furnace)
+    }
+    amounts
+}
+
+/// Gives the experience in a furnace to the player who took what it made.
+pub fn Game.reward_cook(mut game: Game, who: u64, pos: world.BlockPos) {
+    let Player { position, .. } = game.players[who]
+    let amounts: Vec<u32> = []
+    let random = std.rand.seeded(game.entities.random.next())
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage => amounts = storage.take_experience(mut random) }
+    for points in amounts { game.spawn_experience(position, points) }
+}
+
+/// Tells a player who looks into a machine how far it is.
+pub fn Game.send_progress(mut game: Game, who: u64) {
+    let .Block(pos) = game.players[who].window.source else { return }
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return }
+    let numbers = match storage.machine {
+        .None => return,
+        .Furnace(furnace) => furnace.numbers(),
+        .BrewingStand(stand) => stand.numbers(),
+    }
+    let window = game.players[who].window.number
+    for i in 0..numbers.len() {
+        if game.players[who].window.known_numbers[i] == numbers[i] { continue }
+        game.players[who].out.window_number(window, i.to_u16(), numbers[i].to_u16())
+    }
+    game.players[who].window.known_numbers = numbers
+}
