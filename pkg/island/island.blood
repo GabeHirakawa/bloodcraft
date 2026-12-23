@@ -1,0 +1,151 @@
+/// The island at the top of bloodcraft.dev. The page draws it and passes taps on; every rule is the
+/// server's own, from `blocks` and `physics`.
+namespace island
+
+/// As in the game: four seconds.
+priv const FUSE: i32 = 80
+priv const TNT_POWER: f32 = 4.0
+/// More at once would only slow the page down.
+priv const MOST_LOOSE: u64 = 600
+
+/// Lit TNT, or a block that fell loose.
+@derive(Copy)
+pub struct Loose { at: world.Vec3, speed: f64, fuse: i32, state: world.BlockState }
+
+pub struct Island {
+    yard: Yard
+    rules: blocks.Rules
+    loose: Vec<Loose>
+    /// Blasts since JavaScript last asked, as x, y, z.
+    blasts: Vec<f32>
+}
+
+priv fn middle(pos: world.BlockPos) -> world.Vec3 {
+    world.Vec3 { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 }
+}
+
+/// Carries out what the rules decided. The rest of it is sounds and things that the island lacks.
+priv fn Island.settle(mut island: Island) {
+    let effects = std.mem.replace(mut island.rules.effects, [])
+    for effect in effects {
+        if island.loose.len() >= MOST_LOOSE { continue }
+        match effect {
+            .Prime { pos } => island.loose.push(Loose { at: middle(pos), speed: 0.2, fuse: FUSE, state: gamedata.state.TNT })
+            .Fall { pos, state } => island.loose.push(Loose { at: middle(pos), speed: 0.0, fuse: -1, state })
+            _ => {}
+        }
+    }
+}
+
+/// Breaks what `physics` says, and lights the TNT among it early, as in the game.
+priv fn Island.explode(mut island: Island, at: world.Vec3) {
+    let center = world.Vec3 { y: at.y + 0.06125, ..at }
+    island.blasts.push(at.x.to_f32())
+    island.blasts.push(at.y.to_f32())
+    island.blasts.push(at.z.to_f32())
+    let random = island.rules.random.clone()
+    let blown = physics.blasted_blocks(island.yard, center, TNT_POWER, mut random)
+    island.rules.random = random
+    for pos in blown {
+        let state = island.yard.get_block(pos)
+        if state.is_air() { continue }
+        let is_tnt = gamedata.block_of(state) == gamedata.block.TNT
+        let _ = island.rules.set_block(mut island.yard, pos, world.AIR, blocks.CHANGE)
+        if is_tnt && island.loose.len() < MOST_LOOSE {
+            let fuse = 10 + (island.rules.random.next() % 20).to_i32()
+            island.loose.push(Loose { at: middle(pos), speed: 0.2, fuse, state })
+        }
+    }
+}
+
+/// Whatever is loose falls straight down, as it does in the game when nothing pushes it.
+priv fn Island.move_loose(mut island: Island) {
+    let old = std.mem.replace(mut island.loose, [])
+    for one in old {
+        let thing = one
+        thing.speed -= 0.04
+        let y = thing.at.y + thing.speed
+        let below = world.Vec3 { y, ..thing.at }.block()
+        let under = island.yard.get_block(below)
+        let stops = thing.speed < 0.0 && !blocks.falls_through(under)
+        if stops {
+            thing.at = world.Vec3 { y: below.y.to_f64() + 1.0, ..thing.at }
+            thing.speed = 0.0
+        } else {
+            thing.at = world.Vec3 { y, ..thing.at }
+            thing.speed *= 0.98
+        }
+        if y < -20.0 { continue }
+        if thing.fuse >= 0 {
+            thing.fuse -= 1
+            if thing.fuse <= 0 { island.explode(thing.at) } else { island.loose.push(thing) }
+        } else if stops {
+            let pos = below.neighbor(.Up)
+            if !island.rules.land(mut island.yard, pos, thing.state) { island.rules.break_loose(pos, thing.state) }
+        } else {
+            island.loose.push(thing)
+        }
+    }
+}
+
+pub fn Island.new(seed: u64) -> Island {
+    Island {
+        yard: Yard { states: std.Vec.filled(CELLS, 0u16), version: 0 }
+        rules: blocks.Rules.new(blocks.Options { min_y: 0, max_y: HEIGHT - 1, random_tick_speed: 0 }, seed)
+        loose: []
+        blasts: []
+    }
+}
+
+/// Puts a block there. When `quiet`, nothing around it reacts.
+pub fn Island.set(mut island: Island, pos: world.BlockPos, state: world.BlockState, quiet: bool) {
+    let _ = island.rules.set_block(mut island.yard, pos, state, if quiet { blocks.SILENT } else { blocks.CHANGE })
+    island.settle()
+}
+
+/// Uses an item on a block, and returns whether that placed something.
+pub fn Island.place(mut island: Island, click: blocks.Click, item: gamedata.Item) -> bool {
+    let placed = island.rules.place(mut island.yard, click, item, []) is .Some(_)
+    island.settle()
+    placed
+}
+
+/// A click on a block with this in hand. Returns whether the block did something.
+pub fn Island.use_block(mut island: Island, click: blocks.Click, item: Option<gamedata.Item>) -> bool {
+    let outcome = island.rules.use_block(mut island.yard, click, blocks.User { item })
+    island.settle()
+    !(outcome is .Pass)
+}
+
+pub fn Island.dig(mut island: Island, pos: world.BlockPos) -> bool {
+    let done = island.rules.dig(mut island.yard, pos, false)
+    island.settle()
+    done
+}
+
+/// One tick of the game.
+pub fn Island.tick(mut island: Island) {
+    island.rules.tick(mut island.yard, [])
+    island.settle()
+    island.move_loose()
+    island.rules.tick_moving(mut island.yard)
+    island.settle()
+}
+
+/// The state with this name and these properties, as in `lever[face=floor]`.
+pub fn state_named(text: str) -> Option<world.BlockState> {
+    let (name, rest) = split(text, "[")
+    let block = gamedata.Block.from_name(name)?
+    let state = block.default_state()
+    for pair in rest.replace("]", "").split(",") {
+        let (key, value) = split(pair, "=")
+        state = gamedata.with_property(state, key, value) ?? state
+    }
+    .Some(state)
+}
+
+/// What is before and after the first `mark`.
+priv fn split(text: str, mark: str) -> (str, str) {
+    let parts = text.split(mark)
+    if parts.len() < 2 { (text.clone(), "") } else { (parts[0].clone(), parts[1].clone()) }
+}
