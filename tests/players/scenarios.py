@@ -225,15 +225,18 @@ async def players_see_each_other(target: Target) -> None:
 
 
 def _building_site(player: Player) -> Position:
-    """Solid ground within reach, away from anyone standing at spawn. Bare
-    ground if there is any, else ground under a small plant or snow."""
+    """Solid ground within reach, with nobody on it. Bare ground if there is any, else
+    ground under a small plant or snow."""
     assert player.position is not None
     px, py, pz = (int(part // 1) for part in player.position)
     ring = [(dx, dz) for r in (2, 3, 1) for dx in range(-r, r + 1) for dz in range(-r, r + 1) if max(abs(dx), abs(dz)) == r]
+    # Nothing can be built where a player or an animal stands, and that may be a wide one.
+    bodies = [e.position for e in player.entities.values() if e.kind != protocol.ITEM_ENTITY]
+    taken = lambda x, z: any(max(abs(x + 0.5 - body[0]), abs(z + 0.5 - body[2])) < 1.5 for body in bodies)
     # Search near the player's feet, since the top of the column may be a tree.
     solid = protocol.GROUND_STATES
     for bare in (True, False):
-        for x, z in ((px + dx, pz + dz) for dx, dz in ring):
+        for x, z in ((px + dx, pz + dz) for dx, dz in ring if not taken(px + dx, pz + dz)):
             for y in range(py + 1, py - 4, -1):
                 ground, cover, above = (player.block((x, y + up, z)) for up in range(3))
                 covers = protocol.AIR_STATES if bare else protocol.COVER_STATES
