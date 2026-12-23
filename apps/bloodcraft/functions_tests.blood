@@ -1,0 +1,131 @@
+namespace bloodcraft
+
+/// A game with one pack, whose files are given as `name` or `#tag` with what they hold.
+priv fn with_pack(files: [(str, str)]) -> (Game, Vec<str>) {
+    let game = operator_and_player()
+    let pack = Pack { name: "file/test", files: [] }
+    for (name, text) in files {
+        let path = if name.starts_with("#") {
+            "data/t/tags/function/${name[1..name.len()]}.json"
+        } else {
+            "data/t/function/$name.mcfunction"
+        }
+        pack.files.push((path, text.clone()))
+    }
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    let problems: Vec<str> = []
+    let library = Library.build([pack], game.commands.tree, mut problems)
+    game.runs.library = library
+    (game, problems)
+}
+
+test "functions run in the order they were called, each before the next line" {
+    let (game, problems) = with_pack([
+        ("outer", "function t:inner\nscoreboard players operation x o *= x o\n")
+        ("inner", "# sets\nscoreboard players set x o 3\n")
+    ])
+    assert problems.is_empty()
+    let _ = types(mut game, "function t:outer")
+    assert score_of(game, "o", "x") == .Some(9)
+}
+
+test "return ends a function, and its value is stored" {
+    let (game, _) = with_pack([
+        ("seven", "return 7\nscoreboard players set late o 1\n")
+        ("fail", "return fail\n")
+        ("through", "return run function t:seven\n")
+        ("void", "scoreboard players set v o 1\n")
+        ("ends", "return run function t:void\nscoreboard players set late o 1\n")
+        ("#both", "{\"values\":[\"t:seven\",\"#t:more\",{\"id\":\"t:gone\",\"required\":false}]}")
+        ("#more", "{\"values\":[\"t:void\",\"t:through\",\"t:seven\"]}")
+    ])
+    for (what, value) in [("t:seven", 7i32), ("t:through", 7), ("t:fail", 0), ("t:ends", 0), ("#t:both", 14)] {
+        let _ = types(mut game, "scoreboard players set y o -1")
+        let _ = types(mut game, "execute store result score y o run function $what")
+        assert score_of(game, "o", "y") == .Some(value)
+    }
+    let _ = types(mut game, "scoreboard players set y o -1")
+    let _ = types(mut game, "execute store result score y o run function t:void")
+    // Nothing was returned, so nothing is stored.
+    assert score_of(game, "o", "y") == .Some(-1)
+    assert score_of(game, "o", "late") is .None
+}
+
+test "execute asks functions and goes on if they return anything but 0" {
+    let (game, _) = with_pack([
+        ("yes", "return 2\n")
+        ("no", "return 0\n")
+        ("void", "scoreboard players add runs o 1\n")
+        ("#first", "{\"values\":[\"t:void\",\"t:no\",\"t:yes\"]}")
+        ("circle", "execute if function t:circle run scoreboard players set c o 1\nreturn 1\n")
+    ])
+    for (condition, passes) in [
+        ("if function t:yes", true), ("unless function t:yes", false), ("if function t:no", false)
+        ("unless function t:no", true), ("if function t:void", false), ("if function #t:first", false)
+    ] {
+        let _ = types(mut game, "scoreboard players set y o 0")
+        let _ = types(mut game, "execute $condition run scoreboard players set y o 1")
+        assert score_of(game, "o", "y") == .Some(if passes { 1 } else { 0 })
+    }
+    // Once for itself, and once for the tag.
+    assert score_of(game, "o", "runs") == .Some(2)
+    // One that asks itself comes to an end.
+    let _ = types(mut game, "function t:circle")
+    assert game.runs.calls.is_empty()
+}
+
+test "macros take their arguments, and refuse to run without them" {
+    let (game, _) = with_pack([("macro", "$$scoreboard players set $$(who) o $$(value)\n")])
+    let _ = types(mut game, "function t:macro {who:\"m\",value:5b}")
+    assert score_of(game, "o", "m") == .Some(5)
+    let _ = types(mut game, "function t:macro {who:\"n\"}")
+    let _ = types(mut game, "function t:macro {who:\"n\",value:\"five\"}")
+    assert score_of(game, "o", "n") is .None
+}
+
+test "functions that never end stop at the limit" {
+    let (game, _) = with_pack([("loop", "scoreboard players add n o 1\nfunction t:loop\n")])
+    let _ = types(mut game, "gamerule max_command_sequence_length 100")
+    let _ = types(mut game, "function t:loop")
+    let .Some(rounds) = score_of(game, "o", "n") else { assert false }
+    assert rounds >= 45 && rounds <= 50 && game.runs.calls.is_empty()
+    // The next command is counted anew.
+    let _ = types(mut game, "function t:loop")
+    assert score_of(game, "o", "n") == .Some(rounds * 2)
+}
+
+test "new packs run their load functions once and their tick functions every tick" {
+    let game = operator_and_player()
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    let pack = Pack {
+        name: "file/test"
+        files: [
+            ("data/t/function/load.mcfunction", "scoreboard players add load o 1\n")
+            ("data/t/function/tick.mcfunction", "scoreboard players add tick o 1\n")
+            ("data/minecraft/tags/function/load.json", "{\"values\":[\"t:load\"]}")
+            ("data/minecraft/tags/function/tick.json", "{\"values\":[\"t:tick\"]}")
+        ]
+    }
+    let problems: Vec<str> = []
+    game.install_library(Library.build([pack], game.commands.tree, mut problems), problems)
+    for _ in 0..3 { step(mut game, []) }
+    assert score_of(game, "o", "load") == .Some(1) && score_of(game, "o", "tick") == .Some(3)
+    let _ = types(mut game, "tick freeze")
+    let ticks = score_of(game, "o", "tick")
+    for _ in 0..3 { step(mut game, []) }
+    assert score_of(game, "o", "tick") == ticks
+}
+
+test "functions may do less than operators, and their mistakes keep them out" {
+    let (game, problems) = with_pack([
+        ("fine", "say hi\n")
+        ("op", "op Bob\n")
+        ("wrong", "say hi\nnonsense\n")
+        ("#broken", "{\"values\":[\"t:fine\",\"t:wrong\"]}")
+        ("#circle", "{\"values\":[\"#t:circle\"]}")
+        ("#noise", "{\"values\":7}")
+    ])
+    assert problems.len() == 5
+    assert problems.any { problem => problem.starts_with("the function t:wrong is left out: line 2: ") }
+    assert game.function_names() == ["t:fine"]
+}

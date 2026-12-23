@@ -1,0 +1,136 @@
+namespace command
+
+/// The commands of a function, a file that ends in `.mcfunction`.
+pub struct Script {
+    /// What to give it before it can run, in the order in which they first come up. Mostly none.
+    pub params: Vec<str>
+    /// Every command as its stages. Empty if there are `params`, since no line may be read before they are known.
+    pub lines: Vec<Vec<Stage>>
+    priv templates: Vec<Template>
+}
+
+/// A line of a script that takes arguments.
+priv struct Template {
+    /// The text around the arguments, always one more than those.
+    texts: Vec<str>
+    names: Vec<str>
+}
+
+/// Why a script is refused. `line` counts from 1.
+pub struct ScriptError { pub line: u64, pub reason: protocol.Text }
+
+/// Why a script cannot run with these arguments.
+pub enum FillError {
+    /// There is no argument called `name`.
+    Missing { name: str }
+    /// With the arguments, `line` is no command.
+    Wrong { line: str, reason: protocol.Text }
+}
+
+/// Vanilla refuses longer lines, and longer values of arguments make longer ones.
+priv const LONGEST_LINE: u64 = 2_000_000
+
+/// Reads a function's file. `level` is the permission level that its commands have.
+pub fn Tree.script(tree: Tree, text: str, level: u8) -> Script fails { ScriptError } {
+    let script = Script { params: [], lines: [], templates: [] }
+    let rows = text.split("\n")
+    let i: u64 = 0
+    while i < rows.len() {
+        let first = i + 1
+        let line = rows[i].trim()
+        i += 1
+        while line.ends_with("\\") {
+            if i == rows.len() { fail ScriptError { line: first, reason: protocol.Text.literal("the last line cannot go on") } }
+            line = "${line[0..line.len() - 1]}${rows[i].trim()}"
+            i += 1
+        }
+        if line.len() > LONGEST_LINE { fail ScriptError { line: first, reason: protocol.Text.literal("the line is too long") } }
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("/") {
+            fail ScriptError { line: first, reason: protocol.Text.literal("commands start without a / here, and comments with a #") }
+        }
+        if line.starts_with("$") {
+            let template = read_template(line[1..line.len()].clone()) ?? {
+                fail ScriptError { line: first, reason: protocol.Text.literal("a line with $ needs arguments like $(name)") }
+            }
+            for name in template.names { if !script.params.contains(name) { script.params.push(name.clone()) } }
+            script.templates.push(template)
+            continue
+        }
+        let stages = tree.parse(line, level) catch { SyntaxError { reason, .. } => fail ScriptError { line: first, reason } }
+        script.lines.push(stages)
+        script.templates.push(Template { texts: [line], names: [] })
+    }
+    if script.params.is_empty() { script.templates.clear() } else { script.lines.clear() }
+    script
+}
+
+/// Splits `say $(a) and $(b)` at its arguments. `.None` if it has none or a wrong one.
+priv fn read_template(line: str) -> Option<Template> {
+    let parts = line.split("$$(")
+    let template = Template { texts: [parts[0].clone()], names: [] }
+    for part in parts[1..parts.len()] {
+        let end = part.find(")") ?? { return .None }
+        let name = part[0..end].clone()
+        let is_name = std.bytes.of_str(name).all({ b => b == '_' || is_digit(b) || (b | 0x20) >= 'a' && (b | 0x20) <= 'z' })
+        if name.is_empty() || !is_name { return .None }
+        template.names.push(name)
+        template.texts.push(part[end + 1..part.len()].clone())
+    }
+    if template.names.is_empty() { .None } else { .Some(template) }
+}
+
+/// The commands of a script that has `params`, with `given` put into its lines.
+pub fn Script.fill(script: Script, given: nbt.Compound, tree: Tree, level: u8) -> Vec<Vec<Stage>> fails { FillError } {
+    let values: Map<str, str> = []
+    for name in script.params {
+        let value = given.get_view(name) ?? { fail .Missing(name.clone()) }
+        values.insert(name.clone(), as_argument(value))
+    }
+    let lines: Vec<Vec<Stage>> = []
+    for template in script.templates {
+        let line = template.texts[0].clone()
+        for i in 0..template.names.len() {
+            line.push(values.get_view(template.names[i]) ?? "")
+            line.push(template.texts[i + 1])
+        }
+        if line.len() > LONGEST_LINE { fail .Wrong { line: "", reason: protocol.Text.literal("the line is too long") } }
+        lines.push(tree.parse(line, level) catch { SyntaxError { reason, .. } => fail .Wrong { line, reason } })
+    }
+    lines
+}
+
+/// Texts come without quotes, and numbers without the letter of their type.
+priv fn as_argument(value: nbt.Tag) -> str {
+    match value {
+        .String(text) => text.clone(),
+        .Byte(v) => "$v",
+        .Short(v) => "$v",
+        .Long(v) => "$v",
+        .Float(v) => short_fraction(v.to_f64()),
+        .Double(v) => short_fraction(v),
+        _ => value.to_snbt(),
+    }
+}
+
+/// Up to 15 decimals and no 0 before the point, as in vanilla: `.5`.
+priv fn short_fraction(value: f64) -> str {
+    if !value.is_finite() { return if value.is_nan() { "NaN" } else if value > 0.0 { "∞" } else { "-∞" } }
+    let sign = if value < 0.0 { "-" } else { "" }
+    let (digits, power) = nbt.digits_of("${value.abs()}")
+    let count = digits.len().to_i64()
+    if power + 1 >= count {
+        let whole = "$digits${"0".repeat((power + 1 - count).to_u64())}"
+        return if whole == "0" { whole } else { "$sign$whole" }
+    }
+    // Rounded only if there is more than fits.
+    let shown = if count - power - 1 > 15 { std.text.fmt_f64_fixed_ties_even(value.abs(), 15) } else if power < 0 {
+        "0.${"0".repeat((-power - 1).to_u64())}$digits"
+    } else {
+        "${digits[0..(power + 1).to_u64()]}.${digits[(power + 1).to_u64()..digits.len()]}"
+    }
+    while shown.contains(".") && (shown.ends_with("0") || shown.ends_with(".")) { shown = shown[0..shown.len() - 1].clone() }
+    if shown == "0" { return shown }
+    if shown.starts_with("0.") { shown = shown[1..shown.len()].clone() }
+    "$sign$shown"
+}
