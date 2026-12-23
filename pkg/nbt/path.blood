@@ -1,0 +1,499 @@
+/// Paths into NBT, such as `Inventory[0].id`, with what commands do at their end.
+namespace nbt
+
+/// One step from a value to those inside it.
+pub enum Step {
+    /// `name`
+    Field { name: str }
+    /// `name{a:1}`: only if the value under the name matches.
+    FieldLike { name: str, pattern: Compound }
+    /// `{a:1}` at the start: the whole, if it matches.
+    Whole { pattern: Compound }
+    /// `[0]`, where negative numbers count from the end.
+    Element { index: i32 }
+    /// `[]`
+    Every
+    /// `[{a:1}]`
+    EveryLike { pattern: Compound }
+}
+
+/// Never empty.
+pub struct Path {
+    pub steps: Vec<Step>
+    /// The path as someone typed it.
+    pub text: str
+    /// For each step, the byte of `text` where it ends.
+    pub ends: Vec<u64>
+}
+
+/// Why nothing happened.
+pub enum PathError {
+    /// Nothing is there. `upto` ends with the first step that led nowhere.
+    Missing { upto: str }
+    /// Only lists can have more elements.
+    NoList { found: Tag }
+    NoCompound { found: Tag }
+    /// A list has no such place.
+    BadIndex { index: i32 }
+    TooDeep
+}
+
+/// Everything at the end of the path.
+pub fn Path.find(path: Path, root: Tag) -> Vec<Tag> {
+    let found: Vec<Tag> = []
+    let reached: u64 = 0
+    path.gather(root, 0, mut found, mut reached)
+    found
+}
+
+/// Like `find`, but refuses if nothing is there.
+pub fn Path.need(path: Path, root: Tag) -> Vec<Tag> fails { PathError } {
+    let found: Vec<Tag> = []
+    let reached: u64 = 0
+    path.gather(root, 0, mut found, mut reached)
+    if found.is_empty() { fail path.missing(reached) }
+    found
+}
+
+/// `reached` becomes the number of steps that led somewhere.
+priv fn Path.gather(path: Path, tag: Tag, at: u64, mut found: Vec<Tag>, mut reached: u64) {
+    reached = std.num.max(reached, at)
+    if at == path.steps.len() {
+        found.push(tag.clone())
+        return
+    }
+    match path.steps[at] {
+        .Field(name) => if tag is .Compound(fields) && fields.get_view(name) is .Some(inner) {
+            path.gather(inner, at + 1, mut found, mut reached)
+        },
+        .FieldLike { name, pattern } => {
+            if tag is .Compound(fields) && fields.get_view(name) is .Some(inner) && inner.is_like(pattern) {
+                path.gather(inner, at + 1, mut found, mut reached)
+            }
+        }
+        .Whole(pattern) => if tag.is_like(pattern) { path.gather(tag, at + 1, mut found, mut reached) },
+        .Element(index) => if tag.place_of(index) is .Some(i) && tag.element(i) is .Some(inner) {
+            path.gather(inner, at + 1, mut found, mut reached)
+        },
+        .Every => for i in 0..tag.size() ?? 0 {
+            if tag.element(i) is .Some(inner) { path.gather(inner, at + 1, mut found, mut reached) }
+        },
+        .EveryLike(pattern) => if tag is .List(elements) {
+            for inner in elements { if inner.is_like(pattern) { path.gather(inner, at + 1, mut found, mut reached) } }
+        },
+    }
+}
+
+priv fn Path.missing(path: Path, reached: u64) -> PathError {
+    .Missing(path.text[0..path.ends[std.num.min(reached, path.ends.len() - 1)]].clone())
+}
+
+/// Puts `value` at the end of the path, and makes what is missing on the way. Answers how many places
+/// have changed.
+pub fn Path.set(path: Path, mut root: Tag, value: Tag) -> u64 fails { PathError } {
+    path.check_depth(value)?
+    let last = path.steps[path.steps.len() - 1]
+    path.change_parents(mut root, { parent => last.set(mut parent, value) })?
+}
+
+/// Removes everything at the end of the path. Answers how much that was.
+pub fn Path.remove(path: Path, mut root: Tag) -> u64 {
+    let last = path.steps[path.steps.len() - 1]
+    let reached: u64 = 0
+    path.walk(mut root, 0, path.steps.len() - 1, false, .None, mut reached, { parent => last.remove(mut parent) })
+}
+
+/// Adds `values` to the lists at the end of the path, before their element `index`. Negative numbers
+/// count from the end, so -1 adds behind the last. Answers how many lists have changed.
+pub fn Path.insert(path: Path, mut root: Tag, index: i32, values: [Tag]) -> u64 fails { PathError } {
+    for value in values { path.check_depth(value)? }
+    let problem: Option<PathError> = .None
+    let changed = path.change_ends(mut root, .List([]), { tag =>
+        if problem is .None { tag.insert_all(index, values, mut problem) } else { 0u64 }
+    })?
+    if problem.take() is .Some(error) { fail error }
+    changed
+}
+
+/// Merges `value` into the compounds at the end of the path. Answers how many have changed.
+pub fn Path.merge(path: Path, mut root: Tag, value: Compound) -> u64 fails { PathError } {
+    let problem: Option<PathError> = .None
+    let changed = path.change_ends(mut root, .Compound(Compound.new()), { tag =>
+        let before = tag.clone()
+        if tag.take_fields() is .Some(fields) {
+            fields.merge(value)
+            tag = .Compound(fields)
+        } else if problem is .None {
+            problem = .Some(.NoCompound(tag.clone()))
+        }
+        if tag.is_same(before) { 0u64 } else { 1 }
+    })?
+    if problem.take() is .Some(error) { fail error }
+    changed
+}
+
+/// Calls `change` with every value that the last step starts from.
+priv fn Path.change_parents(path: Path, mut root: Tag, change: (mut Tag) -> u64) -> u64 fails { PathError } {
+    let reached: u64 = 0
+    let changed = path.walk(mut root, 0, path.steps.len() - 1, true, .None, mut reached, change)
+    if reached < path.steps.len() - 1 { fail path.missing(reached) }
+    changed
+}
+
+/// Calls `change` with every value at the end, which is `default` where there was none.
+priv fn Path.change_ends(path: Path, mut root: Tag, default: Tag, change: (mut Tag) -> u64) -> u64 fails { PathError } {
+    let reached: u64 = 0
+    let changed = path.walk(mut root, 0, path.steps.len(), true, .Some(default.clone()), mut reached, change)
+    if reached < path.steps.len() { fail path.missing(reached) }
+    changed
+}
+
+/// Goes through the steps from `at` up to `end`.
+priv fn Path.walk(
+    path: Path,
+    mut tag: Tag,
+    at: u64,
+    end: u64,
+    makes: bool,
+    default: Option<Tag>,
+    mut reached: u64,
+    change: (mut Tag) -> u64,
+) -> u64 {
+    reached = std.num.max(reached, at)
+    if at == end { return change(mut tag) }
+    let step = path.steps[at]
+    if makes { step.make(mut tag, if at + 1 < path.steps.len() { path.steps[at + 1].parent() } else { default.clone() ?? .List([]) }) }
+    match step {
+        .Field(name) | .FieldLike { name, .. } => {
+            let .Some(fields) = tag.take_fields() else { return 0 }
+            let changed: u64 = 0
+            if fields.index_of(name) is .Some(i) {
+                if !(step is .FieldLike { pattern, .. }) || fields.entries[i].tag.is_like(pattern) {
+                    changed = path.walk(mut fields.entries[i].tag, at + 1, end, makes, default, mut reached, change)
+                }
+            }
+            tag = .Compound(fields)
+            changed
+        }
+        .Whole(pattern) => {
+            if tag.is_like(pattern) { path.walk(mut tag, at + 1, end, makes, default, mut reached, change) } else { 0 }
+        }
+        .Element(_) | .Every | .EveryLike { .. } => {
+            let changed: u64 = 0
+            for i in 0..tag.size() ?? 0 {
+                if !step.takes(tag, i) { continue }
+                if tag.take_elements() is .Some(elements) {
+                    changed += path.walk(mut elements[i], at + 1, end, makes, default, mut reached, change)
+                    tag = .List(elements)
+                } else if tag.element(i) is .Some(number) {
+                    // Nothing can be inside a number, which still counts as found.
+                    changed += path.walk(mut number, at + 1, end, false, default, mut reached, change)
+                }
+            }
+            changed
+        }
+    }
+}
+
+/// Whether a step that is about elements means this one.
+priv fn Step.takes(step: Step, list: Tag, i: u64) -> bool {
+    match step {
+        .Every => true,
+        .Element(index) => list.place_of(index) == .Some(i),
+        .EveryLike(pattern) => list is .List(elements) && elements[i].is_like(pattern),
+        _ => false,
+    }
+}
+
+/// What has to be there for the step to lead anywhere.
+priv fn Step.parent(step: Step) -> Tag {
+    match step {
+        .Field(_) | .FieldLike { .. } | .Whole(_) => .Compound(Compound.new()),
+        .Element(_) | .Every | .EveryLike { .. } => .List([]),
+    }
+}
+
+/// Makes what the step leads to, if it is missing: `default`, or the pattern itself.
+priv fn Step.make(step: Step, mut tag: Tag, move default: Tag) {
+    match step {
+        .Field(name) => tag.fill(name, default),
+        .FieldLike { name, pattern } => tag.fill(name, .Compound(pattern.clone())),
+        .Every => if tag.size() == .Some(0) { let _ = tag.insert(0, default) },
+        .EveryLike(pattern) => if tag is .List(elements) && !elements.any({ element => element.is_like(pattern) }) {
+            let _ = tag.insert(elements.len(), .Compound(pattern.clone()))
+        },
+        .Whole(_) | .Element(_) => (),
+    }
+}
+
+/// Sets what the step leads to from `parent`. Answers how many values that changed.
+priv fn Step.set(step: Step, mut parent: Tag, value: Tag) -> u64 {
+    match step {
+        .Field(name) => {
+            if !(parent is .Compound(_)) || parent.field(name) is .Some(before) && before.is_same(value) { return 0 }
+            parent.put(name, value)
+            1
+        }
+        .FieldLike { name, pattern } => {
+            let .Some(before) = parent.field(name) else { return 0 }
+            if !before.is_like(pattern) || before.is_same(value) { return 0 }
+            parent.put(name, value)
+            1
+        }
+        .Whole(_) => 0,
+        .Element(_) | .Every | .EveryLike { .. } => {
+            let .Some(size) = parent.size() else { return 0 }
+            if size == 0 {
+                let is_fit = !(step is .Element(_)) && (step is .Every || parent is .List(_))
+                return if is_fit && parent.insert(0, value) { 1 } else { 0 }
+            }
+            let changed: u64 = 0
+            for i in 0..size {
+                if step.takes(parent, i) && parent.replace(i, value) { changed += 1 }
+            }
+            changed
+        }
+    }
+}
+
+/// Removes what the step leads to from `parent`.
+priv fn Step.remove(step: Step, mut parent: Tag) -> u64 {
+    match step {
+        .Field(name) | .FieldLike { name, .. } => {
+            let .Some(before) = parent.field(name) else { return 0 }
+            if step is .FieldLike { pattern, .. } && !before.is_like(pattern) { return 0 }
+            let .Some(fields) = parent.take_fields() else { return 0 }
+            let _ = fields.remove(name)
+            parent = .Compound(fields)
+            1
+        }
+        .Whole(_) => 0,
+        .Element(_) | .Every | .EveryLike { .. } => {
+            let removed: u64 = 0
+            let i = parent.size() ?? 0
+            while i > 0 {
+                i -= 1
+                if step.takes(parent, i) {
+                    parent.drop_element(i)
+                    removed += 1
+                    // A number from the end means another element now.
+                    if step is .Element(_) { break }
+                }
+            }
+            removed
+        }
+    }
+}
+
+/// How many elements a list or an array has.
+pub fn Tag.size(tag: Tag) -> Option<u64> {
+    match tag {
+        .List(v) => .Some(v.len()),
+        .ByteArray(v) => .Some(v.len()),
+        .IntArray(v) => .Some(v.len()),
+        .LongArray(v) => .Some(v.len()),
+        _ => .None,
+    }
+}
+
+/// Where the element `index` is, if there is one.
+priv fn Tag.place_of(tag: Tag, index: i32) -> Option<u64> {
+    let size = (tag.size()?).to_i64()
+    let at = if index < 0 { size + index.to_i64() } else { index.to_i64() }
+    if at >= 0 && at < size { .Some(at.to_u64()) } else { .None }
+}
+
+priv fn Tag.element(tag: Tag, i: u64) -> Option<Tag> {
+    match tag {
+        .List(v) => .Some(v[i].clone()),
+        .ByteArray(v) => .Some(.Byte(v[i].to_i8())),
+        .IntArray(v) => .Some(.Int(v[i])),
+        .LongArray(v) => .Some(.Long(v[i])),
+        _ => .None,
+    }
+}
+
+/// Takes the fields out of a compound, to put them back when they have changed.
+priv fn Tag.take_fields(mut tag: Tag) -> Option<Compound> {
+    if !(tag is .Compound(_)) { return .None }
+    match move std.mem.replace(mut tag, .Byte(0)) {
+        .Compound(fields) => .Some(fields),
+        _ => .None,
+    }
+}
+
+priv fn Tag.take_elements(mut tag: Tag) -> Option<Vec<Tag>> {
+    if !(tag is .List(_)) { return .None }
+    match move std.mem.replace(mut tag, .Byte(0)) {
+        .List(elements) => .Some(elements),
+        _ => .None,
+    }
+}
+
+priv fn Tag.field(tag: Tag, name: str) -> Option<Tag> {
+    let .Compound(fields) = tag else { return .None }
+    let .Some(inner) = fields.get_view(name) else { return .None }
+    .Some(inner.to_owned())
+}
+
+priv fn Tag.put(mut tag: Tag, name: str, value: Tag) {
+    let .Some(fields) = tag.take_fields() else { return }
+    fields.insert(name.clone(), value.clone())
+    tag = .Compound(fields)
+}
+
+/// Adds a field unless it is there.
+priv fn Tag.fill(mut tag: Tag, name: str, move value: Tag) {
+    if tag is .Compound(fields) && !fields.contains(name) { tag.put(name, value) }
+}
+
+/// Inserts an element. Arrays take only numbers, which they round down.
+priv fn Tag.insert(mut tag: Tag, at: u64, value: Tag) -> bool {
+    if tag.take_elements() is .Some(elements) {
+        let done = try elements.insert(at, value.clone())
+        tag = .List(elements)
+        return done is .Ok(_)
+    }
+    let .Some(number) = value.whole() else { return false }
+    match move std.mem.replace(mut tag, .Byte(0)) {
+        .ByteArray(v) => {
+            let done = try v.insert(at, number.to_u8())
+            tag = .ByteArray(v)
+            done is .Ok(_)
+        }
+        .IntArray(v) => {
+            let done = try v.insert(at, number.to_i32())
+            tag = .IntArray(v)
+            done is .Ok(_)
+        }
+        .LongArray(v) => {
+            let done = try v.insert(at, number)
+            tag = .LongArray(v)
+            done is .Ok(_)
+        }
+        other => {
+            tag = other
+            false
+        }
+    }
+}
+
+/// Says whether that changed anything.
+priv fn Tag.replace(mut tag: Tag, at: u64, value: Tag) -> bool {
+    if tag.element(at) is .Some(before) && before.is_same(value) { return false }
+    if !(tag is .List(_)) && value.whole() is .None { return false }
+    tag.drop_element(at)
+    tag.insert(at, value)
+}
+
+priv fn Tag.drop_element(mut tag: Tag, at: u64) {
+    match move std.mem.replace(mut tag, .Byte(0)) {
+        .List(v) => {
+            let _ = try v.remove(at)
+            tag = .List(v)
+        }
+        .ByteArray(v) => {
+            let _ = try v.remove(at)
+            tag = .ByteArray(v)
+        }
+        .IntArray(v) => {
+            let _ = try v.remove(at)
+            tag = .IntArray(v)
+        }
+        .LongArray(v) => {
+            let _ = try v.remove(at)
+            tag = .LongArray(v)
+        }
+        other => { tag = other }
+    }
+}
+
+/// A number without its fraction.
+priv fn Tag.whole(tag: Tag) -> Option<i64> {
+    if tag.as_i64() is .Some(whole) { return .Some(whole) }
+    .Some((tag.as_f64()?).floor().to_i64())
+}
+
+priv fn Tag.insert_all(mut tag: Tag, index: i32, values: [Tag], mut problem: Option<PathError>) -> u64 {
+    let .Some(size) = tag.size() else {
+        problem = .Some(.NoList(tag.clone()))
+        return 0
+    }
+    let at = if index < 0 { size.to_i64() + index.to_i64() + 1 } else { index.to_i64() }
+    let changed: u64 = 0
+    for value in values {
+        if at < 0 || at > (tag.size() ?? 0).to_i64() {
+            problem = .Some(.BadIndex(at.to_i32()))
+            return 0
+        }
+        if tag.insert(at.to_u64(), value) {
+            at += 1
+            changed = 1
+        }
+    }
+    changed
+}
+
+/// Takes over the fields of `other`, and those of compounds one by one.
+pub fn Compound.merge(mut compound: Compound, other: Compound) {
+    for entry in other.entries {
+        if entry.tag is .Compound(theirs) && compound.index_of(entry.name) is .Some(i) {
+            if compound.entries[i].tag.take_fields() is .Some(ours) {
+                ours.merge(theirs)
+                compound.entries[i].tag = .Compound(ours)
+                continue
+            }
+        }
+        compound.insert(entry.name.clone(), entry.tag.clone())
+    }
+}
+
+/// Whether both are equal, whatever order their fields have.
+pub fn Tag.is_same(tag: Tag, other: Tag) -> bool {
+    match tag {
+        .Compound(ours) => {
+            let .Compound(theirs) = other else { return false }
+            ours.len() == theirs.len() && ours.entries.all({ entry =>
+                theirs.get_view(entry.name) is .Some(value) && entry.tag.is_same(value)
+            })
+        }
+        .List(ours) => {
+            let .List(theirs) = other else { return false }
+            if ours.len() != theirs.len() { return false }
+            for i in 0..ours.len() { if !ours[i].is_same(theirs[i]) { return false } }
+            true
+        }
+        _ => tag == other,
+    }
+}
+
+/// Whether the value has all that the pattern has. Lists may have more, in any order.
+pub fn Tag.is_like(tag: Tag, pattern: Compound) -> bool {
+    let .Compound(fields) = tag else { return false }
+    pattern.entries.all({ entry => fields.get_view(entry.name) is .Some(value) && value.has_all_of(entry.tag) })
+}
+
+priv fn Tag.has_all_of(tag: Tag, pattern: Tag) -> bool {
+    match pattern {
+        .Compound(fields) => tag.is_like(fields),
+        .List(wanted) => {
+            let .List(elements) = tag else { return false }
+            if wanted.is_empty() { return elements.is_empty() }
+            wanted.all({ each => elements.any({ element => element.has_all_of(each) }) })
+        }
+        _ => tag == pattern,
+    }
+}
+
+/// Values can be 512 deep, together with where they go.
+priv fn Path.check_depth(path: Path, value: Tag) fails { PathError } {
+    if value.is_deeper_than(MAX_DEPTH - std.num.min(path.steps.len(), MAX_DEPTH)) { fail .TooDeep }
+}
+
+pub fn Tag.is_deeper_than(tag: Tag, depth: u64) -> bool {
+    match tag {
+        .Compound(fields) => depth == 0 || fields.entries.any({ entry => entry.tag.is_deeper_than(depth - 1) }),
+        .List(elements) => depth == 0 || elements.any({ element => element.is_deeper_than(depth - 1) }),
+        _ => false,
+    }
+}
