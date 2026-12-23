@@ -1,0 +1,286 @@
+/// Features that change an area of ground, such as moss, clay and gravel.
+namespace terrain
+
+/// An area of other ground with plants on it, on the floor or the ceiling.
+pub struct GroundPatch {
+    replaceable: StateSet
+    ground: StateChoice
+    /// One element.
+    plant: Vec<Planting>
+    /// From the open space to the ground.
+    way: world.Face
+    depth: IntProvider
+    deeper_chance: f32
+    /// How far up or down the ground may be.
+    reach: i32
+    plant_chance: f32
+    radius: IntProvider
+    edge_chance: f32
+    /// Whether water takes the place of the ground where it cannot run off.
+    is_pool: bool
+}
+
+priv fn place_patch(p: GroundPatch, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let radius_x = draw_int(p.radius, mut r) + 1
+    let radius_z = draw_int(p.radius, mut r) + 1
+    let ground = change_patch(p, mut land, mut r, at, radius_x, radius_z)
+    if p.is_pool { ground = fill_pool(mut land, ground) }
+    let out = p.way.opposite()
+    for place in ground.in_order() {
+        if p.plant_chance <= 0.0 || r.next_f32() >= p.plant_chance { continue }
+        // Plants of a pool stand in its water.
+        let foot = if p.is_pool { place } else { place.neighbor(out) }
+        if place_planting(p.plant[0], [], mut land, mut r, foot) && p.is_pool {
+            land.set(foot, blocks.with_on(world.BlockState { id: land.block(foot) }, .Waterlogged, true).id)
+        }
+    }
+    !ground.is_empty()
+}
+
+priv fn change_patch(
+    p: GroundPatch, mut land: Region, mut r: Random, at: world.BlockPos, radius_x: i32, radius_z: i32,
+) -> PosSet {
+    let (into, out) = (p.way, p.way.opposite())
+    let ground = PosSet {}
+    for dx in -radius_x..radius_x + 1 {
+        for dz in -radius_z..radius_z + 1 {
+            let (edge_x, edge_z) = (abs_i32(dx) == radius_x, abs_i32(dz) == radius_z)
+            if edge_x && edge_z { continue }
+            if (edge_x || edge_z) && (p.edge_chance == 0.0 || r.next_f32() > p.edge_chance) { continue }
+            let place = moved(at, dx, 0, dz)
+            let left = p.reach
+            while land.is_air(place) && left > 0 {
+                place = place.neighbor(into)
+                left -= 1
+            }
+            left = p.reach
+            while !land.is_air(place) && left > 0 {
+                place = place.neighbor(out)
+                left -= 1
+            }
+            let top = place.neighbor(into)
+            if !land.is_air(place) || !land.is_sturdy(top, out) { continue }
+            let depth = draw_int(p.depth, mut r)
+            if p.deeper_chance > 0.0 && r.next_f32() < p.deeper_chance { depth += 1 }
+            if change_column(p, mut land, mut r, top, depth) { ground.add(top) }
+        }
+    }
+    ground
+}
+
+/// Changes the ground from `top` inwards. False if it cannot change there at all.
+priv fn change_column(p: GroundPatch, mut land: Region, mut r: Random, top: world.BlockPos, depth: i32) -> bool {
+    let place = top
+    for i in 0..depth {
+        let new = p.ground.pick_or_same(land, mut r, place).id
+        let old = land.block(place)
+        // Like vanilla, which stays at the same place when the ground is right already.
+        if is_same_block(new, old) { continue }
+        if !p.replaceable.contains(old) { return i != 0 }
+        land.set(place, new)
+        place = place.neighbor(p.way)
+    }
+    true
+}
+
+/// Turns the ground into water where all sides hold it, and answers where that is.
+priv fn fill_pool(mut land: Region, ground: PosSet) -> PosSet {
+    let water = PosSet {}
+    let sides: [world.Face; 5] = [.North, .East, .South, .West, .Down]
+    for place in ground.in_order() {
+        let holds = true
+        for side in sides { if !land.is_sturdy(place.neighbor(side), side.opposite()) { holds = false } }
+        if holds { water.add(place) }
+    }
+    for place in water.in_order() { land.set(place, gamedata.state.WATER.id) }
+    water
+}
+
+priv fn is_same_block(a: u16, b: u16) -> bool {
+    gamedata.block_of(world.BlockState { id: a }) == gamedata.block_of(world.BlockState { id: b })
+}
+
+/// A round layer of other ground, such as gravel at the bottom of a river.
+pub struct Disk { ground: StateChoice, target: BlockPredicate, radius: IntProvider, half_height: i32 }
+
+priv fn place_disk(d: Disk, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let radius = draw_int(d.radius, mut r)
+    let any = false
+    for z in -radius..radius + 1 {
+        for x in -radius..radius + 1 {
+            if x * x + z * z > radius * radius { continue }
+            for down in 0..d.half_height * 2 + 1 {
+                let place = moved(at, x, d.half_height - down, z)
+                if !d.target.holds(land, place) { continue }
+                if d.ground.pick(land, mut r, place) is .Some(state) {
+                    land.set(place, state)
+                    any = true
+                }
+            }
+        }
+    }
+    any
+}
+
+/// A heap of hay, melons or the like.
+priv fn place_pile(block: StateChoice, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    if at.y < land.height.min_y() + 5 { return false }
+    let radius_x = 2 + r.next_below(2)
+    let radius_z = 2 + r.next_below(2)
+    for z in -radius_z..radius_z + 1 {
+        for y in 0..2i32 {
+            for x in -radius_x..radius_x + 1 {
+                let edge = r.next_f32() * 10.0
+                edge -= r.next_f32() * 6.0
+                if (x * x + z * z).to_f32() > edge && r.next_f32().to_f64() >= 0.031 { continue }
+                let place = moved(at, x, y, z)
+                if land.is_air(place) && holds_pile(land, mut r, place.neighbor(.Down)) {
+                    land.set(place, block.pick_or_same(land, mut r, place).id)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn holds_pile(land: Region, mut r: Random, below: world.BlockPos) -> bool {
+    if is_same_block(land.block(below), gamedata.state.DIRT_PATH.id) { r.next_bool() } else { land.is_sturdy(below, .Up) }
+}
+
+/// Grows block by block, each touching exactly one of those before, such as glowstone.
+pub struct Cluster { block: StateChoice, joins: StateSet, free: BlockPredicate, tries: IntProvider, spread: IntProvider, spread_y: IntProvider }
+
+priv fn place_cluster(c: Cluster, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    land.set(at, c.block.pick_or_same(land, mut r, at).id)
+    for _ in 0..draw_int(c.tries, mut r) {
+        let (x, y) = (draw_int(c.spread, mut r), draw_int(c.spread_y, mut r))
+        let place = moved(at, x, y, draw_int(c.spread, mut r))
+        if !c.free.holds(land, place) { continue }
+        let near: u32 = 0
+        for face in world.FACES { if c.joins.contains(land.block(place.neighbor(face))) { near += 1 } }
+        if near == 1 { land.set(place, c.block.pick_or_same(land, mut r, place).id) }
+    }
+    true
+}
+
+/// Replaces one kind of block within some steps of the first one found on the way down.
+pub struct Blob { target: gamedata.Block, state: u16, radius: IntProvider }
+
+priv fn place_blob(b: Blob, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let lowest = land.height.min_y() + 1
+    let middle = world.BlockPos { y: clamp_i32(at.y, lowest, land.height.end_y() - 1), ..at }
+    while middle.y > lowest && gamedata.block_of(world.BlockState { id: land.block(middle) }) != b.target { middle = middle.neighbor(.Down) }
+    if middle.y <= lowest { return false }
+    let radius_x = draw_int(b.radius, mut r)
+    let radius_y = draw_int(b.radius, mut r)
+    let radius_z = draw_int(b.radius, mut r)
+    let most = std.num.max(radius_x, std.num.max(radius_y, radius_z))
+    let any = false
+    for x in -radius_x..radius_x + 1 {
+        for y in -radius_y..radius_y + 1 {
+            for z in -radius_z..radius_z + 1 {
+                let place = moved(middle, x, y, z)
+                if abs_i32(x) + abs_i32(y) + abs_i32(z) > most { continue }
+                if gamedata.block_of(world.BlockState { id: land.block(place) }) != b.target { continue }
+                land.set(place, b.state)
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// A square that thins out to its corners and falls through open space.
+pub struct FallenSquare { block: StateChoice, through: BlockPredicate, size: IntProvider, most_fall: i32 }
+
+priv fn place_fallen_square(s: FallenSquare, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let size = draw_int(s.size, mut r)
+    let bound = size * size + 1
+    for x in -size..size + 1 {
+        for z in -size..size + 1 {
+            if r.next_below(bound) >= bound - abs_i32(x) * abs_i32(z) { continue }
+            let place = moved(at, x, 0, z)
+            let left = s.most_fall
+            while s.through.holds(land, place.neighbor(.Down)) {
+                place = place.neighbor(.Down)
+                left -= 1
+                if left <= 0 { break }
+            }
+            if s.block.pick(land, mut r, place) is .Some(state) { land.set(place, state) }
+        }
+    }
+    true
+}
+
+/// A tree over a cave, with roots down to it and hanging from its ceiling.
+pub struct RootSystem {
+    /// One element.
+    tree: Vec<Planting>
+    space: i32
+    level_reach: i32
+    most_slope: i32
+    radius: i32
+    replaceable: StateSet
+    root: StateChoice
+    tries: i32
+    most_height: i32
+    hanging_radius: i32
+    hanging_height: i32
+    hanging: StateChoice
+    hanging_tries: i32
+    most_water: i32
+    open: BlockPredicate
+}
+
+priv fn place_root_system(s: RootSystem, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    if !land.is_air(at) { return false }
+    if !place_tree_above(s, mut land, mut r, at) { return true }
+    for _ in 0..s.hanging_tries {
+        let x = scattered(mut r, s.hanging_radius)
+        let y = scattered(mut r, s.hanging_height)
+        let place = moved(at, x, y, scattered(mut r, s.hanging_radius))
+        if !land.is_air(place) { continue }
+        let state = s.hanging.pick_or_same(land, mut r, place)
+        if blocks.survives(land, place, state) && land.is_sturdy(place.neighbor(.Up), .Down) { land.set(place, state.id) }
+    }
+    true
+}
+
+priv fn scattered(mut r: Random, reach: i32) -> i32 {
+    let forward = r.next_below(reach)
+    forward - r.next_below(reach)
+}
+
+priv fn place_tree_above(s: RootSystem, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    for y in at.y + 1..at.y + 1 + s.most_height {
+        let foot = world.BlockPos { y, ..at }
+        if land.height_of(.Now { map: .WorldSurface }, at.x, at.z) < y { return false }
+        if !s.open.holds(land, foot) || !has_space(s, land, foot) { continue }
+        let below = gamedata.facts(world.BlockState { id: land.block(foot.neighbor(.Down)) })
+        if below.fluid == gamedata.fluid.LAVA.to_u8() || !below.has(.Solid) { return false }
+        if !place_planting(s.tree[0], [], mut land, mut r, foot) { continue }
+        for rooted in at.y..y - 1 {
+            for _ in 0..s.tries {
+                let x = scattered(mut r, s.radius)
+                let place = world.BlockPos { x: at.x + x, y: rooted, z: at.z + scattered(mut r, s.radius) }
+                if s.replaceable.contains(land.block(place)) { land.set(place, s.root.pick_or_same(land, mut r, place).id) }
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Whether there is room for the tree on ground that is not too steep.
+priv fn has_space(s: RootSystem, land: Region, foot: world.BlockPos) -> bool {
+    for up in 1..s.space + 1 {
+        let place = moved(foot, 0, up, 0)
+        if !land.is_air(place) && (up + 1 > s.most_water || !holds_water(land.block(place))) { return false }
+    }
+    if s.level_reach == 0 { return true }
+    for way in world.HORIZONTAL_FACES {
+        let corner = far(foot, way, s.level_reach)
+        if land.is_air(moved(corner, 0, -s.most_slope, 0)) || !land.is_air(moved(corner, 0, s.most_slope, 0)) { return false }
+    }
+    true
+}

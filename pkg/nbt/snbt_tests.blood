@@ -1,0 +1,118 @@
+/// The official 26.4.1 server's answers to `/data modify storage t:t x set value ...`.
+namespace nbt
+
+priv fn whole_text(text: str) -> Option<Tag> {
+    let (tag, end) = read_snbt(text) catch { SyntaxError { .. } => return .None }
+    if end == text.len() { .Some(tag) } else { .None }
+}
+
+/// The key and place of the error, without the prefix.
+priv fn error_of(text: str) -> str {
+    let _ = read_snbt(text) catch { error => return error.key.replace("snbt.parser.", "") }
+    ""
+}
+
+test "numbers take the type that they name" {
+    assert whole_text("1") == .Some(.Int(1))
+    assert whole_text("-1") == .Some(.Int(-1))
+    assert whole_text("+5") == .Some(.Int(5))
+    assert whole_text("1b") == .Some(.Byte(1))
+    assert whole_text("200ub") == .Some(.Byte(-56))
+    assert whole_text("1sb") == .Some(.Byte(1))
+    assert whole_text("1s") == .Some(.Short(1))
+    assert whole_text("5L") == .Some(.Long(5))
+    assert whole_text("1uL") == .Some(.Long(1))
+    assert whole_text("-128b") == .Some(.Byte(-128))
+    assert whole_text("-9223372036854775808L") == .Some(.Long(std.i64.MIN))
+    assert whole_text("1_000") == .Some(.Int(1000))
+    assert whole_text("0x1F") == .Some(.Int(31))
+    assert whole_text("0xFFb") == .Some(.Int(4091))
+    assert whole_text("0xFFub") == .Some(.Byte(-1))
+    assert whole_text("0xFFFFFFFF") == .Some(.Int(-1))
+    assert whole_text("0b101") == .Some(.Int(5))
+    assert whole_text("0b") == .Some(.Byte(0))
+}
+
+test "fractions are doubles unless they say f" {
+    assert whole_text("1.5") == .Some(.Double(1.5))
+    assert whole_text("1.5f") == .Some(.Float(1.5))
+    assert whole_text(".5") == .Some(.Double(0.5))
+    assert whole_text("5.") == .Some(.Double(5.0))
+    assert whole_text("1e3") == .Some(.Double(1000.0))
+    assert whole_text("1e3f") == .Some(.Float(1000.0))
+    assert whole_text("1.e1") == .Some(.Double(10.0))
+    assert whole_text("-1.5_5") == .Some(.Double(-1.55))
+    assert whole_text("1F") == .Some(.Float(1.0))
+}
+
+test "numbers that fit no type are errors" {
+    assert error_of("300b") == "number_parse_failure"
+    assert error_of("70000s") == "number_parse_failure"
+    assert error_of("99999999999") == "number_parse_failure"
+    assert error_of("9999999999999999999L") == "number_parse_failure"
+    assert error_of("99999999999999999999999L") == "number_parse_failure"
+    assert error_of("-1ub") == "expected_non_negative_number"
+    assert error_of("01") == "leading_zero_not_allowed"
+    assert error_of("1_") == "underscore_not_allowed"
+    assert error_of("0x") == "expected_hex_numeral"
+    assert error_of("+") == "expected_decimal_numeral"
+    assert error_of(".") == "expected_decimal_numeral"
+}
+
+test "words are texts, except true and false" {
+    assert whole_text("hello.world-1+2") == .Some(.String("hello.world-1+2"))
+    assert whole_text("_1") == .Some(.String("_1"))
+    assert whole_text("NaN") == .Some(.String("NaN"))
+    assert whole_text("True") == .Some(.Byte(1))
+    assert whole_text("bool(0)") == .Some(.Byte(0))
+    assert whole_text("uuid(\"f0a8f4ba-99f5-412a-9189-db832c934913\")")
+        == .Some(.IntArray([-257362758, -1711980246, -1853236349, 747850003]))
+    assert error_of("foo(1)") == "no_such_operation"
+    assert error_of("bool()") == "no_such_operation"
+    assert error_of("bool(\"a\")") == "expected_number_or_boolean"
+    assert error_of("uuid(1)") == "expected_string_uuid"
+}
+
+test "quoted texts know escapes" {
+    assert whole_text("'a \"b\" c'") == .Some(.String("a \"b\" c"))
+    assert whole_text("\"\\x41\\u0042\\U00000043\"") == .Some(.String("ABC"))
+    assert whole_text("\"a\\nb\\t\\\\\\\"\\s\"") == .Some(.String("a\nb\t\\\" "))
+    assert error_of("\"unterminated") == "invalid_string_contents"
+    assert error_of("\"\\uD800\"") == "invalid_codepoint"
+    assert error_of("\"\\") != ""
+}
+
+test "lists mix types and arrays do not" {
+    assert whole_text("[1,2,]") == .Some(.List([.Int(1), .Int(2)]))
+    assert whole_text("[1,\"a\"]") == .Some(.List([.Int(1), .String("a")]))
+    assert whole_text("[]") == .Some(.List([]))
+    assert whole_text("[B;1,2,3b]") == .Some(.ByteArray([1, 2, 3]))
+    assert whole_text("[I;1b]") == .Some(.IntArray([1]))
+    assert whole_text("[I;]") == .Some(.IntArray([]))
+    assert whole_text("[L;1,2L]") == .Some(.LongArray([1, 2]))
+    assert error_of("[B;300]") == "number_parse_failure"
+    assert error_of("[I;1L]") == "invalid_array_element_type"
+    assert error_of("[,]") != ""
+    assert error_of("[1 2]") != ""
+    assert error_of("[1,2") != ""
+}
+
+test "compounds take any name but an empty one" {
+    let two = Compound.new()
+    two.push("a b", .Int(1))
+    two.push("1", .Int(2))
+    assert whole_text("{\"a b\" : 1 , 1:2 }") == .Some(.Compound(two))
+    let last = Compound.new()
+    last.push("a", .Int(2))
+    assert whole_text("{a:1,a:2,}") == .Some(.Compound(last))
+    assert error_of("{a:}") == "expected_unquoted_string"
+    assert error_of("{\"\":1}") == "empty_key"
+    assert error_of("{a 1}") == "argument.literal.incorrect"
+    assert error_of("{a:1") != ""
+}
+
+test "a value ends where the next word starts, and nesting has a limit" {
+    let (tag, end) = read_snbt("x minecraft:stone", 2)?
+    assert tag == .String("minecraft") && end == 11
+    assert error_of("[".repeat(100_000)) == "too_deep"
+}

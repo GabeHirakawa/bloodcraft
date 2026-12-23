@@ -7,7 +7,7 @@ A package may depend only on packages above it in this table.
 | Package | Holds | I/O | Owner thread |
 |---|---|---|---|
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
-| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
+| `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses, and the text form that commands take | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
@@ -16,6 +16,7 @@ A package may depend only on packages above it in this table.
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
+| `pkg/machines` | Furnaces and brewing stands: what a tick of work does to their slots | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
@@ -67,8 +68,9 @@ do not allocate.
 - `facts(state)` answers light, collision, piston and heightmap questions about a state.
   `property` and `with_property` read and change its properties.
 - `Item` knows what a plain stack does: stack size, wear, food, mining speed, attribute modifiers,
-  fuel. `Recipe` lists crafting, cooking, stonecutting and smithing recipes, and `brew` answers for
-  brewing stands. Matching a crafting grid is a game rule, so it is not here.
+  fuel. `Enchantment` knows which items it suits, what it excludes and what it costs. `Recipe` lists
+  crafting, cooking, stonecutting and smithing recipes, and `brew` answers for brewing stands.
+  Matching a crafting grid is a game rule, so it is not here.
 - `synced_registry(i)` lists the registries to send during configuration, in order.
 
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
@@ -129,8 +131,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
-- `read_feature_kind` in `decoration_load.blood` lists the kinds of features that we can make. A
-  feature with a part of another kind is left out as a whole.
+- `read_feature_kind` in `decoration_load.blood` and `read_landform` in `landform_load.blood` list the
+  kinds of features that we can make. A feature with a part of another kind is left out as a whole.
 - Results are compared bit for bit with the official server's. Where vanilla's code has quirks that
   show in the terrain, such as single-precision rounding or the order of ties, we keep them.
 
@@ -188,9 +190,9 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
 
 ## Blocks with items
 
-`apps/bloodcraft/containers.blood` keeps what is in chests, barrels, shulker boxes, hoppers, dispensers
-and droppers, by position. Each half of a double chest has its own 27 slots. An ender chest shows
-`player.ender_chest`.
+`apps/bloodcraft/containers.blood` keeps what is in chests, barrels, shulker boxes, hoppers, dispensers,
+droppers, furnaces and brewing stands, by position. Each half of a double chest has its own 27 slots. An
+ender chest shows `player.ender_chest`.
 
 - The items live with the block, not with the window, because several players and hoppers use them.
   `Game.borrow_slots` puts them in a player's window for one click or one comparison with what the
@@ -201,6 +203,12 @@ and droppers, by position. Each half of a double chest has its own 27 slots. An 
 - Nobody counts who opens and closes: `Game.check_windows` compares the open windows with those of the
   tick before and moves the lids.
 - A chunk packet lists its block entities, or clients would draw no chests.
+- Whoever changes what a block holds calls `Game.slots_changed` with its position. That has the chunk
+  saved, and wakes a furnace or brewing stand that had nothing to do. `Game.tick_machines` runs only
+  those that are awake.
+- `container_saves.blood` takes `block_entities` out of a loaded chunk and gives them back when it is
+  saved. Those that no system here knows, and unknown fields of the others, stay as they were.
+- A chest with a loot table fills up in `Game.unpack_loot`, when a player opens it or it breaks.
 
 ## Mining
 
@@ -310,8 +318,8 @@ others in the same tick.
 
 1. **Messages from players.** `Game.handle` in `actions.blood` only sends each packet to the file
    that knows its rules.
-2. **The world moves on.** Time and weather today; scheduled and random block ticks, then
-   entities, go here, before `send_block_changes`.
+2. **The world moves on.** Time and weather, then players, scheduled and random block ticks,
+   and entities, all before `send_block_changes`.
 3. **Players hear about it**: changed blocks, entities that moved, chunks, pings.
 4. `flush` hands every player's packets to the network task.
 
@@ -325,8 +333,9 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
-| Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `chest_loot.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
+| Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob` |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `hazards.blood`, `eating.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
@@ -334,7 +343,10 @@ Each system has a file of its own and touches the shared ones with a line or two
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in
   a package without I/O under `pkg/`.
-- Change blocks only with `ChunkStore.set_block`. It records what to tell players and to encode again.
+- Change blocks with `game.change_block`, `place_state` or `destroy_block`, so that everything around
+  reacts. For anything else in `blocks.Rules`, take them with `game.chunks.lend_rules()` and give them
+  back with `game.finish_rules`, which also does what they asked for. Only the rules themselves use
+  `ChunkStore.set_block`, which records what to tell players and to encode again.
 - Build a packet once with `game.packets()` and append it to everyone who needs it. For what happens
   to an entity, `send_to_watchers` does that.
 - New packets go in `pkg/protocol`: clientbound ones as methods of `Packets`, in a file per subject.

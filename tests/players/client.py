@@ -220,6 +220,8 @@ class Player:
         self.window = 0
         self.window_kind: int | None = None
         self.window_states: dict[int, int] = {}
+        #: What a furnace or brewing stand shows of its progress, by index.
+        self.numbers: dict[int, int] = {}
         self.carried: Stack | None = None
         #: What others hold and wear, by entity and then by equipment slot.
         self.equipment: dict[int, dict[int, Stack | None]] = {}
@@ -756,6 +758,12 @@ class Player:
     def _play_open_screen(self, r: Reader) -> None:
         self.window, self.window_kind = r.varint(), r.varint()
         plain_text(r.nbt())
+        self.numbers.clear()
+
+    def _play_container_set_data(self, r: Reader) -> None:
+        window, index, value = r.varint(), r.i16(), r.i16()
+        if window == self.window:
+            self.numbers[index] = value
 
     def _play_container_close(self, r: Reader) -> None:
         r.varint()
@@ -848,10 +856,17 @@ class Player:
         self.connection.send("use_item_on", body.boolean(False).boolean(False).varint(self._sequence))
         return self._sequence
 
-    def dig(self, pos: Position) -> int:
-        """Start breaking a block, which is all a creative player needs."""
+    def use(self, yaw: float, pitch: float) -> int:
+        """Use the held item on whatever is in this direction."""
         self._sequence += 1
-        self.connection.send("player_action", Writer().varint(0).block_pos(pos).u8(1).varint(self._sequence))
+        self.look(yaw, pitch)
+        self.connection.send("use_item", Writer().varint(0).varint(self._sequence).f32(yaw).f32(pitch))
+        return self._sequence
+
+    def dig(self, pos: Position, action: int = 0) -> int:
+        """Start breaking a block, which is all a creative player needs. Action 3 says that it broke."""
+        self._sequence += 1
+        self.connection.send("player_action", Writer().varint(action).block_pos(pos).u8(1).varint(self._sequence))
         return self._sequence
 
     def block(self, pos: Position) -> int | None:

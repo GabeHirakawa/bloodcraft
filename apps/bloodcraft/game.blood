@@ -20,7 +20,6 @@ pub struct Game {
     pub chunks: ChunkStore
     pub players: Vec<Player>
     pub entities: Entities
-    pub containers: Containers
     /// For the network task, in order.
     pub outbox: Vec<ToNetwork>
     /// Who may join and who may do what.
@@ -59,6 +58,7 @@ pub struct Game {
     level: anvil.Level
     /// The same for clocks, of which there may be more than this server knows.
     saved_clocks: Vec<anvil.Clock>
+    biome_weather: terrain.BiomeWeather
     /// Ticks since the world began.
     age: u64
     next_entity: u32
@@ -81,10 +81,9 @@ pub fn Game.new(
     let age = std.num.max(level.game_time, 0).to_u64()
     Game {
         config: config.clone()
-        chunks: ChunkStore.new(config.compression_threshold)
+        chunks: ChunkStore.new(config.compression_threshold, new_rules(level.game_time, config.seed))
         players: []
         entities: Entities.new(config.seed)
-        containers: Containers.new()
         outbox: []
         access
         properties
@@ -109,6 +108,7 @@ pub fn Game.new(
         level
         saved_clocks: clocks
         age
+        biome_weather: terrain.BiomeWeather.new()
         next_entity: 1
     }
 }
@@ -130,9 +130,13 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     game.tick_sky()
     game.tick_players()
     game.tick_mining()
+    game.tick_blocks()
     game.tick_entities()
+    game.tick_moving_blocks()
+    game.tick_machines()
     game.check_windows()
     game.send_block_changes()
+    game.settle_guesses()
     game.send_slots()
     game.show_equipment()
     game.track_players()
@@ -164,6 +168,13 @@ pub fn Game.save_all(mut game: Game) {
 priv fn Game.save_players_and_level(mut game: Game) {
     for i in 0..game.players.len() { game.save_player(i) }
     game.save_level()
+}
+
+/// Saves a player who goes, with what the cursor and a crafting grid held.
+priv fn Game.save_leaving(mut game: Game, who: u64) {
+    if game.players[who].leaving { return }
+    game.close_window(who)
+    game.save_player(who)
 }
 
 priv fn Game.save_player(mut game: Game, who: u64) {
@@ -229,7 +240,7 @@ pub fn Game.find(game: Game, who: ConnectionId) -> Option<u64> {
 /// Tells a player why they must go. The game forgets them when the network task reports `Left`.
 pub fn Game.kick(mut game: Game, who: u64, reason: protocol.Text) {
     if game.players[who].leaving { return }
-    game.save_player(who)
+    game.save_leaving(who)
     game.players[who].out.disconnect(reason)
     game.players[who].leaving = true
 }
@@ -252,13 +263,6 @@ pub fn Game.send_to_watchers(mut game: Game, entity: u32, packets: protocol.Pack
     if packets.is_empty() { return }
     for player in mut game.players {
         if player.sees.contains(entity) { player.out.append(packets) }
-    }
-}
-
-/// Appends packets to every player who has the chunk.
-pub fn Game.send_to_viewers_of(mut game: Game, chunk: world.ChunkPos, packets: protocol.Packets) {
-    for player in mut game.players {
-        if player.view.has(chunk) { player.out.append(packets) }
     }
 }
 
@@ -354,6 +358,8 @@ priv fn Game.join(mut game: Game, move who: NewPlayer, move saved: Option<anvil.
     game.outbox.push(.Online(game.players.len().to_u32()))
 }
 
+pub fn Game.sea_level(game: Game) -> i32 { if game.config.flat { -63 } else { 63 } }
+
 /// The world as a player enters it, on joining and after death.
 pub fn Game.arrival(game: Game, player: Player) -> protocol.Arrival {
     protocol.Arrival {
@@ -361,7 +367,7 @@ pub fn Game.arrival(game: Game, player: Player) -> protocol.Arrival {
         dimension: OVERWORLD
         dimension_type: gamedata.registry.DIMENSION_TYPE.id_of(OVERWORLD) ?? 0
         flat: game.config.flat
-        sea_level: if game.config.flat { -63 } else { 63 }
+        sea_level: game.sea_level()
         died_at: player.vitals.died_at
     }
 }
@@ -382,7 +388,7 @@ pub fn Game.surroundings(game: Game, player: Player) -> protocol.Packets {
 priv fn Game.leave(mut game: Game, connection: ConnectionId) {
     let _ = game.take_arriving(connection)
     let .Some(at) = game.find(connection) else { return }
-    game.save_player(at)
+    game.save_leaving(at)
     let .Some(gone) = game.players.try_remove(at) else { return }
     gone.view.release_chunks(mut game.chunks)
     let departure = game.packets()
@@ -400,15 +406,41 @@ priv fn Game.leave(mut game: Game, connection: ConnectionId) {
     game.outbox.push(.Online(game.players.len().to_u32()))
 }
 
-/// Tells players about changed blocks in the chunks that they have, then settles their clients'
-/// guesses.
-priv fn Game.send_block_changes(mut game: Game) {
-    for pos in game.chunks.take_changes() {
-        let .Some(state) = game.chunks.block(pos) else { continue }
+/// Tells players about changed blocks in the chunks that they have.
+pub fn Game.send_block_changes(mut game: Game) {
+    let changes = game.chunks.take_changes()
+    let at: u64 = 0
+    while at < changes.len() {
+        // The changes are sorted, so those of a section follow each other.
+        let first = changes[at]
+        let group: Vec<(world.BlockPos, world.BlockState)> = []
+        while at < changes.len() && section_order(changes[at]) == section_order(first) {
+            if game.chunks.block(changes[at]) is .Some(state) { group.push((changes[at], state)) }
+            at += 1
+        }
+        if group.is_empty() { continue }
         let packets = game.packets()
-        packets.block_update(pos, state)
-        game.send_to_viewers_of(pos.chunk(), packets)
+        if group.len() == 1 {
+            let (pos, state) = group[0]
+            packets.block_update(pos, state)
+        } else {
+            packets.section_update(group)
+        }
+        game.send_to_viewers(first.chunk(), packets)
     }
+}
+
+/// Appends packets to every player who has the chunk, except perhaps one.
+pub fn Game.send_to_viewers(
+    mut game: Game, chunk: world.ChunkPos, packets: protocol.Packets, except: Option<u64> = .None,
+) {
+    for i in 0..game.players.len() {
+        if except != .Some(i) && game.players[i].view.has(chunk) { game.players[i].out.append(packets) }
+    }
+}
+
+/// Settles what clients guessed about the blocks that they changed. Send the real ones first.
+priv fn Game.settle_guesses(mut game: Game) {
     for player in mut game.players {
         if player.block_sequence.take() is .Some(sequence) { player.out.block_changed_ack(sequence) }
     }
