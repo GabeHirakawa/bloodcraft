@@ -128,6 +128,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
   Where two chunks want the same place, the first one stays, but trunks grow through leaves.
+- `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
+  and `ChunkSource.find_spawn` in the app looks from there on.
 - `BiomeWeather` tells where rain falls as snow and water freezes. It needs no server jar.
 - Where a plant can stay is up to `blocks.survives` in `pkg/blocks`, for which the chunks being
   decorated are a `blocks.Level`.
