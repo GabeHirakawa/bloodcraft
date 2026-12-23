@@ -280,6 +280,8 @@ class Player:
         #: What a furnace or brewing stand shows of its progress, by index.
         self.numbers: dict[int, int] = {}
         self.carried: Stack | None = None
+        #: Whether the server said that the grid makes only what the recipe book has.
+        self.has_limited_crafting = False
         #: The recipe book, by the numbers that the server gives its entries.
         self.recipes: dict[int, BookEntry] = {}
         #: Whether the book of each kind of window is open, and whether it filters.
@@ -554,6 +556,8 @@ class Player:
         self.game_events.append(event)
         if event == 3:
             self.game_mode = int(value)
+        if event == 12:
+            self.has_limited_crafting = value == 1.0
 
     def _play_player_position(self, r: Reader) -> None:
         teleport = r.varint()
