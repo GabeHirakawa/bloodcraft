@@ -60,6 +60,10 @@ class Writer:
         data = value.encode("utf-8")
         return self.varint(len(data)).raw(data)
 
+    def block_pos(self, pos: tuple[int, int, int]) -> Writer:
+        x, y, z = pos
+        return self.raw(struct.pack(">Q", (x & 0x3FFFFFF) << 38 | (z & 0x3FFFFFF) << 12 | y & 0xFFF))
+
     def uuid(self, value: uuid.UUID) -> Writer:
         return self.raw(value.bytes)
 

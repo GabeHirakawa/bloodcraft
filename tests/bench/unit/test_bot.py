@@ -4,7 +4,7 @@ import struct
 import unittest
 import zlib
 
-from tests.bench.bot import Bot
+from tests.bench.bot import PROBE_EVERY, Bot
 from tests.bench import protocol
 from tests.bench.protocol import Writer
 
@@ -69,6 +69,15 @@ class BotTests(unittest.TestCase):
         self.bot.data_received(plain(teleport(5, 70, 5, 0)) + plain(teleport(1, 80, -2, 0b01101)))
         self.assertEqual((self.bot.position, self.bot.rotation), ((6, 80, 3), (20, 0)))
         self.assertEqual(self.bot.corrections, 1)
+
+    def test_a_probe_gives_up_on_the_block_below(self) -> None:
+        self.bot.position = (6.5, 80.0, -2.5)
+        self.bot._ticks = PROBE_EVERY - 1
+        self.bot.tick(roam=0, speed=0.2, height=None)
+        place = 6 << 38 | (-3 & 0x3FFFFFF) << 12 | 79
+        probe = Writer().varint(protocol.serverbound("play", "player_action")).varint(2).raw(struct.pack(">Q", place)).u8(1).varint(1)
+        self.assertIn(plain(probe.bytes()), self.transport.sent)
+        self.assertEqual(list(self.bot._probes), [1])
 
     def test_waits_cover_only_probes_of_the_window(self) -> None:
         self.bot._probes = {1: 5.0, 2: 15.0, 3: 16.0}
