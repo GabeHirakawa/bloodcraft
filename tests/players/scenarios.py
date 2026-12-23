@@ -645,10 +645,11 @@ async def farm_animals(target: Target) -> None:
         known = set(farmer.entities)
 
         def born(kind: int) -> list[Entity]:
-            return [e for e in farmer.entities.values() if e.kind == kind and e.id not in known]
-
-        def wool() -> int:
-            return sum(e.stack[0] for e in born(protocol.ITEM_ENTITY) if e.stack is not None)
+            # Nothing appears by itself so close to a player.
+            return [
+                e for e in farmer.entities.values()
+                if e.kind == kind and e.id not in known and math.dist(e.first, (x, ground, z)) < 16
+            ]
 
         farmer.hold(protocol.ITEMS["cow_spawn_egg"])
         for count in (1, 2):
@@ -662,10 +663,19 @@ async def farm_animals(target: Target) -> None:
         farmer.hold(protocol.ITEMS["sheep_spawn_egg"])
         farmer.place_on((x, ground, z))
         sheep = (await farmer.wait_for(lambda: born(protocol.SHEEP_ENTITY), "the sheep"))[0]
+
+        def wool() -> int:
+            fallen = [e for e in born(protocol.ITEM_ENTITY) if math.dist(e.first, sheep.position) < 5]
+            return sum(e.stack[0] for e in fallen if e.stack is not None)
+
         farmer.hold(protocol.ITEMS["shears"])
         for _ in range(10):
-            # Downhill it may walk out of reach.
-            await farmer.walk_to(sheep.position[0], sheep.position[1] + 3, sheep.position[2])
+            # Downhill it may walk out of reach, or under a tree for a while.
+            try:
+                await farmer.walk_to(sheep.position[0], sheep.position[1] + 3, sheep.position[2])
+            except WireError:
+                await farmer.settle(1)
+                continue
             farmer.use_on_entity(sheep.id)
             await farmer.settle(0.5)
             if wool():
