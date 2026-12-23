@@ -1,0 +1,172 @@
+/// Expected bytes marked "captured" are what Mojang's 26.4.1 server sent, or accepted from a client.
+namespace protocol
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text) catch { _ => assert false }
+    out
+}
+
+/// The packets in `out`, one hex string each, without their lengths.
+priv fn bodies(out: Packets, compressed: bool = false) -> Vec<str> fails { Error } {
+    let frames = FrameDecoder.new(MAX_FRAME)
+    if compressed { frames.enable_compression() }
+    frames.feed(out.wire_view())
+    let packet: Vec<u8> = []
+    let found: Vec<str> = []
+    while frames.next(mut packet)? {
+        let text: Vec<u8> = []
+        for b in packet { text.push_hex(b.to_u64(), 2, .Lower) }
+        let digits = text.to_str() catch { _ => assert false }
+        found.push(digits)
+    }
+    found
+}
+
+test "handshake names the protocol, address and intent" {
+    let intention = decode_handshake(hex("008b06096c6f63616c686f737463dd02"))?
+    assert intention.protocol == VERSION
+    assert intention.host == "localhost"
+    assert intention.port == 25565
+    assert intention.next is .Login
+}
+
+test "login hello checks the name" {
+    // Captured: the server accepted this one.
+    let packet = decode_login(hex("0005416c69636510920508d5d83eed93d292f193afe7d7"))?
+    assert packet is .Hello { name, .. } && name == "Alice"
+    let space = catch_error(hex("000341204200000000000000000000000000000000"))
+    assert space is .Some(.BadValue)
+    let long = catch_error(hex("00114141414141414141414141414141414141"))
+    assert long is .Some(.TooLong { len: 17, max: 16 })
+}
+
+priv fn catch_error(packet: [u8]) -> Option<Error> {
+    let _ = decode_login(packet) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn play_error(packet: [u8]) -> Option<Error> {
+    let _ = decode_play(packet) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn next_error(mut frames: FrameDecoder) -> Option<Error> {
+    let packet: Vec<u8> = []
+    let _ = frames.next(mut packet) catch { e => return .Some(e) }
+    .None
+}
+
+test "offline ids match vanilla" {
+    // Captured.
+    assert offline_id("Alice") == std.Uuid { hi: 0x10920508d5d83eed, lo: 0x93d292f193afe7d7 }
+}
+
+test "login_finished matches the official server" {
+    let out = Packets.new()
+    let profile = Profile { id: offline_id("Alice"), name: "Alice", properties: [] }
+    let session = std.Uuid { hi: 0x38d8895af97b4aec, lo: 0xbf82fea6dc6fcd83 }
+    out.setup_compression(256)
+    out.login_finished(profile, session, encrypted: false, compressed: true)
+    out.brand("vanilla")
+    out.enable_vanilla_features()
+    out.offer_core_pack()
+    out.finish_configuration()
+    // Captured.
+    assert bodies(out)? == [
+        "038002"
+        "0210920508d5d83eed93d292f193afe7d705416c6963650038d8895af97b4aecbf82fea6dc6fcd8302"
+        "010f6d696e6563726166743a6272616e640776616e696c6c61"
+        "0d01116d696e6563726166743a76616e696c6c61"
+        "0f01096d696e65637261667404636f72650632362e342e31"
+        "03"
+    ]
+}
+
+test "frames arrive whole however the network splits them" {
+    let out = Packets.new()
+    out.status_pong(7)
+    out.status_pong(8)
+    let frames = FrameDecoder.new(100)
+    let packet: Vec<u8> = []
+    let seen: Vec<StatusPacket> = []
+    for byte in out.wire_view() {
+        frames.feed([byte])
+        while frames.next(mut packet)? { seen.push(decode_status(packet)?) }
+    }
+    assert seen == [.Ping(7), .Ping(8)]
+}
+
+test "compressed frames hold small packets as they are and shrink large ones" {
+    let out = Packets.new(.Some(64))
+    let long = "a".repeat(5000)
+    out.brand("x")
+    out.brand(long)
+    assert out.len() < 200
+    let found = bodies(out, true)?
+    assert found.len() == 2
+    assert found[1].len() == 2 * (1 + 16 + 2 + 5000)
+}
+
+test "frames refuse sizes that would cost the server memory" {
+    let frames = FrameDecoder.new(100)
+    frames.feed([101])
+    assert next_error(mut frames) is .Some(.TooLong { len: 101, max: 100 })
+
+    // A frame that claims to inflate to 100 bytes and holds 1,000.
+    let bomb: Vec<u8> = [100]
+    let _ = std.compress.deflate.deflate_zlib_into(Vec.filled(1000, 0u8), mut bomb)
+    let inflating = FrameDecoder.new(100)
+    inflating.enable_compression()
+    inflating.feed([bomb.len().to_u8()])
+    inflating.feed(bomb)
+    assert next_error(mut inflating) is .Some(.BadCompression)
+}
+
+test "play packets decode" {
+    // move_player_pos_rot to 1.5, -60, -2.5 looking 90, 10, on the ground.
+    let move_ = decode_play(hex("1f3ff8000000000000c04e000000000000c00400000000000042b400004120000001"))?
+    assert move_ is .Move(m)
+        && m.position == .Some(world.Vec3 { x: 1.5, y: -60.0, z: -2.5 })
+        && m.rotation == .Some(world.Rotation { yaw: 90.0, pitch: 10.0 })
+        && m.on_ground
+    // player_action: start breaking -1, -61, 2 from above, sequence 5.
+    let dig = decode_play(hex("2900ffffffc000002fc30105"))?
+    assert dig is .BlockAction { action, pos, face, sequence }
+        && action == .StartBreaking
+        && pos == world.BlockPos { x: -1, y: -61, z: 2 }
+        && face == .Up
+        && sequence == 5
+    // set_creative_mode_slot: one stone in slot 36.
+    let slot = decode_play(hex("39002401010000"))?
+    assert slot is .SetCreativeSlot { slot, item }
+        && slot == 36
+        && item == .Some(ItemStack { item: 1, count: 1 })
+}
+
+test "play packets from a hostile client fail without a trap" {
+    assert play_error([]) is .Some(.Truncated)
+    assert play_error(hex("7f")) is .Some(.UnknownPacket { id: 127 })
+    assert play_error(hex("ffffffffff")) is .Some(.VarIntTooLong)
+    // A NaN position.
+    assert play_error(hex("1e7ff80000000000000000000000000000000000000000000001")) is .Some(.BadValue)
+    // Hotbar slot -1.
+    assert play_error(hex("36ffff")) is .Some(.BadValue)
+    // A swing with a byte too many.
+    assert play_error(hex("2e00")) is .Some(.TrailingBytes { count: 1 })
+    // Chat that claims 2 GiB.
+    assert play_error(hex("09ffffffff07")) is .Some(.TooLong { .. })
+    // Chat that is not UTF-8.
+    assert play_error(hex("0901ff")) is .Some(.BadUtf8)
+}
+
+test "text becomes JSON and NBT" {
+    let text = Text.translated("multiplayer.player.joined", [Text.literal("Al\"ice")])
+        .with_color(.Yellow)
+    let json = std.bytes.Bytes.new()
+    text.push_json(mut json)
+    assert json.to_str()? ==
+        "{\"translate\":\"multiplayer.player.joined\",\"with\":[{\"text\":\"Al\\\"ice\"}],\"color\":\"yellow\"}"
+    let tag = Text.literal("oracle").to_nbt()
+    assert tag.as_str_view() is .Some(plain) && plain == "oracle"
+}
