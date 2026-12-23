@@ -1,0 +1,180 @@
+/// Who may join and who may do what, from the owner's files to the commands that change them.
+namespace bloodcraft
+
+priv fn text_of(game: Game, name: str) -> str {
+    let last = ""
+    for job in game.files {
+        if job is .Write { name: written, text } && written == name { last = text.clone() }
+    }
+    last
+}
+
+test "the owner's settings count, and those that are missing are written down" {
+    let config = Config {}
+    let properties = admin.Properties.parse(std.bytes.of_str(
+        "motd=Hello\nmax-players=5\nview-distance=99\nonline-mode=FALSE\ngamemode=0\ndifficulty=hard\nserver-port=x\nnetwork-compression-threshold=-1\nrcon.port=1\n",
+    ))
+    config.read(mut properties)
+    assert config.description == "Hello"
+    assert config.max_players == 5
+    assert config.view_distance == 32
+    assert !config.online_mode
+    assert config.mode == .Survival
+    assert config.difficulty == .Hard
+    assert config.port == 25565
+    assert config.compression_threshold == std.i32.MAX.to_u32()
+    assert properties.get("server-port") == .Some("25565")
+    assert properties.get("white-list") == .Some("false")
+    // What this server does not know stays.
+    assert properties.get("rcon.port") == .Some("1")
+}
+
+test "operators gain and lose their commands at once" {
+    let game = operator_and_player()
+    let seen = types(mut game, "op Bob")
+    assert game.players[1].level == 4
+    assert seen.1.contains(number(.Commands))
+    assert text_of(game, OPERATORS).contains("\"Bob\"")
+    let _ = types(mut game, "deop Bob")
+    assert game.players[1].level == 0
+    assert text_of(game, OPERATORS) == "[]"
+    game.config.online_mode = false
+    // In offline mode a name is enough for someone who is not here.
+    let _ = types(mut game, "op Carol")
+    assert game.access.level_of(protocol.offline_id("Carol")) == 4
+}
+
+test "a banned player leaves and stays out until pardoned" {
+    let game = operator_and_player()
+    let bob = game.players[1].profile.id
+    let _ = types(mut game, "ban Bob too loud")
+    assert game.players[1].leaving
+    assert text_of(game, BANNED_PLAYERS).contains("too loud")
+    step(mut game, [.Left(ConnectionId { raw: 3 }), joining(4, "Bob")])
+    assert game.players.len() == 1
+    assert game.outbox.any { order => order is .Close(who) && who.raw == 4 }
+    let _ = types(mut game, "pardon bob")
+    assert game.access.ban_of(bob, game.now) is .None
+    step(mut game, [joining(5, "Bob")])
+    assert game.players.len() == 2
+}
+
+test "banning an address sends away everyone on it" {
+    let game = operator_and_player()
+    let _ = types(mut game, "ban-ip Bob")
+    assert !game.players[0].leaving
+    assert game.players[1].leaving
+    assert text_of(game, BANNED_ADDRESSES).contains("10.0.0.3")
+    let _ = types(mut game, "pardon-ip 10.0.0.3")
+    assert text_of(game, BANNED_ADDRESSES) == "[]"
+    let _ = types(mut game, "ban-ip nobody")
+    assert text_of(game, BANNED_ADDRESSES) == "[]"
+}
+
+test "an enforced whitelist sends away whoever is not on it" {
+    let game = operator_and_player()
+    game.config.enforce_whitelist = true
+    let _ = types(mut game, "op Alice")
+    let _ = types(mut game, "whitelist add Bob")
+    let _ = types(mut game, "whitelist on")
+    assert text_of(game, PROPERTIES).contains("white-list=true")
+    assert !game.players[1].leaving
+    game.replace_whitelist(.Some([]))
+    assert game.players[1].leaving
+    assert !game.players[0].leaving
+}
+
+test "changes to the whitelist during a reload count as well" {
+    let game = operator_and_player()
+    game.config.online_mode = false
+    let _ = types(mut game, "whitelist add Bob")
+    let _ = types(mut game, "whitelist reload")
+    game.files.clear()
+    let _ = types(mut game, "whitelist add Carol")
+    let _ = types(mut game, "whitelist remove Bob")
+    // The file may have what the owner just typed into it.
+    assert text_of(game, WHITELIST) == ""
+    let dave = admin.Account { id: protocol.offline_id("Dave"), name: "Dave" }
+    let bob = admin.Account { id: game.players[1].profile.id, name: "Bob" }
+    game.replace_whitelist(.Some([dave, bob]))
+    let written = text_of(game, WHITELIST)
+    assert written.contains("Dave") && written.contains("Carol") && !written.contains("Bob")
+}
+
+test "someone who may not join does not push out who is here" {
+    let game = operator_and_player()
+    let _ = types(mut game, "ban-ip 10.0.0.9")
+    step(mut game, [joining(9, "Bob")])
+    assert !game.players[1].leaving
+    assert game.players.len() == 2
+    step(mut game, [joining(8, "Bob")])
+    assert game.players[1].leaving
+}
+
+test "the network task refuses whoever may not join" {
+    let access = admin.Access.new()
+    access.ban_address(admin.Ban {
+        subject: "10.0.0.9", created: 0, source: "Server", expires: .Some(100), reason: .None
+    })
+    let lobby = Lobby.new(Config { online_mode: false }, access)
+    let banned = Session.new(secrets(), "10.0.0.9")
+    let _ = feed(mut banned, lobby, HANDSHAKE)
+    let _ = feed(mut banned, lobby, HELLO)
+    assert banned.is_closed()
+    lobby.now = 101
+    let later = Session.new(secrets(), "10.0.0.9")
+    let _ = feed(mut later, lobby, HANDSHAKE)
+    let _ = feed(mut later, lobby, HELLO)
+    assert !later.is_closed()
+}
+
+test "a command waits until Mojang says who a new name is" {
+    let game = operator_and_player()
+    game.config.online_mode = true
+    let _ = types(mut game, "whitelist add Dora")
+    let _ = types(mut game, "execute as @a run whitelist add Dora")
+    assert game.lookups.asked.len() == 1 && game.lookups.asked[0] == "dora"
+    assert game.access.whitelist().is_empty()
+    let dora = admin.Account { id: std.Uuid { hi: 7, lo: 9 }, name: "Dora" }
+    game.finish_lookup(Found { name: "dora", answer: .Account(dora.clone()) })
+    assert game.access.is_listed(dora.id)
+    assert text_of(game, WHITELIST).contains("Dora")
+
+    step(mut game, [])
+    let _ = sent_to(mut game, 2)
+
+    // Nobody has this name, and now the operator hears so.
+    let quiet = types(mut game, "op nobody_at_all")
+    assert !quiet.0.contains(number(.SystemChat))
+    game.finish_lookup(Found { name: "nobody_at_all", answer: .Nobody })
+    step(mut game, [])
+    assert sent_to(mut game, 2).contains(number(.SystemChat))
+    assert game.access.operators().len() == 0
+}
+
+test "commands that wait for the same name run in their order, each as often as it was typed" {
+    let game = operator_and_player()
+    game.config.online_mode = true
+    for line in ["whitelist add Dora", "whitelist remove Dora", "whitelist add Dora"] { game.run_console(line) }
+    assert game.lookups.asked.len() == 1
+    let dora = admin.Account { id: std.Uuid { hi: 7, lo: 9 }, name: "Dora" }
+    game.finish_lookup(Found { name: "dora", answer: .Account(dora.clone()) })
+    assert game.access.is_listed(dora.id)
+}
+
+test "an outage is not taken for a name that nobody has" {
+    let game = operator_and_player()
+    game.config.online_mode = true
+    game.run_console("op Dora")
+    game.console.clear()
+    game.finish_lookup(Found { name: "dora", answer: .Unknown })
+    assert game.console.len() == 1 && game.console[0].contains("Mojang")
+}
+
+test "only names that an account could have reach Mojang, and only as names" {
+    let game = operator_and_player()
+    game.config.online_mode = true
+    let _ = types(mut game, "op a_name_of_more_than_16")
+    assert game.lookups.asked.is_empty()
+    assert name_question("a/../b?", "https://example.com") == "https://example.com/minecraft/profile/lookup/name/a%2F..%2Fb%3F"
+}

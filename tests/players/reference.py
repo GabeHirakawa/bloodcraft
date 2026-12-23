@@ -46,10 +46,16 @@ PROPERTIES = {
     "simulation-distance": "6",
 }
 
-BLOCKS = ("air", "cave_air", "void_air", "stone", "crafting_table")
+#: Without properties, the state that a block has by default.
+BLOCKS = (
+    *("air", "cave_air", "void_air", "stone", "crafting_table", "chest", "shulker_box", "blast_furnace"),
+    *("brewing_stand", "water", "water[level=1]", "redstone_lamp", "redstone_lamp[lit=true]"),
+)
 ITEMS = (
     "stone dirt ender_pearl oak_log oak_planks stick crafting_table wooden_pickaxe iron_helmet iron_boots "
-    "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull"
+    "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull chest shulker_box "
+    "lever redstone_lamp oak_door water_bucket "
+    "blast_furnace brewing_stand raw_iron iron_ingot coal blaze_powder glass_bottle"
 ).split()
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
 #: Blocks that a scenario may build on, in all their states. Players can
@@ -61,6 +67,8 @@ GROUND = [
     *("azalea_leaves", "flowering_azalea_leaves", "mangrove_roots", "muddy_mangrove_roots"),
     *("ice", "packed_ice", "blue_ice", "dirt_path"),
 ]
+#: The ground that doors stand on and that takes up no water.
+FIRM = [name for name in GROUND if not name.endswith(("_leaves", "mangrove_roots"))]
 #: What may lie on that ground and leaves plain air when it is broken.
 COVER = (
     "short_grass fern leaf_litter snow bush dead_bush short_dry_grass firefly_bush wildflowers pink_petals "
@@ -95,6 +103,14 @@ def extract(directory: Path) -> None:
     key = "minecraft:{}".format
     registry = lambda name, entry: reports["registries"][key(name)]["entries"][key(entry)]["protocol_id"]
     states = lambda names: sorted(state["id"] for name in names for state in reports["blocks"][key(name)]["states"])
+
+    def one_state(spec: str) -> int:
+        name, _, given = spec.rstrip("]").partition("[")
+        states = reports["blocks"][key(name)]["states"]
+        default = next(state for state in states if state.get("default"))
+        wanted = default.get("properties", {}) | dict(part.split("=") for part in given.split(",") if part)
+        return next(state["id"] for state in states if state.get("properties", {}) == wanted)
+
     data = {
         "generated": "by python3 -m tests.players.reference DIR extract; do not edit",
         **{field: protocol.DATA[field] for field in ("minecraft", "protocol", "data_version")},
@@ -109,16 +125,31 @@ def extract(directory: Path) -> None:
             for state, directions in reports["packets"].items()
         },
         "block_state_count": 1 + max(state["id"] for block in reports["blocks"].values() for state in block["states"]),
-        "block_states": {
-            name: next(state["id"] for state in reports["blocks"][key(name)]["states"] if state.get("default"))
-            for name in BLOCKS
+        "block_states": {spec: one_state(spec) for spec in BLOCKS},
+        "door_states": {
+            f"{half},{is_open}": sorted(
+                state["id"]
+                for state in reports["blocks"][key("oak_door")]["states"]
+                if (state["properties"]["half"], state["properties"]["open"]) == (half, is_open)
+            )
+            for half in ("lower", "upper")
+            for is_open in ("false", "true")
         },
         "ground_states": states(GROUND),
+        "firm_states": states(FIRM),
         "cover_states": states(COVER),
         "items": {name: registry("item", name) for name in ITEMS},
         "components": {"damage": registry("data_component_type", "damage")},
-        "menus": {"crafting": registry("menu", "crafting")},
+        "menus": {name: registry("menu", name) for name in ("crafting", "generic_9x3", "shulker_box", "blast_furnace", "brewing_stand")},
+        "block_entities": {"chest": registry("block_entity_type", "chest")},
         "entity_types": {name: registry("entity_type", name) for name in ("player", "item")},
+        **{
+            field: {
+                name.removeprefix("minecraft:"): entry["protocol_id"]
+                for name, entry in reports["registries"][key(registry_name)]["entries"].items()
+            }
+            for field, registry_name in (("argument_types", "command_argument_type"), ("suggestion_types", "command_suggestion_type"))
+        },
     }
     Path(__file__).with_name("protocol.json").write_text(json.dumps(data, indent=1) + "\n")
 

@@ -1,0 +1,240 @@
+/// The order in which Java goes through a `HashSet` of positions. Vanilla decorates the logs and leaves
+/// of a tree, and patches of moss, in that order, so it decides which random numbers each of them gets.
+namespace terrain
+
+/// Distinct positions, in buckets like those of Java's `HashMap`.
+pub struct PosSet {
+    priv places: Vec<world.BlockPos> = []
+    /// For each place, the one after it in its bucket, or `NO_PLACE`.
+    priv next: Vec<u32> = []
+    /// The first place of each bucket, or `NO_PLACE`.
+    priv first: Vec<u32> = []
+    /// By place, where it is in the tree of its bucket. Empty until some bucket has a tree.
+    priv nodes: Vec<TreeNode> = []
+}
+
+/// Java also keeps a tree of the places in a bucket with many. Its shape matters, because the root always
+/// moves to the front of the bucket, and new places go right after their parent.
+@derive(Copy)
+priv struct TreeNode {
+    in_tree: bool = false
+    is_red: bool = false
+    parent: u32 = NO_PLACE
+    /// The places with lower and with higher hashes.
+    children: [u32; 2] = [NO_PLACE, NO_PLACE]
+}
+
+const NO_PLACE: u32 = 4294967295
+const FIRST_BUCKETS: u64 = 16
+/// A bucket with more than this many makes a small table grow, and gets a tree in a larger one.
+const FULL_BUCKET: u32 = 8
+const SMALL_TABLE: u64 = 64
+/// A tree with no more than this many becomes a plain bucket when the table grows.
+const SMALL_TREE: u32 = 6
+
+pub fn PosSet.len(s: PosSet) -> u64 { s.places.len() }
+
+pub fn PosSet.is_empty(s: PosSet) -> bool { s.places.is_empty() }
+
+pub fn PosSet.contains(s: PosSet, at: world.BlockPos) -> bool {
+    if s.first.is_empty() { return false }
+    let i = s.first[bucket_of(at, s.first.len())]
+    while i != NO_PLACE {
+        if s.places[i.to_u64()] == at { return true }
+        i = s.next[i.to_u64()]
+    }
+    false
+}
+
+pub fn PosSet.add(mut s: PosSet, at: world.BlockPos) {
+    if s.first.is_empty() { s.first = Vec.filled(FIRST_BUCKETS, NO_PLACE) }
+    let bucket = bucket_of(at, s.first.len())
+    let last = NO_PLACE
+    let count: u32 = 0
+    let i = s.first[bucket]
+    while i != NO_PLACE {
+        if s.places[i.to_u64()] == at { return }
+        last = i
+        count += 1
+        i = s.next[i.to_u64()]
+    }
+    let new = s.places.len().to_u32()
+    s.places.push(at)
+    s.next.push(NO_PLACE)
+    if !s.nodes.is_empty() { s.nodes.push(TreeNode {}) }
+    if last == NO_PLACE {
+        s.first[bucket] = new
+    } else if s.has_tree(bucket) {
+        let root = s.first[bucket]
+        let parent = s.insert_node(root, new)
+        s.next[new.to_u64()] = s.next[parent.to_u64()]
+        s.next[parent.to_u64()] = new
+        let balanced = s.balance(root, new)
+        s.move_to_front(bucket, balanced)
+    } else {
+        s.next[last.to_u64()] = new
+        if count >= FULL_BUCKET { if s.first.len() < SMALL_TABLE { s.grow() } else { s.make_tree(bucket) } }
+    }
+    if s.places.len() * 4 > s.first.len() * 3 { s.grow() }
+}
+
+/// Doubles the buckets. Places that stay together keep their order.
+priv fn PosSet.grow(mut s: PosSet) {
+    let half = s.first.len()
+    let old = std.mem.take(mut s.first)
+    s.first = Vec.filled(half * 2, NO_PLACE)
+    for from in 0..half {
+        let had_tree = old[from] != NO_PLACE && !s.nodes.is_empty() && s.nodes[old[from].to_u64()].in_tree
+        let lasts: [u32; 2] = [NO_PLACE, NO_PLACE]
+        let counts: [u32; 2] = [0, 0]
+        let i = old[from]
+        while i != NO_PLACE {
+            let after = s.next[i.to_u64()]
+            s.next[i.to_u64()] = NO_PLACE
+            let side: u64 = if bucket_of(s.places[i.to_u64()], half * 2) == from { 0 } else { 1 }
+            if lasts[side] == NO_PLACE { s.first[from + side * half] = i } else { s.next[lasts[side].to_u64()] = i }
+            lasts[side] = i
+            counts[side] += 1
+            i = after
+        }
+        if !had_tree { continue }
+        for side in 0..2u64 {
+            if counts[side] <= SMALL_TREE { s.drop_tree(from + side * half) } else if counts[1 - side] > 0 { s.make_tree(from + side * half) }
+        }
+    }
+}
+
+priv fn PosSet.has_tree(s: PosSet, bucket: u64) -> bool { !s.nodes.is_empty() && s.nodes[s.first[bucket].to_u64()].in_tree }
+
+priv fn PosSet.drop_tree(mut s: PosSet, bucket: u64) {
+    let i = s.first[bucket]
+    while i != NO_PLACE {
+        s.nodes[i.to_u64()] = TreeNode {}
+        i = s.next[i.to_u64()]
+    }
+}
+
+priv fn PosSet.make_tree(mut s: PosSet, bucket: u64) {
+    if s.nodes.is_empty() { s.nodes = Vec.filled(s.places.len(), TreeNode {}) }
+    let root = s.first[bucket]
+    s.nodes[root.to_u64()] = TreeNode { in_tree: true }
+    let i = s.next[root.to_u64()]
+    while i != NO_PLACE {
+        let _ = s.insert_node(root, i)
+        root = s.balance(root, i)
+        i = s.next[i.to_u64()]
+    }
+    s.move_to_front(bucket, root)
+}
+
+priv fn PosSet.move_to_front(mut s: PosSet, bucket: u64, root: u32) {
+    let i = s.first[bucket]
+    if i == root { return }
+    while s.next[i.to_u64()] != root { i = s.next[i.to_u64()] }
+    s.next[i.to_u64()] = s.next[root.to_u64()]
+    s.next[root.to_u64()] = s.first[bucket]
+    s.first[bucket] = root
+}
+
+/// Hangs a place under the one where it belongs, which is the answer.
+priv fn PosSet.insert_node(mut s: PosSet, root: u32, new: u32) -> u32 {
+    let hash = spread_hash(s.places[new.to_u64()])
+    let parent = root
+    loop {
+        // Places as close together as those of a feature have different hashes.
+        let side: u64 = if hash > spread_hash(s.places[parent.to_u64()]) { 1 } else { 0 }
+        let child = s.nodes[parent.to_u64()].children[side]
+        if child == NO_PLACE {
+            s.nodes[parent.to_u64()].children[side] = new
+            s.nodes[new.to_u64()] = TreeNode { in_tree: true, is_red: true, parent }
+            return parent
+        }
+        parent = child
+    }
+}
+
+/// Restores the rules of a red-black tree above a new place, and answers the root.
+priv fn PosSet.balance(mut s: PosSet, old_root: u32, new: u32) -> u32 {
+    let root = old_root
+    let x = new
+    loop {
+        let parent = s.nodes[x.to_u64()].parent
+        if parent == NO_PLACE {
+            s.nodes[x.to_u64()].is_red = false
+            return x
+        }
+        let above = s.nodes[parent.to_u64()].parent
+        if !s.nodes[parent.to_u64()].is_red || above == NO_PLACE { return root }
+        let side: u64 = if s.nodes[above.to_u64()].children[0] == parent { 0 } else { 1 }
+        let uncle = s.nodes[above.to_u64()].children[1 - side]
+        s.nodes[above.to_u64()].is_red = true
+        if uncle != NO_PLACE && s.nodes[uncle.to_u64()].is_red {
+            s.nodes[uncle.to_u64()].is_red = false
+            s.nodes[parent.to_u64()].is_red = false
+            x = above
+            continue
+        }
+        if s.nodes[parent.to_u64()].children[1 - side] == x {
+            root = s.rotate(root, parent, side)
+            x = parent
+        }
+        s.nodes[s.nodes[x.to_u64()].parent.to_u64()].is_red = false
+        root = s.rotate(root, above, 1 - side)
+    }
+}
+
+/// Moves a place down to one side, puts its child from the other side there instead, and answers the root.
+priv fn PosSet.rotate(mut s: PosSet, root: u32, down: u32, side: u64) -> u32 {
+    let up = s.nodes[down.to_u64()].children[1 - side]
+    let moved = s.nodes[up.to_u64()].children[side]
+    let above = s.nodes[down.to_u64()].parent
+    s.nodes[down.to_u64()].children[1 - side] = moved
+    if moved != NO_PLACE { s.nodes[moved.to_u64()].parent = down }
+    s.nodes[up.to_u64()].parent = above
+    s.nodes[up.to_u64()].children[side] = down
+    s.nodes[down.to_u64()].parent = up
+    if above == NO_PLACE {
+        s.nodes[up.to_u64()].is_red = false
+        return up
+    }
+    let at: u64 = if s.nodes[above.to_u64()].children[0] == down { 0 } else { 1 }
+    s.nodes[above.to_u64()].children[at] = up
+    root
+}
+
+pub fn PosSet.in_order(s: PosSet) -> Vec<world.BlockPos> {
+    let all: Vec<world.BlockPos> = []
+    all.reserve(s.places.len())
+    for start in s.first {
+        let i = start
+        while i != NO_PLACE {
+            all.push(s.places[i.to_u64()])
+            i = s.next[i.to_u64()]
+        }
+    }
+    all
+}
+
+/// From the lowest to the highest, and in Java's order where they are level.
+pub fn PosSet.from_below(s: PosSet) -> Vec<world.BlockPos> {
+    let all = s.in_order()
+    all.sort_by_key({ at => at.y })
+    all
+}
+
+priv fn bucket_of(at: world.BlockPos, buckets: u64) -> u64 { (spread_hash(at).to_i64() & (buckets - 1).to_i64()).to_u64() }
+
+/// The hash of a position as `HashMap` uses it.
+priv fn spread_hash(at: world.BlockPos) -> i32 {
+    let hash = ((at.y.to_i64() + at.z.to_i64() * 31) * 31 + at.x.to_i64() & 0xFFFFFFFF).to_u64()
+    let spread = (hash ^ hash >> 16).to_i64()
+    (if spread >= 2147483648 { spread - 4294967296 } else { spread }).to_i32()
+}
+
+priv fn shuffle<T>(mut items: Vec<T>, mut r: Random) {
+    let i = items.len()
+    while i > 1 {
+        items.swap(i - 1, r.next_below(i.to_i32()).to_u64())
+        i -= 1
+    }
+}

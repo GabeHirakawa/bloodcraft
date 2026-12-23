@@ -12,6 +12,8 @@ priv enum Content {
     Literal { text: str }
     /// The client looks `key` up in the player's language and fills in `args`.
     Translated { key: str, args: Vec<Text> }
+    /// Text in the packets' form, as items carry it.
+    Saved { tag: nbt.Tag }
 }
 
 priv struct Style {
@@ -35,6 +37,7 @@ pub enum Click {
 pub enum Hover {
     ShowText { text: Box<Text> }
     ShowEntity { kind: gamedata.EntityType, id: std.Uuid, name: Box<Text> }
+    ShowItem { stack: items.ItemStack }
 }
 
 @derive(Copy, Eq, Show, std.arena.Ordinal)
@@ -64,6 +67,11 @@ pub fn Text.literal(text: str) -> Text {
 /// Text that each player reads in their own language, such as `multiplayer.player.joined`.
 pub fn Text.translated(key: str, move args: Vec<Text> = []) -> Text {
     Text { content: .Translated { key: key.clone(), args }, style: Style.plain(), extra: [] }
+}
+
+/// Text that an item carries, such as its name.
+pub fn Text.saved(tag: nbt.Tag) -> Text {
+    Text { content: .Saved(tag.clone()), style: Style.plain(), extra: [] }
 }
 
 pub fn Text.with_color(move text: Text, color: Color) -> Text {
@@ -105,6 +113,7 @@ pub fn Text.plain(text: Text, english: (str, [str]) -> str) -> str {
             let words = [arg.plain(english) for arg in args]
             english(key, words)
         }
+        .Saved(tag) => plain_text(tag, 0),
     }
     for part in text.extra { out.push(part.plain(english)) }
     out
@@ -119,6 +128,25 @@ priv fn Style.is_plain(style: Style) -> bool {
         && style.hover is .None && style.insertion is .None
 }
 
+/// The words of a saved text, without what clients would translate.
+priv fn plain_text(tag: nbt.Tag, depth: u32) -> str {
+    let out: str = ""
+    if depth > MAX_DEPTH { return out }
+    match tag {
+        .String(text) => out.push(text),
+        .List(parts) => for part in parts { out.push(plain_text(part, depth + 1)) },
+        .Compound(saved) => {
+            if saved.get_str_view("text") is .Some(text) { out.push(text) }
+            for part in saved.get_list_view("extra") ?? [] { out.push(plain_text(part, depth + 1)) }
+        }
+        _ => (),
+    }
+    out
+}
+
+/// Texts nested deeper than this are cut short on the console.
+priv const MAX_DEPTH: u32 = 16
+
 /// `text` followed by `next`.
 pub fn Text.then(move text: Text, move next: Text) -> Text {
     text.extra.push(next)
@@ -130,6 +158,7 @@ pub fn Text.to_nbt(text: Text) -> nbt.Tag {
     if text.style.is_plain() && text.extra.is_empty() && text.content is .Literal(plain) {
         return .String(plain.clone())
     }
+    if text.style.is_plain() && text.extra.is_empty() && text.content is .Saved(tag) { return tag.clone() }
     .Compound(text.to_compound())
 }
 
@@ -140,6 +169,10 @@ priv fn Text.to_compound(text: Text) -> nbt.Compound {
         .Translated { key, args } => {
             out.push("translate", .String(key.clone()))
             if !args.is_empty() { out.push("with", .List([arg.to_nbt() for arg in args])) }
+        }
+        .Saved(tag) => {
+            out.push("text", .String(""))
+            out.push("extra", .List([tag.clone()]))
         }
     }
     text.style.push_nbt(mut out)
@@ -182,6 +215,13 @@ priv fn Style.push_nbt(style: Style, mut out: nbt.Compound) {
                 ]))
                 event.push("name", name.view().to_nbt())
             }
+            .ShowItem(stack) => {
+                event.push("action", .String("show_item"))
+                for entry in stack.to_nbt().entries_view() {
+                    if entry.name == "count" && stack.count == 1 { continue }
+                    event.push(entry.name.clone(), entry.tag.clone())
+                }
+            }
         }
         out.push("hover_event", .Compound(event))
     }
@@ -202,6 +242,11 @@ pub fn Text.push_json(text: Text, mut out: std.bytes.Bytes) {
                 out.push_str(",\"with\":")
                 push_json_list(args, mut out)
             }
+        }
+        // Names of items reach neither the server list nor a refusal.
+        .Saved(tag) => {
+            out.push_str("\"text\":")
+            std.json.push_str(mut out, plain_text(tag, 0))
         }
     }
     if text.style.color is .Some(color) {

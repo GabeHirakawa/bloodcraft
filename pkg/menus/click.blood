@@ -1,6 +1,13 @@
 /// The rules of clicking, which clients also follow so that they need not wait for the server.
 namespace menus
 
+priv const FUEL_SLOT: u64 = 1
+priv const FURNACE_RESULT: u64 = 2
+priv const REAGENT_SLOT: u64 = 3
+priv const POWDER_SLOT: u64 = 4
+/// What brewing stands burn.
+pub const BREWING_FUEL: gamedata.Item = gamedata.item.BLAZE_POWDER
+
 /// A window and its player's slots side by side, for the length of a click.
 priv struct Table {
     kind: MenuKind
@@ -50,10 +57,11 @@ priv fn Table.is_result(table: Table, slot: u64) -> bool {
 }
 
 /// The cells of the crafting grid as a range of `all`, and its width.
-priv fn Table.grid(table: Table) -> (u64, u64, u64) {
+priv fn Table.grid(table: Table) -> Option<(u64, u64, u64)> {
     match table.kind {
-        .Inventory => (GRID_START, GRID_END, 2),
-        .Crafting => (1, 10, 3),
+        .Inventory => .Some((GRID_START, GRID_END, 2)),
+        .Crafting => .Some((1, 10, 3)),
+        .Storage(_) | .ShulkerBox | .Furnace(_) | .BrewingStand => .None,
     }
 }
 
@@ -72,7 +80,33 @@ priv fn Table.armor_of(table: Table, slot: u64) -> Option<gamedata.EquipmentSlot
 priv fn Table.may_place(table: Table, slot: u64, stack: items.ItemStack) -> bool {
     if table.is_result(slot) { return false }
     if table.armor_of(slot) is .Some(part) { return stack.item.equipment_slot() == .Some(part) }
-    true
+    if slot >= table.own { return true }
+    match table.kind {
+        .ShulkerBox => !is_shulker_box(stack.item),
+        .Furnace(_) => slot == 0 || slot == FUEL_SLOT && (is_fuel(stack.item) || stack.item == gamedata.item.BUCKET),
+        .BrewingStand => match slot {
+            REAGENT_SLOT => gamedata.is_brewing_reagent(stack.item),
+            POWDER_SLOT => stack.item == BREWING_FUEL,
+            _ => is_bottle(stack.item),
+        },
+        _ => true,
+    }
+}
+
+priv fn is_fuel(item: gamedata.Item) -> bool { item.burn_ticks() > 0 }
+
+/// Whether it goes in the lower slots of a brewing stand.
+priv fn is_bottle(item: gamedata.Item) -> bool {
+    match gamedata.registry.ITEM.tag("minecraft:brewing_potion_inputs") {
+        .Some(tag) => tag.contains(item.id),
+        .None => false,
+    }
+}
+
+/// Shulker boxes do not go into each other.
+pub fn is_shulker_box(item: gamedata.Item) -> bool {
+    let .Some(block) = item.block() else { return false }
+    block.block_entity() == .Some(gamedata.block_entity.SHULKER_BOX)
 }
 
 priv fn Table.may_take(table: Table, slot: u64) -> bool {
@@ -83,7 +117,12 @@ priv fn Table.may_take(table: Table, slot: u64) -> bool {
 
 /// How many of these the slot holds at most.
 priv fn Table.limit(table: Table, slot: u64, stack: items.ItemStack) -> u8 {
-    if table.armor_of(slot) is .Some(_) { 1 } else { stack.max_stack() }
+    let single = match table.kind {
+        .Furnace(_) => slot == FUEL_SLOT && stack.item == gamedata.item.BUCKET,
+        .BrewingStand => slot < REAGENT_SLOT,
+        _ => table.armor_of(slot) is .Some(_),
+    }
+    if single { 1 } else { stack.max_stack() }
 }
 
 priv fn Table.count(table: Table, slot: u64) -> u8 {
@@ -97,13 +136,13 @@ priv fn Table.holds(table: Table, slot: u64, stack: items.ItemStack) -> bool {
 
 /// Works out what the grid makes now.
 priv fn Table.refresh(mut table: Table) {
-    let (from_, to, width) = table.grid()
+    let .Some((from_, to, width)) = table.grid() else { return }
     table.all[RESULT_SLOT] = made_by(table.all.view_of()[from_..to], width)
 }
 
 /// What follows when a player takes from a slot: a crafted item uses up its ingredients.
 priv fn Table.taken_from(mut table: Table, slot: u64) {
-    let (from_, to, width) = table.grid()
+    let .Some((from_, to, width)) = table.grid() else { return }
     if table.is_result(slot) {
         if craft(table.all.view_of()[from_..to], width) is .Some(crafted) {
             let recipe = crafted.recipe
@@ -126,10 +165,11 @@ priv fn Table.store(mut table: Table, move stack: items.ItemStack) {
 /// `room` more.
 priv fn Table.take(mut table: Table, slot: u64, count: u8, room: u8) -> Option<items.ItemStack> {
     let at = table.at(slot)
-    if !table.may_take(slot) || table.count(slot) == 0 { return .None }
-    // Results come whole or not at all.
+    if !table.may_take(slot) { return .None }
+    let .Some(stack) = table.all[at] else { return .None }
+    // What cannot go back has to come at once.
+    if room < stack.count && !table.may_place(slot, stack) { return .None }
     if table.is_result(slot) {
-        if room < table.count(slot) { return .None }
         let whole = table.all[at].take()
         table.taken_from(slot)
         return whole
@@ -238,6 +278,7 @@ priv fn Table.quick_move(mut table: Table, slot: u64) {
             return
         }
         let before = stack.count
+        let powder = if table.kind is .BrewingStand { table.count(POWDER_SLOT) } else { 0 }
         let left = table.move_from(slot, stack.clone())
         let after = if left is .Some(rest) { rest.count } else { 0 }
         if after == before {
@@ -251,6 +292,8 @@ priv fn Table.quick_move(mut table: Table, slot: u64) {
             table.all[at] = left
         }
         table.taken_from(slot)
+        // Blaze powder that was enough to fill up the fuel does not go on to the potions.
+        if table.kind is .BrewingStand && slot >= table.own && table.count(POWDER_SLOT) != powder { return }
     }
 }
 
@@ -276,12 +319,45 @@ priv fn Table.move_from(mut table: Table, slot: u64, move stack: items.ItemStack
             let left = table.spread(stack, 1, 10, false)
             let .Some(rest) = left else { return .None }
             if rest.count != count { return .Some(rest.clone()) }
-            if slot < 37 {
-                table.spread(rest.clone(), 37, 46, false)
+            table.between_rows(slot, rest.clone())
+        }
+        .Storage(_) | .ShulkerBox => {
+            if slot < table.own {
+                table.spread(stack, table.own, table.own + SHARED_SLOTS, true)
             } else {
-                table.spread(rest.clone(), 10, 37, false)
+                table.spread(stack, 0, table.own, false)
             }
         }
+        .Furnace(recipes) => {
+            if slot < table.own { return table.spread(stack, 3, 39, slot == FURNACE_RESULT) }
+            if cooking_recipe(recipes, stack.item) is .Some(_) { return table.spread(stack, 0, 1, false) }
+            if is_fuel(stack.item) { return table.spread(stack, FUEL_SLOT, FUEL_SLOT + 1, false) }
+            table.between_rows(slot, stack)
+        }
+        .BrewingStand => {
+            if slot < table.own { return table.spread(stack, 5, 41, true) }
+            let count = stack.count
+            if stack.item == BREWING_FUEL {
+                let left = table.spread(stack.clone(), POWDER_SLOT, POWDER_SLOT + 1, false)
+                let rest: u8 = if left is .Some(some) { some.count } else { 0 }
+                if rest != count { return left }
+            }
+            if gamedata.is_brewing_reagent(stack.item) {
+                return table.spread(stack, REAGENT_SLOT, REAGENT_SLOT + 1, false)
+            }
+            if is_bottle(stack.item) { return table.spread(stack, 0, REAGENT_SLOT, false) }
+            table.between_rows(slot, stack)
+        }
+    }
+}
+
+/// From the hotbar to the rows above it, or back.
+priv fn Table.between_rows(mut table: Table, slot: u64, move stack: items.ItemStack) -> Option<items.ItemStack> {
+    let hotbar = table.own + 27
+    if slot < hotbar {
+        table.spread(stack, hotbar, hotbar + 9, false)
+    } else {
+        table.spread(stack, table.own, hotbar, false)
     }
 }
 

@@ -23,6 +23,8 @@ entry when the pinned compiler no longer needs it.
 - `std.crypto` has no AES block or stream cipher, only AES-GCM, and the intrinsic behind it is for the
   standard library alone. `pkg/protocol/cipher.blood` has the AES-CFB8 that Minecraft needs, at about
   25 MB/s on one core.
+- A pattern cannot name a `str` constant; compare in a guard, as `_ if name == OPS_FILE` does.
+- `std.os.peer_addr` only knows IPv4. A player who joins over IPv6 has no address that a ban could name.
 - A pattern cannot bind a mutable view into an `Option`. `take` the value, change it and put it back.
 - Two traits in the workspace with a method of the same name make a dot call on a generic value ambiguous
   (`dot_call`), even in a package that does not depend on both. Give trait methods names of their own:
@@ -30,3 +32,6 @@ entry when the pinned compiler no longer needs it.
 - A `fork` cannot capture a struct that holds a `Mutex` (`worker_violation`), not even with an
   `impl std.Shareable`. It can capture the `Mutex` itself or a `Vec` of them, so the pool of
   `pkg/terrain` is a plain `Vec<std.sync.Mutex<PoolSlot>>`.
+- `std.f64.sin` and `cos` often differ from Java's in the last bit (about 38% of results), which moves
+  whole icebergs. `pkg/terrain/exact_trig.blood` rounds correctly, as Java nearly always does. Use it
+  where vanilla calls `Math.sin` or `Math.cos` and the result decides a block.

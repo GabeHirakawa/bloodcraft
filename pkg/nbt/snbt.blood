@@ -1,0 +1,366 @@
+/// NBT as commands spell it, such as `{Tags:["a"],Health:5f}`.
+namespace nbt
+
+/// Why a text is no value. `key` is the translation that clients show, and `at` the byte it is about.
+@derive(Eq, Show)
+pub struct SyntaxError { pub key: str, pub args: Vec<str>, pub at: u64 }
+
+priv struct Scanner { text: std.bytes.Bytes, at: u64 }
+
+/// Reads the value that starts at byte `at`, and answers where it ends.
+pub fn read_snbt(text: str, at: u64 = 0) -> (Tag, u64) fails { SyntaxError }
+    requires at <= text.len()
+{
+    let s = Scanner { text: std.bytes.Bytes.new(), at }
+    s.text.push_str(text)
+    let tag = s.value(0)?
+    (tag, s.at)
+}
+
+/// The byte `ahead` of the next one, or 0 past the end, which no value holds outside quotes.
+priv fn Scanner.peek(s: Scanner, ahead: u64 = 0) -> u8 {
+    let bytes = s.text.view_of()
+    if s.at + ahead < bytes.len { bytes[s.at + ahead] } else { 0 }
+}
+
+priv fn Scanner.is_done(s: Scanner) -> bool { s.at >= s.text.len() }
+
+priv fn Scanner.eat(mut s: Scanner, wanted: u8) -> bool {
+    if s.is_done() || s.peek() != wanted { return false }
+    s.at += 1
+    true
+}
+
+priv fn Scanner.skip_space(mut s: Scanner) {
+    while !s.is_done() && is_space(s.peek()) { s.at += 1 }
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn Scanner.error(s: Scanner, key: str, move args: Vec<str> = []) -> SyntaxError {
+    SyntaxError { key: "snbt.parser.$key", args: move args, at: s.at }
+}
+
+priv fn Scanner.expect(mut s: Scanner, wanted: u8) fails { SyntaxError } {
+    s.skip_space()
+    if s.eat(wanted) { return }
+    fail SyntaxError { key: "argument.literal.incorrect", args: [std.text.from_utf8_lossy([wanted])], at: s.at }
+}
+
+priv fn Scanner.value(mut s: Scanner, depth: u64) -> Tag fails { SyntaxError } {
+    if depth > MAX_DEPTH { fail s.error("too_deep") }
+    s.skip_space()
+    match s.peek() {
+        '{' => .Compound(s.compound(depth)?),
+        '[' => s.list(depth)?,
+        '"' | '\'' => .String(s.quoted()?),
+        c if starts_number(c) => s.number()?.0,
+        _ => s.word_or_operation(depth)?,
+    }
+}
+
+priv fn starts_number(c: u8) -> bool { is_digit(c) || c == '+' || c == '-' || c == '.' }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word(c: u8) -> bool {
+    starts_number(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+}
+
+priv fn Scanner.slice(s: Scanner, start: u64) -> str { std.text.from_utf8_lossy(s.text.view_of()[start..s.at]) }
+
+priv fn Scanner.word(mut s: Scanner) -> str fails { SyntaxError } {
+    let start = s.at
+    while is_word(s.peek()) { s.at += 1 }
+    if s.at == start { fail s.error("expected_unquoted_string") }
+    s.slice(start)
+}
+
+/// `true`, `hello`, or `bool(1)` and `uuid("...")`, which give a value of another type.
+priv fn Scanner.word_or_operation(mut s: Scanner, depth: u64) -> Tag fails { SyntaxError } {
+    let start = s.at
+    let word = s.word()?
+    if s.peek() != '(' {
+        let folded = std.text.ascii_lower_str(word)
+        return if folded == "true" || folded == "false" { Tag.from_bool(folded == "true") } else { .String(word) }
+    }
+    s.at += 1
+    let given: Vec<Tag> = []
+    s.skip_space()
+    while !s.eat(')') {
+        if !given.is_empty() { s.expect(',')? }
+        given.push(s.value(depth + 1)?)
+        s.skip_space()
+        if s.is_done() { s.expect(')')? }
+    }
+    if given.len() == 1 && word == "bool" {
+        if given[0].as_f64() is .Some(number) { return Tag.from_bool(number != 0.0) }
+        fail s.error("expected_number_or_boolean")
+    }
+    if given.len() == 1 && word == "uuid" {
+        let id: Option<std.Uuid> = if given[0].as_str_view() is .Some(text) { try std.Uuid.parse(text) } else { .None }
+        let .Some(id) = id else { fail s.error("expected_string_uuid") }
+        return .IntArray([
+            (id.hi >> 32).to_u32().to_i32(), (id.hi & 0xFFFF_FFFF).to_u32().to_i32()
+            (id.lo >> 32).to_u32().to_i32(), (id.lo & 0xFFFF_FFFF).to_u32().to_i32()
+        ])
+    }
+    fail SyntaxError { key: "snbt.parser.no_such_operation", args: ["$word/${given.len()}"], at: start }
+}
+
+priv fn Scanner.compound(mut s: Scanner, depth: u64) -> Compound fails { SyntaxError } {
+    s.expect('{')?
+    let out = Compound.new()
+    loop {
+        s.skip_space()
+        if s.eat('}') { return out }
+        let start = s.at
+        let name = if s.peek() == '"' || s.peek() == '\'' { s.quoted()? } else { s.word()? }
+        if name.is_empty() {
+            s.at = start
+            fail s.error("empty_key")
+        }
+        s.expect(':')?
+        out.insert(name, s.value(depth + 1)?)
+        s.skip_space()
+        if !s.eat(',') {
+            if s.eat('}') { return out }
+            s.expect(',')?
+        }
+    }
+}
+
+priv fn Scanner.list(mut s: Scanner, depth: u64) -> Tag fails { SyntaxError } {
+    s.expect('[')?
+    s.skip_space()
+    let kind = s.peek()
+    if (kind == 'B' || kind == 'I' || kind == 'L') && s.peek(1) == ';' {
+        s.at += 2
+        return s.array(kind)?
+    }
+    let out: Vec<Tag> = []
+    loop {
+        s.skip_space()
+        if s.eat(']') { return .List(out) }
+        out.push(s.value(depth + 1)?)
+        s.skip_space()
+        if !s.eat(',') {
+            s.expect(']')?
+            return .List(out)
+        }
+    }
+}
+
+/// The numbers of `[I;1,2]`. A smaller type fits a larger array, and a number that names no type fits any.
+priv fn Scanner.array(mut s: Scanner, kind: u8) -> Tag fails { SyntaxError } {
+    let found: Vec<i64> = []
+    loop {
+        s.skip_space()
+        if s.eat(']') { break }
+        if !starts_number(s.peek()) { fail s.error("expected_integer_type") }
+        let (tag, is_typed) = s.number()?
+        let most = match kind {
+            'B' => std.i8.MAX.to_i64(),
+            'I' => std.i32.MAX.to_i64(),
+            _ => std.i64.MAX,
+        }
+        let fits = match tag {
+            .Byte(_) => true,
+            .Short(_) => kind != 'B',
+            .Int(_) => kind != 'B' || !is_typed,
+            .Long(_) => kind == 'L',
+            _ => false,
+        }
+        let .Some(number) = tag.as_i64() else { fail s.error("invalid_array_element_type") }
+        if !fits { fail s.error("invalid_array_element_type") }
+        if number > most || number < -most - 1 { fail s.error("number_parse_failure", ["$number"]) }
+        found.push(number)
+        s.skip_space()
+        if !s.eat(',') {
+            s.expect(']')?
+            break
+        }
+    }
+    match kind {
+        'B' => .ByteArray([(number & 0xFF).to_u8() for number in found]),
+        'I' => .IntArray([number.to_i32() for number in found]),
+        _ => .LongArray(found),
+    }
+}
+
+/// Digits with `_` between them, which are left out.
+priv fn Scanner.digits(mut s: Scanner, allowed: (u8) -> bool) -> str fails { SyntaxError } {
+    let out: Vec<u8> = []
+    let last: u8 = 0
+    while allowed(s.peek()) || !out.is_empty() && s.peek() == '_' {
+        last = s.peek()
+        if last != '_' { out.push(last) }
+        s.at += 1
+    }
+    if last == '_' { fail s.error("underscore_not_allowed") }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A number, and whether it names its type.
+priv fn Scanner.number(mut s: Scanner) -> (Tag, bool) fails { SyntaxError } {
+    let minus = s.peek() == '-'
+    if minus || s.peek() == '+' { s.at += 1 }
+    if s.peek() == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') {
+        s.at += 2
+        let digits = s.digits({ c => is_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' })?
+        if digits.is_empty() { fail s.error("expected_hex_numeral") }
+        return s.whole(digits, 16, minus)?
+    }
+    // `0b` alone is the byte 0.
+    if s.peek() == '0' && (s.peek(1) == 'b' || s.peek(1) == 'B') && (s.peek(2) == '0' || s.peek(2) == '1') {
+        s.at += 2
+        let digits = s.digits({ c => c == '0' || c == '1' })?
+        return s.whole(digits, 2, minus)?
+    }
+    let start = s.at
+    let digits = s.digits({ c => is_digit(c) })?
+    let is_fraction = s.peek() == '.'
+    let written = digits.clone()
+    if is_fraction {
+        s.at += 1
+        let after = s.digits({ c => is_digit(c) })?
+        if digits.is_empty() && after.is_empty() {
+            s.at = start
+            fail s.error("expected_decimal_numeral")
+        }
+        written = "${if digits.is_empty() { "0" } else { digits.clone() }}.${if after.is_empty() { "0" } else { after }}"
+    } else if digits.is_empty() {
+        fail s.error("expected_decimal_numeral")
+    }
+    if s.peek() == 'e' || s.peek() == 'E' {
+        let signed: u64 = if s.peek(1) == '+' || s.peek(1) == '-' { 1 } else { 0 }
+        if is_digit(s.peek(1 + signed)) {
+            written.push(if s.peek(1) == '-' { "e-" } else { "e" })
+            s.at += 1 + signed
+            written.push(s.digits({ c => is_digit(c) })?)
+            is_fraction = true
+        }
+    }
+    let suffix = s.peek()
+    let single = suffix == 'f' || suffix == 'F'
+    let double = suffix == 'd' || suffix == 'D'
+    if !is_fraction && !single && !double {
+        if digits.len() > 1 && digits.starts_with("0") { fail s.error("leading_zero_not_allowed") }
+        return s.whole(digits, 10, minus)?
+    }
+    if single || double { s.at += 1 }
+    let signed_text = if minus { "-$written" } else { written }
+    let number = std.num.parse_f64(signed_text) catch { std.Malformed { .. } => fail s.error("expected_float_type") }
+    let tag: Tag = if single { .Float(number.to_f32()) } else { .Double(number) }
+    if tag is .Float(small) && small.is_infinite() || number.is_infinite() { fail s.error("infinity_not_allowed") }
+    (tag, single || double)
+}
+
+/// Gives digits their type. Hexadecimal and binary ones spell the bits, so `0xFFub` is -1.
+priv fn Scanner.whole(mut s: Scanner, digits: str, radix: u8, minus: bool) -> (Tag, bool) fails { SyntaxError } {
+    let is_signed = radix == 10
+    let sign = s.peek()
+    let has_sign = (sign == 'u' || sign == 'U' || sign == 's' || sign == 'S') && is_type(s.peek(1))
+    if has_sign {
+        is_signed = sign == 's' || sign == 'S'
+        s.at += 1
+    }
+    let is_typed = is_type(s.peek())
+    let bits: u32 = 32
+    if is_typed {
+        bits = match s.peek() {
+            'b' | 'B' => 8,
+            's' | 'S' => 16,
+            'l' | 'L' => 64,
+            _ => 32,
+        }
+        s.at += 1
+    }
+    if minus && !is_signed { fail s.error("expected_non_negative_number") }
+    let size = std.num.parse_u64_radix(digits, radix) catch {
+        std.Malformed { .. } | std.Overflow => fail s.error("number_parse_failure", [digits.clone()])
+    }
+    // One more fits below zero than above.
+    let one: u64 = 1
+    let half = one << (bits - 1).to_u64()
+    let most = if !is_signed { half - 1 + half } else if minus { half } else { half - 1 }
+    if size > most { fail s.error("number_parse_failure", [digits.clone()]) }
+    let number = if minus { (one - 1).wrapping_sub(size).cast_signed() } else { size.cast_signed() }
+    let tag: Tag = match bits {
+        8 => .Byte(wrap(number, 0x100).to_i8()),
+        16 => .Short(wrap(number, 0x1_0000).to_i16()),
+        32 => .Int(wrap(number, 0x1_0000_0000).to_i32()),
+        _ => .Long(number),
+    }
+    (tag, is_typed)
+}
+
+/// The signed number whose bits are the lowest ones of `number`, of which there are `size` patterns.
+priv fn wrap(number: i64, size: i64) -> i64 {
+    let low = number & (size - 1)
+    if low >= size / 2 { low - size } else { low }
+}
+
+priv fn is_type(c: u8) -> bool {
+    match c {
+        'b' | 'B' | 's' | 'S' | 'i' | 'I' | 'l' | 'L' => true,
+        _ => false,
+    }
+}
+
+priv fn Scanner.quoted(mut s: Scanner) -> str fails { SyntaxError } {
+    let quote = s.peek()
+    s.at += 1
+    let out: Vec<u8> = []
+    loop {
+        if s.is_done() { fail s.error("invalid_string_contents") }
+        let c = s.peek()
+        s.at += 1
+        if c == quote { return std.text.from_utf8_lossy(out) }
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        let escape = s.peek()
+        s.at += 1
+        match escape {
+            'b' => out.push(8),
+            's' => out.push(' '),
+            't' => out.push('\t'),
+            'n' => out.push('\n'),
+            'f' => out.push(12),
+            'r' => out.push('\r'),
+            '\\' | '\'' | '"' => out.push(escape),
+            'x' => s.scalar(2, mut out)?,
+            'u' => s.scalar(4, mut out)?,
+            'U' => s.scalar(8, mut out)?,
+            // `\N{Snowman}` would need the names of all characters.
+            'N' => fail s.error("invalid_character_name"),
+            _ => {
+                s.at -= 1
+                fail s.error("invalid_string_contents")
+            }
+        }
+    }
+}
+
+/// A character by its number, with exactly `count` hexadecimal digits.
+priv fn Scanner.scalar(mut s: Scanner, count: u64, mut out: Vec<u8>) fails { SyntaxError } {
+    let code: u32 = 0
+    for _ in 0..count {
+        let c = s.peek()
+        let digit: u8 = match c {
+            c if is_digit(c) => c - '0',
+            c if c >= 'a' && c <= 'f' => c - 'a' + 10,
+            c if c >= 'A' && c <= 'F' => c - 'A' + 10,
+            _ => fail s.error("expected_hex_escape", ["$count"]),
+        }
+        if code > 0x0FFF_FFFF { fail s.error("invalid_codepoint", ["$code"]) }
+        code = code << 4 | digit.to_u32()
+        s.at += 1
+    }
+    if code > 0x10FFFF || code >= 0xD800 && code < 0xE000 { fail s.error("invalid_codepoint", ["$code"]) }
+    let one = ""
+    std.text.push_scalar(mut one, code)
+    out.append_copy(std.bytes.of_str(one))
+}

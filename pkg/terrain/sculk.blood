@@ -1,0 +1,222 @@
+/// Sculk that spreads from a point, as it does from a catalyst, but all at once.
+namespace terrain
+
+pub struct SculkPatch { charges: i32, amount: i32, steps: i32, growth_rounds: i32, spread_rounds: i32 }
+
+/// How far charges go from where they start.
+const SCULK_REACH: i32 = 12
+/// One in this many charges in sculk does something other than move on.
+const SCULK_DECAY: i32 = 5
+/// What it costs to grow a sensor or a shrieker.
+const GROWTH_COST: i32 = 50
+
+/// A charge that wanders over sculk and turns blocks into more of it.
+priv struct Charge {
+    at: world.BlockPos
+    left: i32
+    /// Skips the next step.
+    rests: bool = false
+    /// Whether it can still leave sculk for one step.
+    is_fresh: bool = true
+    /// The sides that sculk veins covered where it was last, unless it was in no sculk yet.
+    sides: Option<Vec<world.Face>> = .None
+}
+
+priv fn place_sculk(p: SculkPatch, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    if !can_sculk_start(land, at) { return false }
+    for round in 0..p.growth_rounds + p.spread_rounds {
+        let charges: Vec<Charge> = [Charge { at, left: p.amount } for _ in 0..p.charges]
+        for _ in 0..p.steps {
+            for i in 0..charges.len() { step_charge(mut charges[i], mut land, mut r, at, round < p.spread_rounds) }
+            charges.retain({ charge => charge.left > 0 })
+        }
+    }
+    true
+}
+
+priv fn can_sculk_start(land: Region, at: world.BlockPos) -> bool {
+    if is_sculk(land.block(at)) { return true }
+    if !land.is_air(at) && !land.is_still_water(at) { return false }
+    world.FACES.any({ face => gamedata.facts(world.BlockState { id: land.block(at.neighbor(face)) }).has(.FullCube) })
+}
+
+/// The blocks that charges move through.
+priv fn is_sculk(state: u16) -> bool { is_same_block(state, gamedata.state.SCULK.id) || is_same_block(state, gamedata.state.SCULK_VEIN.id) }
+
+priv fn step_charge(mut c: Charge, mut land: Region, mut r: Random, start: world.BlockPos, spreads: bool) {
+    if c.rests {
+        c.rests = false
+        return
+    }
+    let here = land.block(c.at)
+    if spreads && spread_veins(c, mut land, here) && !is_same_block(here, gamedata.state.SCULK.id) { here = land.block(c.at) }
+    c.left = if is_same_block(here, gamedata.state.SCULK.id) {
+        use_in_sculk(c, mut land, mut r, start)
+    } else if is_same_block(here, gamedata.state.SCULK_VEIN.id) {
+        use_in_vein(c, mut land, mut r, spreads)
+    } else if c.is_fresh { c.left } else { 0 }
+    let next: Option<world.BlockPos> = if c.left > 0 { next_place(land, mut r, c.at, start) } else { .None }
+    clear_vein(mut land, c.at, here)
+    let .Some(to) = next else {
+        c.left = 0
+        return
+    }
+    c.at = to
+    c.sides = .Some(vein_sides(land.block(to)))
+    c.is_fresh = is_sculk(here)
+    c.rests = true
+}
+
+priv fn vein_sides(state: u16) -> Vec<world.Face> {
+    if !is_same_block(state, gamedata.state.SCULK_VEIN.id) { return [] }
+    [face for face in world.FACES if blocks.is_on(world.BlockState { id: state }, blocks.side_prop(face))]
+}
+
+/// Lets veins grow from where a charge is.
+priv fn spread_veins(c: Charge, mut land: Region, here: u16) -> bool {
+    if !is_sculk(here) {
+        let .Some(sides) = c.sides else { return spread_all(here, mut land, c.at, true) }
+        if !sides.is_empty() { return regrow_vein(mut land, c.at, here, sides) }
+    }
+    spread_all(here, mut land, c.at, false)
+}
+
+/// Veins grow in all directions from a block, or only `inside` its own space.
+priv fn spread_all(from: u16, mut land: Region, at: world.BlockPos, inside: bool) -> bool {
+    let state = world.BlockState { id: from }
+    let is_vein = is_same_block(from, gamedata.state.SCULK_VEIN.id)
+    let any = false
+    for side in world.FACES {
+        if is_vein && !blocks.is_on(state, blocks.side_prop(side)) { continue }
+        for way in world.FACES {
+            if is_vein && blocks.is_on(state, blocks.side_prop(way)) { continue }
+            if cover_next(gamedata.block.SCULK_VEIN, mut land, at, side, way, inside) { any = true }
+        }
+    }
+    any
+}
+
+priv fn regrow_vein(mut land: Region, at: world.BlockPos, here: u16, sides: Vec<world.Face>) -> bool {
+    if !land.is_air(at) && !land.is_still_water(at) { return false }
+    let vein = gamedata.state.SCULK_VEIN
+    let any = false
+    for side in sides {
+        if !land.covers(at.neighbor(side), side.opposite()) { continue }
+        vein = blocks.with_on(vein, blocks.side_prop(side), true)
+        any = true
+    }
+    if any { land.set(at, blocks.with_on(vein, .Waterlogged, !gamedata.facts(world.BlockState { id: here }).has(.Air)).id) }
+    any
+}
+
+/// Takes away the sides of a vein that lie on sculk.
+priv fn clear_vein(mut land: Region, at: world.BlockPos, here: u16) {
+    if !is_same_block(here, gamedata.state.SCULK_VEIN.id) { return }
+    let vein = world.BlockState { id: here }
+    for face in world.FACES {
+        if land.has_block(at.neighbor(face), gamedata.block.SCULK) { vein = blocks.with_on(vein, blocks.side_prop(face), false) }
+    }
+    if vein_sides(vein.id).is_empty() {
+        let has_water = gamedata.facts(world.BlockState { id: land.block(at) }).fluid != gamedata.fluid.EMPTY.to_u8()
+        vein = if has_water { gamedata.state.WATER } else { gamedata.state.AIR }
+    }
+    land.set(at, vein.id)
+}
+
+/// Turns the block behind a vein into sculk, or loses half of the charge now and then.
+priv fn use_in_vein(c: Charge, mut land: Region, mut r: Random, spreads: bool) -> i32 {
+    if spreads && place_sculk_behind(mut land, mut r, c.at) { return c.left - 1 }
+    if r.next_below(SCULK_DECAY) == 0 { (c.left.to_f32() * 0.5).floor().to_i32() } else { c.left }
+}
+
+priv fn place_sculk_behind(mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let vein = land.block(at)
+    let ways: Vec<world.Face> = []
+    for face in world.FACES { ways.push(face) }
+    shuffle(mut ways, mut r)
+    for way in ways {
+        if !blocks.is_on(world.BlockState { id: vein }, blocks.side_prop(way)) { continue }
+        let behind = at.neighbor(way)
+        if !gamedata.block_tag.SCULK_REPLACEABLE_WORLD_GEN.contains(gamedata.block_of(world.BlockState { id: land.block(behind) }).id) { continue }
+        land.set(behind, gamedata.state.SCULK.id)
+        let _ = spread_all(gamedata.state.SCULK.id, mut land, behind, false)
+        for face in world.FACES {
+            if face == way.opposite() { continue }
+            let beside = behind.neighbor(face)
+            let there = land.block(beside)
+            clear_vein(mut land, beside, there)
+        }
+        return true
+    }
+    false
+}
+
+/// Grows something on the sculk, or loses some charge.
+priv fn use_in_sculk(c: Charge, mut land: Region, mut r: Random, start: world.BlockPos) -> i32 {
+    if r.next_below(SCULK_DECAY) != 0 { return c.left }
+    let is_near = c.at == start
+    if !is_near && has_growth_room(land, c.at) {
+        if r.next_below(GROWTH_COST) < c.left {
+            let above = c.at.neighbor(.Up)
+            let growth = if r.next_below(11) == 0 { with_value(gamedata.state.SCULK_SHRIEKER, "can_summon", "true") } else { gamedata.state.SCULK_SENSOR }
+            land.set(above, blocks.with_on(growth, .Waterlogged, !land.is_air(above)).id)
+        }
+        return std.num.max(0, c.left - GROWTH_COST)
+    }
+    if r.next_below(10) != 0 { return c.left }
+    if is_near { return c.left - 1 }
+    let (x, y, z) = ((c.at.x - start.x).to_f64(), (c.at.y - start.y).to_f64(), (c.at.z - start.z).to_f64())
+    let beyond = (x * x + y * y + z * z).sqrt().to_f32() - 1.0
+    c.left - std.num.max(1, (c.left.to_f32() * std.num.min(1.0f32, beyond * beyond / 529.0) * 0.5).to_i32())
+}
+
+priv fn has_growth_room(land: Region, at: world.BlockPos) -> bool {
+    let above = at.neighbor(.Up)
+    if !land.is_air(above) && !land.is_still_water(above) { return false }
+    let others: u32 = 0
+    for x in -4..5i32 {
+        for y in 0..3i32 {
+            for z in -4..5i32 {
+                let there = gamedata.block_of(world.BlockState { id: land.block(moved(at, x, y, z)) })
+                if gamedata.block_tag.SCULK_GROWTH_INHIBITORS.contains(there.id) { others += 1 }
+            }
+        }
+    }
+    others <= 2
+}
+
+/// Sculk nearby that a charge can move to: the first vein on something that can still become sculk, or
+/// else the last one tried.
+priv fn next_place(land: Region, mut r: Random, at: world.BlockPos, start: world.BlockPos) -> Option<world.BlockPos> {
+    let near: Vec<world.BlockPos> = []
+    for z in -1..2i32 {
+        for y in -1..2i32 {
+            for x in -1..2i32 {
+                if (x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0) { near.push(moved(at, x, y, z)) }
+            }
+        }
+    }
+    shuffle(mut near, mut r)
+    let found: Option<world.BlockPos> = .None
+    for place in near {
+        let (x, z) = (place.x - start.x, place.z - start.z)
+        if x * x + z * z > SCULK_REACH * SCULK_REACH { continue }
+        let there = land.block(place)
+        if !is_sculk(there) || !is_way_free(land, at, place) { continue }
+        found = .Some(place)
+        for side in vein_sides(there) {
+            if gamedata.block_tag.SCULK_REPLACEABLE.contains(gamedata.block_of(world.BlockState { id: land.block(place.neighbor(side)) }).id) { return found }
+        }
+    }
+    found
+}
+
+/// Whether a charge gets around the corner to a place next to it.
+priv fn is_way_free(land: Region, from: world.BlockPos, to: world.BlockPos) -> bool {
+    if steps_between(from, to) == 1 { return true }
+    let ways: Vec<world.Face> = []
+    if to.x != from.x { ways.push(if to.x < from.x { .West } else { .East }) }
+    if to.y != from.y { ways.push(if to.y < from.y { .Down } else { .Up }) }
+    if to.z != from.z { ways.push(if to.z < from.z { .North } else { .South }) }
+    ways.any({ way => !land.is_sturdy(from.neighbor(way), way.opposite()) })
+}

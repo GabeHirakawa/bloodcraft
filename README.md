@@ -26,12 +26,20 @@ players carry is not saved yet. Stop the server with Ctrl-C or SIGTERM, so that 
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It
-is only read, never run. The same seed gives the same land, caves, ores and small plants as in vanilla.
-Trees and structures are still to come.
+is only read, never run. The same seed gives the same land, caves, ores, plants and trees as in
+vanilla. Structures are still to come.
 
 ```sh
 ./bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026
 ```
+
+Options win over `server.properties`, which the server reads where it starts and writes there if it is
+missing. It understands the names and values of the original. `ops.json`, `whitelist.json`,
+`banned-players.json` and `banned-ips.json` have the original's format too, so you can copy them over.
+
+Type commands in the server's terminal, without the slash. `op NAME` makes a player an operator, who
+can then use commands in the game. `stop` saves the world and ends the server. To copy a world in use,
+type `save-off` and `save-all` first and `save-on` afterwards.
 
 Without `--seed`, the server picks one and prints it. A world keeps the seed it began with, and a flat
 world stays flat.

@@ -1,0 +1,106 @@
+/// The files that the owner of a server may edit. They are in the directory that the server starts in,
+/// as the real server's are.
+namespace bloodcraft
+
+pub const PROPERTIES: str = "server.properties"
+pub const OPERATORS: str = "ops.json"
+pub const WHITELIST: str = "whitelist.json"
+pub const BANNED_PLAYERS: str = "banned-players.json"
+pub const BANNED_ADDRESSES: str = "banned-ips.json"
+/// Room for hundreds of thousands of bans.
+priv const MOST_BYTES: u64 = 0x400_0000
+
+/// What the storage task does for the game, in order.
+pub enum FileJob {
+    Write { name: str, text: str }
+    /// Reads the whitelist again, for `Game.replace_whitelist`.
+    ReloadWhitelist
+}
+
+/// What keeps the server from starting.
+pub struct BadFile { pub name: str, pub why: str }
+
+/// What the files say when the server starts.
+pub struct Files { pub properties: admin.Properties, pub access: admin.Access }
+
+/// Reads the settings into `config` and answers with the rest. A list that does not exist is empty. One
+/// that cannot be read stops the server, because going on without it would let in whoever is banned.
+pub fn load_files(mut config: Config) -> Files needs { std.sys.Fs, std.sys.Clock } fails { BadFile } {
+    let bytes = read_file(PROPERTIES)?
+    let properties = admin.Properties.parse(bytes)
+    config.read(mut properties)
+    let text = properties.text(wall_seconds())
+    // The first two lines hold only a comment and the date.
+    if properties.text(0) != admin.Properties.parse(bytes).text(0) { write_file(PROPERTIES, text)? }
+
+    let access = admin.Access.new()
+    access.is_whitelist_on = config.whitelist
+    read_list(OPERATORS, mut access)?
+    read_list(WHITELIST, mut access)?
+    read_list(BANNED_PLAYERS, mut access)?
+    read_list(BANNED_ADDRESSES, mut access)?
+    Files { properties, access }
+}
+
+/// Replaces the list that the file `name` holds.
+priv fn read_list(name: str, mut access: admin.Access) needs { std.sys.Fs } fails { BadFile } {
+    let json = read_file(name)?
+    if json.is_empty() { return }
+    try {
+        match name {
+            _ if name == OPERATORS => access.read_operators(json)?,
+            _ if name == WHITELIST => access.read_whitelist(json)?,
+            _ if name == BANNED_PLAYERS => access.read_banned_players(json)?,
+            _ => access.read_banned_addresses(json)?,
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail BadFile { name: name.clone(), why: "expected $expected at byte $at" }
+        std.Malformed { .. } => fail BadFile { name: name.clone(), why: "it holds an id that is not one" }
+    }
+}
+
+/// Nothing if there is no such file.
+priv fn read_file(name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { BadFile } {
+    std.sys.Fs.read_regular_bounded(name, MOST_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return std.bytes.Bytes.new() }
+            fail BadFile { name: name.clone(), why: kind.message() }
+        }
+    }
+}
+
+priv fn write_file(name: str, text: str) needs { std.sys.Fs } fails { BadFile } {
+    std.sys.Fs.write_atomic(name, std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => fail BadFile { name: name.clone(), why: kind.message() }
+    }
+}
+
+/// Seconds since 1970.
+pub fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Reads and writes files until the game closes `jobs`, so that a slow disk never holds up the game.
+pub fn run_storage(jobs: std.sync.Channel<FileJob>, move whitelists: std.sync.Sink<Option<Vec<admin.Account>>>)
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    defer std.sync.Sink.release(move whitelists)
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let done = try do_file_job(move job, whitelists)
+        if done is .Err(bad) { std.sys.Stdio.eprintln("bloodcraft: ${bad.name}: ${bad.why}") }
+    }
+}
+
+priv fn do_file_job(move job: FileJob, whitelists: std.sync.Sink<Option<Vec<admin.Account>>>)
+    needs { std.sys.Fs }
+    fails { BadFile }
+{
+    match move job {
+        .Write { name, text } => write_file(name, text)?,
+        .ReloadWhitelist => {
+            let access = admin.Access.new()
+            let read = try read_list(WHITELIST, mut access)
+            let _ = whitelists.try_send(if read is .Ok(_) { .Some(access.whitelist()) } else { .None })
+            if read is .Err(bad) { fail bad }
+        }
+    }
+}

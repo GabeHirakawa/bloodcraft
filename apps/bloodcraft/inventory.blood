@@ -6,8 +6,7 @@ pub struct Window {
     pub menu: menus.Menu
     /// 0 is the player's own window, which is open when no other is.
     pub number: u32
-    /// The block that the window belongs to.
-    pub at: Option<world.BlockPos>
+    pub source: WindowSource
     last_number: u32
     /// Goes up with every packet about slots. A click says which one the client had seen.
     state: u32
@@ -16,6 +15,8 @@ pub struct Window {
     known_own: Vec<Known>
     known_players: Vec<Known>
     known_carried: Known
+    /// The progress that a furnace or brewing stand shows.
+    known_numbers: [u32; 4]
     /// The client needs all slots again.
     outdated: bool
 }
@@ -30,13 +31,14 @@ pub fn Window.new() -> Window {
     Window {
         menu: menus.Menu.new(.Inventory)
         number: 0
-        at: .None
+        source: .Player
         last_number: 0
         state: 0
         own_state: 0
         known_own: []
         known_players: Vec.filled(menus.INVENTORY_SLOTS, .Unsure)
         known_carried: .Unsure
+        known_numbers: [0, 0, 0, 0]
         outdated: true
     }
 }
@@ -91,7 +93,7 @@ priv const TAKE_ORDER: [(u64, u64); 5] = [(36, 45), (9, 36), (5, 9), (45, 46), (
 
 /// Takes matching items from everything that the player carries. Answers how many there were, or
 /// how many it took if `most` limits that. A `most` of 0 only counts.
-pub fn Game.take_items(mut game: Game, who: u64, wanted: gamedata.Matcher, most: Option<u32> = .None) -> u32 {
+pub fn Game.take_items(mut game: Game, who: u64, wanted: (items.ItemStack) -> bool, most: Option<u32> = .None) -> u32 {
     let only_count = most == .Some(0)
     let limit = if only_count { std.u32.MAX } else { most ?? std.u32.MAX }
     let found: u32 = 0
@@ -106,10 +108,10 @@ pub fn Game.take_items(mut game: Game, who: u64, wanted: gamedata.Matcher, most:
 }
 
 priv fn take_matching(
-    mut slot: Option<items.ItemStack>, wanted: gamedata.Matcher, most: u32, only_count: bool,
+    mut slot: Option<items.ItemStack>, wanted: (items.ItemStack) -> bool, most: u32, only_count: bool,
 ) -> u32 {
     let .Some(stack) = slot else { return 0 }
-    if !wanted.matches(stack.item.id) { return 0 }
+    if !wanted(stack) { return 0 }
     let count = std.num.min(stack.count.to_u32(), most)
     if !only_count { let _ = items.take_from(mut slot, count.to_u8()) }
     count
@@ -204,22 +206,23 @@ priv fn Player.pick(mut player: Player, move wanted: items.ItemStack) {
 
 /// Shows a player a new window in place of the one that is open.
 pub fn Game.open_window(
-    mut game: Game, who: u64, menu: menus.MenuKind, kind: u16, title: protocol.Text, at: world.BlockPos,
+    mut game: Game, who: u64, menu: menus.MenuKind, kind: u16, title: nbt.Tag, source: WindowSource,
 ) {
     // The player's own window may still have something on the cursor.
     if game.players[who].window.number != 0 { game.dismiss_window(who) } else { game.close_window(who) }
-    game.players[who].window.show(menu, at)
+    game.players[who].window.show(menu, source)
     game.players[who].out.open_window(game.players[who].window.number, kind, title)
 }
 
-priv fn Window.show(mut window: Window, menu: menus.MenuKind, at: world.BlockPos) {
+priv fn Window.show(mut window: Window, menu: menus.MenuKind, source: WindowSource) {
     window.menu = menus.Menu.new(menu)
     window.last_number = window.last_number % 100 + 1
     window.number = window.last_number
-    window.at = .Some(at)
+    window.source = source
     window.own_state = window.state
     // Clicks can arrive before the client is told of the slots.
     window.known_own = Vec.filled(window.menu.slots.len(), .Unsure)
+    window.known_numbers = [0, 0, 0, 0]
     window.outdated = true
 }
 
@@ -229,7 +232,7 @@ priv fn Window.go_back(mut window: Window) {
     if window.number == 0 { return }
     window.menu = menus.Menu.new(.Inventory)
     window.number = 0
-    window.at = .None
+    window.source = .Player
     window.state = window.own_state
     window.known_own.clear()
     window.outdated = false
@@ -255,13 +258,38 @@ pub fn Game.click_window(mut game: Game, who: u64, move asked: protocol.WindowCl
         game.players[who].window.outdated = true
         return
     }
+    if !game.window_stands(who) {
+        game.dismiss_window(who)
+        return
+    }
+    game.borrow_slots(who)
+    let cooked = game.players[who].window.cooked()
     let owner = game.players[who].owner()
     let fallen = game.players[who].window.menu.click(mut game.players[who].inventory, asked.click, owner)
     if asked.state != game.players[who].window.state { game.players[who].window.outdated = true }
     for (slot, seen) in asked.changed { game.players[who].believe(slot, seen) }
     let carried = known_from(game.players[who].window.menu.carried, asked.carried)
     game.players[who].window.known_carried = carried
+    let taken = game.players[who].window.cooked() < cooked
+    game.return_slots(who)
+    match game.players[who].window.source {
+        .Player | .Station(_) | .EnderChest(_) => (),
+        .Block(pos) => {
+            game.slots_changed(pos)
+            if taken { game.reward_cook(who, pos) }
+        }
+        .DoubleChest { right, left } => {
+            game.slots_changed(right)
+            game.slots_changed(left)
+        }
+    }
     for stack in move fallen { let _ = game.throw_item(who, stack) }
+}
+
+/// How many items lie ready in a furnace.
+priv fn Window.cooked(window: Window) -> u8 {
+    if !(window.menu.kind is .Furnace(_)) { return 0 }
+    if window.menu.slots[machines.OUTPUT] is .Some(stack) { stack.count } else { 0 }
 }
 
 /// Notes what the client says that a slot holds.
@@ -280,8 +308,12 @@ priv fn known_from(slot: Option<items.ItemStack>, seen: Option<protocol.SeenItem
 
 /// Tells clients about slots that hold something else than they show.
 pub fn Game.send_slots(mut game: Game) {
-    for player in mut game.players {
-        if !player.leaving { player.send_window() }
+    for i in 0..game.players.len() {
+        if game.players[i].leaving { continue }
+        game.borrow_slots(i)
+        game.players[i].send_window()
+        game.return_slots(i)
+        game.send_progress(i)
     }
 }
 
