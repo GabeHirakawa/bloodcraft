@@ -248,6 +248,15 @@ public final class Extract {
             if (item instanceof BlockItem places) {
                 o.addProperty("block", BuiltInRegistries.BLOCK.getKey(places.getBlock()).toString());
             }
+            var remainder = item.getCraftingRemainder();
+            if (remainder != null) {
+                if (remainder.count() != 1 || !remainder.components().isEmpty()) {
+                    throw new IllegalStateException(item + " leaves more than a plain item");
+                }
+                o.addProperty(
+                    "crafting_remainder",
+                    BuiltInRegistries.ITEM.getKey(remainder.item().value()).toString());
+            }
             items.add(o);
         }
         return items;

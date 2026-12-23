@@ -1,0 +1,197 @@
+namespace datagen
+
+/// An item with its default components and the numbers they refer to.
+pub struct ItemFacts {
+    pub item: Item
+    pub components: Components
+    /// Ticks it burns in a furnace, or 0.
+    pub burn_ticks: u64
+    /// The chance in percent that it fills a composter by a layer, or 0.
+    pub compost_percent: u64
+}
+
+/// Reads every item's report, and the data pack's numbers for fuel and compost.
+pub fn load_items(work: str, items: Vec<Item>) -> Vec<ItemFacts>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Unexpected }
+{
+    let numbers = "generated/data/minecraft/context_int_provider"
+    let known: Map<str, u64> = Map.new()
+    let out: Vec<ItemFacts> = []
+    for item in items {
+        let file = "generated/reports/minecraft/components/item/${path_of(item.name)}.json"
+        let components = load<ItemReport>(work, file)?.components.clone()
+        let burn_ticks: u64 = 0
+        if components.cooking_fuel is .Some(fuel) {
+            let name = "$numbers/${path_of(fuel.burn_time)}.json"
+            if !known.contains(name) {
+                known.insert(name.clone(), fuel_ticks(name, load<std.json.Value>(work, name)?)?)
+            }
+            burn_ticks = known.lookup(name) ?? 0
+        }
+        let compost_percent: u64 = 0
+        if components.compostable is .Some(compost) {
+            let name = "$numbers/${path_of(compost.layers)}.json"
+            if !known.contains(name) {
+                known.insert(name.clone(), layer_percent(name, load<std.json.Value>(work, name)?)?)
+            }
+            compost_percent = known.lookup(name) ?? 0
+        }
+        out.push(ItemFacts { item: item.clone(), components: move components, burn_ticks, compost_percent })
+    }
+    out
+}
+
+/// `minecraft:cooking/time_wool` is `cooking/time_wool`.
+priv fn path_of(name: str) -> str { name.replace("minecraft:", "") }
+
+/// Fuel times are `ticks / factor`, where the factor is 1 in a furnace and 2 in faster cookers.
+priv fn fuel_ticks(name: str, number: std.json.Value) -> u64 fails { Unexpected } {
+    if number.get_view("left") is .Some(left) {
+        if left.as_u64() is .Some(ticks) { return ticks }
+    }
+    fail Unexpected { message: "$name is not ticks divided by a factor" }
+}
+
+/// Compost is a weighted choice between one layer and none, or always one layer.
+priv fn layer_percent(name: str, number: std.json.Value) -> u64 fails { Unexpected } {
+    if number.as_u64() == Option.Some(1) { return 100 }
+    if number.get_view("default") is .Some(choice) {
+        if choice.get_view("distribution") is .Some(options) {
+            let one = weight_of(options, 1)
+            if one + weight_of(options, 0) == 100 { return one }
+        }
+    }
+    fail Unexpected { message: "$name is not a chance of one layer" }
+}
+
+priv fn weight_of(options: std.json.Value, layers: u64) -> u64 {
+    for i in 0..options.len() {
+        if options.at_view(i) is .Some(option) {
+            let data = option.get_view("data")
+            if data is .Some(n) && n.as_u64() == Option.Some(layers) {
+                if option.get_view("weight") is .Some(weight) { return weight.as_u64() ?? 0 }
+            }
+        }
+    }
+    0
+}
+
+pub fn items_file(registries: Registries, sets: Vec<RegistryTags>, items: Vec<ItemFacts>)
+    -> Vec<u8> fails { Unexpected }
+{
+    let rows: Vec<str> = []
+    let tools: Vec<str> = []
+    let rules: Vec<str> = []
+    let modifiers: Vec<str> = []
+    for facts in items {
+        let c = facts.components.clone()
+        let block = registries.id_or_none("minecraft:block", facts.item.block)?
+        let row = "ItemRow { block: $block, max_stack: ${c.max_stack_size}"
+        row.push(", max_damage: ${c.max_damage ?? 0}, rarity: Rarity.${variant(c.rarity)}")
+        let enchantability: u64 = match c.enchantable { .Some(e) => e.value, .None => 0 }
+        row.push(", enchantability: $enchantability")
+        let repair = match c.repairable {
+            .Some(r) => matcher(registries, sets, "minecraft:item", r.items)?,
+            .None => "Matcher.Nothing",
+        }
+        row.push(", repaired_by: $repair")
+        match c.food {
+            .Some(f) => row.push(
+                ", nutrition: ${f.nutrition}, saturation: ${float(f.saturation)}, always_edible: ${f.can_always_eat}"
+            ),
+            .None => row.push(", nutrition: 0, saturation: 0.0, always_edible: false"),
+        }
+        let consume_ticks: u64 = match c.consumable {
+            .Some(use) => (use.consume_seconds * 20.0).to_u64(),
+            .None => 0,
+        }
+        row.push(", consume_ticks: $consume_ticks")
+        let slot = match c.equippable {
+            .Some(e) => "EquipmentSlot.${variant(e.slot)}",
+            .None => "EquipmentSlot.Mainhand",
+        }
+        row.push(", slot: $slot")
+        let tool = NONE
+        if c.tool is .Some(t) {
+            if t.default_mining_speed != 1.0 {
+                fail Unexpected { message: "${facts.item.name} has its own default mining speed" }
+            }
+            tool = tools.len()
+            tools.push(
+                "ToolRow { first_rule: ${rules.len()}, rule_count: ${t.rules.len()}, damage_per_block: ${t.damage_per_block}, breaks_in_creative: ${t.can_destroy_blocks_in_creative} }"
+            )
+            for rule in t.rules { rules.push(rule_row(registries, sets, rule)?) }
+        }
+        row.push(", tool: $tool")
+        match c.weapon {
+            .Some(w) => row.push(
+                ", attack_wear: ${w.item_damage_per_attack}, disables_shield_ticks: ${(w.disable_blocking_for_seconds * 20.0).to_u64()}"
+            ),
+            .None => row.push(", attack_wear: 0, disables_shield_ticks: 0"),
+        }
+        row.push(", first_modifier: ${modifiers.len()}, modifier_count: ${c.modifiers.len()}")
+        for modifier in c.modifiers {
+            let attribute = registries.id("minecraft:attribute", modifier.attribute)?
+            modifiers.push(
+                "ItemModifier { attribute: $attribute, id: \"${modifier.id}\", amount: ${float(modifier.amount)}, operation: ModifierOperation.${variant(modifier.operation)}, slot: EquipmentSlot.${variant(modifier.slot)} }"
+            )
+        }
+        let left = match c.use_remainder { .Some(r) => Option.Some(r.id.clone()), .None => Option<str>.None }
+        row.push(", remainder: ${registries.id_or_none("minecraft:item", left)?}")
+        let crafted = facts.item.crafting_remainder.clone()
+        row.push(", crafting_remainder: ${registries.id_or_none("minecraft:item", crafted)?}")
+        let entity = match c.entity { .Some(e) => Option.Some(e.id.clone()), .None => Option<str>.None }
+        row.push(", entity: ${registries.id_or_none("minecraft:entity_type", entity)?}")
+        let survives = match c.damage_resistant {
+            .Some(r) => matcher(registries, sets, "minecraft:damage_type", r.types)?,
+            .None => "Matcher.Nothing",
+        }
+        row.push(", resists: $survives, burn_ticks: ${facts.burn_ticks}")
+        row.push(", compost_percent: ${facts.compost_percent} }")
+        rows.push(move row)
+    }
+
+    let source = Source.new("gamedata")
+    source.rows("ITEMS", "ItemRow", rows)
+    source.rows("TOOLS", "ToolRow", tools)
+    source.rows("TOOL_RULES", "ToolRule", rules)
+    source.rows("ITEM_MODIFIERS", "ItemModifier", modifiers)
+    Source.finish(move source)
+}
+
+priv fn rule_row(registries: Registries, sets: Vec<RegistryTags>, rule: ToolRule) -> str
+    fails { Unexpected }
+{
+    let blocks = matcher(registries, sets, "minecraft:block", rule.blocks)?
+    let speed = match rule.speed {
+        .Some(x) => "Option.Some(${float(x)})",
+        .None => "Option.None",
+    }
+    let correct = match rule.correct_for_drops {
+        .Some(x) => "Option.Some($x)",
+        .None => "Option.None",
+    }
+    "ToolRule { blocks: $blocks, speed: $speed, correct_for_drops: $correct }"
+}
+
+/// A `gamedata.Matcher` for one entry's name, or for a tag after `#`.
+priv fn matcher(registries: Registries, sets: Vec<RegistryTags>, registry: str, spec: str) -> str
+    fails { Unexpected }
+{
+    if !spec.starts_with("#") {
+        return "Matcher.One(${registries.id(registry, spec)?})"
+    }
+    "Matcher.Tagged(Tag { index: ${tag_index(sets, registry, spec[1..])?} })"
+}
+
+/// Where `gamedata` keeps the tag `name`, which has no leading `#`.
+priv fn tag_index(sets: Vec<RegistryTags>, registry: str, name: str) -> u64 fails { Unexpected } {
+    let index: u64 = 0
+    for set in sets {
+        for tag in set.tags {
+            if set.registry == registry && tag.name == name { return index }
+            index += 1
+        }
+    }
+    fail Unexpected { message: "no tag #$name in $registry" }
+}

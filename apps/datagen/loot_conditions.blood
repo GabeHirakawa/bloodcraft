@@ -1,0 +1,275 @@
+/// Conditions of loot tables, as rows of `loot.Condition`.
+namespace datagen
+
+/// The index of the condition under `json`'s `condition`, or `NONE`.
+pub fn LootWriter.condition_index(mut w: LootWriter, json: std.json.Value) -> u64
+    fails { Unexpected }
+{
+    let .Some(condition) = json.get_view("condition") else { return NONE }
+    let row = w.condition_row(condition)?
+    w.conditions.place([row])
+}
+
+/// Rows that all have to hold, as one row.
+pub fn LootWriter.all(mut w: LootWriter, rows: Vec<str>) -> str {
+    if rows.len() == 1 { return rows[0].clone() }
+    "Condition.All(${w.conditions.span(rows)})"
+}
+
+pub fn LootWriter.any(mut w: LootWriter, rows: Vec<str>) -> str {
+    if rows.len() == 1 { return rows[0].clone() }
+    "Condition.Any(${w.conditions.span(rows)})"
+}
+
+/// A condition that is written out, or the name of one.
+pub fn LootWriter.condition_row(mut w: LootWriter, json: std.json.Value) -> str fails { Unexpected } {
+    if json.as_str() is .Some(name) {
+        for i in 0..w.data.predicates.len() {
+            if w.data.predicates[i].name == name {
+                let named = w.data.predicates[i].json.clone()
+                return w.condition_row(named)?
+            }
+        }
+        fail w.unexpected("no condition $name")
+    }
+    match w.kind_of(json)? {
+        "all_of" | "any_of" => {
+            w.expect_keys(json, ["type", "terms"])?
+            let terms: Vec<str> = []
+            for term in list_at(json, "terms") { terms.push(w.condition_row(term)?) }
+            if w.kind_of(json)? == "all_of" { w.all(terms) } else { w.any(terms) }
+        },
+        "inverted" => {
+            w.expect_keys(json, ["type", "term"])?
+            let term = w.condition_row(w.child(json, "term")?)?
+            "Condition.Not(${w.conditions.place([term])})"
+        },
+        "survives_explosion" => {
+            w.expect_keys(json, ["type"])?
+            "Condition.SurvivesExplosion"
+        },
+        "killed_by_player" => {
+            w.expect_keys(json, ["type"])?
+            "Condition.KilledByPlayer"
+        },
+        "random_chance" => {
+            w.expect_keys(json, ["type", "chance"])?
+            "Condition.Chance(${w.decimal(json, "chance")?})"
+        },
+        "random_chance_with_enchanted_bonus" => {
+            w.expect_keys(json, ["type", "enchantment", "unenchanted_chance", "enchanted_chance"])?
+            w.expect_text(json, "enchantment", "minecraft:looting")?
+            let with = w.child(json, "enchanted_chance")?
+            w.expect_keys(with, ["type", "base", "per_level_above_first"])?
+            w.expect_text(with, "type", "minecraft:linear")?
+            let without = w.decimal(json, "unenchanted_chance")?
+            "Condition.LootingChance($without, ${w.decimal(with, "base")?}, ${w.decimal(with, "per_level_above_first")?})"
+        },
+        "table_bonus" => {
+            w.expect_keys(json, ["type", "enchantment", "chances"])?
+            let enchantment = w.registries.id("minecraft:enchantment", w.text_of(json, "enchantment")?)?
+            let chances: Vec<str> = []
+            for chance in list_at(json, "chances") {
+                let .Some(value) = chance.as_f64() else { fail w.unexpected("a chance is no number") }
+                chances.push(float(value))
+            }
+            if chances.is_empty() { fail w.unexpected("no chances") }
+            "Condition.ToolChance($enchantment, ${w.chances.span(chances)})"
+        },
+        "match_block" => {
+            w.expect_keys(json, ["type", "blocks", "state"])?
+            w.block_row(0, json)?
+        },
+        "location_check" => w.location_row(json)?,
+        "match_tool" => {
+            w.expect_keys(json, ["type", "predicate"])?
+            w.tool_row(w.child(json, "predicate")?)?
+        },
+        "entity_properties" => {
+            w.expect_keys(json, ["type", "entity", "predicate"])?
+            let role = match w.text_of(json, "entity")? {
+                "this" => "This",
+                "attacker" => "Attacker",
+                "direct_attacker" => "DirectAttacker",
+                _ => fail w.unexpected("unknown entity in ${json.encode()}"),
+            }
+            w.entity_row(role, w.child(json, "predicate")?)?
+        },
+        "damage_source_properties" => {
+            w.expect_keys(json, ["type", "predicate"])?
+            w.damage_row(w.child(json, "predicate")?)?
+        },
+        _ => fail w.unexpected("unknown condition ${json.encode()}"),
+    }
+}
+
+/// `json` has `blocks` and maybe `state`.
+pub fn LootWriter.block_row(mut w: LootWriter, offset: i64, json: std.json.Value) -> str
+    fails { Unexpected }
+{
+    let name = w.text_of(json, "blocks")?
+    let id = w.registries.id("minecraft:block", name)?
+    let values: Vec<str> = []
+    if json.get_view("state") is .Some(state) {
+        for property in w.blocks[id].properties {
+            if state.get_view(property.name) is .Some(value) {
+                let wanted = value.as_str() ?? ""
+                if !property.values.contains(wanted) {
+                    fail w.unexpected("unknown value in ${json.encode()}")
+                }
+                values.push("StateValue { name: \"${property.name}\", value: \"$wanted\" }")
+            }
+        }
+        if values.len() != state.len() { fail w.unexpected("new properties in ${json.encode()}") }
+    }
+    "Condition.Block($offset, gamedata.Matcher.One($id), ${w.state_values.span(values)})"
+}
+
+pub fn LootWriter.location_row(mut w: LootWriter, json: std.json.Value) -> str fails { Unexpected } {
+    w.expect_keys(json, ["type", "offsetY", "predicate"])?
+    let offset = w.integer(json, "offsetY", 0)?
+    let place = w.child(json, "predicate")?
+    if place.get_view("block") is .Some(block) {
+        w.expect_keys(place, ["block"])?
+        w.expect_keys(block, ["blocks", "state"])?
+        if offset != 1 && offset != -1 { fail w.unexpected("a block $offset away") }
+        return w.block_row(offset, block)?
+    }
+    w.expect_keys(place, ["biomes"])?
+    if offset != 0 { fail w.unexpected("a biome $offset blocks away") }
+    let rows: Vec<str> = []
+    for biome in list_at(place, "biomes") {
+        rows.push("Condition.Biome(${w.matcher("minecraft:worldgen/biome", biome.as_str() ?? "")?})")
+    }
+    w.any(rows)
+}
+
+pub fn LootWriter.tool_row(w: LootWriter, tool: std.json.Value) -> str fails { Unexpected } {
+    if tool.get_view("items") is .Some(items) {
+        w.expect_keys(tool, ["items"])?
+        return "Condition.Tool(${w.matcher("minecraft:item", items.as_str() ?? "")?})"
+    }
+    let one = w.enchantment_test(tool)?
+    let levels = w.child(one, "levels")?
+    w.expect_keys(levels, ["min"])?
+    if w.integer(levels, "min", 0)? != 1 { fail w.unexpected("a tool with a certain level") }
+    let id = w.registries.id("minecraft:enchantment", w.text_of(one, "enchantments")?)?
+    "Condition.ToolEnchanted($id)"
+}
+
+/// The only element of an item predicate that tests for one set of enchantments.
+pub fn LootWriter.enchantment_test(w: LootWriter, item: std.json.Value) -> std.json.Value
+    fails { Unexpected }
+{
+    w.expect_keys(item, ["predicates"])?
+    let predicates = w.child(item, "predicates")?
+    w.expect_keys(predicates, ["minecraft:enchantments"])?
+    let tests = list_at(predicates, "minecraft:enchantments")
+    if tests.len() != 1 { fail w.unexpected("several enchantments in ${item.encode()}") }
+    w.expect_keys(tests[0], ["enchantments", "levels"])?
+    tests[0].clone()
+}
+
+pub fn LootWriter.damage_row(mut w: LootWriter, damage: std.json.Value) -> str fails { Unexpected } {
+    w.expect_keys(damage, ["source_entity", "direct_entity", "tags"])?
+    let rows: Vec<str> = []
+    if damage.get_view("source_entity") is .Some(entity) { rows.push(w.entity_row("Attacker", entity)?) }
+    if damage.get_view("direct_entity") is .Some(entity) {
+        rows.push(w.entity_row("DirectAttacker", entity)?)
+    }
+    for wanted in list_at(damage, "tags") {
+        w.expect_keys(wanted, ["id", "expected"])?
+        if !(w.child(wanted, "expected")?.as_bool() ?? false) { fail w.unexpected("an excluded damage tag") }
+        rows.push("Condition.DamageTagged(${w.tag("minecraft:damage_type", w.text_of(wanted, "id")?)?})")
+    }
+    w.all(rows)
+}
+
+/// The variants that entity tests name. Each entity type has at most one of them.
+priv const VARIANT_COMPONENTS: [str; 4] = [
+    "minecraft:sheep/color", "minecraft:chicken/variant", "minecraft:frog/variant",
+    "minecraft:mooshroom/variant",
+]
+
+priv const SHEEP: str = "minecraft:type_specific/sheep"
+priv const CUBE: str = "minecraft:type_specific/cube_mob"
+priv const HOOK: str = "minecraft:type_specific/fishing_hook"
+priv const RAIDER: str = "minecraft:type_specific/raider"
+
+pub fn LootWriter.entity_row(mut w: LootWriter, role: str, entity: std.json.Value) -> str
+    fails { Unexpected }
+{
+    w.expect_keys(entity, [
+        "minecraft:entity_type", "minecraft:components", "minecraft:flags", "minecraft:vehicle",
+        "minecraft:equipment", SHEEP, CUBE, HOOK, RAIDER,
+    ])?
+    let traits: Vec<str> = []
+    if entity.get_view("minecraft:entity_type") is .Some(kind) {
+        traits.push("Type(${w.matcher("minecraft:entity_type", kind.as_str() ?? "")?})")
+    }
+    if entity.get_view("minecraft:components") is .Some(components) {
+        for name in VARIANT_COMPONENTS {
+            if components.get_view(name) is .Some(value) {
+                traits.push("Variant(\"${value.as_str() ?? ""}\")")
+                if components.len() != 1 { fail w.unexpected("two components in ${entity.encode()}") }
+            }
+        }
+        w.expect_keys(components, [name.clone() for name in VARIANT_COMPONENTS])?
+    }
+    if entity.get_view("minecraft:flags") is .Some(flags) {
+        w.expect_keys(flags, ["is_on_fire", "is_baby"])?
+        if flags.get_view("is_on_fire") is .Some(_) {
+            w.expect_true(flags, "is_on_fire")?
+            traits.push("OnFire")
+        }
+        if flags.get_view("is_baby") is .Some(_) {
+            w.expect_true(flags, "is_baby")?
+            traits.push("Baby")
+        }
+    }
+    if entity.get_view("minecraft:vehicle") is .Some(vehicle) {
+        w.expect_keys(vehicle, ["minecraft:entity_type"])?
+        let kind = w.text_of(vehicle, "minecraft:entity_type")?
+        traits.push("Vehicle(${w.matcher("minecraft:entity_type", kind)?})")
+    }
+    if entity.get_view("minecraft:equipment") is .Some(equipment) {
+        w.expect_keys(equipment, ["mainhand"])?
+        let held = w.enchantment_test(w.child(equipment, "mainhand")?)?
+        w.expect_keys(held, ["enchantments"])?
+        let tag = w.tag("minecraft:enchantment", w.text_of(held, "enchantments")?)?
+        traits.push("WeaponEnchanted($tag)")
+    }
+    if entity.get_view(SHEEP) is .Some(facts) {
+        w.expect_keys(facts, ["sheared"])?
+        let .Some(sheared) = w.child(facts, "sheared")?.as_bool() else {
+            fail w.unexpected("sheared is neither true nor false")
+        }
+        traits.push("Sheared($sheared)")
+    }
+    if entity.get_view(CUBE) is .Some(facts) {
+        w.expect_keys(facts, ["size"])?
+        let size = w.child(facts, "size")?
+        if size.as_u64() is .Some(exact) {
+            traits.push("Size($exact, $exact)")
+        } else {
+            w.expect_keys(size, ["min", "max"])?
+            traits.push("Size(${w.integer(size, "min", 0)?}, ${w.integer(size, "max", 255)?})")
+        }
+    }
+    if entity.get_view(HOOK) is .Some(facts) {
+        w.expect_keys(facts, ["in_open_water"])?
+        w.expect_true(facts, "in_open_water")?
+        traits.push("OpenWater")
+    }
+    if entity.get_view(RAIDER) is .Some(facts) {
+        w.expect_keys(facts, ["is_captain"])?
+        w.expect_true(facts, "is_captain")?
+        traits.push("Captain")
+    }
+    if traits.is_empty() { traits.push("Exists") }
+    w.all(["Condition.Entity(Role.$role, Trait.$one)" for one in traits])
+}
+
+pub fn LootWriter.expect_true(w: LootWriter, json: std.json.Value, key: str) fails { Unexpected } {
+    if !(w.child(json, key)?.as_bool() ?? false) { fail w.unexpected("$key is not true") }
+}

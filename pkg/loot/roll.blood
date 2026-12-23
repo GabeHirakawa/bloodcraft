@@ -1,0 +1,117 @@
+/// Rolling a table: pools pick entries, entries make stacks, modifiers change them.
+namespace loot
+
+/// A stack on its way through the modifiers. Only the end result has to fit a slot.
+priv struct Stack { item: gamedata.Item, count: i32, finishes: Vec<Finish> }
+
+/// An entry that a roll may pick.
+@derive(Copy)
+priv struct Candidate { weight: i32, row: u16, item: Option<gamedata.Item> }
+
+/// The modifiers that a stack still has to pass, innermost first.
+priv struct Pending { spans: Vec<Span> }
+
+/// What the table gives for `event`.
+pub fn Table.roll(table: Table, event: Event, mut random: std.rand.Rng) -> Loot
+    requires table.index < TABLE_COUNT
+{
+    let loot = Loot { drops: [], sherds: false }
+    roll_table(table.index, event, Pending { spans: [] }, mut random, mut loot)
+    loot
+}
+
+priv fn roll_table(
+    index: u16, event: Event, outer: Pending, mut random: std.rand.Rng, mut loot: Loot,
+) {
+    let pools = TABLES[index.to_u64()].pools
+    let table_modifiers = TABLES[index.to_u64()].modifiers
+    for p in pools.first..pools.first + pools.count {
+        let pool = POOLS[p.to_u64()]
+        if !holds(pool.condition, event, mut random) { continue }
+        let rolls = whole(pool.rolls, mut random)
+        for _roll: i32 in 0..rolls {
+            let candidates: Vec<Candidate> = []
+            for e in pool.entries.first..pool.entries.first + pool.entries.count {
+                expand(e, event, mut random, mut candidates)
+            }
+            let .Some(picked) = pick(candidates, mut random) else { continue }
+            let row = ENTRIES[picked.row.to_u64()]
+            let spans: Vec<Span> = [row.modifiers, pool.modifiers, table_modifiers]
+            for span in outer.spans { spans.push(span) }
+            let pending = Pending { spans: move spans }
+            match row.entry {
+                .Empty | .Alternatives(_) => {},
+                .Item(item) => give(item, event, pending, mut random, mut loot),
+                .EachOf(_) => {
+                    if picked.item is .Some(item) { give(item, event, pending, mut random, mut loot) }
+                },
+                .Table(inner) => roll_table(inner, event, pending, mut random, mut loot),
+                .Sherds => { loot.sherds = true },
+            }
+        }
+    }
+}
+
+/// Adds what the entry offers to `candidates`, and returns whether it applies at all.
+priv fn expand(
+    index: u16, event: Event, mut random: std.rand.Rng, mut candidates: Vec<Candidate>,
+) -> bool {
+    let row = ENTRIES[index.to_u64()]
+    if !holds(row.condition, event, mut random) { return false }
+    let luck = (row.quality.to_f32() * event.luck).floor().to_i32()
+    let weight = row.weight + luck
+    match row.entry {
+        .Alternatives(children) => {
+            for child in children.first..children.first + children.count {
+                if expand(child, event, mut random, mut candidates) { return true }
+            }
+            return false
+        },
+        .EachOf(tag) => {
+            for i in 0..tag.len() {
+                let item = Option.Some(gamedata.Item { id: tag.at(i) })
+                if weight > 0 { candidates.push(Candidate { weight, row: index, item }) }
+            }
+        },
+        _ => {
+            if weight > 0 { candidates.push(Candidate { weight, row: index, item: .None }) }
+        },
+    }
+    true
+}
+
+priv fn pick(candidates: Vec<Candidate>, mut random: std.rand.Rng) -> Option<Candidate> {
+    let total: i32 = 0
+    for candidate in candidates { total += candidate.weight }
+    if total == 0 { return .None }
+    // The game does not spend a random number on a single candidate either.
+    let left = if candidates.len() == 1 { 0 } else { random.range_i32(0, total) }
+    for candidate in candidates {
+        left -= candidate.weight
+        if left < 0 { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Modifies one `item` and adds what is left of it to `loot`, in stacks that fit a slot.
+priv fn give(
+    item: gamedata.Item, event: Event, pending: Pending, mut random: std.rand.Rng, mut loot: Loot,
+) {
+    let stack = Stack { item, count: 1, finishes: [] }
+    for span in pending.spans {
+        for i in span.first..span.first + span.count {
+            let modifier = MODIFIERS[i.to_u64()]
+            if !holds(modifier.condition, event, mut random) { continue }
+            change(mut stack, modifier.change, event, mut random)
+            // A later modifier may fill an empty stack again: looting does.
+            if stack.count < 0 { stack.count = 0 }
+        }
+    }
+    let limit = stack.item.max_stack().to_i32()
+    let left = stack.count
+    while left > 0 {
+        let count = if left < limit { left } else { limit }
+        loot.drops.push(Drop { item: stack.item, count: count.to_u8(), finishes: stack.finishes.clone() })
+        left -= count
+    }
+}
