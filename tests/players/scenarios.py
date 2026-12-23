@@ -486,3 +486,75 @@ async def hands_and_armor_show(target: Target) -> None:
             async with target.player("late") as late:
                 await late.wait_for(lambda: worn(late, 1) == stack("stone"), "stone in the other hand")
                 await late.wait_for(lambda: worn(late, 5) == stack("iron_helmet"), "a helmet")
+
+
+async def _put(player: Player, name: str) -> Position:
+    """Places a block near spawn, and answers where it is."""
+    ground = _building_site(player)
+    spot = (ground[0], ground[1] + 1, ground[2])
+    if player.block(spot) not in protocol.AIR_STATES:
+        player.dig(spot)
+        await player.wait_for(lambda: player.block(spot) == 0, f"the plant at {spot} to break")
+    player.select(8)
+    player.set_creative(44, protocol.ITEMS[name], 1)
+    player.place_on(ground)
+    await player.wait_for(lambda: player.block(spot) not in protocol.AIR_STATES, f"a {name} at {spot}")
+    player.set_creative(44, 0, 0)
+    return spot
+
+
+async def _open(player: Player, spot: Position, menu: str) -> None:
+    before = player.window
+    player.place_on(spot)
+    await player.wait_for(lambda: player.window not in (0, before) and player.window in player.windows, f"{menu} to open")
+    expect(player.window_kind == protocol.MENUS[menu], f"a window of kind {player.window_kind} opened, not {menu}")
+
+
+@scenario
+async def containers(target: Target) -> None:
+    """Two players share a chest, and its items fall out when it is broken."""
+    async with target.player("keeper") as keeper, target.player("guest") as guest:
+        for player in (keeper, guest):
+            await _clear(player)
+        spot = await _put(keeper, "chest")
+        async with target.player("late") as late:
+            await late.wait_for(lambda: late.block(spot) is not None, "the chest's chunk")
+            kind = late.chunks[spot[0] >> 4, spot[2] >> 4].block_entities.get(spot)
+            expect(kind == protocol.BLOCK_ENTITIES["chest"], f"block entity {kind} at {spot}, so clients draw no chest")
+        # Players do not all start in the same place.
+        await _fly_to(guest, spot[0] + 0.5, spot[1] + 2.5, spot[2] + 0.5)
+        keeper.set_creative(36, protocol.ITEMS["stone"], 10)
+        for player in (keeper, guest):
+            await _open(player, spot, "generic_9x3")
+        # The hotbar starts at 54 of this window.
+        keeper.click(54, 0, QUICK_MOVE)
+        await _expect_slots(keeper, {0: stack("stone", 10)})
+        await guest.wait_for(lambda: guest.windows[guest.window][0] == stack("stone", 10), "the stones to show")
+        guest.click(0, RIGHT)
+        await _expect_slots(guest, {0: stack("stone", 5)}, stack("stone", 5))
+        await _expect_slots(keeper, {0: stack("stone", 5)})
+        guest.click(26)
+        await _expect_slots(keeper, {0: stack("stone", 5), 26: stack("stone", 5)})
+        keeper.dig(spot)
+        for player in (keeper, guest):
+            await player.wait_for(lambda: player.window == 0, "the window to close with its chest")
+        fallen = lambda: [e for e in guest.entities.values() if e.stack and e.stack[1] == protocol.ITEMS["stone"]]
+        await guest.wait_for(lambda: sum(e.stack[0] for e in fallen() if e.stack) == 10, "ten stones to fall out")
+        # Leave none for the next scenario to trip over.
+        await guest.settle(1)
+        while fallen():
+            await guest.walk_to(*fallen()[0].position)
+
+
+@scenario
+async def shulker_boxes(target: Target) -> None:
+    """A shulker box takes anything but other shulker boxes."""
+    async with target.player("mover") as player:
+        await _clear(player)
+        spot = await _put(player, "shulker_box")
+        player.set_creative(36, protocol.ITEMS["stone"], 10)
+        player.set_creative(37, protocol.ITEMS["shulker_box"], 1)
+        await _open(player, spot, "shulker_box")
+        for slot in (54, 55):
+            player.click(slot, 0, QUICK_MOVE)
+        await _expect_slots(player, {0: stack("stone", 10), 55: stack("shulker_box")})

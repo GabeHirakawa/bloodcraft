@@ -174,6 +174,22 @@ ground. `craft` finds the recipe for a grid and `use_ingredients` takes one roun
 - `save_inventory` and `load_inventory` are the player's items in a save.
 - A click carries the client's own idea of the result, which only decides what needs sending again.
 
+## Blocks with items
+
+`apps/bloodcraft/containers.blood` keeps what is in chests, barrels, shulker boxes, hoppers, dispensers
+and droppers, by position. Each half of a double chest has its own 27 slots. An ender chest shows
+`player.ender_chest`.
+
+- The items live with the block, not with the window, because several players and hoppers use them.
+  `Game.borrow_slots` puts them in a player's window for one click or one comparison with what the
+  client knows, and `Game.return_slots` puts them back.
+- Whoever replaces a block with another kind calls `Game.block_removed`, which lets the contents fall
+  out. A shulker box keeps them: pass the answer to `finished` for the item that drops. Whoever places
+  a block from an item calls `Game.fill_from_item`.
+- Nobody counts who opens and closes: `Game.check_windows` compares the open windows with those of the
+  tick before and moves the lids.
+- A chunk packet lists its block entities, or clients would draw no chests.
+
 ## Mining
 
 `apps/bloodcraft/mining.blood` decides when a survival player has broken a block. The client only says

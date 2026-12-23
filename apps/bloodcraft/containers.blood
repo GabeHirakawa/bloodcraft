@@ -1,27 +1,411 @@
-/// Blocks that open a window.
+/// Blocks that open a window, and the items that some of them hold.
 namespace bloodcraft
 
 /// How much farther than their reach players may walk away before a window closes, as in vanilla.
 priv const WINDOW_LEEWAY: f64 = 4.0
+/// The slots of one chest, and of a player's ender chest.
+pub const CHEST_SLOTS: u64 = 27
 
-/// Opens the window of the block at `pos` for a player. Answers whether it has one.
+/// What is in the blocks of the world that hold items.
+pub struct Containers {
+    /// Only blocks that someone or something has looked into. The others are empty.
+    priv blocks: Map<world.BlockPos, Storage>
+    /// Blocks with players looking into them, as clients were last told.
+    priv open: Vec<OpenBlock>
+}
+
+/// The items in one block. A double chest is two of these.
+pub struct Storage {
+    pub slots: Vec<Option<items.ItemStack>>
+    /// The name that it got on an anvil.
+    pub name: Option<nbt.Tag>
+}
+
+@derive(Copy)
+priv struct OpenBlock {
+    pos: world.BlockPos
+    block: gamedata.Block
+    viewers: u32
+}
+
+/// Where the slots of a window live.
+@derive(Copy, Eq, Show)
+pub enum WindowSource {
+    /// It is the player's own window.
+    Player
+    /// In the window: a crafting table forgets everything once it closes.
+    Station { pos: world.BlockPos }
+    Block { pos: world.BlockPos }
+    /// The right half has the upper three rows.
+    DoubleChest { right: world.BlockPos, left: world.BlockPos }
+    /// With the player, whichever ender chest they open.
+    EnderChest { pos: world.BlockPos }
+}
+
+/// What a block that holds items is like. The rest is the same for all.
+priv struct StorageKind {
+    size: u64
+    /// The id in `minecraft:menu`.
+    menu: u16
+    title: str
+    /// Heard when the first player opens it and the last one leaves it.
+    opens: Option<u16> = Option.None
+    closes: Option<u16> = Option.None
+}
+
+pub fn Containers.new() -> Containers { Containers { blocks: [], open: [] } }
+
+priv fn Storage.new(size: u64) -> Storage { Storage { slots: Vec.filled(size, .None), name: .None } }
+
+pub fn Storage.is_empty(storage: Storage) -> bool { storage.slots.all({ slot => slot is .None }) }
+
+priv fn storage_kind(block: gamedata.Block) -> Option<StorageKind> {
+    let kind = block.block_entity()?
+    if kind == gamedata.block_entity.CHEST || kind == gamedata.block_entity.TRAPPED_CHEST {
+        let (opens, closes) = chest_sounds(block)
+        return .Some(StorageKind {
+            size: CHEST_SLOTS
+            menu: gamedata.menu.GENERIC_9X3
+            title: "container.chest"
+            opens: .Some(opens)
+            closes: .Some(closes)
+        })
+    }
+    if kind == gamedata.block_entity.BARREL {
+        return .Some(StorageKind {
+            size: CHEST_SLOTS
+            menu: gamedata.menu.GENERIC_9X3
+            title: "container.barrel"
+            opens: .Some(gamedata.sound.BLOCK_BARREL_OPEN)
+            closes: .Some(gamedata.sound.BLOCK_BARREL_CLOSE)
+        })
+    }
+    if kind == gamedata.block_entity.SHULKER_BOX {
+        return .Some(StorageKind {
+            size: menus.SHULKER_BOX_SLOTS
+            menu: gamedata.menu.SHULKER_BOX
+            title: "container.shulkerBox"
+            opens: .Some(gamedata.sound.BLOCK_SHULKER_BOX_OPEN)
+            closes: .Some(gamedata.sound.BLOCK_SHULKER_BOX_CLOSE)
+        })
+    }
+    if kind == gamedata.block_entity.DISPENSER {
+        return .Some(StorageKind { size: 9, menu: gamedata.menu.GENERIC_3X3, title: "container.dispenser" })
+    }
+    if kind == gamedata.block_entity.DROPPER {
+        return .Some(StorageKind { size: 9, menu: gamedata.menu.GENERIC_3X3, title: "container.dropper" })
+    }
+    if kind == gamedata.block_entity.HOPPER {
+        return .Some(StorageKind { size: 5, menu: gamedata.menu.HOPPER, title: "container.hopper" })
+    }
+    .None
+}
+
+priv fn chest_sounds(block: gamedata.Block) -> (u16, u16) {
+    if block == gamedata.block.CHEST || block == gamedata.block.TRAPPED_CHEST {
+        return (gamedata.sound.BLOCK_CHEST_OPEN, gamedata.sound.BLOCK_CHEST_CLOSE)
+    }
+    let name = block.name()
+    if name.contains("weathered") {
+        return (gamedata.sound.BLOCK_COPPER_CHEST_WEATHERED_OPEN, gamedata.sound.BLOCK_COPPER_CHEST_WEATHERED_CLOSE)
+    }
+    if name.contains("oxidized") {
+        return (gamedata.sound.BLOCK_COPPER_CHEST_OXIDIZED_OPEN, gamedata.sound.BLOCK_COPPER_CHEST_OXIDIZED_CLOSE)
+    }
+    (gamedata.sound.BLOCK_COPPER_CHEST_OPEN, gamedata.sound.BLOCK_COPPER_CHEST_CLOSE)
+}
+
+/// Opens the window of the block at `pos` for a player. Answers whether it has one, even if
+/// something keeps it shut.
 pub fn Game.open_container(mut game: Game, who: u64, pos: world.BlockPos) -> bool {
     let .Some(state) = game.chunks.block(pos) else { return false }
-    if gamedata.block_of(state) != gamedata.block.CRAFTING_TABLE { return false }
-    if game.players[who].mode is .Spectator { return true }
-    let title = protocol.Text.translated("container.crafting")
-    game.open_window(who, .Crafting, gamedata.menu.CRAFTING, title, pos)
+    let block = gamedata.block_of(state)
+    if block == gamedata.block.CRAFTING_TABLE {
+        let title = protocol.Text.translated("container.crafting").to_nbt()
+        game.open_window(who, .Crafting, gamedata.menu.CRAFTING, title, .Station(pos))
+        return true
+    }
+    if block == gamedata.block.ENDER_CHEST {
+        // Spectators have no ender chest to look into.
+        if !(game.players[who].mode is .Spectator) && !game.is_covered(pos) {
+            let title = protocol.Text.translated("container.enderchest").to_nbt()
+            game.open_window(who, .Storage(CHEST_SLOTS.to_u8()), gamedata.menu.GENERIC_9X3, title, .EnderChest(pos))
+        }
+        return true
+    }
+    let .Some(kind) = storage_kind(block) else { return false }
+    let is_chest = gamedata.property(state, "type") is .Some(_)
+    if is_chest && game.other_half(pos, state) is .Some(other) {
+        if game.is_covered(pos) || game.is_covered(other) { return true }
+        let (right, left) = if gamedata.property(state, "type") == .Some("right") { (pos, other) } else { (other, pos) }
+        let title = game.name_of(right) ?? game.name_of(left)
+            ?? protocol.Text.translated("container.chestDouble").to_nbt()
+        let menu: menus.MenuKind = .Storage((2 * CHEST_SLOTS).to_u8())
+        game.open_window(who, menu, gamedata.menu.GENERIC_9X6, title, .DoubleChest { right, left })
+        return true
+    }
+    if is_chest && game.is_covered(pos) { return true }
+    let is_box = block.block_entity() == .Some(gamedata.block_entity.SHULKER_BOX)
+    if is_box && !game.has_room_for_lid(pos, state) { return true }
+    let title = game.name_of(pos) ?? protocol.Text.translated(kind.title).to_nbt()
+    let menu: menus.MenuKind = if is_box { .ShulkerBox } else { .Storage(kind.size.to_u8()) }
+    game.open_window(who, menu, kind.menu, title, .Block(pos))
     true
 }
 
-/// Closes the windows of blocks that are gone or out of reach.
-pub fn Game.check_windows(mut game: Game) {
-    for i in 0..game.players.len() {
-        let .Some(pos) = game.players[i].window.at else { continue }
-        let stays = match game.chunks.block(pos) {
-            .Some(state) => gamedata.block_of(state) == gamedata.block.CRAFTING_TABLE,
-            .None => false,
+priv fn Game.name_of(game: Game, pos: world.BlockPos) -> Option<nbt.Tag> {
+    match game.containers.blocks.get_view(pos) {
+        .Some(storage) => storage.name.clone(),
+        .None => .None,
+    }
+}
+
+/// Whether a block on top keeps a chest shut.
+priv fn Game.is_covered(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(above) = game.chunks.block(pos.neighbor(.Up)) else { return false }
+    gamedata.facts(above).has(.ConductsRedstone)
+}
+
+/// Where the other half of a double chest is, if this is one of two that belong together.
+priv fn Game.other_half(game: Game, pos: world.BlockPos, state: world.BlockState) -> Option<world.BlockPos> {
+    let half = gamedata.property(state, "type")?
+    let facing = gamedata.property(state, "facing")?
+    if half == "single" { return .None }
+    // To the right of who stands in front of it is the chest's own left.
+    let side: world.Face = match (facing, half == "left") {
+        ("north", true) | ("south", false) => .East,
+        ("east", true) | ("west", false) => .South,
+        ("south", true) | ("north", false) => .West,
+        _ => .North,
+    }
+    let other = pos.neighbor(side)
+    let there = game.chunks.block(other)?
+    let matches = gamedata.block_of(there) == gamedata.block_of(state)
+        && gamedata.property(there, "facing") == .Some(facing)
+        && gamedata.property(there, "type") == .Some(if half == "left" { "right" } else { "left" })
+    if matches { .Some(other) } else { .None }
+}
+
+/// Whether the lid of a shulker box can rise, or has risen already.
+priv fn Game.has_room_for_lid(game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    if game.containers.open.any({ each => each.pos == pos }) { return true }
+    // The half block in front of it, a hair smaller so that touching does not count.
+    let hair = 0.000001
+    let low = world.Vec3 { x: hair, y: hair, z: hair }
+    let high = world.Vec3 { x: 1.0 - hair, y: 1.0 - hair, z: 1.0 - hair }
+    match gamedata.property(state, "facing") ?? "up" {
+        "down" => { low.y = -0.5 + hair; high.y = -hair }
+        "north" => { low.z = -0.5 + hair; high.z = -hair }
+        "south" => { low.z = 1.0 + hair; high.z = 1.5 - hair }
+        "west" => { low.x = -0.5 + hair; high.x = -hair }
+        "east" => { low.x = 1.0 + hair; high.x = 1.5 - hair }
+        _ => { low.y = 1.0 + hair; high.y = 1.5 - hair }
+    }
+    physics.is_free(game.chunks, physics.shifted(gamedata.Box { min: low, max: high }, physics.corner(pos)))
+}
+
+/// Whether what a window shows is still there and in reach.
+pub fn Game.window_stands(game: Game, who: u64) -> bool {
+    match game.players[who].window.source {
+        .Player => true,
+        .Station(pos) => game.is_near(who, pos) && game.block_at(pos) == .Some(gamedata.block.CRAFTING_TABLE),
+        .Block(pos) => game.is_near(who, pos) && game.storage_at(pos) is .Some(_),
+        .DoubleChest { right, left } => {
+            game.is_near(who, right) && game.is_near(who, left)
+                && game.storage_at(right) is .Some(_) && game.storage_at(left) is .Some(_)
         }
-        if !stays || !game.players[i].can_reach(pos, WINDOW_LEEWAY) { game.dismiss_window(i) }
+        .EnderChest(pos) => game.is_near(who, pos) && game.block_at(pos) == .Some(gamedata.block.ENDER_CHEST),
+    }
+}
+
+priv fn Game.is_near(game: Game, who: u64, pos: world.BlockPos) -> bool {
+    game.players[who].can_reach(pos, WINDOW_LEEWAY)
+}
+
+priv fn Game.block_at(game: Game, pos: world.BlockPos) -> Option<gamedata.Block> {
+    match game.chunks.block(pos) {
+        .Some(state) => .Some(gamedata.block_of(state)),
+        .None => .None,
+    }
+}
+
+priv fn Game.storage_at(game: Game, pos: world.BlockPos) -> Option<StorageKind> {
+    storage_kind(game.block_at(pos)?)
+}
+
+/// Closes the windows of blocks that are gone or out of reach, and moves the lids of the others.
+pub fn Game.check_windows(mut game: Game) {
+    let viewed: Vec<world.BlockPos> = []
+    for i in 0..game.players.len() {
+        if !game.window_stands(i) { game.dismiss_window(i) }
+        // Nobody notices a spectator.
+        if game.players[i].leaving || game.players[i].mode is .Spectator { continue }
+        match game.players[i].window.source {
+            .Player | .Station(_) => (),
+            .Block(pos) | .EnderChest(pos) => viewed.push(pos),
+            .DoubleChest { right, left } => {
+                viewed.push(right)
+                viewed.push(left)
+            }
+        }
+    }
+    if viewed.is_empty() && game.containers.open.is_empty() { return }
+
+    let earlier: Vec<OpenBlock> = []
+    std.mem.swap(mut earlier, mut game.containers.open)
+    let now: Vec<OpenBlock> = []
+    for pos in viewed {
+        let .Some(block) = game.block_at(pos) else { continue }
+        if now.find_index({ each => each.pos == pos }) is .Some(at) {
+            now[at].viewers += 1
+        } else {
+            now.push(OpenBlock { pos, block, viewers: 1 })
+        }
+    }
+    for each in now {
+        let before = match earlier.find_index({ old => old.pos == each.pos && old.block == each.block }) {
+            .Some(at) => earlier[at].viewers,
+            .None => 0u32,
+        }
+        game.show_viewers(each, before)
+    }
+    for old in earlier {
+        let is_open = now.any({ each => each.pos == old.pos && each.block == old.block })
+        // A block that is gone makes no sound.
+        if is_open || game.block_at(old.pos) != .Some(old.block) { continue }
+        game.show_viewers(OpenBlock { viewers: 0, ..old }, old.viewers)
+    }
+    game.containers.open = now
+}
+
+/// Lets everyone nearby see and hear that a block opened or closed.
+priv fn Game.show_viewers(mut game: Game, now: OpenBlock, before: u32) {
+    if now.viewers == before { return }
+    let packets = game.packets()
+    // The first number says that the second counts the players; clients move the lid by it.
+    packets.block_event(now.pos, 1, std.num.min(now.viewers, 255).to_u8(), now.block)
+    game.send_to_viewers_of(now.pos.chunk(), packets)
+    if now.viewers != 0 && before != 0 { return }
+
+    let .Some(state) = game.chunks.block(now.pos) else { return }
+    let sounds = if now.block == gamedata.block.ENDER_CHEST {
+        (Option.Some(gamedata.sound.BLOCK_ENDER_CHEST_OPEN), Option.Some(gamedata.sound.BLOCK_ENDER_CHEST_CLOSE))
+    } else {
+        let .Some(kind) = storage_kind(now.block) else { return }
+        (kind.opens, kind.closes)
+    }
+    let opens = now.viewers != 0
+    if now.block == gamedata.block.BARREL {
+        if gamedata.with_property(state, "open", if opens { "true" } else { "false" }) is .Some(turned) {
+            let _ = game.chunks.set_block(now.pos, turned)
+        }
+    }
+    let .Some(sound) = (if opens { sounds.0 } else { sounds.1 }) else { return }
+    // Both halves of a double chest move, but one sounds.
+    if gamedata.property(state, "type") == .Some("left") && game.other_half(now.pos, state) is .Some(_) { return }
+    game.play_sound(protocol.Sound {
+        sound
+        source: .Blocks
+        at: physics.add(physics.corner(now.pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+        volume: 0.5
+        pitch: game.entities.random.range_f64(0.9, 1.0).to_f32()
+    })
+}
+
+/// Puts the items that a player's window shows into its slots. Call `return_slots` soon after:
+/// other windows and hoppers use the same ones.
+pub fn Game.borrow_slots(mut game: Game, who: u64) {
+    match game.players[who].window.source {
+        .Player | .Station(_) => (),
+        .Block(pos) => game.swap_slots(who, 0, pos),
+        .DoubleChest { right, left } => {
+            game.swap_slots(who, 0, right)
+            game.swap_slots(who, CHEST_SLOTS, left)
+        }
+        .EnderChest(_) => game.players[who].swap_ender_chest(),
+    }
+}
+
+/// Puts the items back where they belong.
+pub fn Game.return_slots(mut game: Game, who: u64) { game.borrow_slots(who) }
+
+/// Exchanges the slots of a window from `first` on with those of the block at `pos`.
+priv fn Game.swap_slots(mut game: Game, who: u64, first: u64, pos: world.BlockPos) {
+    let .Some(kind) = game.storage_at(pos) else { return }
+    let at = game.containers.blocks.ensure(pos, Storage.new(kind.size))
+    game.players[who].window.menu.swap_with(mut game.containers.blocks, at, first)
+}
+
+priv fn Player.swap_ender_chest(mut player: Player) {
+    std.mem.swap(mut player.window.menu.slots, mut player.ender_chest)
+}
+
+priv fn menus.Menu.swap_with(
+    mut menu: menus.Menu, mut blocks: Map<world.BlockPos, Storage>, at: u64, first: u64,
+) {
+    blocks.with_value_mut(at) { mut storage =>
+        for i in 0..storage.slots.len() { std.mem.swap(mut menu.slots[first + i], mut storage.slots[i]) }
+    }
+}
+
+/// Gives a block that was just placed what the item had in it, and its name.
+pub fn Game.fill_from_item(mut game: Game, pos: world.BlockPos, stack: items.ItemStack) {
+    let .Some(kind) = game.storage_at(pos) else { return }
+    let storage = Storage.new(kind.size)
+    if stack.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(found) && found is .CustomName(text) {
+        storage.name = .Some(text.clone())
+    }
+    if stack.components.get_view(gamedata.component.CONTAINER) is .Some(found) && found is .Container(slots) {
+        for i in 0..std.num.min(slots.len(), kind.size) { storage.slots[i] = slots[i].clone() }
+    }
+    game.containers.blocks.insert(pos, storage)
+}
+
+/// Call this when the block at `pos` has made way for another kind of block. What it held falls out,
+/// but a shulker box keeps it: the caller gets the contents for the item that it drops.
+pub fn Game.block_removed(mut game: Game, pos: world.BlockPos, old: world.BlockState) -> Option<Storage> {
+    let empty = Storage.new(0)
+    let storage = game.containers.blocks.take_or(pos, empty)
+    if storage.slots.is_empty() { return .None }
+    if gamedata.block_of(old).block_entity() != .Some(gamedata.block_entity.SHULKER_BOX) {
+        for slot in mut storage.slots {
+            if slot.take() is .Some(stack) { game.spill(pos, stack) }
+        }
+    }
+    .Some(storage)
+}
+
+/// Scatters a stack around a block in smaller ones, as a broken chest does.
+priv fn Game.spill(mut game: Game, pos: world.BlockPos, move stack: items.ItemStack) {
+    let left: Option<items.ItemStack> = .Some(stack)
+    let middle = physics.corner(pos)
+    let at = physics.add(middle, world.Vec3 {
+        x: game.entities.random.range_f64(0.125, 0.875)
+        y: game.entities.random.range_f64(0.0, 0.75)
+        z: game.entities.random.range_f64(0.125, 0.875)
+    })
+    loop {
+        let count = 10 + game.entities.random.below(21).to_u8()
+        let .Some(part) = items.take_from(mut left, count) else { return }
+        let velocity = world.Vec3 { x: game.wobble(), y: 0.2 + game.wobble(), z: game.wobble() }
+        let _ = game.drop_item(at, velocity, part, USUAL_PICKUP_DELAY)
+    }
+}
+
+/// A small number that is most often near 0.
+priv fn Game.wobble(mut game: Game) -> f64 {
+    let most = 0.11485000171139836
+    game.entities.random.range_f64(0.0, most) - game.entities.random.range_f64(0.0, most)
+}
+
+/// The item that a shulker box or another block gives, with what the block knew.
+pub fn Storage.write_to(storage: Storage, mut stack: items.ItemStack, component: u16) {
+    if component == gamedata.component.CUSTOM_NAME && storage.name is .Some(text) {
+        stack.components.set(.CustomName(text.clone()))
+    }
+    if component == gamedata.component.CONTAINER && !storage.is_empty() {
+        let slots = storage.slots.clone()
+        while slots.len() > 0 && slots[slots.len() - 1] is .None { slots.truncate(slots.len() - 1) }
+        stack.components.set(.Container(slots))
     }
 }

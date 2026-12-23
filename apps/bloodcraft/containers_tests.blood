@@ -1,0 +1,167 @@
+/// Chests and other blocks with items, as players use them.
+namespace bloodcraft
+
+/// Alice and Bob next to a block, with empty hands.
+priv fn beside(state: world.BlockState) -> Game {
+    let game = two_players()
+    for i in 0..2 { game.players[i].mode = .Survival }
+    let _ = game.chunks.set_block(TARGET, state)
+    game
+}
+
+priv fn turned(block: gamedata.Block, properties: [(str, str)]) -> world.BlockState {
+    let state = block.default_state()
+    for (name, value) in properties { state = gamedata.with_property(state, name, value) ?? world.AIR }
+    state
+}
+
+priv fn uses(id: u64, pos: world.BlockPos) -> ToGame {
+    says(id, .UseItemOn(protocol.BlockUse {
+        hand: .Main
+        pos
+        face: .Up
+        cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }
+        inside: false
+        sequence: 1
+    }))
+}
+
+/// Alice breaks the block at once, which leaves nothing but what was in it.
+priv fn breaks(mut game: Game) {
+    game.players[0].mode = .Creative
+    step(mut game, [digs(.StartBreaking)])
+}
+
+priv fn times(ids: Vec<u32>, kind: protocol.id.PlayClientbound) -> u64 {
+    ids.count({ id => id == number(kind) })
+}
+
+priv fn stored(game: Game, pos: world.BlockPos, slot: u64) -> Option<items.ItemStack> {
+    let .Some(storage) = game.containers.blocks.get_view(pos) else { return .None }
+    storage.slots[slot].clone()
+}
+
+test "two players share a chest" {
+    let game = beside(gamedata.state.CHEST)
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 5)
+    step(mut game, [uses(2, TARGET), uses(3, TARGET)])
+    let seen = sent_to(mut game, 3)
+    assert times(seen, .OpenScreen) == 1 && times(seen, .BlockEvent) == 1 && times(seen, .Sound) == 1
+
+    // The hotbar starts at slot 54 of this window. Shift and click sends the stones to the chest.
+    let window = game.players[0].window.number
+    step(mut game, [clicks(window, 54, .QuickMove)])
+    assert game.players[0].inventory[36] is .None
+    assert times(sent_to(mut game, 3), .ContainerSetSlot) == 1
+
+    // Bob takes them, in the same tick as Alice tries to.
+    let take = protocol.WindowClick {
+        window: game.players[1].window.number
+        state: 0
+        click: menus.Click { slot: 0, button: 0, kind: .Pickup }
+        changed: []
+        carried: .None
+    }
+    step(mut game, [says(3, .WindowClick { click: take }), clicks(window, 0, .Pickup)])
+    assert game.players[1].window.menu.carried == holding(gamedata.item.STONE, 5)
+    assert game.players[0].window.menu.carried is .None
+
+    // The lid follows the number of players, and the sound comes with the last one.
+    let _ = sent_to(mut game, 3)
+    step(mut game, [says(2, .CloseWindow { window })])
+    let after = sent_to(mut game, 3)
+    assert times(after, .BlockEvent) == 1 && times(after, .Sound) == 0
+    game.players[1].position.x = 20.0
+    step(mut game, [])
+    let away = sent_to(mut game, 2)
+    assert times(away, .BlockEvent) == 1 && times(away, .Sound) == 1
+}
+
+test "double chests have six rows, the right half first" {
+    let right = turned(gamedata.block.CHEST, [("facing", "north"), ("type", "right")])
+    let left = turned(gamedata.block.CHEST, [("facing", "north"), ("type", "left")])
+    let game = beside(right)
+    // The left half's partner is to the east of it.
+    let other = world.BlockPos { x: 1, ..TARGET }
+    let _ = game.chunks.set_block(other, left)
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 64)
+    step(mut game, [uses(2, other)])
+    let window = game.players[0].window.number
+    assert game.players[0].window.menu.slots.len() == 54
+    step(mut game, [clicks(window, 81, .Pickup), clicks(window, 0, .Pickup, 1), clicks(window, 53, .Pickup)])
+    assert stored(game, TARGET, 0) == holding(gamedata.item.STONE, 1)
+    assert stored(game, other, 26) == holding(gamedata.item.STONE, 63)
+
+    // Half of it breaks: the window closes, and only that half's items fall.
+    breaks(mut game)
+    assert game.players[0].window.number == 0
+    assert lying(game) == [(gamedata.item.STONE, 1u8)]
+    step(mut game, [uses(2, other)])
+    assert game.players[0].window.menu.slots.len() == 27
+    assert stored(game, other, 26) == holding(gamedata.item.STONE, 63)
+}
+
+test "a block on top keeps chests shut and a shulker box needs room" {
+    let above = TARGET.neighbor(.Up)
+    let kinds: Vec<(world.BlockState, bool)> = [
+        (gamedata.state.CHEST, false)
+        (gamedata.state.ENDER_CHEST, false)
+        (gamedata.state.SHULKER_BOX, false)
+        (gamedata.state.BARREL, true)
+    ]
+    for (state, opens) in kinds {
+        let game = beside(state)
+        let _ = game.chunks.set_block(above, gamedata.state.STONE)
+        step(mut game, [uses(2, TARGET)])
+        assert (game.players[0].window.number != 0) == opens
+        let _ = game.chunks.set_block(above, world.AIR)
+        step(mut game, [uses(2, TARGET)])
+        assert game.players[0].window.number != 0
+    }
+}
+
+test "barrels show that they are open" {
+    let game = beside(gamedata.state.BARREL)
+    step(mut game, [uses(2, TARGET)])
+    let open = game.chunks.block(TARGET) ?? world.AIR
+    assert gamedata.property(open, "open") == .Some("true")
+    step(mut game, [says(2, .CloseWindow { window: game.players[0].window.number })])
+    assert game.chunks.block(TARGET) == .Some(gamedata.state.BARREL)
+}
+
+test "an ender chest belongs to the player" {
+    let game = beside(gamedata.state.ENDER_CHEST)
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 5)
+    step(mut game, [uses(2, TARGET)])
+    step(mut game, [clicks(game.players[0].window.number, 54, .QuickMove), uses(3, TARGET)])
+    assert game.players[0].ender_chest[0] == holding(gamedata.item.STONE, 5)
+    assert game.players[1].ender_chest[0] is .None
+    breaks(mut game)
+    assert game.players[0].ender_chest[0] == holding(gamedata.item.STONE, 5)
+}
+
+test "a shulker box keeps its items when it moves" {
+    let game = beside(gamedata.state.SHULKER_BOX)
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 5)
+    game.players[0].inventory[37] = holding(gamedata.item.SHULKER_BOX, 1)
+    step(mut game, [uses(2, TARGET)])
+    let window = game.players[0].window.number
+    // The other box does not go in.
+    step(mut game, [clicks(window, 54, .QuickMove), clicks(window, 55, .QuickMove)])
+    assert game.players[0].inventory[37] == holding(gamedata.item.SHULKER_BOX, 1)
+    breaks(mut game)
+
+    let dropped: Option<items.ItemStack> = .None
+    for entity in game.entities.list {
+        if entity.what is .Item(item) { dropped = .Some(item.stack.clone()) }
+    }
+    let .Some(box) = dropped else { assert false; return }
+    assert box.item == gamedata.item.SHULKER_BOX
+    let held: items.Component = .Container([holding(gamedata.item.STONE, 5)])
+    let .Some(kept) = box.components.get_view(gamedata.component.CONTAINER) else { assert false; return }
+    assert kept == held
+
+    let _ = game.chunks.set_block(TARGET, gamedata.state.SHULKER_BOX)
+    game.fill_from_item(TARGET, box)
+    assert stored(game, TARGET, 0) == holding(gamedata.item.STONE, 5)
+}
