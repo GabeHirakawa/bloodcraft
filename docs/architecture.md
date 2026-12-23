@@ -30,8 +30,8 @@ All in `pkg/world`:
 - **`BlockPos`, `ChunkPos`, `Vec3`, `Rotation`, `Face`**: y is up, and `BlockPos.chunk` floors, so
   block -1 is in chunk -1.
 - **`Chunk`** is a column of `Section`s from the bottom of the dimension up. Each section has 4,096
-  blocks and 64 biomes in `Cells`, in y, z, x order with x fastest, which is the order that the
-  protocol and region files use. `Cells.to_palette` gives the palette; each codec packs its own bits.
+  block states and 4,096 biomes in `Cells`, in y, z, x order with x fastest, which is the order that
+  the protocol uses. Biomes are per block since Minecraft 26.4; older descriptions say per 4x4x4. `Cells.to_palette` gives the palette; each codec packs its own bits.
 
 ## How the server runs
 
