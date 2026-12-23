@@ -1,0 +1,248 @@
+/// The locator bar, which shows players the direction of each other, and `/waypoint`.
+namespace bloodcraft
+
+/// From here on clients hear only the direction.
+priv const REALLY_FAR: f64 = 332.0
+/// How far a direction turns, in radians, before clients hear of it: half a degree.
+priv const TURN: f32 = 0.008726646
+/// Ticks between looks at what a player's bar shows, at least.
+priv const MARKS_EVERY: u64 = 2
+/// Players whose bars are looked at in one tick, at most. More players wait longer.
+priv const MARKED_AT_ONCE: u64 = 64
+priv const FULL_CIRCLE: f32 = 6.2831855
+
+/// What a client was told about the mark of an entity.
+pub struct Mark {
+    entity: std.Uuid
+    icon: protocol.WaypointIcon
+    place: protocol.WaypointPlace
+}
+
+/// Somebody who shows on the bars of others.
+priv struct Beacon {
+    id: u32
+    uuid: std.Uuid
+    at: world.Vec3
+    range: f64
+    is_spectator: bool
+    icon: protocol.WaypointIcon
+}
+
+/// What a save says about the icon. Clients can handle names of styles that they do not have.
+pub fn icon_from_nbt(saved: nbt.Compound) -> protocol.WaypointIcon {
+    let icon = protocol.WaypointIcon.new()
+    let .Some(fields) = saved.get_compound_view("locator_bar_icon") else { return icon }
+    if fields.get_i64("color") is .Some(color) { icon.color = .Some((color & 0xFF_FFFF).to_u32()) }
+    if fields.get_str_view("style") is .Some(style) {
+        let name: str = style.to_owned()
+        if command.is_identifier(name) { icon.style = name }
+    }
+    icon
+}
+
+/// Adds the icon to a save, unless it is the usual one.
+pub fn add_icon(icon: protocol.WaypointIcon, mut saved: nbt.Compound) {
+    if icon == protocol.WaypointIcon.new() {
+        let _ = saved.remove("locator_bar_icon")
+        return
+    }
+    let fields = nbt.Compound.new()
+    if icon.color is .Some(color) { fields.push("color", .Int(color.to_i32())) }
+    fields.push("style", .String(icon.style.clone()))
+    saved.insert("locator_bar_icon", .Compound(fields))
+}
+
+/// Shows players in this dimension what changed on their bars.
+pub fn Game.show_waypoints(mut game: Game) {
+    let every = std.num.max(MARKS_EVERY, game.players.len() / MARKED_AT_ONCE + 1)
+    let turn = game.age % every
+    // One player alone sees nobody, unless commands made a mob show.
+    let beacons: Option<Vec<Beacon>> = .None
+    for who in 0..game.players.len() {
+        if who % every != turn || !game.players[who].is_here || game.players[who].leaving { continue }
+        if beacons is .None { beacons = .Some(if game.rules.on(.LocatorBar) { game.beacons() } else { [] }) }
+        if beacons is .Some(all) { game.players[who].look_around(all) }
+    }
+}
+
+/// Everybody in this dimension who shows on bars, if someone is close enough.
+priv fn Game.beacons(game: Game) -> Vec<Beacon> {
+    let found: Vec<Beacon> = []
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_here || player.leaving || player.vitals.life.is_dead() { continue }
+        let range = player.waypoint_range()
+        if range <= 0.0 { continue }
+        found.push(Beacon {
+            id: player.entity
+            uuid: player.profile.id
+            at: player.position
+            range
+            is_spectator: player.mode is .Spectator
+            icon: game.shown_icon(player.vitals.icon, player.profile.name)
+        })
+    }
+    for at in 0..game.entities.list.len() {
+        let entity = game.entities.list[at]
+        let .Mob { slot } = entity.what else { continue }
+        // Mobs show only if commands or data say so.
+        if game.entities.mobs[slot].attributes.is_empty() { continue }
+        let range = game.attribute_of(.Mob(Me { at, slot }), gamedata.attribute.WAYPOINT_TRANSMIT_RANGE, 0.0)
+        if range <= 0.0 { continue }
+        found.push(Beacon {
+            id: entity.id
+            uuid: entity.uuid
+            at: entity.body.position
+            range
+            is_spectator: false
+            icon: game.shown_icon(game.entities.mobs[slot].icon, "${entity.uuid}")
+        })
+    }
+    found
+}
+
+priv fn Player.waypoint_range(player: Player) -> f64 {
+    if player.is_crouching() { return 0.0 }
+    let usual = gamedata.entity.PLAYER.attribute(gamedata.attribute.WAYPOINT_TRANSMIT_RANGE)
+    player.attribute(gamedata.attribute.WAYPOINT_TRANSMIT_RANGE, usual ?? 0.0)
+}
+
+/// The icon of someone whom teams know as `name`: without a color of its own it has that of the team.
+priv fn Game.shown_icon(game: Game, icon: protocol.WaypointIcon, name: str) -> protocol.WaypointIcon {
+    if icon.color is .Some(_) { return icon.clone() }
+    let team = game.teams.team_of(name) ?? { return icon.clone() }
+    let color = game.teams.list[team].color ?? { return icon.clone() }
+    // Black would not be seen on the bar.
+    protocol.WaypointIcon { color: .Some(if color is .Black { 0x303030 } else { color.rgb() }), style: icon.style.clone() }
+}
+
+/// Tells the client what changed since it last heard of these.
+priv fn Player.look_around(mut player: Player, beacons: [Beacon]) {
+    let usual = gamedata.entity.PLAYER.attribute(gamedata.attribute.WAYPOINT_RECEIVE_RANGE)
+    let range = player.attribute(gamedata.attribute.WAYPOINT_RECEIVE_RANGE, usual ?? 0.0)
+    let before = std.mem.replace(mut player.marks, std.Map.new())
+    for beacon in beacons {
+        if beacon.id == player.entity { continue }
+        let distance = physics.distance_squared(beacon.at, player.position).sqrt()
+        let is_heard = distance < std.f64.min(beacon.range, range) && !beacon.is_spectator
+        if !is_heard && !(player.mode is .Spectator) { continue }
+        let old = before.remove(beacon.id)
+        let place = player.place_of(beacon.at, distance, old)
+        if old is .Some(mark) && mark.icon == beacon.icon && mark.place == place {
+            player.marks.insert(beacon.id, mark.clone())
+            continue
+        }
+        if old is .Some(mark) && mark.icon == beacon.icon && is_step(mark.place, place) {
+            player.out.move_waypoint(beacon.uuid, beacon.icon, place)
+        } else {
+            player.out.track_waypoint(beacon.uuid, beacon.icon, place)
+        }
+        player.marks.insert(beacon.id, Mark { entity: beacon.uuid, icon: beacon.icon.clone(), place })
+    }
+    before.for_each({ _, mark => player.out.untrack_waypoint(mark.entity) })
+}
+
+/// What the client should know about where someone is, `distance` away.
+priv fn Player.place_of(player: Player, at: world.Vec3, distance: f64, old: Option<Mark>) -> protocol.WaypointPlace {
+    if distance > REALLY_FAR && !player.view.contains(at.block().chunk()) {
+        let angle = std.f64.atan2(player.position.x - at.x, at.z - player.position.z).to_f32()
+        if old is .Some(mark) && mark.place is .Direction(last) {
+            // Half a turn either way is the same direction.
+            let turned = (angle - last).abs()
+            if turned <= TURN || turned >= FULL_CIRCLE - TURN { return mark.place }
+        }
+        return .Direction(angle)
+    }
+    if !player.view.contains(at.block().chunk()) { return .Chunk(at.block().chunk()) }
+    .Block(at.block())
+}
+
+/// Whether clients can slide a mark from one place to the other.
+priv fn is_step(from_: protocol.WaypointPlace, to: protocol.WaypointPlace) -> bool {
+    match (from_, to) {
+        (.Block(a), .Block(b)) => (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() <= 1,
+        (.Chunk(a), .Chunk(b)) => (a.x - b.x).abs() <= 1 && (a.z - b.z).abs() <= 1,
+        (.Direction(_), .Direction(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn Game.command_waypoint(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    if stage.said("list") {
+        let names = [game.name_of_beacon(beacon) for beacon in game.beacons()]
+        game.result = names.len().to_i32()
+        let place = protocol.Text.literal(game.here.name())
+        if names.is_empty() {
+            game.answer(source, protocol.Text.translated("commands.waypoint.list.empty", [place]))
+            return
+        }
+        let count = protocol.Text.literal("${names.len()}")
+        game.answer(source, protocol.Text.translated("commands.waypoint.list.success", [count, place, with_commas(names)]))
+        return
+    }
+    let target = game.any_targets(source, stage, "waypoint")?[0]
+    let icon = game.icon_of(target) ?? { fail Refusal.new("argument.waypoint.invalid") }
+    let answer = if stage.said("style") {
+        icon.style = if stage.said("set") { typed_text(stage, "style") } else { protocol.DEFAULT_WAYPOINT_STYLE }
+        protocol.Text.translated("commands.waypoint.modify.style")
+    } else if stage.said("reset") {
+        icon.color = .None
+        protocol.Text.translated("commands.waypoint.modify.color.reset")
+    } else if stage.find("color") is .Some(value) && value is .Color(color) {
+        icon.color = .Some(color.rgb())
+        protocol.Text.translated("commands.waypoint.modify.color", [protocol.Text.literal(color.name()).with_color(color)])
+    } else {
+        let rgb = (stage.whole("hex_color") ?? 0).to_u32()
+        icon.color = .Some(rgb)
+        protocol.Text.translated("commands.waypoint.modify.color", [in_rgb(rgb)])
+    }
+    game.set_icon(target, icon)
+    game.report(source, answer)
+}
+
+/// The digits of a color, in that color.
+priv fn in_rgb(rgb: u32) -> protocol.Text {
+    let digits = std.text.fmt_hex_u64_upper(rgb.to_u64(), 6)
+    let look = nbt.Compound.new()
+    look.push("text", .String(digits.clone()))
+    look.push("color", .String("#$digits"))
+    protocol.Text.saved(.Compound(look))
+}
+
+priv fn Game.name_of_beacon(game: Game, beacon: Beacon) -> protocol.Text {
+    let target: Target = if game.find_player(beacon.id) is .Some(who) { .Player(who) } else { .Thing(beacon.id) }
+    // In the color of the mark, with the way there instead of a whisper.
+    let .Compound(looks) = game.name_text(target).to_nbt() else { return game.name_text(target) }
+    let click = nbt.Compound.new()
+    let to = beacon.at.block()
+    click.push("action", .String("suggest_command"))
+    click.push("command", .String("/execute in ${game.here.name()} run tp @s ${to.x} ${to.y} ${to.z}"))
+    let hint = nbt.Compound.new()
+    hint.push("action", .String("show_text"))
+    hint.push("value", protocol.Text.translated("chat.coordinates.tooltip").to_nbt())
+    looks.insert("click_event", .Compound(click))
+    looks.insert("hover_event", .Compound(hint))
+    looks.insert("color", .String("#${std.text.fmt_hex_u64_upper((beacon.icon.color ?? 0xFFFFFF).to_u64(), 6)}"))
+    protocol.Text.saved(.Compound(looks))
+}
+
+priv fn Game.icon_of(game: Game, target: Target) -> Option<protocol.WaypointIcon> {
+    match target {
+        .Player(who) => .Some(game.players[who].vitals.icon.clone()),
+        .Thing(id) => {
+            let at = game.entities.place_of(id)?
+            if game.entities.list[at].what is .Mob { slot } { .Some(game.entities.mobs[slot].icon.clone()) } else { .None }
+        }
+    }
+}
+
+priv fn Game.set_icon(mut game: Game, target: Target, icon: protocol.WaypointIcon) {
+    match target {
+        .Player(who) => { game.players[who].vitals.icon = icon.clone() }
+        .Thing(id) => {
+            if game.entities.place_of(id) is .Some(at) && game.entities.list[at].what is .Mob { slot } {
+                game.entities.mobs[slot].icon = icon.clone()
+            }
+        }
+    }
+}
