@@ -550,6 +550,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 - `game.players` holds everyone. `player.is_here` says whether they are in the dimension that the game
   works on, and `is_present`, `is_active` and `has_chunk` include that. A loop over the players that is about
   a place has to ask one of them.
+- `Source.dimension` is where a command runs. Selectors look in every dimension, so whatever acts on a target
+  calls `Game.visit` first.
 - `Game.cross` moves a player over. Positions, packets and windows are up to its caller.
 - Jobs and results of the workers and the disk name their dimension, and `Vec`s with something for each
   dimension go by `Dimension.index`.
