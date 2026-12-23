@@ -1,0 +1,220 @@
+/// Numbers that data packs leave to chance, drawn like vanilla draws them.
+namespace terrain
+
+/// Draws an integer, and keeps it between `min` and `max`.
+priv struct IntProvider {
+    draw: IntDraw
+    min: i32 = -2147483648
+    max: i32 = 2147483647
+}
+
+priv enum IntDraw {
+    Constant { value: i32 }
+    /// Evenly between both, which count too. `rounds` of drawing the upper end again favor low numbers.
+    Uniform { low: i32, high: i32, rounds: u32 }
+    /// Most likely in the middle `plateau` numbers.
+    Trapezoid { low: i32, high: i32, plateau: i32 }
+    Normal { mean: f32, deviation: f32, low: f32, high: f32 }
+    Weighted { total: i32, options: Vec<(i32, IntProvider)> }
+}
+
+priv fn draw_int(p: IntProvider, mut r: Random) -> i32 {
+    let value = match p.draw {
+        .Constant { value } => value
+        .Uniform { low, high, rounds } => {
+            let bound = high - low + 1
+            for _ in 0..rounds { bound = below(mut r, bound) + 1 }
+            low + below(mut r, bound)
+        }
+        .Trapezoid { low, high, plateau } => {
+            if plateau == 0 && high == -low { below(mut r, high + 1) - below(mut r, high + 1) } else {
+                trapezoid(mut r, low, high, plateau)
+            }
+        }
+        .Normal { mean, deviation, low, high } => clamp(normal(mut r, mean, deviation), low, high).to_i32()
+        .Weighted { total, options } => {
+            let left = below(mut r, total)
+            let found: i32 = 0
+            for (weight, option) in options {
+                left -= weight
+                if left < 0 {
+                    found = draw_int(option, mut r)
+                    break
+                }
+            }
+            found
+        }
+    }
+    clamp_i32(value, p.min, p.max)
+}
+
+@derive(Copy)
+priv enum FloatProvider {
+    Constant { value: f32 }
+    Uniform { low: f32, high: f32 }
+    Trapezoid { low: f32, high: f32, plateau: f32 }
+    Normal { mean: f32, deviation: f32, low: f32, high: f32 }
+}
+
+priv fn draw_float(p: FloatProvider, mut r: Random) -> f32 {
+    match p {
+        .Constant { value } => value
+        .Uniform { low, high } => r.next_f32() * (high - low) + low
+        .Trapezoid { low, high, plateau } => {
+            let range = high - low
+            let start = (range - plateau) / 2.0
+            let end = range - start
+            low + r.next_f32() * end + r.next_f32() * start
+        }
+        .Normal { mean, deviation, low, high } => clamp(normal(mut r, mean, deviation), low, high)
+    }
+}
+
+/// Draws a height. The ends are resolved for one dimension, and can be the wrong way around.
+priv enum HeightProvider {
+    Constant { y: i32 }
+    Uniform { low: i32, high: i32 }
+    Biased { low: i32, high: i32, inner: i32 }
+    VeryBiased { low: i32, high: i32, inner: i32 }
+    Trapezoid { low: i32, high: i32, plateau: i32 }
+    Weighted { total: i32, options: Vec<(i32, HeightProvider)> }
+}
+
+priv fn draw_height(p: HeightProvider, mut r: Random) -> i32 {
+    match p {
+        .Constant { y } => y
+        .Uniform { low, high } => if low > high { low } else { r.next_between(low, high) }
+        .Biased { low, high, inner } => {
+            let span = high - low - inner + 1
+            if span <= 0 { return low }
+            low + below(mut r, below(mut r, span) + inner)
+        }
+        .VeryBiased { low, high, inner } => {
+            if high - low - inner + 1 <= 0 { return low }
+            let upper = draw_between(mut r, low + inner, high)
+            let lower = draw_between(mut r, low, upper - 1)
+            draw_between(mut r, low, lower - 1 + inner)
+        }
+        .Trapezoid { low, high, plateau } => if low > high { low } else { trapezoid(mut r, low, high, plateau) }
+        .Weighted { total, options } => {
+            let left = below(mut r, total)
+            for (weight, option) in options {
+                left -= weight
+                if left < 0 { return draw_height(option, mut r) }
+            }
+            0
+        }
+    }
+}
+
+/// `next_below` for a bound that loading has checked, or whose sign the caller has.
+@inline
+priv fn below(mut r: Random, bound: i32) -> i32 { r.next_below(std.num.max(bound, 1)) }
+
+/// From `low` to `high`, or `low` without drawing if there is nothing between them.
+priv fn draw_between(mut r: Random, low: i32, high: i32) -> i32 { if low >= high { low } else { r.next_between(low, high) } }
+
+priv fn trapezoid(mut r: Random, low: i32, high: i32, plateau: i32) -> i32 {
+    let range = high - low
+    if plateau >= range { return r.next_between(low, high) }
+    let start = (range - plateau) / 2
+    low + r.next_between(0, range - start) + r.next_between(0, start)
+}
+
+priv fn normal(mut r: Random, mean: f32, deviation: f32) -> f32 { mean + r.next_gaussian().to_f32() * deviation }
+
+priv fn read_int_provider(json: std.json.Cursor) -> IntProvider fails { std.json.Bad, DataError } {
+    if json.kind()? != .Object { return IntProvider { draw: .Constant { value: small_i32(json)? } } }
+    let kind = local_name(json.field("type")?.as_str()?)
+    match kind {
+        "constant" => IntProvider { draw: .Constant { value: small_i32(json.field("value")?)? } }
+        "uniform" | "biased_to_bottom" | "very_biased_to_bottom" => {
+            let (low, high) = read_range(json, "min_inclusive", "max_inclusive")?
+            let rounds: u32 = match kind { "uniform" => 0, "biased_to_bottom" => 1, _ => 2 }
+            IntProvider { draw: .Uniform { low, high, rounds } }
+        }
+        "trapezoid" => {
+            let (low, high) = read_range(json, "min", "max")?
+            IntProvider { draw: .Trapezoid { low, high, plateau: small_i32(json.field("plateau")?)? } }
+        }
+        "clamped_normal" => {
+            let (low, high) = read_range(json, "min_inclusive", "max_inclusive")?
+            let (mean, deviation) = (json_f32(json.field("mean")?)?, json_f32(json.field("deviation")?)?)
+            IntProvider { draw: .Normal { mean, deviation, low: low.to_f32(), high: high.to_f32() } }
+        }
+        "clamped" => {
+            let (low, high) = read_range(json, "min_inclusive", "max_inclusive")?
+            let source = read_int_provider(json.field("source")?)?
+            source.min = clamp_i32(source.min, low, high)
+            source.max = clamp_i32(source.max, low, high)
+            source
+        }
+        "weighted_list" => {
+            let options: Vec<(i32, IntProvider)> = []
+            let total: i32 = 0
+            let items = json.field("distribution")?
+            while items.next_elem()? is .Some(item) { options.push((read_weight(item, mut total)?, read_int_provider(item.field("data")?)?)) }
+            some_weight(total)?
+            IntProvider { draw: .Weighted { total, options } }
+        }
+        _ => fail unsupported("unknown integer provider $kind")
+    }
+}
+
+priv fn read_float_provider(json: std.json.Cursor) -> FloatProvider fails { std.json.Bad, DataError } {
+    if json.kind()? != .Object { return .Constant { value: json_f32(json)? } }
+    let kind = local_name(json.field("type")?.as_str()?)
+    match kind {
+        "constant" => .Constant { value: json_f32(json.field("value")?)? }
+        "uniform" => .Uniform { low: json_f32(json.field("min_inclusive")?)?, high: json_f32(json.field("max_exclusive")?)? }
+        "trapezoid" => .Trapezoid {
+            low: json_f32(json.field("min")?)?, high: json_f32(json.field("max")?)?, plateau: json_f32(json.field("plateau")?)?
+        }
+        "clamped_normal" => .Normal {
+            mean: json_f32(json.field("mean")?)?, deviation: json_f32(json.field("deviation")?)?
+            low: json_f32(json.field("min")?)?, high: json_f32(json.field("max")?)?
+        }
+        _ => fail unsupported("unknown float provider $kind")
+    }
+}
+
+priv fn read_height_provider(json: std.json.Cursor, heights: HeightRange) -> HeightProvider fails { std.json.Bad, DataError } {
+    let .Some(named) = json.opt_str("type")? else { return .Constant { y: heights.resolve(json)? } }
+    let kind = local_name(named)
+    if kind == "constant" { return .Constant { y: heights.resolve(json.field("value")?)? } }
+    if kind == "weighted_list" {
+        let options: Vec<(i32, HeightProvider)> = []
+        let total: i32 = 0
+        let items = json.field("distribution")?
+        while items.next_elem()? is .Some(item) { options.push((read_weight(item, mut total)?, read_height_provider(item.field("data")?, heights)?)) }
+        some_weight(total)?
+        return .Weighted { total, options }
+    }
+    let low = heights.resolve(json.field("min_inclusive")?)?
+    let high = heights.resolve(json.field("max_inclusive")?)?
+    let inner = if json.opt_field("inner")? is .Some(x) { small_i32(x)? } else { 1 }
+    if inner < 1 { fail unsupported("inner is below 1") }
+    match kind {
+        "uniform" => .Uniform { low, high }
+        "biased_to_bottom" => .Biased { low, high, inner }
+        "very_biased_to_bottom" => .VeryBiased { low, high, inner }
+        "trapezoid" => .Trapezoid { low, high, plateau: if json.opt_field("plateau")? is .Some(x) { small_i32(x)? } else { 0 } }
+        _ => fail unsupported("unknown height provider $kind")
+    }
+}
+
+priv fn read_range(json: std.json.Cursor, low: str, high: str) -> (i32, i32) fails { std.json.Bad, DataError } {
+    let range = (small_i32(json.field(low)?)?, small_i32(json.field(high)?)?)
+    if range.0 > range.1 { fail unsupported("$low is above $high") }
+    range
+}
+
+/// Reads the weight of an option, and adds it to `total`.
+priv fn read_weight(option: std.json.Cursor, mut total: i32) -> i32 fails { std.json.Bad, DataError } {
+    let weight = small_i32(option.field("weight")?)?
+    if weight < 0 || total > 1_000_000_000 { fail unsupported("bad weights") }
+    total += weight
+    weight
+}
+
+priv fn some_weight(total: i32) fails { DataError } { if total <= 0 { fail unsupported("a list without any weight") } }
