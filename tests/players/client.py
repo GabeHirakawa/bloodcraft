@@ -684,14 +684,14 @@ class Player:
             while (index := r.u8()) != 0xFF:
                 entity.looks[index] = readers[r.varint()]()
             return
-        if entity is not None and entity.kind == protocol.WOLF_ENTITY:
-            # Also a time, the particles of its effects, an owner, a pose and the wolf's variants.
+        if entity is not None and entity.kind in protocol.PETS:
+            # Also a time, the particles of its effects, an owner, a pose and the variants of cats and wolves.
             owner = lambda: r.uuid() if r.boolean() else None
-            readers = {0: r.u8, 1: r.varint, 2: r.varlong, 3: r.f32, 8: r.boolean, 13: owner, 20: r.varint, 25: r.varint, 26: r.varint}
+            readers = {0: r.u8, 1: r.varint, 2: r.varlong, 3: r.f32, 8: r.boolean, 13: owner, **{kind: r.varint for kind in (20, 21, 22, 25, 26)}}
             while (index := r.u8()) != 0xFF:
                 if (kind := r.varint()) == 17:
                     if r.varint():
-                        r.raw(r.remaining)  # No wolf in the scenarios has effects.
+                        r.raw(r.remaining)  # No pet in the scenarios has effects.
                         return
                 else:
                     entity.looks[index] = readers[kind]()

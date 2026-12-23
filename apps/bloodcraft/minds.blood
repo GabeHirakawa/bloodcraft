@@ -11,12 +11,14 @@ pub struct Mind {
     /// Looks in a row without a sight of its target.
     unseen: u32
     /// Where it decided to go.
-    wish: world.BlockPos
+    pub wish: world.BlockPos
+    /// Whom it runs from.
+    pub scared_of: Option<u32>
     watched: Option<u32>
     watch_left: u32
     aside: world.Vec3
     aside_left: u32
-    tempter: Option<u32>
+    pub tempter: Option<u32>
     /// Looks until it lets itself be tempted again.
     calm: u32
     parent: Option<u32>
@@ -99,7 +101,7 @@ priv const CALM_AFTER_FOOD: u32 = 50
 priv const TOO_IDLE: u32 = 100
 /// How fast a mob turns its head to its food, which is at once in practice.
 priv const EAGER_TURN: f32 = 95.0
-priv const FIGHT_TURN: f32 = 30.0
+pub const FIGHT_TURN: f32 = 30.0
 
 pub fn Mind.new() -> Mind {
     Mind {
@@ -108,6 +110,7 @@ pub fn Mind.new() -> Mind {
         avenged_at: 0
         unseen: 0
         wish: world.BlockPos { x: 0, y: 0, z: 0 }
+        scared_of: .None
         watched: .None
         watch_left: 0
         aside: physics.ZERO
@@ -203,15 +206,16 @@ priv fn Game.may_start(mut game: Game, me: Me, kind: GoalKind, depth: physics.De
                 game.entities.mobs[me.slot].mind.calm -= 1
                 return false
             }
-            game.smells_food(me)
+            game.may_be_tempted(me) && game.smells_food(me)
         }
+        .Avoid { scare, range, .. } => game.wants_away(me, scare, range),
         .FollowParent { .. } => {
             if game.entities.mobs[me.slot].youth == 0 { return false }
             let parent = game.parent_near(me)
             game.entities.mobs[me.slot].mind.parent = parent
             parent is .Some(id) && game.gap(me, id) is .Some(gap) && gap >= 9.0
         }
-        .Leap => {
+        .Leap { .. } => {
             if !game.entities.list[me.at].body.on_ground { return false }
             let .Some(target) = game.entities.mobs[me.slot].target else { return false }
             let .Some(gap) = game.gap(me, target) else { return false }
@@ -248,7 +252,9 @@ priv fn Game.may_start(mut game: Game, me: Me, kind: GoalKind, depth: physics.De
             partner is .Some(_)
         }
         .Graze => game.wants_grass(me),
-        .Shoot { .. } => game.entities.mobs[me.slot].target is .Some(_),
+        .Shoot { .. } | .Stalk => game.entities.mobs[me.slot].target is .Some(_),
+        .Cuddle => game.wants_to_cuddle(me),
+        .Perch { on, .. } => game.finds_perch(me, on),
         .FleeSun { .. } => {
             let feet = game.entities.list[me.at].body.position.block()
             let burns = game.entities.mobs[me.slot].life.burning > 0
@@ -272,7 +278,14 @@ priv fn Game.goes_on(mut game: Game, me: Me, kind: GoalKind, depth: physics.Dept
             game.entities.mobs[me.slot].target is .Some(_) || !game.entities.mobs[me.slot].legs.has_arrived()
         }
         .Panic { .. } | .Stroll { .. } | .FleeSun { .. } => !game.entities.mobs[me.slot].legs.has_arrived(),
-        .Tempt { .. } => game.smells_food(me),
+        .Tempt { shy, .. } => !(shy && game.is_startled(me)) && game.may_be_tempted(me) && game.smells_food(me),
+        .Avoid { scare, .. } => !game.entities.mobs[me.slot].legs.has_arrived() && !game.has_no_fear(me, scare),
+        .Stalk => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+            game.gap(me, target) is .Some(gap) && gap <= 225.0
+        }
+        .Cuddle => game.goes_on_cuddling(me),
+        .Perch { on, .. } => game.goes_on_perching(me, on),
         .Breed { .. } => game.goes_on_courting(me),
         .Graze => game.entities.mobs[me.slot].mind.grazing > 0,
         .Sit => game.entities.mobs[me.slot].pet.stays,
@@ -283,7 +296,7 @@ priv fn Game.goes_on(mut game: Game, me: Me, kind: GoalKind, depth: physics.Dept
             let .Some(parent) = game.entities.mobs[me.slot].mind.parent else { return false }
             game.gap(me, parent) is .Some(gap) && gap >= 9.0 && gap <= 256.0
         }
-        .Leap => !game.entities.list[me.at].body.on_ground,
+        .Leap { .. } => !game.entities.list[me.at].body.on_ground,
         .Melee { stubborn, .. } => {
             if game.entities.mobs[me.slot].target is .None { return false }
             if game.traits(me).temper is .Fierce { hunts, .. } && hunts is .InTheDark
@@ -305,11 +318,11 @@ priv fn Game.goes_on(mut game: Game, me: Me, kind: GoalKind, depth: physics.Dept
 
 priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
     match kind {
-        .Panic { pace, .. } | .Stroll { pace } | .FleeSun { pace } => {
+        .Panic { pace, .. } | .Avoid { pace, .. } | .Stroll { pace } | .FleeSun { pace } => {
             let _ = game.go_to(me, game.entities.mobs[me.slot].mind.wish, 0, pace)
         }
         .FollowParent { .. } => game.entities.mobs[me.slot].mind.parent_wait = 0,
-        .Leap => {
+        .Leap { up } => {
             let .Some(target) = game.entities.mobs[me.slot].target else { return }
             let .Some(being) = game.being(target) else { return }
             let body = game.entities.list[me.at].body
@@ -318,7 +331,7 @@ priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
             if physics.length_squared(flat) > physics.EPSILON {
                 flat = physics.add(physics.scale(physics.normalize(flat), 0.4), physics.scale(body.velocity, 0.2))
             }
-            game.entities.list[me.at].body.velocity = world.Vec3 { y: 0.4, ..flat }
+            game.entities.list[me.at].body.velocity = world.Vec3 { y: up, ..flat }
             game.entities.list[me.at].needs_sync = true
         }
         .Melee { .. } => {
@@ -348,14 +361,19 @@ priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
         }
         .Shoot { .. } => game.entities.mobs[me.slot].mind.arms_up = true,
         .Graze => game.start_grazing(me),
-        .Float | .Tempt { .. } | .Breed { .. } => (),
+        .Tempt { shy, .. } => if shy { game.eye_tempter(me) },
+        .Perch { pace, .. } => game.start_perching(me, pace),
+        .Float | .Breed { .. } | .Stalk | .Cuddle => (),
     }
 }
 
 priv fn Game.stop_goal(mut game: Game, me: Me, bit: u32, kind: GoalKind) {
     game.entities.mobs[me.slot].mind.running &= ~bit
     match kind {
-        .Stroll { .. } | .FollowOwner { .. } => game.entities.mobs[me.slot].legs.rest(),
+        .Stroll { .. } | .FollowOwner { .. } | .Stalk => game.entities.mobs[me.slot].legs.rest(),
+        .Avoid { .. } => game.entities.mobs[me.slot].mind.scared_of = .None,
+        .Cuddle => game.stop_cuddling(me),
+        .Perch { on, .. } => game.stop_perching(me, on),
         .Sit => game.entities.mobs[me.slot].pet.sits = false,
         .Beg { .. } => {
             game.entities.mobs[me.slot].pet.begs = false
@@ -381,7 +399,7 @@ priv fn Game.stop_goal(mut game: Game, me: Me, bit: u32, kind: GoalKind) {
         }
         .Graze => game.entities.mobs[me.slot].mind.grazing = 0,
         .WatchPlayer { .. } => game.entities.mobs[me.slot].mind.watched = .None,
-        .Float | .Panic { .. } | .FleeSun { .. } | .Leap | .LookAround | .Swell => (),
+        .Float | .Panic { .. } | .FleeSun { .. } | .Leap { .. } | .LookAround | .Swell => (),
     }
 }
 
@@ -391,7 +409,8 @@ priv fn Game.pursue(mut game: Game, me: Me, kind: GoalKind) {
         .Float => {
             if game.entities.random.unit_f32() < 0.8 { game.entities.mobs[me.slot].legs.wants_jump = true }
         }
-        .Tempt { pace } => {
+        .Tempt { pace, shy } => {
+            if shy { game.warm_to_tempter(me) }
             let .Some(id) = game.entities.mobs[me.slot].mind.tempter else { return }
             let .Some(being) = game.being(id) else { return }
             game.entities.mobs[me.slot].legs.look_at(being.eyes, EAGER_TURN)
@@ -435,7 +454,11 @@ priv fn Game.pursue(mut game: Game, me: Me, kind: GoalKind) {
             if game.entities.mobs[me.slot].mind.aside_left > 0 { game.entities.mobs[me.slot].mind.aside_left -= 1 }
         }
         .Panic { .. } => game.catch_up(me),
-        .FleeSun { .. } | .Leap | .Stroll { .. } | .Sit => (),
+        .Avoid { pace, hurry, .. } => game.keep_away(me, pace, hurry),
+        .Stalk => game.stalk(me),
+        .Cuddle => game.cuddle(me),
+        .Perch { on, pace } => game.perch(me, on, pace),
+        .FleeSun { .. } | .Leap { .. } | .Stroll { .. } | .Sit => (),
     }
 }
 
@@ -447,6 +470,21 @@ pub fn Game.is_panicking(game: Game, me: Me) -> bool {
         }
     }
     false
+}
+
+/// Whether it follows a player who holds its food.
+pub fn Game.is_tempted(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].mind.tempter is .Some(_) }
+
+/// Counts the ticks since its last blow. Answers whether it may strike again.
+pub fn Game.is_ready_to_hit(mut game: Game, me: Me) -> bool {
+    let wait = std.u32.saturating_sub(game.entities.mobs[me.slot].mind.fight.hit_wait, 1)
+    game.entities.mobs[me.slot].mind.fight.hit_wait = wait
+    wait == 0
+}
+
+pub fn Game.hit_again(mut game: Game, me: Me, target: u32) {
+    game.entities.mobs[me.slot].mind.fight.hit_wait = HIT_EVERY
+    game.strike(me, target)
 }
 
 /// Runs after the target and strikes when near.
@@ -507,6 +545,10 @@ priv fn Game.strike(mut game: Game, me: Me, target: u32) {
 priv fn Game.choose_target(mut game: Game, me: Me) {
     if game.traits(me).temper is .Loyal {
         game.choose_wolf_target(me)
+        return
+    }
+    if game.traits(me).temper is .Stalker {
+        game.choose_small_prey(me)
         return
     }
     let .Fierce { alerts, hunts } = game.traits(me).temper else { return }
@@ -578,7 +620,7 @@ pub fn Game.call_for_help(mut game: Game, me: Me, target: u32) {
 }
 
 /// How well monsters notice the player, from 0 to 1. Armor gives the invisible away.
-priv fn Player.visibility(player: Player) -> f64 {
+pub fn Player.visibility(player: Player) -> f64 {
     let seen = if player.posture.sneaking { 0.8 } else { 1.0 }
     if !player.vitals.effects.has(gamedata.effect.INVISIBILITY) { return seen }
     let pieces: f64 = 0.0
@@ -698,17 +740,24 @@ priv fn Game.shade_near(mut game: Game, me: Me) -> Option<world.BlockPos> {
     .None
 }
 
-/// A place within reach that the mob can stand on, the best of ten that it thinks of.
-priv fn Game.random_place(mut game: Game, me: Me, side: i32, up: i32) -> Option<world.BlockPos> {
+/// A place within reach that the mob can stand on, the best of ten that it thinks of. With `toward`, all
+/// of them lie roughly in that direction.
+pub fn Game.random_place(
+    mut game: Game, me: Me, side: i32, up: i32, toward: Option<world.Vec3> = .None,
+) -> Option<world.BlockPos> {
     let feet = game.entities.list[me.at].body.position.block()
     let best = -std.f32.INFINITY
     let found: Option<world.BlockPos> = .None
     for _ in 0..10 {
-        let pos = world.BlockPos {
-            x: feet.x + game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side
-            y: feet.y + game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up
-            z: feet.z + game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side
+        let (dx, dz) = match toward {
+            .Some(way) => game.entities.random_step(side, way) ?? continue,
+            .None => (
+                game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side,
+                game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side,
+            ),
         }
+        let dy = game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up
+        let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
         if !game.chunks.is_loaded(pos.chunk()) { continue }
         while pos.y < game.here.height().end_y() && game.is_solid(pos) { pos.y += 1 }
         let under = game.chunks.block(world.BlockPos { y: pos.y - 1, ..pos }) ?? world.AIR
@@ -722,6 +771,16 @@ priv fn Game.random_place(mut game: Game, me: Me, side: i32, up: i32) -> Option<
         }
     }
     found
+}
+
+/// A random step of up to `side` blocks along each axis, within 90 degrees of a direction.
+priv fn Entities.random_step(mut entities: Entities, side: i32, way: world.Vec3) -> Option<(i32, i32)> {
+    let angle = std.f64.atan2(way.z, way.x) + entities.random.range_f64(-1.0, 1.0) * std.f64.PI / 2.0
+    let far = (entities.random.unit() * 2.0).sqrt() * side.to_f64()
+    let x = far * angle.cos()
+    let z = far * angle.sin()
+    if x.abs() > side.to_f64() || z.abs() > side.to_f64() { return .None }
+    .Some((x.floor().to_i32(), z.floor().to_i32()))
 }
 
 priv fn Game.is_solid(game: Game, pos: world.BlockPos) -> bool {
