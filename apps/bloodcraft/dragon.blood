@@ -1,0 +1,500 @@
+/// The body of the Ender Dragon: how it flies, what it breaks and hurts, and how it dies. What it is up
+/// to is in `dragon_phases`.
+namespace bloodcraft
+
+/// What a dragon has besides what every mob has.
+pub struct Dragon {
+    /// Its entity id. Those of its parts follow.
+    id: u32
+    phase: DragonPhase
+    /// Where it flies to, if anywhere.
+    target: Option<world.Vec3>
+    route: Option<FlightPath>
+    /// Which way it circles, each for its own phase.
+    circles_right: bool
+    strafes_right: bool
+    /// Whom it shoots at.
+    prey: Option<u32>
+    /// Counts in the current phase.
+    count: u32
+    /// How often it breathed since it landed.
+    breaths: u32
+    /// The cloud that it breathes now.
+    breath: Option<u32>
+    /// How fast it turns.
+    turning: f32
+    /// Something it cannot break slows it down.
+    in_wall: bool
+    /// The crystal that heals it.
+    crystal: Option<u32>
+    /// How much it was hurt while it sat.
+    sitting_harm: f32
+    /// Where it was and which way it faced in the last ticks, which its tail follows.
+    trail: Vec<Trace>
+    newest: u64
+    /// Where its parts are, in the order of `PARTS`.
+    parts: Vec<world.Vec3>
+    /// The places around the portal between which it flies.
+    waypoints: Vec<world.BlockPos>
+    dying_for: u32
+}
+
+@derive(Copy)
+priv struct Trace { y: f64, yaw: f32 }
+
+/// The width and the height of each part: head, neck, body, three pieces of the tail and two wings.
+priv const PARTS: [(f64, f64); 8] =
+    [(1.0, 1.0), (3.0, 3.0), (5.0, 3.0), (2.0, 2.0), (2.0, 2.0), (2.0, 2.0), (4.0, 2.0), (4.0, 2.0)]
+priv const HEAD: u64 = 0
+priv const DRAGON_NECK: u64 = 1
+priv const BODY: u64 = 2
+priv const TAIL: u64 = 3
+priv const WINGS: u64 = 6
+
+/// A power of two, so that places in the trail are easy to find.
+priv const TRAIL: u64 = 64
+priv const DRAGON_POWER: f64 = 0.06
+priv const WING_HARM: f32 = 5.0
+priv const BITE: f32 = 10.0
+/// Ticks that it takes to die.
+priv const DRAGON_DIES: u32 = 200
+/// The level events of its death and of blocks that it breaks.
+priv const DRAGON_DEATH_CRY: i32 = 1028
+priv const DRAGON_BREAKS_BLOCKS: i32 = 2008
+/// How far away the other effects are seen and heard.
+priv const EVENT_RANGE: f64 = 64.0
+/// How far away the cry sounds to those who are farther away than this.
+priv const CRY_DISTANCE: f64 = 32.0
+/// The data index of its phase.
+priv const DRAGON_PHASE: u8 = 16
+/// The share of its health that it loses before it takes off.
+priv const SITTING_PATIENCE: f32 = 0.25
+
+pub fn Dragon.new(id: u32, at: world.Vec3) -> Dragon {
+    Dragon {
+        id
+        phase: .Hovering
+        target: .None
+        route: .None
+        circles_right: false
+        strafes_right: false
+        prey: .None
+        count: 0
+        breaths: 0
+        breath: .None
+        turning: 0.0
+        in_wall: false
+        crystal: .None
+        sitting_harm: 0.0
+        trail: []
+        newest: 0
+        parts: [at for _ in PARTS]
+        waypoints: []
+        dying_for: 0
+    }
+}
+
+/// The place of a dragon in `Entities.dragons`.
+pub fn Entities.dragon(entities: Entities, id: u32) -> Option<u64> { entities.dragons.find_index { each => each.id == id } }
+
+/// The dragon that an entity id belongs to, its own or that of a part, and which part that is.
+pub fn Entities.dragon_part(entities: Entities, id: u32) -> Option<(u64, u64)> {
+    for nth in 0..entities.dragons.len() {
+        let first = entities.dragons[nth].id
+        if id == first { return .Some((nth, BODY)) }
+        if id > first && id <= first + PARTS.len.to_u32() { return .Some((nth, (id - first - 1).to_u64())) }
+    }
+    .None
+}
+
+/// The ids that the parts of a new dragon take up.
+pub fn part_ids() -> u32 { PARTS.len.to_u32() }
+
+pub fn Dragon.part_box(dragon: Dragon, part: u64) -> gamedata.Box {
+    let (width, height) = PARTS[part]
+    physics.box_at(dragon.parts[part], width, height)
+}
+
+/// The ids and the boxes of the parts of all dragons here.
+pub fn Entities.dragon_parts(entities: Entities) -> Vec<(u32, gamedata.Box)> {
+    let all: Vec<(u32, gamedata.Box)> = []
+    for dragon in entities.dragons {
+        for part in 0..PARTS.len { all.push((dragon.id + 1 + part.to_u32(), dragon.part_box(part))) }
+    }
+    all
+}
+
+/// Its trace from some ticks ago.
+priv fn Dragon.trace(dragon: Dragon, ago: u64) -> Trace {
+    if dragon.trail.is_empty() { return Trace { y: 0.0, yaw: 0.0 } }
+    dragon.trail[(dragon.newest + TRAIL - ago) % TRAIL]
+}
+
+priv fn Dragon.leave_trace(mut dragon: Dragon, trace: Trace) {
+    if dragon.trail.is_empty() { dragon.trail = [trace for _ in 0..TRAIL] }
+    dragon.newest = (dragon.newest + 1) % TRAIL
+    dragon.trail[dragon.newest] = trace
+}
+
+pub fn Game.tick_dragon(mut game: Game, me: Me) {
+    let .Some(nth) = game.entities.dragon(game.entities.list[me.at].id) else { return }
+    if game.entities.mobs[me.slot].life.protection > 0 { game.entities.mobs[me.slot].life.protection -= 1 }
+    if game.entities.mobs[me.slot].life.is_dead() {
+        game.fall_apart(me, nth)
+        return
+    }
+    game.drink_from_crystal(me, nth)
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    game.entities.dragons[nth].leave_trace(Trace { y: body.position.y, yaw: rotation.yaw })
+    let phase = game.entities.dragons[nth].phase
+    game.run_phase(me, nth)
+    if game.entities.dragons[nth].phase != phase { game.run_phase(me, nth) }
+    if game.entities.dragons[nth].target is .Some(to) { game.fly_to(me, nth, to) }
+    game.move_parts(me, nth)
+    let in_wall = false
+    for part in [HEAD, DRAGON_NECK, BODY] { if game.break_through(nth, part) { in_wall = true } }
+    game.entities.dragons[nth].in_wall = in_wall
+    game.note_changes(me)
+    game.watch_dragon(me)
+}
+
+/// Takes a bottle of breath from a dragon's cloud within two blocks of a player. Answers whether there was one.
+pub fn Game.bottle_breath(mut game: Game, who: u64) -> bool {
+    let near = physics.inflated(game.players[who].bounds(), world.Vec3 { x: 2.0, y: 2.0, z: 2.0 })
+    for at in game.entities.touching(near) {
+        if game.entities.list[at].gone { continue }
+        let .Cloud(cloud) = game.entities.list[at].what else { continue }
+        if !(cloud.owner is .Some(owner) && game.kind_of(owner) == .Some(gamedata.entity.ENDER_DRAGON)) { continue }
+        let rest = cloud.clone()
+        rest.radius -= 0.5
+        game.entities.list[at].what = .Cloud(rest)
+        game.entities.list[at].changed = true
+        game.play_sound(protocol.Sound {
+            sound: gamedata.sound.ITEM_BOTTLE_FILL_DRAGONBREATH, source: .Neutral, at: game.players[who].position
+        })
+        return true
+    }
+    false
+}
+
+/// A crystal nearby heals it, half a heart every half second.
+priv fn Game.drink_from_crystal(mut game: Game, me: Me, nth: u64) {
+    if game.entities.dragons[nth].crystal is .Some(id) {
+        if game.entities.find(id) is .None {
+            game.entities.dragons[nth].crystal = .None
+        } else if game.entities.list[me.at].ticks % 10 == 0 {
+            let life = game.entities.mobs[me.slot].life
+            game.entities.mobs[me.slot].life.health = std.f32.min(life.health + 1.0, life.most_health)
+        }
+    }
+    if game.entities.random.below(10) != 0 { return }
+    let body = game.entities.list[me.at].body
+    let space = physics.inflated(body.bounds(), world.Vec3 { x: 32.0, y: 32.0, z: 32.0 })
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for at in game.entities.crystals_in(space) {
+        let gap = physics.distance_squared(game.entities.list[at].body.position, body.position)
+        if gap < nearest {
+            nearest = gap
+            found = .Some(game.entities.list[at].id)
+        }
+    }
+    game.entities.dragons[nth].crystal = found
+}
+
+/// Its head points against the way that its yaw looks.
+priv fn ahead_of(yaw: f32) -> world.Vec3 { world.Vec3 { x: radians(yaw).sin(), y: 0.0, z: -radians(yaw).cos() } }
+
+/// Turns and speeds up toward a place. Blocks do not stop it.
+priv fn Game.fly_to(mut game: Game, me: Me, nth: u64, to: world.Vec3) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let phase = game.entities.dragons[nth].phase
+    let velocity = body.velocity
+    let way = physics.subtract(to, body.position)
+    let flat = (way.x * way.x + way.z * way.z).sqrt()
+    let most = phase.climb()
+    let rise = if flat > 0.0 { (way.y / flat).clamp(-most, most) } else { way.y }
+    velocity.y += rise * 0.1
+    let yaw = wrapped(rotation.yaw)
+    let heading = physics.normalize(world.Vec3 { y: velocity.y, ..ahead_of(yaw) })
+    let fits = std.f64.max((dot(heading, physics.normalize(way)) + 0.5) / 1.5, 0.0)
+    if way.x.abs() > 0.00001 || way.z.abs() > 0.00001 {
+        let wanted = 180.0 - std.f64.atan2(way.x, way.z) * 180.0 / std.f64.PI - yaw.to_f64()
+        let turn = wrap_degrees(wanted).clamp(-50.0, 50.0)
+        let speed = (velocity.x * velocity.x + velocity.z * velocity.z).sqrt()
+        let turning = game.entities.dragons[nth].turning.to_f64() * 0.8 + turn * phase.agility(speed)
+        game.entities.dragons[nth].turning = turning.to_f32()
+        yaw += (turning * 0.1).to_f32()
+    }
+    let near = 2.0 / (physics.length_squared(way) + 1.0)
+    let push = DRAGON_POWER * (fits * near + (1.0 - near))
+    velocity = physics.add(velocity, physics.scale(ahead_of(yaw), push))
+    let pace: f64 = if game.entities.dragons[nth].in_wall { 0.8 } else { 1.0 }
+    let slide = 0.8 + 0.15 * (dot(physics.normalize(velocity), heading) + 1.0) / 2.0
+    game.entities.list[me.at].body.position = physics.add(body.position, physics.scale(velocity, pace))
+    game.entities.list[me.at].body.velocity =
+        world.Vec3 { x: velocity.x * slide, y: velocity.y * 0.91, z: velocity.z * slide }
+    game.entities.list[me.at].body.on_ground = false
+    game.entities.list[me.at].rotation = world.Rotation { yaw, ..rotation }
+    game.entities.list[me.at].head_yaw = yaw
+}
+
+priv fn dot(a: world.Vec3, b: world.Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// Puts its parts where its body went, and hurts whom they hit. The head and the neck bite before they
+/// move, as in vanilla.
+priv fn Game.move_parts(mut game: Game, me: Me, nth: u64) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let place = body.position
+    let dragon = game.entities.dragons[nth]
+    let (yaw, turning) = (rotation.yaw, dragon.turning)
+    let (now, then) = (dragon.trace(0), dragon.trace(5))
+    let tilt = radians(((then.y - dragon.trace(10).y) * 10.0).to_f32())
+    let (level, slope) = (tilt.cos(), tilt.sin())
+    let ahead = ahead_of(yaw)
+    let tail = [dragon.trace(12 + 2 * i) for i in 0u64..3]
+    let sits = dragon.phase.is_sitting()
+
+    game.entities.dragons[nth].parts[BODY] = physics.add(place, physics.scale(ahead, 0.5))
+    let side = world.Vec3 { x: -ahead.z * 4.5, y: 0.0, z: ahead.x * 4.5 }
+    game.entities.dragons[nth].parts[WINGS] = physics.add(place, world.Vec3 { y: 2.0, ..side })
+    game.entities.dragons[nth].parts[WINGS + 1] = physics.add(place, world.Vec3 { x: -side.x, y: 2.0, z: -side.z })
+    // Whoever hurts it gets a moment to run.
+    if game.entities.mobs[me.slot].life.protection <= 10 {
+        for wing in [WINGS, WINGS + 1] { game.beat_wing(me, nth, wing, sits) }
+        for part in [HEAD, DRAGON_NECK] { game.bite(me, nth, part) }
+    }
+
+    let neck = ahead_of(yaw - turning * 0.01 * 180.0 / std.f32.PI)
+    let lift = if sits { -1.0 } else { then.y - now.y }
+    let joints: [(u64, f64); 2] = [(HEAD, 6.5), (DRAGON_NECK, 5.5)]
+    for (part, reach) in joints {
+        let at = world.Vec3 { x: neck.x * reach * level, y: lift + slope * reach, z: neck.z * reach * level }
+        game.entities.dragons[nth].parts[part] = physics.add(place, at)
+    }
+    for i in 0u64..3 {
+        let bent = ahead_of(yaw + wrapped(tail[i].yaw - then.yaw))
+        let reach = (i + 1).to_f64() * 2.0
+        game.entities.dragons[nth].parts[TAIL + i] = physics.add(place, world.Vec3 {
+            x: -(ahead.x * 1.5 + bent.x * reach) * level
+            y: tail[i].y - then.y - (reach + 1.5) * slope + 1.5
+            z: -(ahead.z * 1.5 + bent.z * reach) * level
+        })
+    }
+}
+
+/// The living beings in a box that a dragon hurts.
+priv fn Game.victims_in(game: Game, box: gamedata.Box, but: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for id in game.entities_touching(box) {
+        if id == but || game.being(id) is .None { continue }
+        if game.find_player(id) is .Some(who) && game.players[who].mode is .Creative { continue }
+        found.push(id)
+    }
+    found
+}
+
+/// Throws away whoever is near a wing.
+priv fn Game.beat_wing(mut game: Game, me: Me, nth: u64, wing: u64, sits: bool) {
+    let id = game.entities.list[me.at].id
+    let from_ = game.entities.list[me.at].body.position
+    let near = physics.inflated(game.entities.dragons[nth].part_box(wing), world.Vec3 { x: 4.0, y: 2.0, z: 4.0 })
+    let middle = game.entities.dragons[nth].parts[BODY]
+    for victim in game.victims_in(physics.shifted(near, world.Vec3 { x: 0.0, y: -2.0, z: 0.0 }), id) {
+        let .Some(being) = game.being(victim) else { continue }
+        let (x, z) = (being.position.x - middle.x, being.position.z - middle.z)
+        let gap = std.f64.max(x * x + z * z, 0.1)
+        let push = world.Vec3 { x: x / gap * 4.0, y: 0.2, z: z / gap * 4.0 }
+        let blow = Damage {
+            kind: gamedata.damage.MOB_ATTACK, amount: WING_HARM, cause: .Some(id), from_: .Some(from_)
+        }
+        if game.find_player(victim) is .Some(who) {
+            // Vanilla tells players about the push only along with a blow that hurts.
+            if sits { continue }
+            let before = game.players[who].vitals.push
+            let start = before ?? world.Vec3 { x: 0.0, y: game.players[who].vitals.rise, z: 0.0 }
+            game.players[who].vitals.push = .Some(physics.add(start, push))
+            if !game.hurt_player(who, blow) { game.players[who].vitals.push = before }
+        } else if game.entities.find(victim) is .Some(at) {
+            game.entities.list[at].body.velocity = physics.add(game.entities.list[at].body.velocity, push)
+            game.entities.list[at].needs_sync = true
+            if !sits { let _ = game.hurt(victim, blow) }
+        }
+    }
+}
+
+priv fn Game.bite(mut game: Game, me: Me, nth: u64, part: u64) {
+    let id = game.entities.list[me.at].id
+    let from_ = game.entities.list[me.at].body.position
+    let near = physics.inflated(game.entities.dragons[nth].part_box(part), world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    for victim in game.victims_in(near, id) {
+        let _ = game.hurt(victim, Damage {
+            kind: gamedata.damage.MOB_ATTACK, amount: BITE, cause: .Some(id), from_: .Some(from_)
+        })
+    }
+}
+
+/// Breaks the blocks that a part flies through. Answers whether some of them withstood.
+priv fn Game.break_through(mut game: Game, nth: u64, part: u64) -> bool {
+    let box = game.entities.dragons[nth].part_box(part)
+    let (low, high) = (box.min.block(), box.max.block())
+    let breaks = game.rules.on(.MobGriefing)
+    let (is_stopped, has_broken) = (false, false)
+    for y in low.y..high.y + 1 {
+        for x in low.x..high.x + 1 {
+            for z in low.z..high.z + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let state = game.chunks.block(pos) ?? world.AIR
+                if state.is_air() { continue }
+                let block = gamedata.block_of(state).id
+                if gamedata.block_tag.DRAGON_TRANSPARENT.contains(block) { continue }
+                if !breaks || gamedata.block_tag.DRAGON_IMMUNE.contains(block) {
+                    is_stopped = true
+                } else if game.change_block(pos, world.AIR) {
+                    has_broken = true
+                }
+            }
+        }
+    }
+    if has_broken {
+        let dust = world.BlockPos {
+            x: low.x + game.entities.random.below((high.x - low.x + 1).to_u64()).to_i32()
+            y: low.y + game.entities.random.below((high.y - low.y + 1).to_u64()).to_i32()
+            z: low.z + game.entities.random.below((high.z - low.z + 1).to_u64()).to_i32()
+        }
+        game.show_level_event(DRAGON_BREAKS_BLOCKS, dust, 0)
+    }
+    is_stopped
+}
+
+/// Shows one of the numbered effects to everyone within 64 blocks.
+pub fn Game.show_level_event(mut game: Game, event: i32, pos: world.BlockPos, data: i32) {
+    let packets = game.packets()
+    packets.level_event(event, pos, data)
+    let at = physics.corner(pos)
+    for player in mut game.players {
+        if !player.is_here || !player.has_chunk(pos.chunk()) { continue }
+        if physics.distance_squared(player.position, at) < EVENT_RANGE * EVENT_RANGE { player.out.append(packets) }
+    }
+}
+
+/// Hurts a part of a dragon. Only players and explosions can. Answers whether the blow landed, even if it
+/// did nothing.
+pub fn Game.hurt_dragon(mut game: Game, me: Me, part: u64, damage: Damage) -> bool {
+    let .Some(nth) = game.entities.dragon(game.entities.list[me.at].id) else { return false }
+    if damage.kind == gamedata.damage.GENERIC_KILL {
+        game.slay_dragon(me)
+        return true
+    }
+    let phase = game.entities.dragons[nth].phase
+    if phase is .Dying { return false }
+    let amount = damage.amount
+    if phase.is_perched() && gamedata.damage_tag.CANNOT_HURT_PERCHING_ENDER_DRAGON.contains(damage.kind) {
+        if damage.direct is .Some(id) { game.set_alight(id, TICKS_PER_SECOND.to_i32()) }
+        amount = 0.0
+    }
+    if part != HEAD && part != DRAGON_NECK { amount = amount / 4.0 + std.f32.min(amount, 1.0) }
+    if amount < 0.01 { return false }
+    let by_player = damage.cause is .Some(id) && game.find_player(id) is .Some(_)
+    if !by_player && !gamedata.damage_tag.ALWAYS_HURTS_ENDER_DRAGONS.contains(damage.kind) { return true }
+    let before = game.entities.mobs[me.slot].life.health
+    let _ = game.wound_mob(me, Damage { amount, ..damage })
+    if phase.is_sitting() {
+        let life = game.entities.mobs[me.slot].life
+        game.entities.dragons[nth].sitting_harm += before - life.health
+        if game.entities.dragons[nth].sitting_harm > SITTING_PATIENCE * life.most_health {
+            game.entities.dragons[nth].sitting_harm = 0.0
+            game.start_phase(nth, .Takeoff)
+        }
+    }
+    true
+}
+
+/// The last blow. In the air it flies to the portal first and dies there.
+pub fn Game.defeat_dragon(mut game: Game, me: Me, damage: Damage) {
+    let id = game.entities.list[me.at].id
+    if game.entities.dragon(id) is .Some(nth) && !game.entities.dragons[nth].phase.is_sitting() {
+        game.entities.mobs[me.slot].life.health = 1.0
+        game.start_phase(nth, .Dying)
+    }
+    game.count_kill(damage.cause, "${game.entities.list[me.at].uuid}", false)
+    let packets = game.packets()
+    packets.entity_event(id, .Death)
+    game.send_to_watchers(id, packets)
+}
+
+/// Takes it out of the world at once.
+priv fn Game.slay_dragon(mut game: Game, me: Me) {
+    game.entities.list[me.at].gone = true
+    game.win_fight(me)
+}
+
+/// A tick of its death, which ends in a shower of experience.
+priv fn Game.fall_apart(mut game: Game, me: Me, nth: u64) {
+    game.watch_dragon(me)
+    game.entities.dragons[nth].dying_for += 1
+    let ticks = game.entities.dragons[nth].dying_for
+    let position = game.entities.list[me.at].body.position
+    if ticks == 1 { game.cry_out(position) }
+    let lift = world.Vec3 { x: 0.0, y: 0.1, z: 0.0 }
+    let worth: f64 = if game.is_first_win(me) { 12000.0 } else { 500.0 }
+    let drops = game.rules.on(.MobDrops)
+    if drops && ticks > 150 && ticks % 5 == 0 { game.spawn_experience(position, (worth * 0.08).to_u32()) }
+    game.entities.list[me.at].body.position = physics.add(position, lift)
+    for part in mut game.entities.dragons[nth].parts { part = physics.add(part, lift) }
+    if ticks >= DRAGON_DIES {
+        if drops { game.spawn_experience(physics.add(position, lift), (worth * 0.2).to_u32()) }
+        game.slay_dragon(me)
+    }
+    game.note_changes(me)
+}
+
+/// Everyone on the server hears a dragon die.
+priv fn Game.cry_out(mut game: Game, at: world.Vec3) {
+    if !game.rules.on(.GlobalSoundEvents) {
+        game.show_level_event(DRAGON_DEATH_CRY, at.block(), 0)
+        return
+    }
+    let middle = physics.add(physics.corner(at.block()), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    for player in mut game.players {
+        if player.leaving { continue }
+        let from_ = player.position
+        if player.is_here {
+            let way = physics.subtract(middle, player.position)
+            let is_near = physics.length_squared(way) < CRY_DISTANCE * CRY_DISTANCE
+            from_ = if is_near { middle } else {
+                physics.add(player.position, physics.scale(physics.normalize(way), CRY_DISTANCE))
+            }
+        }
+        player.out.level_event(DRAGON_DEATH_CRY, from_.block(), 0, true)
+    }
+}
+
+/// Someone broke a crystal. That hurts the dragon that it healed, and makes it angry.
+pub fn Game.anger_dragon(mut game: Game, me: Me, crystal: u32, by: Option<u32>) {
+    let .Some(nth) = game.entities.dragon(game.entities.list[me.at].id) else { return }
+    if game.entities.dragons[nth].crystal == .Some(crystal) {
+        let is_player = by is .Some(id) && game.find_player(id) is .Some(_)
+        let kind = if is_player { gamedata.damage.PLAYER_EXPLOSION } else { gamedata.damage.EXPLOSION }
+        let _ = game.hurt_dragon(me, HEAD, Damage { kind, amount: 10.0, cause: by, direct: .Some(crystal) })
+    }
+    if game.entities.dragons[nth].phase is .HoldingPattern && by is .Some(id) && game.is_fair_game(id) {
+        game.strafe(me, nth, id)
+    }
+}
+
+pub fn Dragon.add_fields(dragon: Dragon, mut out: nbt.Compound) {
+    out.insert("DragonPhase", .Int(dragon.phase.number().to_i32()))
+    out.insert("DragonDeathTime", .Int(dragon.dying_for.to_i32()))
+    out.insert("sitting_damage_received", .Float(dragon.sitting_harm))
+}
+
+pub fn Dragon.restore(mut dragon: Dragon, saved: nbt.Compound) {
+    if saved.get_i64("DragonPhase") is .Some(number) && DragonPhase.numbered(number) is .Some(phase) { dragon.begin(phase) }
+    dragon.dying_for = (saved_number(saved, "DragonDeathTime", 0.0, DRAGON_DIES.to_f64()) ?? 0.0).to_u32()
+    dragon.sitting_harm = (saved_number(saved, "sitting_damage_received", 0.0, 1024.0) ?? 0.0).to_f32()
+}
+
+pub fn Dragon.data(dragon: Dragon) -> protocol.EntityData {
+    protocol.EntityData { index: DRAGON_PHASE, value: .Int(dragon.phase.number()) }
+}
