@@ -1,0 +1,161 @@
+/// Objectives and the scores in them.
+namespace scores
+
+pub struct Objective {
+    pub name: str
+    /// What it counts, such as `dummy` or `deathCount`.
+    pub criterion: str
+    /// In the form of `protocol.read_markup`.
+    pub title: nbt.Tag
+    pub hearts: bool
+    /// Whether a new score also brings the name of its holder up to date.
+    pub updates_names: bool
+    pub format: Option<protocol.NumberFormat>
+    /// By who has them. Sorted instead of hashed, since players choose their names.
+    pub scores: std.BTreeMap<str, Score>
+}
+
+pub struct Score {
+    pub value: i32 = 0
+    /// Whether `/trigger` must leave it alone until someone enables it.
+    pub locked: bool = true
+    /// Shown instead of the holder's name.
+    pub shown: Option<nbt.Tag> = .None
+    pub format: Option<protocol.NumberFormat> = .None
+}
+
+/// How many places can show an objective: the player list, the side, below names, and the side for the
+/// teams of each color.
+pub const SLOTS: u64 = 19
+priv const FIRST_TEAM_SLOT: u64 = 3
+
+/// All objectives of a world.
+pub struct Board {
+    pub objectives: Vec<Objective>
+    /// The name of what each place shows.
+    pub slots: Vec<Option<str>>
+}
+
+pub fn Board.new() -> Board { Board { objectives: [], slots: Vec.filled(SLOTS, .None) } }
+
+pub fn Objective.new(name: str, criterion: str, move title: nbt.Tag) -> Objective {
+    Objective {
+        name: name.clone()
+        criterion: criterion.clone()
+        title
+        hearts: criterion == "health"
+        updates_names: false
+        format: .None
+        scores: std.BTreeMap.new()
+    }
+}
+
+/// The place of an objective in the list.
+pub fn Board.find(board: Board, name: str) -> Option<u64> {
+    board.objectives.find_index { objective => objective.name == name }
+}
+
+/// Whether any place shows it, so that clients know it.
+pub fn Board.is_shown(board: Board, name: str) -> bool { board.slots.any { slot => slot == .Some(name.clone()) } }
+
+pub fn Board.remove(mut board: Board, at: u64) {
+    let name = board.objectives[at].name.clone()
+    for slot in mut board.slots { if slot == .Some(name.clone()) { slot = .None } }
+    let _ = board.objectives.remove(at) catch { std.NotFound { .. } => assert false }
+}
+
+pub fn Board.has_scores(board: Board, holder: str) -> bool {
+    board.objectives.any { objective => objective.scores.contains(holder) }
+}
+
+/// Everyone with a score, by name.
+pub fn Board.holders(board: Board) -> Vec<str> {
+    let all: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    for objective in board.objectives {
+        for name in move objective.scores.keys_cloned() { all.insert(name, ()) }
+    }
+    all.keys_cloned()
+}
+
+pub fn Objective.score(objective: Objective, holder: str) -> Option<i32> {
+    if objective.scores.get_view(holder) is .Some(score) { .Some(score.value) } else { .None }
+}
+
+/// Whether only the game itself changes these scores.
+pub fn Objective.is_read_only(objective: Objective) -> bool { is_measured(objective.criterion) }
+
+/// What follows from how a player is doing.
+priv fn is_measured(criterion: str) -> bool {
+    criterion is "health" | "food" | "air" | "armor" | "xp" | "level"
+}
+
+/// Whether the server counts this. Vanilla also takes every statistic.
+pub fn is_criterion(name: str) -> bool {
+    if is_measured(name) { return true }
+    if name is "dummy" | "trigger" | "deathCount" | "playerKillCount" | "totalKillCount" { return true }
+    let color = name.strip_prefix("teamkill.") ?? name.strip_prefix("killedByTeam.") ?? return false
+    protocol.Color.from_name(color) is .Some(_)
+}
+
+pub fn slot_name(slot: u64) -> str {
+    match slot {
+        0 => "list",
+        1 => "sidebar",
+        2 => "below_name",
+        _ => "sidebar.team.${protocol.COLORS[slot - FIRST_TEAM_SLOT].name()}",
+    }
+}
+
+pub fn slot_named(name: str) -> Option<u64> {
+    for slot in 0..SLOTS { if slot_name(slot) == name { return .Some(slot) } }
+    .None
+}
+
+/// What `/scoreboard players operation` does to a score with another.
+@derive(Copy, Eq, Show)
+pub enum Operation { Assign, Add, Subtract, Multiply, Divide, Modulo, Least, Most, Swap }
+
+pub fn Operation.from_name(name: str) -> Option<Operation> {
+    match name {
+        "=" => .Some(.Assign),
+        "+=" => .Some(.Add),
+        "-=" => .Some(.Subtract),
+        "*=" => .Some(.Multiply),
+        "/=" => .Some(.Divide),
+        "%=" => .Some(.Modulo),
+        "<" => .Some(.Least),
+        ">" => .Some(.Most),
+        "><" => .Some(.Swap),
+        _ => .None,
+    }
+}
+
+/// The new values of both scores, or `.None` for a division by zero. Numbers wrap around, and divisions
+/// round down.
+pub fn Operation.apply(operation: Operation, target: i32, source: i32) -> Option<(i32, i32)> {
+    let result = match operation {
+        .Assign => source,
+        .Add => target.wrapping_add(source),
+        .Subtract => target.wrapping_sub(source),
+        .Multiply => target.wrapping_mul(source),
+        .Divide => {
+            if source == 0 { return .None }
+            // In 64 bits, since the lowest number divided by -1 does not fit.
+            let (a, b) = (target.to_i64(), source.to_i64())
+            let quotient = a / b
+            if a % b != 0 && (a < 0) != (b < 0) { quotient -= 1 }
+            quotient.to_u32().to_i32()
+        }
+        .Modulo => {
+            if source == 0 { return .None }
+            let (a, b) = (target.to_i64(), source.to_i64())
+            let rest = a % b
+            if rest != 0 && (rest < 0) != (b < 0) { rest += b }
+            rest.to_i32()
+        }
+        .Least => std.num.min(target, source),
+        .Most => std.num.max(target, source),
+        .Swap => return .Some((source, target)),
+    }
+    .Some((result, source))
+}

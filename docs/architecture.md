@@ -25,7 +25,7 @@ A package may depend only on packages above it in this table.
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `pkg/admin` | What the owner of a server writes down: `server.properties`, operators, whitelist, bans, and who may join | none | Add commands and server administration |
-| `pkg/scores` | The teams of a world and who is on them, with their form in the save | none | Add commands and server administration |
+| `pkg/scores` | The teams, objectives and scores of a world, with their form in the save | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks` and `loot` from extracted JSON | files | Generate blocks, items and registries |
@@ -387,6 +387,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal` |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
+| Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`; statistics such as `minecraft.mined` are kept in the save but not counted yet |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |

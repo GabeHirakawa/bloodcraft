@@ -239,6 +239,9 @@ class Player:
         self.entities: dict[int, Entity] = {}
         self.tab_list: dict[uuid.UUID, str] = {}
         self.chat: list[ChatLine] = []
+        self.scores: dict[tuple[str, str], int] = {}  # By holder and objective.
+        self.displays: dict[int, str] = {}  # The objective in each display slot.
+        self.teams: dict[str, set[str]] = {}
         self.commands: Commands | None = None
         self.block_changes: list[tuple[Position, int]] = []
         self.acknowledged = -1
@@ -734,6 +737,31 @@ class Player:
         text = plain_text(r.nbt())
         r.boolean()
         self.chat.append(ChatLine("system", "", text))
+
+    def _play_set_display_objective(self, r: Reader) -> None:
+        slot, name = r.varint(), r.string()
+        self.displays[slot] = name
+
+    def _play_set_score(self, r: Reader) -> None:
+        holder, objective, value = r.string(), r.string(), r.varint()
+        self.scores[holder, objective] = value
+        r.raw(r.remaining)
+
+    def _play_reset_score(self, r: Reader) -> None:
+        holder, objective = r.string(), r.string() if r.boolean() else None
+        for key in [k for k in self.scores if k[0] == holder and objective in (None, k[1])]:
+            del self.scores[key]
+
+    def _play_set_player_team(self, r: Reader) -> None:
+        name, action = r.string(), r.u8()
+        if action == 1:
+            del self.teams[name]
+        elif action == 0:
+            self.teams[name] = set()
+        elif action in (3, 4):
+            members = {r.string() for _ in range(r.varint())}
+            self.teams[name] = self.teams[name] | members if action == 3 else self.teams[name] - members
+        r.raw(r.remaining)
 
     def _play_commands(self, r: Reader) -> None:
         self.commands = Commands(r)

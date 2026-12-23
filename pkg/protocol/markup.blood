@@ -6,10 +6,19 @@ namespace protocol
 priv const MAX_MARKUP_DEPTH: u32 = 16
 
 /// `tag` as packets spell it, or `.None` if it is no text. Leaves out names that mean nothing. Selectors,
-/// which `accepts_selector` checks, stay in it until `fill_in` replaces them. Scores and data of the
-/// world are not supported.
+/// which `accepts_selector` checks, stay in it until `fill_in` replaces them, as do scores. Data of the
+/// world is not supported.
 pub fn read_markup(tag: nbt.Tag, accepts_selector: (str) -> bool) -> Option<nbt.Tag> {
     read_part(tag, 0, accepts_selector)
+}
+
+/// A style without a text, such as `{"color":"red"}`. Leaves out names that mean nothing.
+pub fn read_text_style(saved: nbt.Compound) -> Option<nbt.Compound> {
+    let out = nbt.Compound.new()
+    for entry in saved.entries_view() {
+        if read_style(entry.name, entry.tag, 0, { _ => false })? is .Some(style) { out.push(entry.name.clone(), style) }
+    }
+    .Some(out)
 }
 
 priv fn read_part(tag: nbt.Tag, depth: u32, accepts_selector: (str) -> bool) -> Option<nbt.Tag> {
@@ -87,6 +96,14 @@ priv fn read_content(
         }
     } else if saved.get_str_view("keybind") is .Some(key) {
         out.push("keybind", .String(key.to_owned()))
+    } else if saved.get_compound_view("score") is .Some(score) {
+        let name = score.get_str_view("name")?.to_owned()
+        // Who takes no selectors has no scores to look up either.
+        if !accepts_selector(if name.starts_with("@") { name } else { "@s" }) { return .None }
+        let kept = nbt.Compound.new()
+        kept.push("name", .String(name))
+        kept.push("objective", .String(score.get_str_view("objective")?.to_owned()))
+        out.push("score", .Compound(kept))
     } else {
         let selector = saved.get_str_view("selector")?.to_owned()
         if !accepts_selector(selector) { return .None }
@@ -326,17 +343,32 @@ priv fn clean_slot(slot: Option<items.ItemStack>, depth: u32) -> Option<Option<i
     }
 }
 
-/// The selectors in `markup`, for `fill_in`, with as many copies as it has.
-pub fn selectors_in(markup: nbt.Tag) -> Vec<str> {
-    let out: Vec<str> = []
+/// A part of a text that the server must look up.
+@derive(Eq, Show)
+pub enum LookUp {
+    /// The names of everyone whom a selector finds.
+    Names { selector: str }
+    /// The score of whoever has the name or whom the selector finds.
+    Score { name: str, objective: str }
+}
+
+/// What to look up for `fill_in`, in order.
+pub fn look_ups_in(markup: nbt.Tag) -> Vec<LookUp> {
+    let out: Vec<LookUp> = []
     match markup {
-        .List(parts) => for part in parts { out.append_move(selectors_in(part)) },
+        .List(parts) => for part in parts { out.append_move(look_ups_in(part)) },
         .Compound(saved) => {
             for entry in saved.entries_view() {
                 match entry.name {
-                    "selector" => if entry.tag is .String(selector) { out.push(selector.clone()) },
+                    "selector" => if entry.tag is .String(selector) { out.push(.Names(selector.clone())) },
+                    "score" => if entry.tag is .Compound(score) {
+                        out.push(.Score {
+                            name: (score.get_str_view("name") ?? "").to_owned()
+                            objective: (score.get_str_view("objective") ?? "").to_owned()
+                        })
+                    }
                     "separator" | "extra" | "with" | "hover_event" | "value" | "name" => {
-                        out.append_move(selectors_in(entry.tag))
+                        out.append_move(look_ups_in(entry.tag))
                     }
                     _ => (),
                 }
@@ -347,14 +379,14 @@ pub fn selectors_in(markup: nbt.Tag) -> Vec<str> {
     out
 }
 
-/// `markup` with names in place of its selectors: `found` has the names for each of `selectors_in`.
+/// `markup` with what was looked up in its place: `found` answers each of `look_ups_in`.
 pub fn fill_in(markup: nbt.Tag, found: [Vec<Text>]) -> nbt.Tag {
     let used: u64 = 0
     fill_in_from(markup, found, mut used)
 }
 
-/// `used` counts the selectors that have their names. This goes through `markup` in the order of
-/// `selectors_in`, because two selectors that read the same, such as `@r`, may find different players.
+/// `used` counts the answers that have their place. This goes through `markup` in the order of
+/// `look_ups_in`, because two selectors that read the same, such as `@r`, may find different players.
 priv fn fill_in_from(markup: nbt.Tag, found: [Vec<Text>], mut used: u64) -> nbt.Tag {
     match markup {
         .List(parts) => {
@@ -369,7 +401,7 @@ priv fn fill_in_from(markup: nbt.Tag, found: [Vec<Text>], mut used: u64) -> nbt.
             let extra: Vec<nbt.Tag> = []
             for entry in saved.entries_view() {
                 match entry.name {
-                    "selector" => {
+                    "selector" | "score" => {
                         names = if used < found.len { .Some(found[used].clone()) } else { .Some([]) }
                         used += 1
                         out.push("text", .String(""))
