@@ -685,10 +685,18 @@ class Player:
     async def walk_to(self, x: float, y: float, z: float, step: float = 0.4, lands: bool = False) -> None:
         """Move in a straight line at a speed that servers accept. `lands` claims that the way
         ends on the ground."""
-        assert self.position is not None
         self._lands = lands
-        start = self.position
         target = (x, y, z)
+        # A server that stalls for half a second gets the moves of that time in one tick, takes them
+        # for one that is too fast and sends the player back. A real client then goes on from there.
+        # Once is enough: a server that refuses the way itself does so again.
+        if not await self._walk(target, step) and not await self._walk(target, step):
+            raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
+
+    async def _walk(self, target: tuple[float, float, float], step: float) -> bool:
+        """Whether the server let the player go all the way."""
+        assert self.position is not None
+        start = self.position
         distance = max(abs(a - b) for a, b in zip(start, target))
         steps = max(1, int(distance / step + 0.999))
         teleports = self.teleports
@@ -697,9 +705,10 @@ class Player:
             self._route.append((px, py, pz))
         await self.wait_for(lambda: not self._route or self.teleports != teleports, "the walk to end", steps * TICK * 3 + 5)
         await self.settle(0.2)
-        if self.teleports != teleports:
-            self._route.clear()
-            raise WireError(f"server moved {self.name} back to {self.position} on the way to {target}")
+        if self.teleports == teleports:
+            return True
+        self._route.clear()
+        return False
 
     # Slots. A click never says what this client expects, so the server has to
     # send every slot that the click changed.
