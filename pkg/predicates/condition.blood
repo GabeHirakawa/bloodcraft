@@ -1,0 +1,132 @@
+/// Conditions, as advancements, loot tables and predicate files have them.
+namespace predicates
+
+pub enum Condition {
+    Not(Box<Condition>)
+    Any(Vec<Condition>)
+    All(Vec<Condition>)
+    Entity { who: Party, rule: EntityTest }
+    /// The block that this is about.
+    Block(BlockTest)
+    Tool(ItemTest)
+    /// So far from where this happens.
+    Place { x: i32, y: i32, z: i32, rule: PlaceTest }
+    Damage(DamageTest)
+    Weather { rain: Option<bool>, thunder: Option<bool> }
+}
+
+/// The part that an entity has in what happens.
+@derive(Copy, Eq, Show)
+pub enum Party { This, Attacker, DirectAttacker, AttackingPlayer, Target, Interacting }
+
+/// What happens, for conditions to judge. What is missing matches nothing.
+pub struct Occasion {
+    pub origin: Option<world.Vec3> = Option.None
+    pub cast: Vec<(Party, Subject)> = []
+    pub block: Option<BlockAt> = Option.None
+    pub tool: Option<items.ItemStack> = Option.None
+    pub damage: Option<DamageFacts> = Option.None
+}
+
+@derive(Copy)
+pub struct BlockAt { pub pos: world.BlockPos, pub state: world.BlockState }
+
+/// Reads a condition. A list of them all have to hold.
+pub fn read_condition(tag: nbt.Tag) -> Condition fails { Malformed } {
+    if tag is .List(_) { return .All(read_conditions(tag)?) }
+    let fields = read_compound(tag, "a condition")?
+    let .Some(kind) = fields.get_view("type") else { fail malformed("a condition lacks its type") }
+    let name = full_name(read_str(kind, "type")?)
+    match name {
+        "minecraft:inverted" => {
+            let .Some(term) = fields.get_view("term") else { fail malformed("$name lacks its term") }
+            .Not(Box.new(read_condition(term)?))
+        }
+        "minecraft:any_of" => .Any(terms_of(fields)?)
+        "minecraft:all_of" => .All(terms_of(fields)?)
+        "minecraft:entity_properties" => {
+            let .Some(who) = fields.get_view("entity") else { fail malformed("$name lacks its entity") }
+            .Entity {
+                who: read_party(read_str(who, "entity")?)?
+                rule: optional<EntityTest, Malformed>(fields, "predicate") { it => read_entity_test(it)? }?.unwrap_or(EntityTest {})
+            }
+        }
+        "minecraft:match_block" => .Block(read_block_test(tag)?)
+        "minecraft:match_tool" => .Tool(
+            optional<ItemTest, Malformed>(fields, "predicate") { it => read_item_test(it)? }?.unwrap_or(ItemTest { components: ComponentTest {} })
+        )
+        "minecraft:location_check" => .Place {
+            x: read_offset(fields, "offsetX")?
+            y: read_offset(fields, "offsetY")?
+            z: read_offset(fields, "offsetZ")?
+            rule: optional<PlaceTest, Malformed>(fields, "predicate") { it => read_place_test(it)? }?.unwrap_or(PlaceTest {})
+        }
+        "minecraft:damage_source_properties" => .Damage(
+            optional<DamageTest, Malformed>(fields, "predicate") { it => read_damage_test(it)? }?.unwrap_or(DamageTest {})
+        )
+        "minecraft:weather_check" => .Weather {
+            rain: read_flag(fields, "raining")?
+            thunder: read_flag(fields, "thundering")?
+        }
+        _ => fail malformed("this server cannot check the condition $name yet")
+    }
+}
+
+priv fn terms_of(fields: nbt.Compound) -> Vec<Condition> fails { Malformed } {
+    let .Some(terms) = fields.get_view("terms") else { fail malformed("a condition lacks its terms") }
+    read_conditions(terms)?
+}
+
+priv fn read_conditions(tag: nbt.Tag) -> Vec<Condition> fails { Malformed } {
+    let conditions: Vec<Condition> = []
+    for one in read_list(tag, "conditions")? { conditions.push(read_condition(one)?) }
+    conditions
+}
+
+priv fn read_party(name: str) -> Party fails { Malformed } {
+    match name {
+        "this" => .This
+        "attacker" => .Attacker
+        "direct_attacker" => .DirectAttacker
+        "attacking_player" => .AttackingPlayer
+        "target_entity" => .Target
+        "interacting_entity" => .Interacting
+        _ => fail malformed("$name is nobody")
+    }
+}
+
+priv fn read_offset(fields: nbt.Compound, name: str) -> i32 fails { Malformed } {
+    let .Some(tag) = fields.get_view(name) else { return 0 }
+    let .Some(offset) = tag.as_i64() else { fail malformed("$name has to be a number") }
+    // Farther than any world is wide.
+    if offset < -100000000 || offset > 100000000 { fail malformed("$name is too far away") }
+    offset.to_i32()
+}
+
+pub fn Condition.holds<S: Scene>(condition: Condition, scene: S, occasion: Occasion) -> bool {
+    match condition {
+        .Not(term) => !term.view().holds(scene, occasion)
+        .Any(terms) => terms.any({ term => term.holds(scene, occasion) })
+        .All(terms) => terms.all({ term => term.holds(scene, occasion) })
+        .Entity { who, rule } => {
+            for (party, subject) in occasion.cast {
+                if party == who { return rule.matches(scene, occasion.origin, subject) }
+            }
+            rule.is_empty()
+        }
+        .Block(rule) => match occasion.block {
+            .Some(block) => rule.matches_state(block.state) && (rule.is_about_state() || rule.matches(scene, block.pos))
+            .None => false
+        }
+        .Tool(rule) => match occasion.tool { .Some(tool) => rule.matches(tool), .None => false }
+        .Place { x, y, z, rule } => {
+            let .Some(at) = occasion.origin else { return false }
+            rule.matches(scene, world.Vec3 { x: at.x + x.to_f64(), y: at.y + y.to_f64(), z: at.z + z.to_f64() })
+        }
+        .Damage(rule) => {
+            let .Some(damage) = occasion.damage else { return false }
+            occasion.origin is .Some(_) && rule.matches(scene, occasion.origin, damage)
+        }
+        .Weather { rain, thunder } => agrees(rain, scene.is_wet()) && agrees(thunder, scene.is_stormy())
+    }
+}
