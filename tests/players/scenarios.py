@@ -698,3 +698,44 @@ async def shulker_boxes(target: Target) -> None:
         for slot in (54, 55):
             player.click(slot, 0, QUICK_MOVE)
         await _expect_slots(player, {0: stack("stone", 10), 55: stack("shulker_box")})
+
+
+@scenario
+async def furnaces(target: Target) -> None:
+    """A blast furnace smelts iron, and shows how far it is."""
+    async with target.player("smith") as player:
+        await _clear(player)
+        spot = await _put(player, "blast_furnace")
+        player.set_creative(36, protocol.ITEMS["raw_iron"], 2)
+        player.set_creative(37, protocol.ITEMS["coal"], 1)
+        unlit = player.block(spot)
+        await _open(player, spot, "blast_furnace")
+        for slot in (30, 31):  # Where the hotbar starts in this window.
+            player.click(slot, 0, QUICK_MOVE)
+        await player.wait_for(lambda: player.windows[player.window][2] == stack("iron_ingot"), "an ingot", 15)
+        await player.wait_for(lambda: player.numbers.get(3) == 100, "the time that an ingot takes")
+        expect(player.numbers[1] == 800, f"coal burns for {player.numbers[1]} ticks in a blast furnace, not 800")
+        expect(600 < player.numbers[0] <= 705, f"{player.numbers[0]} of 800 ticks are left after one ingot")
+        expect(player.block(spot) != unlit, "the furnace does not glow")
+        await player.wait_for(lambda: player.windows[player.window][2] == stack("iron_ingot", 2), "the second ingot", 15)
+        player.click(2, 0, QUICK_MOVE)
+        await _expect_slots(player, {38: stack("iron_ingot", 2)})
+        player.dig(spot)
+        await player.wait_for(lambda: player.window == 0, "the window to close with its furnace")
+
+
+@scenario
+async def brewing_stands(target: Target) -> None:
+    """A brewing stand takes blaze powder and shows its bottles."""
+    async with target.player("brewer") as player:
+        await _clear(player)
+        spot = await _put(player, "brewing_stand")
+        player.set_creative(36, protocol.ITEMS["blaze_powder"], 3)
+        player.set_creative(37, protocol.ITEMS["glass_bottle"], 2)
+        empty = player.block(spot)
+        await _open(player, spot, "brewing_stand")
+        for slot in (32, 33):  # Where the hotbar starts in this window.
+            player.click(slot, 0, QUICK_MOVE)
+        await _expect_slots(player, {0: stack("glass_bottle"), 1: stack("glass_bottle"), 4: stack("blaze_powder", 2)})
+        await player.wait_for(lambda: player.numbers.get(1) == 20 and player.numbers.get(3) == 20, "twenty rounds of fuel")
+        await player.wait_for(lambda: player.block(spot) != empty, "the bottles to show")
