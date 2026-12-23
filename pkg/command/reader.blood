@@ -1,0 +1,230 @@
+namespace command
+
+/// Why a command cannot be read, and where.
+pub struct SyntaxError {
+    pub reason: protocol.Text
+    /// The byte in the line up to which it was fine.
+    pub at: u64
+}
+
+/// How much of the line before an error is shown.
+priv const CONTEXT: u64 = 10
+
+/// The second line of vanilla's answer: the end of what was fine, then the rest in red.
+pub fn SyntaxError.context(error: SyntaxError, line: str) -> protocol.Text {
+    let shown = protocol.Text.literal("").with_color(.Gray).with_click(.SuggestCommand("/$line"))
+    let start: u64 = 0
+    if error.at > CONTEXT {
+        start = line.floor_char_boundary(error.at - CONTEXT)
+        shown = shown.then(protocol.Text.literal("..."))
+    }
+    shown = shown.then(protocol.Text.literal(line[start..error.at].clone()))
+    if error.at < line.len() {
+        shown = shown.then(protocol.Text.literal(line[error.at..line.len()].clone()).with_color(.Red).underlined())
+    }
+    shown.then(protocol.Text.translated("command.context.here").with_color(.Red).italic())
+}
+
+/// Reads a line from front to back.
+pub struct Reader {
+    pub line: str
+    pub at: u64
+}
+
+pub fn Reader.new(line: str) -> Reader { Reader { line: line.clone(), at: 0 } }
+
+/// An error at the reader's place.
+pub fn Reader.error(r: Reader, key: str, move args: Vec<protocol.Text> = []) -> SyntaxError {
+    SyntaxError { reason: protocol.Text.translated(key, move args), at: r.at }
+}
+
+pub fn Reader.is_done(r: Reader) -> bool { r.at >= r.line.len() }
+
+/// The next byte, or 0 at the end.
+pub fn Reader.peek(r: Reader) -> u8 { if r.is_done() { 0 } else { r.line.byte(r.at) } }
+
+pub fn Reader.rest(r: Reader) -> str { r.line[r.at..r.line.len()].clone() }
+
+/// Steps over `byte` if it comes next.
+pub fn Reader.eat(mut r: Reader, byte: u8) -> bool {
+    if r.is_done() || r.peek() != byte { return false }
+    r.at += 1
+    true
+}
+
+pub fn Reader.expect(mut r: Reader, byte: u8) fails { SyntaxError } {
+    if !r.eat(byte) {
+        fail r.error("parsing.expected", [protocol.Text.literal(std.text.from_scalar(byte.to_u32()))])
+    }
+}
+
+pub fn Reader.skip_spaces(mut r: Reader) {
+    while r.peek() == ' ' { r.at += 1 }
+}
+
+/// Everything up to the next space.
+pub fn Reader.word(mut r: Reader) -> str {
+    let start = r.at
+    while !r.is_done() && r.peek() != ' ' { r.at += 1 }
+    r.line[start..r.at].clone()
+}
+
+/// The longest run of letters, digits and `_-.+`, which may be empty.
+pub fn Reader.unquoted(mut r: Reader) -> str {
+    let start = r.at
+    while is_plain(r.peek()) { r.at += 1 }
+    r.line[start..r.at].clone()
+}
+
+/// A run of plain characters, or anything in single or double quotes.
+pub fn Reader.string(mut r: Reader) -> str fails { SyntaxError } {
+    let quote = r.peek()
+    if quote == '"' || quote == '\'' { r.quoted()? } else { r.unquoted() }
+}
+
+pub fn Reader.quoted(mut r: Reader) -> str fails { SyntaxError } {
+    let quote = r.peek()
+    if quote != '"' && quote != '\'' { fail r.error("parsing.quote.expected.start") }
+    r.at += 1
+    let out: Vec<u8> = []
+    while !r.is_done() {
+        let byte = r.peek()
+        r.at += 1
+        if byte == quote { return std.text.from_utf8_lossy(out) }
+        if byte == '\\' {
+            let escaped = r.peek()
+            if escaped != quote && escaped != '\\' {
+                fail r.error("parsing.quote.escape", [protocol.Text.literal(std.text.from_utf8_lossy([escaped]))])
+            }
+            r.at += 1
+            out.push(escaped)
+        } else {
+            out.push(byte)
+        }
+    }
+    fail r.error("parsing.quote.expected.end")
+}
+
+/// A resource's name, with `minecraft:` in front if it names no namespace.
+pub fn Reader.identifier(mut r: Reader) -> str fails { SyntaxError } {
+    let start = r.at
+    while is_name(r.peek()) { r.at += 1 }
+    let name = r.line[start..r.at].clone()
+    let parts = name.split(":")
+    let valid = !name.is_empty() && parts.len() <= 2 && (parts.len() == 1 || !parts[0].contains("/"))
+    if !valid {
+        r.at = start
+        fail r.error("argument.id.invalid")
+    }
+    full_name(name)
+}
+
+/// `name` with vanilla's namespace if it has none.
+pub fn full_name(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
+
+pub fn Reader.integer(mut r: Reader) -> i32 fails { SyntaxError } {
+    let start = r.at
+    let text = r.number_text()
+    if text.is_empty() { fail r.error("parsing.int.expected") }
+    let value = std.text.parse_i64(text) catch {
+        // Out of an i32's bounds, so the check below refuses both.
+        std.Malformed { .. } | std.Overflow { .. } => 0x1_0000_0000
+    }
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+        r.at = start
+        fail r.error("parsing.int.invalid", [protocol.Text.literal(text)])
+    }
+    value.to_i32()
+}
+
+/// A number with a fraction. `kind` is `float` or `double`, which only the errors tell apart.
+pub fn Reader.fraction(mut r: Reader, kind: str = "double") -> f64 fails { SyntaxError } {
+    let start = r.at
+    let text = r.number_text()
+    if text.is_empty() { fail r.error("parsing.$kind.expected") }
+    parse_fraction(text) ?? {
+        r.at = start
+        fail r.error("parsing.$kind.invalid", [protocol.Text.literal(text)])
+    }
+}
+
+/// Reads `1`, `-1.5`, `.5` and `5.`, as Java does.
+priv fn parse_fraction(text: str) -> Option<f64> {
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..text.len()].clone() } else { text.clone() }
+    if digits.contains("-") || digits == "." { return .None }
+    if digits.starts_with(".") { digits = "0$digits" }
+    if digits.ends_with(".") { digits = "${digits}0" }
+    let value = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .None }
+    if !value.is_finite() { return .None }
+    .Some(if negative { -value } else { value })
+}
+
+priv fn Reader.number_text(mut r: Reader) -> str {
+    let start = r.at
+    while r.peek() == '-' || r.peek() == '.' || is_digit(r.peek()) { r.at += 1 }
+    r.line[start..r.at].clone()
+}
+
+/// Whether a number could start here.
+pub fn Reader.at_number(r: Reader) -> bool { r.peek() == '-' || r.peek() == '.' || is_digit(r.peek()) }
+
+/// Ends of a range such as `1..5`, `..5`, `3` or `2..`.
+@derive(Copy, Eq, Show)
+pub struct Range { pub low: Option<f64>, pub high: Option<f64> }
+
+pub fn Range.contains(range: Range, value: f64) -> bool {
+    if range.low is .Some(low) && value < low { return false }
+    if range.high is .Some(high) && value > high { return false }
+    true
+}
+
+/// `whole` refuses fractions.
+pub fn Reader.range(mut r: Reader, whole: bool) -> Range fails { SyntaxError } {
+    let start = r.at
+    let low = r.range_end(whole)?
+    let high = low
+    if r.eat_dots() { high = r.range_end(whole)? }
+    if low is .None && high is .None {
+        r.at = start
+        fail r.error("argument.range.empty")
+    }
+    if low is .Some(a) && high is .Some(b) && a > b {
+        r.at = start
+        fail r.error("argument.range.swapped")
+    }
+    Range { low, high }
+}
+
+priv fn Reader.eat_dots(mut r: Reader) -> bool {
+    if !r.rest().starts_with("..") { return false }
+    r.at += 2
+    true
+}
+
+priv fn Reader.range_end(mut r: Reader, whole: bool) -> Option<f64> fails { SyntaxError } {
+    let start = r.at
+    while !r.rest().starts_with("..") && r.at_number() { r.at += 1 }
+    if r.at == start { return .None }
+    let text = r.line[start..r.at].clone()
+    if whole && text.contains(".") {
+        r.at = start
+        fail r.error("argument.range.ints")
+    }
+    let value = parse_fraction(text) ?? {
+        r.at = start
+        let kind = if whole { "int" } else { "double" }
+        fail r.error("parsing.$kind.invalid", [protocol.Text.literal(text)])
+    }
+    .Some(value)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_plain(b: u8) -> bool {
+    is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '-' || b == '.' || b == '+'
+}
+
+priv fn is_name(b: u8) -> bool {
+    is_digit(b) || b >= 'a' && b <= 'z' || b == '_' || b == '-' || b == '.' || b == '/' || b == ':'
+}

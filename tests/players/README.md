@@ -3,7 +3,7 @@
 Headless Minecraft 26.4.1 clients that join a server over the network and check what a player would
 see: the server list, login, registries, chunks, movement, chat, other players and block changes.
 
-They need Python 3.11 or later and nothing else. They are not written in Blood and share no code with
+CI runs them against Bloodcraft on every pull request. They need Python 3.11 or later and nothing else. They are not written in Blood and share no code with
 the server on purpose: a misreading of the protocol in `pkg/protocol` cannot hide in the tests.
 
 ## Run them
@@ -34,7 +34,7 @@ Players are as strict as the real client. Bytes left over after a packet, an unk
 block state that does not exist, or a chunk section with the wrong block count fails the scenario,
 and the message names the packet. Packets that no scenario uses are counted but not decoded.
 
-Not covered yet: online mode with encryption and Mojang accounts, survival rules, inventories, mobs
+Not covered yet: online mode with encryption and Mojang accounts, survival rules, mobs
 and other dimensions.
 
 ## Updating to a new Minecraft version

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from . import protocol
-from .client import Player, Position, Refused, Stack, status
+from .client import Connection, Player, Position, Refused, Stack, status
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,27 @@ async def wrong_version(target: Target) -> None:
         raise AssertionError("a client of another version got in")
     finally:
         await player.leave()
+
+
+@scenario
+async def broken_packets(target: Target) -> None:
+    """Nonsense ends that connection and leaves the server up for others."""
+    async with target.player("bystander") as bystander:
+        for what, data in {
+            "a frame length that never ends": b"\xff" * 5,
+            "an unknown packet id": b"\x01\x7f",
+            "a handshake cut short": b"\x03\x00\x8b\x06",
+            # Complete apart from the host's length of -1, so nothing else is there to object to.
+            "a negative string length": b"\x0b\x00\x8b\x06\xff\xff\xff\xff\x0f\x63\xdd\x01",
+        }.items():
+            connection = await Connection.open(target.host, target.port)
+            try:
+                connection.send_raw(data)
+                expect(await connection.closed_by_server(5), f"the server kept a connection that sent {what}")
+            finally:
+                await connection.close()
+        await bystander.settle(0.2)
+    await status(target.host, target.port)
 
 
 @scenario
@@ -327,7 +348,7 @@ async def crafting(target: Target) -> None:
         await player.wait_for(lambda: player.block(spot) == table, f"a crafting table at {spot}")
         player.set_creative(36, protocol.ITEMS["stick"], 2)
         player.place_on(spot)
-        await player.wait_for(lambda: player.window != 0, "the crafting table to open")
+        await player.wait_for(lambda: player.window in player.window_states and player.window != 0, "the crafting table to open")
         expect(player.window_kind == protocol.MENUS["crafting"], f"a window of kind {player.window_kind} opened")
         # Slot 0 is the result, 1 to 9 the grid; the hotbar starts at 37.
         await _expect_slots(player, {37: stack("stick", 2), 45: stack("oak_planks", 20)})
@@ -360,7 +381,7 @@ async def crafting(target: Target) -> None:
         for slot, item in enumerate(recipe, 9):
             player.set_creative(slot, protocol.ITEMS[item], 1)
         player.place_on(spot)
-        await player.wait_for(lambda: player.window != 0, "the crafting table to open again")
+        await player.wait_for(lambda: player.window in player.window_states and player.window != 0, "the crafting table to open again")
         for slot in range(1, 10):
             player.click(slot + 9)
             player.click(slot)

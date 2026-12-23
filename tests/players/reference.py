@@ -52,18 +52,20 @@ ITEMS = (
     "golden_boots shield milk_bucket bucket sugar egg wheat cake skeleton_skull"
 ).split()
 TREES = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak".split()
-#: Full cubes that a scenario may build on, in all their states. Players can
+#: Blocks that a scenario may build on, in all their states. Players can
 #: spawn on top of a tree, so that includes leaves.
 GROUND = [
     *"bedrock stone dirt grass_block sand sandstone gravel deepslate podzol coarse_dirt mycelium".split(),
     *"rooted_dirt moss_block mud clay red_sand terracotta snow_block andesite diorite granite tuff calcite".split(),
     *(f"{tree}_{part}" for tree in TREES for part in ("log", "leaves")),
-    *("azalea_leaves", "flowering_azalea_leaves"),
+    *("azalea_leaves", "flowering_azalea_leaves", "mangrove_roots", "muddy_mangrove_roots"),
+    *("ice", "packed_ice", "blue_ice", "dirt_path"),
 ]
 #: What may lie on that ground and leaves plain air when it is broken.
 COVER = (
     "short_grass fern leaf_litter snow bush dead_bush short_dry_grass firefly_bush wildflowers pink_petals "
-    "dandelion poppy azure_bluet cornflower oxeye_daisy allium lily_of_the_valley moss_carpet"
+    "dandelion poppy azure_bluet cornflower oxeye_daisy allium lily_of_the_valley moss_carpet "
+    "red_tulip orange_tulip white_tulip pink_tulip"
 ).split()
 
 
@@ -126,12 +128,8 @@ def wait_until_open(server: subprocess.Popen[bytes], log: Path) -> None:
     while time.monotonic() < deadline:
         if server.poll() is not None:
             raise SystemExit(f"the official server stopped with status {server.returncode}:\n{log.read_text()[-3000:]}")
-        try:
-            # The port opens before the server answers, so ask for its status.
-            asyncio.run(client.status("127.0.0.1", PORT))
+        if asyncio.run(client.wait_until_ready("127.0.0.1", PORT, 1)):
             return
-        except (OSError, client.Disconnected, asyncio.TimeoutError):
-            time.sleep(0.25)
     raise SystemExit(f"the official server did not start in {START_TIMEOUT} s:\n{log.read_text()[-3000:]}")
 
 
