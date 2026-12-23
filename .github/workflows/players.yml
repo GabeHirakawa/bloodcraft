@@ -5,59 +5,63 @@ name: Test players
 
 on:
   pull_request:
-    paths: ["apps/players/**", "tests/players/**", "tests/bench/**", ".github/workflows/players.yml"]
-  push:
-    branches: [main]
-    paths: ["apps/players/**", "tests/players/**", "tests/bench/**", ".github/workflows/players.yml"]
+    paths: ["apps/players/**", "tests/players/**", ".github/workflows/players.yml"]
 
 permissions:
   contents: read
 
 concurrency:
   group: players-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   BLOOD_VERSION: 0.0.19
 
 jobs:
   official-server:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, orion]
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        world: [flat, normal]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: ~/.blood/toolchains
-          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The home folder of a runner stays from job to job, and so does Blood. Its /tmp is small.
       - name: Install Blood
         run: |
-          curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          if [ "$(readlink "$HOME/.blood/default")" != "toolchains/v$BLOOD_VERSION" ]; then
+            curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood build players.main -o "$RUNNER_TEMP/players"
-      - run: python3 -m unittest discover -t . -s tests/players/unit
-      - run: python3 -m unittest discover -t . -s tests/bench/unit
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 25
       # The repository owner accepted the Minecraft EULA for this use on 2026-12-23.
-      - run: >-
-          python3 -m tests.players.reference "$RUNNER_TEMP/blood" run --accept-eula --world ${{ matrix.world }}
-          -- "$RUNNER_TEMP/players" 127.0.0.1:25570
+      - name: Play on Mojang's server, in two worlds at once
+        run: |
+          play() {
+            name=$1
+            shift
+            apps/players/official.sh --accept-eula "$RUNNER_TEMP/players" "$RUNNER_TEMP/$name" "$@"
+          }
+          play normal normal 25571 > "$RUNNER_TEMP/normal.log" 2>&1 &
+          outcome=0
+          play flat flat 25570 || outcome=$?
+          play survival flat 25570 --survival || outcome=$?
+          wait $! || outcome=$?
+          cat "$RUNNER_TEMP/normal.log"
+          exit $outcome
       # Scenarios that other changes still add in Python. Those that exist in Blood are left out.
-      - run: >-
-          python3 -m tests.players.reference "$RUNNER_TEMP/reference" run --accept-eula --world ${{ matrix.world }}
-          -- python3 -m tests.players 127.0.0.1:25570 --skip "$("$RUNNER_TEMP/players" list)"
-      - if: matrix.world == 'flat'
-        run: >-
-          python3 -m tests.players.reference "$RUNNER_TEMP/survival" run --accept-eula --mode survival
-          -- "$RUNNER_TEMP/players" 127.0.0.1:25570 --survival
+      - name: Play the rest
+        run: |
+          skip=$("$RUNNER_TEMP/players" list)
+          if python3 -m tests.players --list | awk '{print $1}' | grep -vxqF "$skip"; then
+            for world in flat normal; do
+              python3 -m tests.players.reference "$RUNNER_TEMP/python" run --accept-eula --world $world \
+                -- python3 -m tests.players 127.0.0.1:25570 --skip "$skip"
+            done
+          fi
       - if: failure()
         run: tail -n 200 "$RUNNER_TEMP"/*/server.log

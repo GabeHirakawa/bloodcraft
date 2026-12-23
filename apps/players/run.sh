@@ -25,6 +25,7 @@ play() (
     "$players" operators .
     "$bloodcraft" "$address" --offline $mode --world world > server.log 2>&1 &
     server=$!
+    trap 'kill -TERM $server' INT TERM
     outcome=0
     "$players" "$address" --wait 60 "$@" > players.log 2>&1 || outcome=$?
     kill -TERM $server
