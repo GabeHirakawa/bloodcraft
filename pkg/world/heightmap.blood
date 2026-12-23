@@ -1,0 +1,114 @@
+namespace world
+
+/// Which blocks a heightmap stops at. The game rules and clients use all four.
+@derive(Copy, Eq, Show)
+pub enum HeightmapKind {
+    /// Anything but air.
+    WorldSurface
+    /// Blocks that stop movement; fluids and plants do not count.
+    OceanFloor
+    /// Blocks that stop movement, and fluids. Rain falls to here.
+    MotionBlocking
+    /// Like `MotionBlocking`, but looks through leaves.
+    MotionBlockingNoLeaves
+}
+
+pub const HEIGHTMAP_KINDS: [HeightmapKind; 4] = [.WorldSurface, .OceanFloor, .MotionBlocking, .MotionBlockingNoLeaves]
+
+/// For each column of a chunk, the first y above the highest block that a kind of heightmap stops at.
+pub struct Heightmaps {
+    priv height: Height
+    /// Heights above the bottom of the dimension: 256 for each kind, z then x.
+    priv values: Vec<u16>
+}
+
+/// Every column empty.
+pub fn Heightmaps.empty(height: Height) -> Heightmaps {
+    Heightmaps { height, values: Vec.filled(4 * 256, 0) }
+}
+
+/// Heights of `chunk`. `stops` says whether a kind of heightmap stops at a block.
+pub fn Heightmaps.from_chunk(chunk: Chunk, stops: (BlockState, HeightmapKind) -> bool) -> Heightmaps {
+    let height = chunk.height()
+    let maps = Heightmaps.empty(height)
+    let top = height.min_y()
+    for i in 0..chunk.sections().len {
+        if chunk.sections()[i].solid_count() > 0 { top = height.min_y() + (i.to_i32() + 1) * 16 }
+    }
+    for column in 0..256u64 {
+        let x = (column & 15).to_i32()
+        let z = (column >> 4).to_i32()
+        for kind in HEIGHTMAP_KINDS {
+            maps.values[slot(kind, x, z)] = maps.scan_down(chunk, x, z, top, kind, stops)
+        }
+    }
+    maps
+}
+
+/// The first y with nothing of this kind at or above it. `x` and `z` may be world or chunk
+/// coordinates.
+pub fn Heightmaps.at(maps: Heightmaps, kind: HeightmapKind, x: i32, z: i32) -> i32 {
+    maps.height.min_y() + maps.values[slot(kind, x, z)].to_i32()
+}
+
+/// Call after the block at `x`, `y`, `z` of `chunk` changed.
+pub fn Heightmaps.update(
+    mut maps: Heightmaps, chunk: Chunk, x: i32, y: i32, z: i32, stops: (BlockState, HeightmapKind) -> bool,
+) {
+    if !maps.height.contains(y) { return }
+    let state = chunk.block(x, y, z)
+    for kind in HEIGHTMAP_KINDS {
+        let first_free = maps.at(kind, x, z)
+        if stops(state, kind) {
+            if y >= first_free { maps.values[slot(kind, x, z)] = (y + 1 - maps.height.min_y()).to_u16() }
+        } else if y == first_free - 1 {
+            maps.values[slot(kind, x, z)] = maps.scan_down(chunk, x, z, y, kind, stops)
+        }
+    }
+}
+
+/// One kind in the packed form that packets and region files use.
+pub fn Heightmaps.packed(maps: Heightmaps, kind: HeightmapKind) -> Vec<i64> {
+    let from = slot(kind, 0, 0)
+    pack_bits(maps.values.view_of()[from..from + 256], maps.bits())
+}
+
+/// Replaces one kind from its packed form. Answers `false`, and changes nothing, if the data has the
+/// wrong length or a height outside the dimension.
+pub fn Heightmaps.set_packed(mut maps: Heightmaps, kind: HeightmapKind, words: [i64]) -> bool {
+    let .Some(values) = unpack_bits(words, 256, maps.bits()) else { return false }
+    for value in values {
+        if value.to_u32() > maps.height.sections * 16 { return false }
+    }
+    let from = slot(kind, 0, 0)
+    for i in 0..256u64 { maps.values[from + i] = values[i] }
+    true
+}
+
+/// A column can have any height from 0 to the whole dimension.
+priv fn Heightmaps.bits(maps: Heightmaps) -> u64 {
+    bits_for(maps.height.sections.to_u64() * 16 + 1)
+}
+
+/// The height of the highest matching block below `from`, counted from the bottom.
+priv fn Heightmaps.scan_down(
+    maps: Heightmaps, chunk: Chunk, x: i32, z: i32, from: i32, kind: HeightmapKind,
+    stops: (BlockState, HeightmapKind) -> bool,
+) -> u16 {
+    let y = from
+    while y > maps.height.min_y() {
+        if stops(chunk.block(x, y - 1, z), kind) { break }
+        y -= 1
+    }
+    (y - maps.height.min_y()).to_u16()
+}
+
+priv fn slot(kind: HeightmapKind, x: i32, z: i32) -> u64 {
+    let base: u64 = match kind {
+        .WorldSurface => 0
+        .OceanFloor => 256
+        .MotionBlocking => 512
+        .MotionBlockingNoLeaves => 768
+    }
+    base + ((z & 15) << 4 | (x & 15)).to_u64()
+}
