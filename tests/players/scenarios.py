@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from . import protocol
-from .client import Player, Position, Refused, status
+from .client import Connection, Player, Position, Refused, status
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,26 @@ async def wrong_version(target: Target) -> None:
         raise AssertionError("a client of another version got in")
     finally:
         await player.leave()
+
+
+@scenario
+async def broken_packets(target: Target) -> None:
+    """Nonsense ends that connection and leaves the server up for others."""
+    async with target.player("bystander") as bystander:
+        for what, data in {
+            "a frame length that never ends": b"\xff" * 5,
+            "an unknown packet id": b"\x01\x7f",
+            "a handshake cut short": b"\x03\x00\x8b\x06",
+            "a negative string length": b"\x07\x00\xff\xff\xff\xff\x0f\x00",
+        }.items():
+            connection = await Connection.open(target.host, target.port)
+            try:
+                connection.send_raw(data)
+                expect(await connection.closed_by_server(5), f"the server kept a connection that sent {what}")
+            finally:
+                await connection.close()
+        await bystander.settle(0.2)
+    await status(target.host, target.port)
 
 
 @scenario

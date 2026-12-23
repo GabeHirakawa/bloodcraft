@@ -94,6 +94,16 @@ class Connection:
             raise WireError(f"no clientbound {self.state} packet has id {number:#x}")
         return name, reader
 
+    async def closed_by_server(self, timeout: float) -> bool:
+        """Whether the server hangs up, whatever it sends before that."""
+        try:
+            await asyncio.wait_for(self._reader.read(), timeout)
+        except ConnectionError:
+            pass
+        except asyncio.TimeoutError:
+            return False
+        return True
+
     async def close(self) -> None:
         self._writer.close()
         try:
@@ -132,6 +142,20 @@ async def status(host: str, port: int) -> tuple[dict[str, Any], int]:
         return answer, echoed
     finally:
         await connection.close()
+
+
+async def wait_until_ready(host: str, port: int, seconds: float) -> bool:
+    """Wait for a starting server. An open port is not enough, because the
+    official server listens before it answers."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            await status(host, port)
+            return True
+        except (OSError, Disconnected, asyncio.TimeoutError):
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.25)
 
 
 @dataclass
