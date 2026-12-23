@@ -1,0 +1,321 @@
+/// Time of day and weather.
+namespace bloodcraft
+
+/// How long a day is, in ticks.
+priv const DAY: u64 = 24_000
+
+/// One of the world's clocks. The overworld and the End each have one.
+@derive(Copy)
+pub struct Clock {
+    pub ticks: u64
+    /// The part of a tick that a slow or fast clock has gone further.
+    pub partial: f32
+    /// Ticks of this clock for each tick of the game.
+    pub rate: f32
+    pub paused: bool
+}
+
+/// A time of day that `/time set` knows by name.
+priv struct TimeMarker { name: str, at: u64 }
+
+priv const TIME_MARKERS: [TimeMarker; 4] = [
+    TimeMarker { name: "minecraft:day", at: 1000 },
+    TimeMarker { name: "minecraft:midnight", at: 18000 },
+    TimeMarker { name: "minecraft:night", at: 13000 },
+    TimeMarker { name: "minecraft:noon", at: 6000 },
+]
+
+pub fn Clock.new() -> Clock { Clock { ticks: 0, partial: 0.0, rate: 1.0, paused: false } }
+
+/// The clocks of a loaded world, by their number in the registry. A new clock starts at 0.
+pub fn load_clocks(saved: Vec<anvil.Clock>) -> Vec<Clock> {
+    let registry = gamedata.registry.WORLD_CLOCK
+    let clocks: Vec<Clock> = Vec.filled(registry.len().to_u64(), Clock.new())
+    for from_ in saved {
+        let .Some(id) = registry.id_of(from_.id) else { continue }
+        clocks[id.to_u64()] = Clock {
+            ticks: std.num.max(from_.total_ticks, 0).to_u64()
+            partial: if from_.partial_tick >= 0.0 && from_.partial_tick < 1.0 { from_.partial_tick } else { 0.0 }
+            rate: if from_.rate >= 0.0 && from_.rate <= MAX_RATE_OF_TIME { from_.rate } else { 1.0 }
+            paused: from_.paused
+        }
+    }
+    clocks
+}
+
+/// The other way. Keeps the clocks in `saved` that this server does not know.
+pub fn save_clocks(clocks: Vec<Clock>, saved: Vec<anvil.Clock>) -> Vec<anvil.Clock> {
+    let registry = gamedata.registry.WORLD_CLOCK
+    let out: Vec<anvil.Clock> = []
+    for other in saved {
+        if registry.id_of(other.id) is .None { out.push(other.clone()) }
+    }
+    for id in 0..registry.len() {
+        let clock = clocks[id.to_u64()]
+        out.push(anvil.Clock {
+            id: registry.entry_name(id)
+            total_ticks: clock.ticks.to_i64()
+            partial_tick: clock.partial
+            rate: clock.rate
+            paused: clock.paused
+        })
+    }
+    out
+}
+
+/// More than any world needs. A damaged save must not make the ticks overflow.
+priv const MAX_RATE_OF_TIME: f32 = 1_000_000.0
+
+priv fn Clock.tick(mut clock: Clock) {
+    if clock.paused { return }
+    let moved = clock.partial + clock.rate
+    clock.ticks += moved.to_u64()
+    clock.partial = moved - moved.floor()
+}
+
+/// Every way that the weather can be, and how long it stays so.
+@derive(Copy)
+pub struct Weather {
+    pub raining: bool
+    pub thundering: bool
+    /// Ticks until it changes by itself. 0 draws a new one.
+    pub rain_ticks: u32
+    pub thunder_ticks: u32
+    /// Ticks for which it stays clear, whatever the others say.
+    pub clear_ticks: u32
+    /// How far the sky has turned, from 0 to 1. Rain falls above 0.2.
+    pub rain_level: f32
+    pub thunder_level: f32
+}
+
+/// How long rain, thunder and the time between them last, in ticks: at least, and at most.
+priv const RAIN: (u64, u64) = (12_000, 24_000)
+priv const THUNDER: (u64, u64) = (3_600, 15_600)
+priv const PAUSE: (u64, u64) = (12_000, 180_000)
+/// How much of the way the sky turns in a tick.
+priv const SKY_STEP: f32 = 0.01
+
+pub fn Weather.new() -> Weather {
+    Weather {
+        raining: false, thundering: false, rain_ticks: 0, thunder_ticks: 0, clear_ticks: 0
+        rain_level: 0.0, thunder_level: 0.0
+    }
+}
+
+pub fn Weather.load(saved: anvil.Weather) -> Weather {
+    Weather {
+        raining: saved.raining
+        thundering: saved.thundering
+        rain_ticks: std.num.max(saved.rain_time, 0).to_u32()
+        thunder_ticks: std.num.max(saved.thunder_time, 0).to_u32()
+        clear_ticks: std.num.max(saved.clear_time, 0).to_u32()
+        // Whoever joins finds the sky as it was, not turning.
+        rain_level: if saved.raining { 1.0 } else { 0.0 }
+        thunder_level: if saved.raining && saved.thundering { 1.0 } else { 0.0 }
+    }
+}
+
+pub fn Weather.save(weather: Weather) -> anvil.Weather {
+    anvil.Weather {
+        clear_time: weather.clear_ticks.to_i32()
+        rain_time: weather.rain_ticks.to_i32()
+        thunder_time: weather.thunder_ticks.to_i32()
+        raining: weather.raining
+        thundering: weather.thundering
+    }
+}
+
+pub fn Weather.is_raining(weather: Weather) -> bool { weather.rain_level > 0.2 }
+
+/// Moves time and weather on by a tick and tells players what their clients cannot foresee.
+pub fn Game.tick_sky(mut game: Game) {
+    if game.rules.on(.AdvanceTime) {
+        for clock in mut game.clocks { clock.tick() }
+    }
+    if game.age % TICKS_PER_SECOND == 0 { game.send_time() }
+    if game.rules.on(.AdvanceWeather) { game.change_weather() }
+
+    let before = game.weather
+    game.weather.rain_level = turn(before.rain_level, before.raining)
+    game.weather.thunder_level = turn(before.thunder_level, before.thundering)
+    let after = game.weather
+    let packets = game.packets()
+    if after.is_raining() != before.is_raining() { packets.rain(after.is_raining()) }
+    if after.rain_level != before.rain_level { packets.rain_level(after.rain_level) }
+    if after.thunder_level != before.thunder_level { packets.thunder_level(after.thunder_level) }
+    if packets.is_empty() { return }
+    for player in mut game.players { player.out.append(packets) }
+}
+
+priv fn turn(level: f32, on: bool) -> f32 {
+    let next = if on { level + SKY_STEP } else { level - SKY_STEP }
+    std.num.clamp(next, 0.0, 1.0)
+}
+
+/// Counts down to the next change of weather.
+priv fn Game.change_weather(mut game: Game) {
+    let weather = game.weather
+    if weather.clear_ticks > 0 {
+        weather.clear_ticks -= 1
+        weather.rain_ticks = if weather.raining { 0 } else { 1 }
+        weather.thunder_ticks = if weather.thundering { 0 } else { 1 }
+        weather.raining = false
+        weather.thundering = false
+    } else {
+        if weather.thunder_ticks > 0 {
+            weather.thunder_ticks -= 1
+            if weather.thunder_ticks == 0 { weather.thundering = !weather.thundering }
+        } else {
+            weather.thunder_ticks = game.draw(if weather.thundering { THUNDER } else { PAUSE })
+        }
+        if weather.rain_ticks > 0 {
+            weather.rain_ticks -= 1
+            if weather.rain_ticks == 0 { weather.raining = !weather.raining }
+        } else {
+            weather.rain_ticks = game.draw(if weather.raining { RAIN } else { PAUSE })
+        }
+    }
+    game.weather = weather
+}
+
+priv fn Game.draw(mut game: Game, limits: (u64, u64)) -> u32 {
+    (limits.0 + game.random.below(limits.1 - limits.0 + 1)).to_u32()
+}
+
+/// The clocks as clients see them.
+priv fn Game.shown_clocks(game: Game) -> Vec<protocol.ClockState> {
+    let runs = game.rules.on(.AdvanceTime)
+    [protocol.ClockState {
+        ticks: clock.ticks
+        partial: clock.partial
+        rate: if clock.paused || !runs { 0.0 } else { clock.rate }
+    } for clock in game.clocks]
+}
+
+/// Sets every client's clocks.
+pub fn Game.send_time(mut game: Game) {
+    let packets = game.packets()
+    packets.time(game.age, game.shown_clocks())
+    for player in mut game.players { player.out.append(packets) }
+}
+
+/// The sky for a player who just came.
+pub fn Game.show_sky(game: Game, mut out: protocol.Packets) {
+    out.time(game.age, game.shown_clocks())
+    if game.weather.is_raining() {
+        out.rain(true)
+        out.rain_level(game.weather.rain_level)
+        out.thunder_level(game.weather.thunder_level)
+    }
+}
+
+pub fn Game.command_time(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let registry = gamedata.registry.WORLD_CLOCK
+    let overworld = registry.id_of(OVERWORLD) ?? 0
+    let id = if stage.find("clock") is .Some(value) && value is .Entry(chosen) { chosen } else { overworld }
+    let name = registry.entry_name(id)
+    let shown = protocol.Text.literal(name)
+    let clock = game.clocks[id.to_u64()]
+    if stage.said("query") {
+        let answer = if stage.said("gametime") {
+            protocol.Text.translated("commands.time.query.gametime", [protocol.Text.literal("${game.age}")])
+        } else if stage.said("time") && stage.words[stage.words.len() - 1] == "time" {
+            protocol.Text.translated("commands.time.query.absolute", [shown, protocol.Text.literal("${clock.ticks}")])
+        } else {
+            if id != overworld {
+                fail Refusal.new("commands.time.wrong_timeline_for_clock", [
+                    protocol.Text.literal(timeline_of(stage)), shown,
+                ])
+            }
+            timeline_answer(stage, clock)
+        }
+        game.answer(source, answer)
+        return
+    }
+    if stage.said("pause") || stage.said("resume") {
+        let paused = stage.said("pause")
+        if clock.paused == paused {
+            let state = if paused { "already_paused" } else { "already_running" }
+            fail Refusal.new("commands.time.pause.$state", [shown])
+        }
+        game.clocks[id.to_u64()].paused = paused
+        game.report(source, protocol.Text.translated("commands.time.${if paused { "pause" } else { "resume" }}", [shown]))
+    } else if stage.find("rate") is .Some(value) && value is .Fraction(chosen) {
+        let rate = chosen.to_f32()
+        let words: Vec<protocol.Text> = [shown, protocol.Text.literal("$rate")]
+        if rate == clock.rate { fail Refusal.new("commands.time.rate.already_same", words) }
+        game.clocks[id.to_u64()].rate = rate
+        game.report(source, protocol.Text.translated("commands.time.rate", words))
+    } else if stage.has("timemarker") {
+        let marker = typed_text(stage, "timemarker")
+        let words: Vec<protocol.Text> = [protocol.Text.literal(marker), shown.clone()]
+        let at: Option<u64> = .None
+        for known in TIME_MARKERS {
+            if known.name == marker && id == overworld { at = .Some(known.at) }
+        }
+        let .Some(time) = at else { fail Refusal.new("commands.time.no_time_marker_found", words) }
+        // Days that have passed stay passed.
+        let ahead = (time + DAY - clock.ticks % DAY) % DAY
+        if ahead == 0 && clock.partial == 0.0 { fail Refusal.new("commands.time.set.already_at_time_marker", words) }
+        game.clocks[id.to_u64()].ticks = clock.ticks + ahead
+        game.clocks[id.to_u64()].partial = 0.0
+        game.report(source, protocol.Text.translated("commands.time.set.time_marker", [shown, protocol.Text.literal(marker)]))
+    } else if stage.find("time") is .Some(value) && value is .Integer(amount) {
+        let start: i64 = if stage.said("add") { clock.ticks.to_i64() } else { 0 }
+        let ticks = std.num.max(start + amount.to_i64(), 0).to_u64()
+        let words: Vec<protocol.Text> = [shown, protocol.Text.literal("$ticks")]
+        if stage.said("set") && ticks == clock.ticks { fail Refusal.new("commands.time.set.already_at_time", words) }
+        game.clocks[id.to_u64()].ticks = ticks
+        game.clocks[id.to_u64()].partial = 0.0
+        game.report(source, protocol.Text.translated("commands.time.set.absolute", words))
+    }
+    game.send_time()
+}
+
+priv fn timeline_of(stage: command.Stage) -> str {
+    let id: u16 = if stage.find("timeline") is .Some(value) && value is .Entry(chosen) { chosen } else { 0 }
+    gamedata.registry.TIMELINE.entry_name(id)
+}
+
+/// How far along a cycle such as the moon's is, or how often it has gone round.
+priv fn timeline_answer(stage: command.Stage, clock: Clock) -> protocol.Text {
+    let name = timeline_of(stage)
+    let period: Option<u64> = match name {
+        "minecraft:moon" => .Some(8 * DAY),
+        // Happens once.
+        "minecraft:early_game" => .None,
+        _ => .Some(DAY),
+    }
+    let passed = match period {
+        .Some(length) => (clock.ticks % length, clock.ticks / length),
+        .None => (clock.ticks, 0u64),
+    }
+    if stage.said("repetition") {
+        return protocol.Text.translated("commands.time.query.timeline.repetitions", [
+            protocol.Text.literal(name), protocol.Text.literal("${passed.1}"),
+        ])
+    }
+    protocol.Text.translated("commands.time.query.timeline", [
+        protocol.Text.literal(name), protocol.Text.literal("${passed.0}"),
+    ])
+}
+
+pub fn Game.command_weather(mut game: Game, source: Source, stage: command.Stage) {
+    let thundering = stage.said("thunder")
+    let raining = thundering || stage.said("rain")
+    let ticks = if stage.find("duration") is .Some(value) && value is .Integer(chosen) {
+        chosen.to_u32()
+    } else {
+        game.draw(if thundering { THUNDER } else if raining { RAIN } else { PAUSE })
+    }
+    game.weather = Weather {
+        raining
+        thundering
+        rain_ticks: if raining { ticks } else { 0 }
+        thunder_ticks: if raining { ticks } else { 0 }
+        clear_ticks: if raining { 0 } else { ticks }
+        ..game.weather
+    }
+    let kind = if thundering { "thunder" } else if raining { "rain" } else { "clear" }
+    game.report(source, protocol.Text.translated("commands.weather.set.$kind"))
+}

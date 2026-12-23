@@ -9,8 +9,8 @@ pub const HOTBAR_START: u64 = 36
 pub const EYE_HEIGHT: f64 = 1.62
 
 priv const HOTBAR_SLOTS: i64 = 9
-priv const MAX_SIDEWAYS: f64 = 30_000_512.0
-priv const MAX_UP: f64 = 20_000_000.0
+
+priv struct Place { dimension: str, position: world.Vec3, rotation: world.Rotation }
 
 pub struct Player {
     pub connection: ConnectionId
@@ -25,10 +25,14 @@ pub struct Player {
     pub flying: bool
     /// Where the player returns after death, if not to the world's spawn point.
     pub respawn: Option<world.Vec3>
+    pub respawn_turn: world.Rotation
     pub slot: u8
     pub inventory: Vec<Option<items.ItemStack>>
     /// The saved fields that no system here takes for itself, in Minecraft's format.
     pub rest: nbt.Compound
+    /// Where a player was who came from a dimension that this server does not have. They play in the
+    /// overworld, but their save keeps the old place.
+    elsewhere: Option<Place>
     pub vitals: Vitals
     /// Packets for this player, sent at the end of every tick.
     pub out: protocol.Packets
@@ -43,6 +47,10 @@ pub struct Player {
     /// The highest number of a block change that the client awaits an answer to.
     pub block_sequence: Option<u32>
     pub ping: Ping
+    /// The permission level: 0 for everyone, 2 to 4 for operators.
+    pub level: u8
+    /// Words that `/tag` gave the player, for selectors to find.
+    pub tags: Set<str>
     /// Set once the server has told the client to leave.
     pub leaving: bool
 }
@@ -89,9 +97,11 @@ pub fn Player.new(
         posture: protocol.Posture { sneaking: false, sprinting: false }
         flying: mode is .Spectator
         respawn: .None
+        respawn_turn: rotation
         slot: 0
         inventory: Vec.filled(INVENTORY_SLOTS, .None)
         rest: nbt.Compound.new()
+        elsewhere: .None
         vitals: Vitals.new()
         out: protocol.Packets.new(.Some(threshold))
         view: View.new(position.block().chunk(), radius)
@@ -101,6 +111,8 @@ pub fn Player.new(
         last_teleport: 0
         block_sequence: .None
         ping: Ping { sent_tick: tick, sent_ms: 0, waiting: false, latency_ms: 0 }
+        level: 0
+        tags: []
         leaving: false
     }
 }
@@ -115,17 +127,39 @@ pub fn Player.restore(mut player: Player, move saved: anvil.SavedPlayer) {
     let slot = player.rest.get_i64("SelectedItemSlot") ?? 0
     if slot >= 0 && slot < HOTBAR_SLOTS { player.slot = slot.to_u8() }
     player.vitals.restore(player.rest)
-    // Until there are other dimensions, whoever was in one starts over at the spawn point.
-    if saved.dimension != OVERWORLD { return }
-    // Vanilla's limits. Any more would not fit in a block position.
-    player.position = world.Vec3 {
-        x: std.num.clamp(saved.pos.x, -MAX_SIDEWAYS, MAX_SIDEWAYS)
-        y: std.num.clamp(saved.pos.y, -MAX_UP, MAX_UP)
-        z: std.num.clamp(saved.pos.z, -MAX_SIDEWAYS, MAX_SIDEWAYS)
+    if player.rest.get_list_view("Tags") is .Some(tags) {
+        for tag in tags { if tag is .String(word) { player.tags.insert(word.clone()) } }
     }
+    if player.rest.get_compound_view("respawn") is .Some(respawn) { player.restore_respawn(respawn.clone()) }
+    if saved.dimension != OVERWORLD {
+        player.elsewhere = .Some(Place { dimension: saved.dimension, position: saved.pos, rotation: saved.rotation })
+        return
+    }
+    player.position = in_bounds(saved.pos)
     player.rotation = saved.rotation
     player.shown = Shown { position: player.position, rotation: player.rotation, age: 0 }
     player.view = View.new(player.position.block().chunk(), player.view.radius)
+}
+
+/// Vanilla's limits. Any more would not fit in a block position.
+priv fn in_bounds(at: world.Vec3) -> world.Vec3 {
+    world.Vec3 {
+        x: std.num.clamp(at.x, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+        y: std.num.clamp(at.y, -MAX_VERTICAL, MAX_VERTICAL)
+        z: std.num.clamp(at.z, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+    }
+}
+
+/// One in another dimension stays in `rest` alone, and so in the save.
+priv fn Player.restore_respawn(mut player: Player, saved: nbt.Compound) {
+    if (saved.get_str_view("dimension") ?? OVERWORLD) != OVERWORLD { return }
+    let .Some(pos) = saved.get_ints_view("pos") else { return }
+    if pos.len != 3 { return }
+    player.respawn = .Some(in_bounds(middle(world.BlockPos { x: pos[0], y: pos[1], z: pos[2] })))
+    player.respawn_turn = world.Rotation {
+        yaw: (saved.get_f64("yaw") ?? 0.0).to_f32()
+        pitch: (saved.get_f64("pitch") ?? 0.0).to_f32()
+    }
 }
 
 pub fn Player.to_saved(player: Player) -> anvil.SavedPlayer {
@@ -136,10 +170,24 @@ pub fn Player.to_saved(player: Player) -> anvil.SavedPlayer {
     rest.insert("abilities", .Compound(abilities))
     player.vitals.add_fields(mut rest)
     rest.insert("SelectedItemSlot", .Int(player.slot.to_i32()))
+    rest.insert("Tags", .List([.String(tag.clone()) for tag in player.tags.items()]))
+    if player.respawn is .Some(at) {
+        let pos = at.block()
+        let respawn = nbt.Compound.new()
+        respawn.insert("dimension", .String(OVERWORLD))
+        respawn.insert("pos", .IntArray([pos.x, pos.y, pos.z]))
+        respawn.insert("yaw", .Float(player.respawn_turn.yaw))
+        respawn.insert("pitch", .Float(player.respawn_turn.pitch))
+        // Only a command sets this point so far. Such a one needs no bed.
+        respawn.insert("forced", nbt.Tag.from_bool(true))
+        rest.insert("respawn", .Compound(respawn))
+    }
+    let place = Place { dimension: OVERWORLD, position: player.position, rotation: player.rotation }
+    if player.elsewhere is .Some(old) { place = old.clone() }
     anvil.SavedPlayer {
-        pos: player.position
-        rotation: player.rotation
-        dimension: OVERWORLD
+        pos: place.position
+        rotation: place.rotation
+        dimension: place.dimension
         game_mode: player.mode
         on_ground: player.on_ground
         rest
