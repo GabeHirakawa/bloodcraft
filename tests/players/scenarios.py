@@ -232,7 +232,8 @@ async def _come_to_rest(player: Player, entity: Entity) -> tuple[float, float, f
 
 
 def _clearing(player: Player) -> Position:
-    """The nearest three by three blocks of level ground under the open sky."""
+    """The nearest three by three blocks of level ground under the open sky, out of reach of the
+    players who stand around."""
     assert player.position is not None
     px, _, pz = (int(part // 1) for part in player.position)
 
@@ -240,7 +241,13 @@ def _clearing(player: Player) -> Position:
         chunk = player.chunks.get((x >> 4, z >> 4))
         return chunk.top(x, z) if chunk else None
 
-    columns = [(px + dx, pz + dz) for dx in range(-40, 41) for dz in range(-40, 41)]
+    others = [e.position for e in player.entities.values() if e.kind == protocol.PLAYER_ENTITY]
+    columns = [
+        (x, z)
+        for x in range(px - 40, px + 41)
+        for z in range(pz - 40, pz + 41)
+        if all(max(abs(x - other[0]), abs(z - other[2])) > 6 for other in others)
+    ]
     for x, z in sorted(columns, key=lambda at: (at[0] - px) ** 2 + (at[1] - pz) ** 2):
         y = top(x, z)
         around = [(x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
