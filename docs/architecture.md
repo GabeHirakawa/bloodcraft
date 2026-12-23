@@ -29,11 +29,13 @@ A package may depend only on packages above it in this table.
 | `pkg/scores` | The teams, objectives and scores of a world, with their form in the save | none | Add commands and server administration |
 | `pkg/predicates` | Conditions of data packs, asked of whatever implements `Scene`: items, places, entities, damage | none | Add advancements |
 | `pkg/advancements` | Advancements: the tree, what sets them off, each player's progress and its form in the save | none | Add advancements |
+| `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
 | `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
+| `site` | [The website](../site/README.md), bloodcraft.dev | none | Design the Bloodcraft website |
 
 Owners are the project threads doing the first version. The tables and packages below the first row
 appear as they merge.
@@ -549,6 +551,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
+| Moving, steps | `moves.blood`, `physics.reach` and `physics.enters_more` | `Move` in `Game.handle`. Clients move themselves; a move into or through blocks sends them back, with vanilla's two checks |
+| Crowds | `crowds.blood` | `Game.push_players` in step 2; mobs push players with `Game.drift_player`. Players' own clients work a push out, so only those who see them hear of it |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
