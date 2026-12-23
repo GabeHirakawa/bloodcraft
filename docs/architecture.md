@@ -9,12 +9,14 @@ A package may depend only on packages above it in this table.
 | `pkg/world` | Shared types: block state, biome, positions, sections, chunks, heightmaps, light | none | Let players join the server |
 | `pkg/nbt` | NBT tree, reader and writer, with the nameless root the network uses | none | Save and load Minecraft worlds |
 | `pkg/gamedata` | Generated tables: block states, items, entity types, registries, tags | none | Generate blocks, items and registries |
+| `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Chunk` | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
+| `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
@@ -108,6 +110,18 @@ server and the official one. Older or newer saves are refused with `WrongVersion
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
 
+## Loaded chunks
+
+The game task owns a `ChunkMap` for each dimension. `want` and `release` follow what players see.
+`next_job` gives work for the workers: `Load` a chunk with `anvil.load_chunk`, or generate it, and
+`install` the `Prepared` result; `Save` one with `anvil.save_chunk`. Change blocks only with `set_block`,
+which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
+`take_changes`. Systems that keep part of a chunk in their own form, such as containers, take it out with
+`take_field` and give it back through `LiveData`.
+
+A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
+chunks go to players and take changes.
+
 ## Item stacks
 
 `items.ItemStack` is the one type for items in slots, hands, chests and on the ground. A slot is an
@@ -129,6 +143,20 @@ parts that are missing do not hold, so fill in all that the event has.
 Each `Drop` is a stack that fits a slot, with `finishes` for the caller to apply in order. Those need
 more than the tables know: choosing enchantments that suit an item, finding a structure for a map, or
 copying components from a block entity.
+
+## Entities
+
+`game.entities` holds everything that is neither a block nor a player, in the order of their ids.
+`Entities.find` turns an id into a place in `list`, and `Entities.touching` finds the entities in a box
+by chunk, without a look at them all. `Entity` has what all kinds share; `What` has the rest.
+
+- Create one with `Game.add_entity`, or `Game.drop_item`, `Game.drop_from_block` and
+  `Game.drop_experience`. Remove one with `Game.remove_entity`, or set `gone`. The list only shrinks at
+  the end of a tick, so places stay valid during it.
+- `physics.Body.advance` moves an entity by its velocity. `physics` reads blocks through the trait
+  `Blocks`, so its tests need no world.
+- `track_entities` sends moves at the pace that vanilla has for the kind. Set `needs_sync` when an
+  entity changes course in a way that clients cannot guess, and `changed` when its data did.
 
 ## Commands
 
@@ -186,7 +214,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
-| Mobs, items on the ground, combat | `entities.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
+| Mobs, items on the ground, combat | `entities.blood`, `dropped.blood`, `vitals.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in

@@ -1,0 +1,380 @@
+/// Items and experience on the ground.
+namespace bloodcraft
+
+pub struct DroppedItem {
+    pub stack: items.ItemStack
+    /// Ticks until players can pick it up.
+    pub pickup_delay: u32
+    /// Ticks of its five minutes that are over.
+    pub age: u32
+}
+
+@derive(Copy)
+pub struct Orb {
+    /// What one pickup gives.
+    pub value: u32
+    /// How many equal orbs it stands for.
+    pub count: u32
+    pub age: u32
+}
+
+/// Five minutes.
+priv const LIFETIME: u32 = 6000
+/// The delay for items that come from blocks and mobs.
+pub const USUAL_PICKUP_DELAY: u32 = 10
+/// The delay for items that a player threw, so that they do not come straight back.
+pub const THROWN_PICKUP_DELAY: u32 = 40
+/// Speed kept per tick in the air.
+priv const AIR_DRAG: f64 = 0.98
+/// Items and orbs look for their ground right below them.
+priv const GROUND_DEPTH: f64 = 0.999999
+priv const ORB_SIGHT: f64 = 8.0
+
+pub fn Game.drop_item(
+    mut game: Game,
+    at: world.Vec3,
+    velocity: world.Vec3,
+    move stack: items.ItemStack,
+    pickup_delay: u32,
+) -> u32 {
+    game.add_entity(gamedata.entity.ITEM, at, velocity, .Item(DroppedItem { stack, pickup_delay, age: 0 }))
+}
+
+/// Has a player throw a stack the way they look.
+pub fn Game.throw_item(mut game: Game, who: u64, move stack: items.ItemStack) -> u32 {
+    let Player { position, rotation, .. } = game.players[who]
+    let yaw = radians(rotation.yaw)
+    let pitch = radians(rotation.pitch)
+    let aside = game.entities.random.range_f64(0.0, std.f64.TAU)
+    let spread = game.entities.random.range_f64(0.0, 0.02)
+    let up = game.entities.random.unit() - game.entities.random.unit()
+    let velocity = world.Vec3 {
+        x: -yaw.sin() * pitch.cos() * 0.3 + aside.cos() * spread
+        y: -pitch.sin() * 0.3 + 0.1 + up * 0.1
+        z: yaw.cos() * pitch.cos() * 0.3 + aside.sin() * spread
+    }
+    let hands = world.Vec3 { y: position.y + EYE_HEIGHT - 0.3, ..position }
+    game.drop_item(hands, velocity, stack, THROWN_PICKUP_DELAY)
+}
+
+pub fn radians(degrees: f32) -> f64 { degrees.to_f64() * std.f64.PI / 180.0 }
+
+/// Drops what a block held or was made of, somewhere inside it.
+pub fn Game.drop_from_block(mut game: Game, pos: world.BlockPos, move stack: items.ItemStack) {
+    let height = gamedata.entity.ITEM.height().to_f64()
+    let middle = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5 - height / 2.0, z: 0.5 })
+    let at = physics.add(middle, world.Vec3 {
+        x: game.entities.random.range_f64(-0.25, 0.25)
+        y: game.entities.random.range_f64(-0.25, 0.25)
+        z: game.entities.random.range_f64(-0.25, 0.25)
+    })
+    let velocity = game.scatter()
+    let _ = game.drop_item(at, velocity, stack, USUAL_PICKUP_DELAY)
+}
+
+/// The little hop of an item that nobody threw.
+pub fn Game.scatter(mut game: Game) -> world.Vec3 {
+    world.Vec3 {
+        x: game.entities.random.range_f64(-0.1, 0.1)
+        y: 0.2
+        z: game.entities.random.range_f64(-0.1, 0.1)
+    }
+}
+
+/// Drops experience from a block, such as a mined ore or an opened furnace.
+pub fn Game.drop_experience(mut game: Game, pos: world.BlockPos, points: u32) {
+    game.spawn_experience(physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }), points)
+}
+
+/// Splits points into orbs as vanilla does, which keeps their number small.
+pub fn Game.spawn_experience(mut game: Game, at: world.Vec3, points: u32) {
+    let left = points
+    while left > 0 {
+        let value = largest_orb(left)
+        left -= value
+        if game.join_orb(at, value) { continue }
+        let velocity = world.Vec3 {
+            x: game.entities.random.range_f64(-0.2, 0.2)
+            y: game.entities.random.range_f64(0.0, 0.4)
+            z: game.entities.random.range_f64(-0.2, 0.2)
+        }
+        let orb = Orb { value, count: 1, age: 0 }
+        let _ = game.add_entity(gamedata.entity.EXPERIENCE_ORB, at, velocity, .Experience(orb))
+    }
+}
+
+priv fn largest_orb(points: u32) -> u32 {
+    let sizes: [u32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1]
+    for size in sizes {
+        if points >= size { return size }
+    }
+    1
+}
+
+/// Whether two orbs may become one. Only every fortieth may, so that a big drop still looks like
+/// many orbs.
+priv fn may_join(orb: Orb, id: u32, value: u32, other: u32) -> bool {
+    orb.value == value && id % 40 == other % 40
+}
+
+/// Adds a new orb to one that lies there already, if one fits.
+priv fn Game.join_orb(mut game: Game, at: world.Vec3, value: u32) -> bool {
+    let group = game.entities.random.below(40).to_u32()
+    let near = physics.box_at(world.Vec3 { y: at.y - 0.5, ..at }, 1.0, 1.0)
+    for i in game.entities.touching(near) {
+        if game.entities.list[i].what is .Experience(orb) && may_join(orb, game.entities.list[i].id, value, group) {
+            game.entities.list[i].what = .Experience(Orb { count: orb.count + 1, age: 0, ..orb })
+            return true
+        }
+    }
+    false
+}
+
+pub fn Game.tick_item(mut game: Game, at: u64) {
+    let old = game.entities.list[at].body
+    let id = game.entities.list[at].id
+    let ticks = game.entities.list[at].ticks
+    let resting = old.on_ground
+        && old.velocity.x * old.velocity.x + old.velocity.z * old.velocity.z <= 0.00001
+    // Most items lie still, so those look around only every fourth tick, each in its own turn.
+    if !resting || (ticks + id) % 4 == 0 {
+        game.move_item(at)
+        if game.entities.list[at].gone { return }
+    }
+    let moved = game.entities.list[at].body.position.block() != old.position.block()
+    if ticks % (if moved { 2 } else { 40 }) == 0 { game.merge_item(at) }
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Item(item) {
+        if item.pickup_delay > 0 && item.pickup_delay != NEVER { item.pickup_delay -= 1 }
+        item.age += 1
+        if item.age >= LIFETIME { game.entities.list[at].gone = true }
+        game.entities.list[at].what = .Item(item)
+    }
+}
+
+/// Holds an entity's place while its real value is changed.
+priv fn placeholder() -> What { .Experience(Orb { value: 0, count: 0, age: 0 }) }
+/// The pickup delay of an item that nobody may ever pick up.
+pub const NEVER: u32 = 32767
+
+priv fn Game.move_item(mut game: Game, at: u64) {
+    let body = game.entities.list[at].body
+    let before = body.velocity
+    let depth = body.depth(game.chunks, 0.2125)
+    if game.burns(at, depth) { return }
+    if depth.water > 0.1 {
+        body.velocity = float(body.velocity, 0.99)
+    } else if depth.lava > 0.1 {
+        body.velocity = float(body.velocity, 0.95)
+    } else {
+        body.velocity.y -= 0.04
+    }
+    if physics.is_free(game.chunks, body.bounds()) {
+        body.advance(game.chunks)
+    } else {
+        body.push_out(game.chunks, game.entities.random.range_f64(0.1, 0.3))
+        body.position = physics.add(body.position, body.velocity)
+    }
+    let side = AIR_DRAG * (if body.on_ground { body.friction(game.chunks, GROUND_DEPTH) } else { 1.0 })
+    body.velocity = world.Vec3 {
+        x: body.velocity.x * side
+        y: body.velocity.y * AIR_DRAG
+        z: body.velocity.z * side
+    }
+    if physics.distance_squared(body.velocity, before) > 0.01 { game.entities.list[at].needs_sync = true }
+    game.entities.list[at].body = body
+}
+
+priv fn float(velocity: world.Vec3, drag: f64) -> world.Vec3 {
+    world.Vec3 {
+        x: velocity.x * drag
+        y: velocity.y + (if velocity.y < 0.06 { 0.0005 } else { 0.0 })
+        z: velocity.z * drag
+    }
+}
+
+/// Destroys an item in lava, fire or a cactus, unless it is made for that.
+priv fn Game.burns(mut game: Game, at: u64, depth: physics.Depth) -> bool {
+    let entity = game.entities.list[at]
+    let .Item(item) = entity.what else { return false }
+    let inside = game.chunks.block(entity.body.position.block()) ?? world.AIR
+    let block = gamedata.block_of(inside)
+    let harm: Option<(u16, f32)> = if depth.lava > 0.0 {
+        .Some((gamedata.damage.LAVA, 4.0))
+    } else if block == gamedata.block.FIRE || block == gamedata.block.SOUL_FIRE {
+        .Some((gamedata.damage.IN_FIRE, 1.0))
+    } else if block == gamedata.block.CACTUS {
+        .Some((gamedata.damage.CACTUS, 1.0))
+    } else {
+        .None
+    }
+    let .Some((damage, amount)) = harm else { return false }
+    if item.stack.item.resists().matches(damage) { return false }
+    game.entities.list[at].health -= amount
+    if game.entities.list[at].health <= 0.0 { game.entities.list[at].gone = true }
+    game.entities.list[at].gone
+}
+
+/// Puts equal items that lie together into one stack.
+priv fn Game.merge_item(mut game: Game, at: u64) {
+    let space = physics.inflated(game.entities.list[at].body.bounds(), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+    for other in game.entities.touching(space) {
+        if other == at || game.entities.list[at].gone || game.entities.list[other].gone { continue }
+        let .Some(merged) = merged_items(game.entities.list[at], game.entities.list[other]) else { continue }
+        // The bigger stack stays where it is.
+        let (stays, goes) = if merged.stack.count > 2 * count_of(game.entities.list[other]) {
+            (at, other)
+        } else {
+            (other, at)
+        }
+        game.entities.list[stays].what = .Item(merged)
+        game.entities.list[stays].changed = true
+        game.entities.list[goes].gone = true
+    }
+}
+
+/// What two entities become if they are items that go together.
+priv fn merged_items(a: Entity, b: Entity) -> Option<DroppedItem> {
+    let .Item(mine) = a.what else { return .None }
+    let .Item(theirs) = b.what else { return .None }
+    let fits = mine.stack.count + theirs.stack.count <= mine.stack.max_stack()
+    let is_fixed = mine.pickup_delay == NEVER || theirs.pickup_delay == NEVER
+    if !fits || is_fixed || !items.can_stack(mine.stack, theirs.stack) { return .None }
+    .Some(DroppedItem {
+        stack: items.ItemStack { count: mine.stack.count + theirs.stack.count, ..mine.stack.clone() }
+        pickup_delay: std.num.max(mine.pickup_delay, theirs.pickup_delay)
+        age: std.num.min(mine.age, theirs.age)
+    })
+}
+
+priv fn count_of(entity: Entity) -> u8 { if entity.what is .Item(item) { item.stack.count } else { 0 } }
+
+pub fn Game.tick_orb(mut game: Game, at: u64) {
+    let .Experience(orb) = game.entities.list[at].what else { return }
+    let body = game.entities.list[at].body
+    let free = physics.is_free(game.chunks, body.bounds())
+    let depth = body.depth(game.chunks, 0.425)
+    if depth.eyes_in_water {
+        body.velocity = world.Vec3 {
+            x: body.velocity.x * 0.99
+            y: std.f64.min(body.velocity.y + 0.0005, 0.06)
+            z: body.velocity.z * 0.99
+        }
+    } else if free {
+        body.velocity.y -= 0.03
+    }
+    if depth.lava > 0.0 {
+        body.velocity = world.Vec3 {
+            x: game.entities.random.range_f64(-0.2, 0.2)
+            y: 0.2
+            z: game.entities.random.range_f64(-0.2, 0.2)
+        }
+        game.entities.list[at].needs_sync = true
+    }
+    if game.entities.list[at].ticks % 20 == 1 {
+        orb = game.merge_orb(at, orb)
+    }
+    let pulled = false
+    if game.nearest_player(body.position, ORB_SIGHT) is .Some(who) {
+        let chest = physics.add(game.players[who].position, world.Vec3 { x: 0.0, y: EYE_HEIGHT / 2.0, z: 0.0 })
+        let way = physics.subtract(chest, body.position)
+        let power = 1.0 - physics.length_squared(way).sqrt() / ORB_SIGHT
+        body.velocity = physics.add(body.velocity, physics.scale(physics.normalize(way), power * power * 0.1))
+        pulled = true
+    }
+    if !free && !pulled {
+        body.push_out(game.chunks, game.entities.random.range_f64(0.1, 0.3))
+        game.entities.list[at].needs_sync = true
+    }
+    let falling = body.velocity.y
+    body.advance(game.chunks)
+    let drag = AIR_DRAG * (if body.on_ground { body.friction(game.chunks, GROUND_DEPTH) } else { 1.0 })
+    body.velocity = physics.scale(body.velocity, drag)
+    // Orbs bounce.
+    if body.on_ground && falling < -0.03 { body.velocity.y = -falling * 0.4 }
+    game.entities.list[at].body = body
+    game.entities.list[at].what = .Experience(Orb { age: orb.age + 1, ..orb })
+    if orb.age + 1 >= LIFETIME { game.entities.list[at].gone = true }
+}
+
+priv fn Game.merge_orb(mut game: Game, at: u64, orb: Orb) -> Orb {
+    let merged = orb
+    let space = physics.inflated(game.entities.list[at].body.bounds(), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    for other in game.entities.touching(space) {
+        if other == at || game.entities.list[other].gone { continue }
+        let .Experience(found) = game.entities.list[other].what else { continue }
+        if !may_join(found, game.entities.list[other].id, orb.value, game.entities.list[at].id) { continue }
+        merged = Orb { count: merged.count + found.count, age: std.num.min(merged.age, found.age), ..merged }
+        game.entities.list[other].gone = true
+    }
+    merged
+}
+
+/// The nearest player who can be followed, within `range` blocks.
+pub fn Game.nearest_player(game: Game, to: world.Vec3, range: f64) -> Option<u64> {
+    let nearest: Option<u64> = .None
+    let best = range * range
+    for i in 0..game.players.len() {
+        if !game.players[i].is_present() { continue }
+        let distance = physics.distance_squared(game.players[i].position, to)
+        if distance <= best {
+            best = distance
+            nearest = .Some(i)
+        }
+    }
+    nearest
+}
+
+/// Gives players the items and the experience that they touch.
+pub fn Game.pick_things_up(mut game: Game) {
+    for who in 0..game.players.len() {
+        if game.players[who].vitals.orb_delay > 0 { game.players[who].vitals.orb_delay -= 1 }
+        if game.entities.list.is_empty() || !game.players[who].is_present() { continue }
+        let space = physics.inflated(game.players[who].bounds(), world.Vec3 { x: 1.0, y: 0.5, z: 1.0 })
+        for at in game.entities.touching(space) {
+            if game.entities.list[at].gone { continue }
+            match game.entities.list[at].what {
+                .Item(_) => game.pick_item_up(who, at),
+                .Experience(orb) => {
+                    // One orb every other tick, for the sound of it.
+                    if game.players[who].vitals.orb_delay > 0 { continue }
+                    game.players[who].vitals.orb_delay = 2
+                    game.show_pickup(who, at, 1)
+                    game.add_experience(who, orb.value)
+                    if orb.count <= 1 {
+                        game.entities.list[at].gone = true
+                    } else {
+                        game.entities.list[at].what = .Experience(Orb { count: orb.count - 1, ..orb })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Game.pick_item_up(mut game: Game, who: u64, at: u64) {
+    let .Item(item) = game.entities.list[at].what else { return }
+    if item.pickup_delay > 0 { return }
+    let count = item.stack.count.to_u32()
+    let stack = item.stack.clone()
+    let left = game.give(who, move stack)
+    if left == count { return }
+    game.show_pickup(who, at, count - left)
+    if left == 0 {
+        game.entities.list[at].gone = true
+        return
+    }
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Item(rest) {
+        rest.stack.count = left.to_u8()
+        game.entities.list[at].what = .Item(rest)
+    }
+    game.entities.list[at].changed = true
+}
+
+priv fn Game.show_pickup(mut game: Game, who: u64, at: u64, count: u32) {
+    let entity = game.entities.list[at].id
+    let packets = game.packets()
+    packets.take_item(entity, game.players[who].entity, count)
+    game.send_to_watchers(entity, packets)
+}

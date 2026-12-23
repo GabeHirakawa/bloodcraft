@@ -15,6 +15,7 @@ BLOCKS: dict[str, int] = DATA["block_states"]
 BLOCK_STATE_COUNT: int = DATA["block_state_count"]
 ITEMS: dict[str, int] = DATA["items"]
 PLAYER_ENTITY: int = DATA["entity_types"]["player"]
+ITEM_ENTITY: int = DATA["entity_types"]["item"]
 AIR_STATES = frozenset(BLOCKS[name] for name in ("air", "cave_air", "void_air"))
 #: Full cubes that a scenario may build on.
 GROUND_STATES: frozenset[int] = frozenset(DATA["ground_states"])

@@ -1,0 +1,160 @@
+/// Items and experience in a game without sockets, threads or a clock.
+namespace bloodcraft
+
+priv fn dirt(count: u8) -> items.ItemStack {
+    items.ItemStack.new(gamedata.item.DIRT, count)
+}
+
+priv fn spot(x: f64, y: f64, z: f64) -> world.Vec3 { world.Vec3 { x, y, z } }
+
+priv fn total_dirt(game: Game, who: u64) -> u32 {
+    let total: u32 = 0
+    for slot in game.players[who].inventory {
+        if slot is .Some(stack) && stack.item == gamedata.item.DIRT { total += stack.count.to_u32() }
+    }
+    total
+}
+
+test "a dropped item falls, shows and is picked up" {
+    let game = two_players()
+    let id = game.drop_item(spot(5.5, -58.0, 5.5), physics.ZERO, dirt(3), USUAL_PICKUP_DELAY)
+    step(mut game, [])
+    let first = sent_to(mut game, 2)
+    assert first.contains(number(.AddEntity)) && first.contains(number(.SetEntityData))
+    for _ in 0..40 { step(mut game, []) }
+    let .Some(at) = game.entities.find(id) else { assert false }
+    assert game.entities.list[at].body.position.y == -60.0
+    assert game.entities.list[at].body.on_ground
+
+    game.outbox.clear()
+    game.players[1].position = spot(5.0, -60.0, 5.0)
+    step(mut game, [])
+    assert total_dirt(game, 1) == 3 && total_dirt(game, 0) == 0
+    let seen = sent_to(mut game, 2)
+    assert seen.contains(number(.TakeItemEntity)) && seen.contains(number(.RemoveEntities))
+    assert game.entities.find(id) is .None && game.entities.list.is_empty()
+}
+
+test "nobody picks up an item that was just thrown" {
+    let game = two_players()
+    let _ = game.drop_item(spot(0.5, -60.0, 0.5), physics.ZERO, dirt(1), THROWN_PICKUP_DELAY)
+    for _ in 0u32..THROWN_PICKUP_DELAY - 1 { step(mut game, []) }
+    assert game.entities.list.len() == 1
+    for _ in 0..2 { step(mut game, []) }
+    assert game.entities.list.is_empty()
+}
+
+test "a full inventory leaves the rest on the ground" {
+    let game = two_players()
+    for i in 9u64..45 { game.players[0].inventory[i] = .Some(dirt(64)) }
+    game.players[0].inventory[20] = .Some(dirt(60))
+    game.players[1].position = spot(30.0, -60.0, 30.0)
+    let id = game.drop_item(spot(0.5, -60.0, 0.5), physics.ZERO, dirt(10), 0)
+    step(mut game, [])
+    let .Some(at) = game.entities.find(id) else { assert false }
+    assert game.entities.list[at].what is .Item(item) && item.stack.count == 6
+}
+
+test "equal items on one spot become one stack" {
+    let game = two_players()
+    let one = game.drop_item(spot(8.2, -60.0, 8.5), physics.ZERO, dirt(40), 0)
+    let two = game.drop_item(spot(8.6, -60.0, 8.5), physics.ZERO, dirt(20), 0)
+    let three = game.drop_item(spot(8.6, -60.0, 8.5), physics.ZERO, dirt(30), 0)
+    for _ in 0..45 { step(mut game, []) }
+    assert game.entities.list.len() == 2
+    let total: u32 = 0
+    for entity in game.entities.list {
+        if entity.what is .Item(item) {
+            assert item.stack.count <= 64
+            total += item.stack.count.to_u32()
+        }
+    }
+    assert total == 90 && one < two && two < three
+}
+
+test "items vanish after five minutes" {
+    let game = two_players()
+    let _ = game.drop_item(spot(9.5, -60.0, 9.5), physics.ZERO, dirt(1), 0)
+    for _ in 0u32..LIFETIME - 1 { game.tick_entities() }
+    assert !game.entities.list[0].gone
+    game.tick_entities()
+    assert game.entities.list[0].gone
+}
+
+test "lava burns items, but not netherite" {
+    let game = two_players()
+    let pool = world.BlockPos { x: 6, y: -61, z: 6 }
+    let _ = game.chunks.set_block(pool, gamedata.state.LAVA)
+    let _ = game.drop_item(spot(6.5, -60.5, 6.5), physics.ZERO, dirt(1), 0)
+    let ingot = items.ItemStack.new(gamedata.item.NETHERITE_INGOT)
+    let safe = game.drop_item(spot(6.5, -60.5, 6.5), physics.ZERO, ingot, 0)
+    for _ in 0..5 { step(mut game, []) }
+    assert game.entities.list.len() == 1 && game.entities.list[0].id == safe
+}
+
+test "an entity leaves the view of players who walk away" {
+    let game = two_players()
+    let id = game.drop_item(spot(3.5, -60.0, 3.5), physics.ZERO, dirt(1), NEVER)
+    step(mut game, [])
+    assert game.players[0].sees.contains(id)
+    game.players[0].position = spot(150.0, -60.0, 0.5)
+    for _ in 0u32..LOOK_EVERY { step(mut game, []) }
+    assert !game.players[0].sees.contains(id)
+}
+
+test "creative players throw items out of the inventory window" {
+    let game = two_players()
+    step(mut game, [says(2, .SetCreativeSlot { slot: -1, item: .Some(dirt(5)) })])
+    assert game.entities.list.len() == 1
+    for _ in 0..30 { step(mut game, []) }
+    // Vanilla's throw lands about two blocks ahead; yaw 0 looks along z.
+    let landed = game.entities.list[0].body
+    assert landed.on_ground
+    assert landed.position.z > 1.5 && landed.position.z < 4.5
+    assert landed.position.x.abs() < 1.5
+}
+
+test "orbs fly to the nearest player and fill levels" {
+    let game = two_players()
+    game.players[1].position = spot(40.0, -60.0, 40.0)
+    // Worth 100 points, in orbs that may not join because they differ.
+    for value in [73u32, 17, 7, 3] {
+        let orb = Orb { value, count: 1, age: 0 }
+        let kind = gamedata.entity.EXPERIENCE_ORB
+        let _ = game.add_entity(kind, spot(4.0, -59.0, 4.0), physics.ZERO, .Experience(orb))
+    }
+    for _ in 0..400 { step(mut game, []) }
+    assert game.entities.list.is_empty()
+    assert game.players[1].vitals.total_experience == 0
+    assert game.players[0].vitals.total_experience == 100
+    // Levels 0 to 6 take 7 + 9 + 11 + 13 + 15 + 17 + 19 = 91 points.
+    assert game.players[0].vitals.level == 7
+    assert (game.players[0].vitals.progress - 9.0 / 21.0).abs() < 0.001
+}
+
+test "touching finds neighbors across chunk borders" {
+    let game = two_players()
+    let id = game.drop_item(spot(15.95, -60.0, 0.5), physics.ZERO, dirt(1), NEVER)
+    let near = game.entities.touching(physics.box_at(spot(16.2, -60.0, 0.5), 0.3, 1.0))
+    assert near.len() == 1 && game.entities.list[near[0]].id == id
+    assert game.entities.touching(physics.box_at(spot(17.0, -60.0, 0.5), 0.3, 1.0)).is_empty()
+}
+
+test "whoever joins an empty server sees falling items where they are" {
+    let game = Game.new(Config { compression_threshold: THRESHOLD })
+    step(mut game, [joining(2, "Alice")])
+    for _ in 0..5 { step(mut game, []) }
+    let id = game.drop_item(spot(0.5, -40.0, 0.5), physics.ZERO, dirt(1), NEVER)
+    step(mut game, [.Left(ConnectionId { raw: 2 })])
+    for _ in 0..10 { step(mut game, []) }
+    let .Some(at) = game.entities.find(id) else { assert false }
+    assert game.entities.list[at].body.position.y < -41.0
+    assert game.entities.list[at].seen.position == game.entities.list[at].body.position
+}
+
+test "the pause after an orb passes while nothing else is around" {
+    let game = two_players()
+    game.players[0].vitals.orb_delay = 2
+    for _ in 0..2 { step(mut game, []) }
+    assert game.players[0].vitals.orb_delay == 0
+}
