@@ -881,8 +881,8 @@ async def trident_storm(target: Target) -> None:
         fisher.place_on((x, ground - 2, z))
         pig = await fisher.wait_for(lambda: new(protocol.PIG_ENTITY), "the pig")
         fisher.hold_enchanted(protocol.ITEMS["trident"], loyalty=3, channeling=1)
-        # It takes five seconds for the thunder to come up.
-        await fisher.settle(6)
+        # Lightning only answers a trident once the storm has come up, which takes five seconds or more.
+        await fisher.wait_for(lambda: fisher.thunder > 0.95, "the thunder", 30)
         struck = False
         is_hit = lambda: (pig.id, "trident", fisher.entity_id) in fisher.hits
         for _ in range(8):
