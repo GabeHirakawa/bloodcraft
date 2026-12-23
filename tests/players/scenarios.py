@@ -242,7 +242,10 @@ async def _fly_to(player: Player, x: float, y: float, z: float) -> None:
 async def dropped_items(target: Target) -> None:
     """A thrown stack falls and lies where everyone sees it, until someone comes for it."""
     async with target.player("catcher") as catcher, target.player("thrower") as thrower:
-        await catcher.settle(1)  # For the chunks around.
+        assert catcher.position is not None
+        cx, cz = int(catcher.position[0] // 16), int(catcher.position[2] // 16)
+        around = [(cx + dx, cz + dz) for dx in range(-3, 4) for dz in range(-3, 4)]
+        await catcher.wait_for(lambda: all(pos in catcher.chunks for pos in around), "the chunks around", 30)
         x, ground, z = _clearing(catcher)
         await asyncio.gather(
             _fly_to(thrower, x + 0.5, ground + 7, z + 0.5), _fly_to(catcher, x + 0.5, ground + 12, z + 0.5)
@@ -255,7 +258,8 @@ async def dropped_items(target: Target) -> None:
         item = await catcher.wait_for(find, "the thrown item to appear")
         expect(item.kind == protocol.ITEM_ENTITY, f"the item shows as entity type {item.kind}")
         landed = await _come_to_rest(catcher, item)
-        expect(abs(landed[1] - ground - 1) < 0.01, f"the item rests at {landed}, not on the ground at {ground}")
+        # Mud is a little lower than a full block.
+        expect(ground + 0.8 < landed[1] < ground + 1.01, f"the item rests at {landed}, not on the ground at {ground}")
         await thrower.walk_to(x + 5, ground + 9, z + 0.5)
         await catcher.walk_to(*landed)
         await thrower.wait_for(lambda: any(taken[0] == item.id for taken in thrower.pickups), "the pickup")

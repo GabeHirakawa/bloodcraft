@@ -8,8 +8,16 @@ priv fn hex(text: str) -> Vec<u8> {
 
 priv fn feed(mut session: Session, lobby: Lobby, text: str) -> Vec<SessionEvent> {
     let events: Vec<SessionEvent> = []
-    session.receive(hex(text), lobby, std.Uuid.nil(), mut events)
+    let bytes = hex(text)
+    session.receive(mut bytes, lobby, mut events)
     events
+}
+
+/// The private key and salt of the exchange in `pkg/protocol/key_exchange_tests.blood`.
+priv fn secrets() -> Secrets {
+    let key: [u8; 32] = [0; 32]
+    for i in 0u64..32 { key[i] = (i + 1).to_u8() }
+    Secrets { key, salt: 0x0123_4567_89AB_CDEF, session_id: std.Uuid.nil() }
 }
 
 /// Handshake to log in with the right version, then "Alice" says hello.
@@ -17,8 +25,8 @@ priv const HANDSHAKE: str = "10008b06096c6f63616c686f737463dd02"
 priv const HELLO: str = "170005416c69636510920508d5d83eed93d292f193afe7d7"
 
 test "a client goes from handshake to the game" {
-    let lobby = Lobby.new(Config {})
-    let session = Session.new()
+    let lobby = Lobby.new(Config { online_mode: false })
+    let session = Session.new(secrets())
     assert feed(mut session, lobby, HANDSHAKE).is_empty()
     assert feed(mut session, lobby, HELLO).is_empty()
     assert !session.out.is_empty()
@@ -35,32 +43,91 @@ test "a client goes from handshake to the game" {
 }
 
 test "a client with another version hears which one to use" {
-    let lobby = Lobby.new(Config {})
-    let session = Session.new()
+    let lobby = Lobby.new(Config { online_mode: false })
+    let session = Session.new(secrets())
     let _ = feed(mut session, lobby, "10008a06096c6f63616c686f737463dd02")
     assert session.is_closed()
     assert !session.out.is_empty()
 }
 
 test "a full server lets nobody in" {
-    let lobby = Lobby.new(Config { max_players: 1 })
+    let lobby = Lobby.new(Config { max_players: 1, online_mode: false })
     lobby.online = 1
-    let session = Session.new()
+    let session = Session.new(secrets())
     let _ = feed(mut session, lobby, HANDSHAKE)
     let _ = feed(mut session, lobby, HELLO)
     assert session.is_closed()
 }
 
 test "packets out of order end the session" {
-    let lobby = Lobby.new(Config {})
-    let early = Session.new()
+    let lobby = Lobby.new(Config { online_mode: false })
+    let early = Session.new(secrets())
     let _ = feed(mut early, lobby, HANDSHAKE)
     let _ = feed(mut early, lobby, "0103")
     assert early.is_closed()
     assert early.fault == .Some(.BadValue)
-    let twice = Session.new()
+    let twice = Session.new(secrets())
     let _ = feed(mut twice, lobby, HANDSHAKE)
     let _ = feed(mut twice, lobby, HELLO)
     let _ = feed(mut twice, lobby, HELLO)
     assert twice.is_closed()
+}
+
+/// Alice's half of the exchange: her packet with her public key and digest.
+priv const KEY: str =
+    "4e012c302a300506032b656e0321005714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36916fe151858349ef522ac7705d61ac3ac0efa28b2def28cc88452f1863afc560"
+
+test "in online mode Mojang decides who gets in, and then all is encrypted" {
+    let lobby = Lobby.new(Config {})
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    assert feed(mut session, lobby, HELLO).is_empty()
+    let claims = feed(mut session, lobby, KEY)
+    assert claims.len() == 1
+    assert claims[0] is .Claims { name, server_id }
+        && name == "Alice"
+        && server_id == "9VRM236PV5PATFV8OF649DUD188NTL9KO586O1T7"
+    let _ = session.out.take_wire()
+    let profile = protocol.Profile { id: std.Uuid { hi: 1, lo: 2 }, name: "Alice", properties: [] }
+    session.on_verdict(.Confirmed(profile))
+    let plain = std.bytes.Bytes.new()
+    session.seal(session.out.take_wire(), mut plain)
+    assert plain == hex("020601")
+    let _ = feed(mut session, lobby, "0105")
+    assert !session.is_closed()
+    // From the vectors in `pkg/protocol`: the first bytes 0, 1, 2 for the client.
+    let sealed = std.bytes.Bytes.new()
+    session.seal(hex("000102"), mut sealed)
+    assert sealed == hex("ebd914")
+}
+
+test "players whom Mojang does not know stay out" {
+    let lobby = Lobby.new(Config {})
+    let verdicts: Vec<Verdict> = [.Denied, .Unknown]
+    for verdict in move verdicts {
+        let session = Session.new(secrets())
+        let _ = feed(mut session, lobby, HANDSHAKE)
+        let _ = feed(mut session, lobby, HELLO)
+        let _ = feed(mut session, lobby, KEY)
+        let _ = session.out.take_wire()
+        session.on_verdict(move verdict)
+        assert session.is_closed()
+        assert !session.out.is_empty()
+    }
+}
+
+test "nobody skips the key exchange" {
+    let lobby = Lobby.new(Config {})
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    let _ = feed(mut session, lobby, HELLO)
+    let _ = feed(mut session, lobby, "0103")
+    assert session.is_closed()
+    let eager = Session.new(secrets())
+    let _ = feed(mut eager, lobby, HANDSHAKE)
+    let _ = feed(mut eager, lobby, HELLO)
+    let _ = feed(mut eager, lobby, KEY)
+    // Encryption cannot start before Mojang has answered.
+    let _ = feed(mut eager, lobby, "0105")
+    assert eager.is_closed()
 }
