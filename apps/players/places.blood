@@ -1,0 +1,302 @@
+/// Finding room for a scenario in a world that nobody prepared.
+namespace players
+
+priv const TREES: [str; 9] =
+    ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"]
+
+/// Whether this is a full block that doors stand on and that takes up no water.
+pub fn is_firm(state: world.BlockState) -> bool {
+    let name = without_namespace(gamedata.block_of(state).name())
+    match name {
+        "bedrock" | "stone" | "dirt" | "grass_block" | "sand" | "sandstone" | "gravel" | "deepslate" => true,
+        "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt" | "moss_block" | "mud" | "clay" | "red_sand" => true,
+        "terracotta" | "snow_block" | "andesite" | "diorite" | "granite" | "tuff" | "calcite" => true,
+        "ice" | "packed_ice" | "blue_ice" | "dirt_path" => true,
+        _ => is_part_of_tree(name, "_log"),
+    }
+}
+
+/// Whether a scenario may build on this. Players can appear on top of a tree, so that includes leaves.
+pub fn is_ground(state: world.BlockState) -> bool {
+    if is_firm(state) { return true }
+    let name = without_namespace(gamedata.block_of(state).name())
+    match name {
+        "azalea_leaves" | "flowering_azalea_leaves" | "mangrove_roots" | "muddy_mangrove_roots" => true,
+        _ => is_part_of_tree(name, "_leaves"),
+    }
+}
+
+priv fn is_part_of_tree(name: str, part: str) -> bool {
+    if !name.ends_with(part) { return false }
+    for tree in TREES {
+        if name.len() == tree.len() + part.len() && name.starts_with(tree) { return true }
+    }
+    false
+}
+
+/// The same block with another value for one of its properties.
+pub fn state_with(state: world.BlockState, property: str, value: str) -> world.BlockState fails { Trouble } {
+    let .Some(changed) = gamedata.with_property(state, property, value) else {
+        fail .Unmet { why: "${gamedata.block_of(state).name()} has no $property that can be $value" }
+    }
+    changed
+}
+
+/// Whether this is something that may lie on the ground and leaves plain air when it breaks.
+pub fn is_cover(state: world.BlockState) -> bool {
+    match without_namespace(gamedata.block_of(state).name()) {
+        "short_grass" | "fern" | "leaf_litter" | "snow" | "bush" | "dead_bush" | "short_dry_grass" => true,
+        "firefly_bush" | "wildflowers" | "pink_petals" | "dandelion" | "poppy" | "azure_bluet" => true,
+        "cornflower" | "oxeye_daisy" | "allium" | "lily_of_the_valley" | "moss_carpet" => true,
+        "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" => true,
+        _ => false,
+    }
+}
+
+pub fn above(pos: world.BlockPos, by: i32 = 1) -> world.BlockPos { world.BlockPos { y: pos.y + by, ..pos } }
+
+/// The point over the middle of a block, `up` blocks above its lower side.
+pub fn over(pos: world.BlockPos, up: f64) -> world.Vec3 {
+    world.Vec3 { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + up, z: pos.z.to_f64() + 0.5 }
+}
+
+/// Solid ground within reach, with nobody on it. Bare ground if there is any, else ground under a small
+/// plant or snow.
+pub fn Player.building_site(player: Player) -> world.BlockPos fails { Trouble } {
+    let feet = player.at.block()
+    for bare in [true, false] {
+        for ring in [2i32, 3, 1] {
+            for dx in -ring..=ring {
+                for dz in -ring..=ring {
+                    if std.num.max(dx.abs(), dz.abs()) != ring { continue }
+                    let column = world.BlockPos { x: feet.x + dx, y: feet.y, z: feet.z + dz }
+                    if player.is_taken(column) { continue }
+                    // Near the feet, since the top of the column may be a tree.
+                    for down in -1i32..4 {
+                        let pos = above(column, -down)
+                        if player.suits_building(pos, bare) { return pos }
+                    }
+                }
+            }
+        }
+    }
+    fail .Unmet { why: "there is no solid ground near ${player.at} to build on" }
+}
+
+priv fn Player.suits_building(player: Player, pos: world.BlockPos, bare: bool) -> bool {
+    let .Some(ground) = player.block(pos) else { return false }
+    let .Some(cover) = player.block(above(pos)) else { return false }
+    is_ground(ground) && (if bare { cover.is_air() } else { is_cover(cover) }) && player.sees_air(above(pos, 2))
+}
+
+/// Whether a player or an animal is so near that nothing can be built here. It may be a wide one.
+priv fn Player.is_taken(player: Player, pos: world.BlockPos) -> bool {
+    let middle = over(pos, 0.0)
+    player.entities.any { entity =>
+        entity.kind != gamedata.entity.ITEM
+            && (entity.at.x - middle.x).abs() < 1.5 && (entity.at.z - middle.z).abs() < 1.5
+    }
+}
+
+/// Waits for the chunks at most `reach` away from where the player is.
+pub fn Stage.see_around(mut stage: Stage, who: u64, reach: i32 = 3) needs { Outside } fails { Trouble } {
+    let middle = stage.players[who].at.block().chunk()
+    stage.wait(who, "the chunks around", { player => player.has_chunks(middle, reach) }, 30)?
+}
+
+pub fn Player.has_chunks(player: Player, middle: world.ChunkPos, reach: i32) -> bool {
+    for x in middle.x - reach..=middle.x + reach {
+        for z in middle.z - reach..=middle.z + reach {
+            if !player.chunks.contains(world.ChunkPos { x, z }) { return false }
+        }
+    }
+    true
+}
+
+/// The ways to try from a column to its neighbors.
+priv const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+
+/// The columns to pass, at the height where the player is, to stand under the open sky, the first one
+/// last. `.None` if no way leads there through the chunks that have arrived.
+priv fn Player.way_out(player: Player) -> Option<Vec<(i32, i32)>> {
+    let feet = player.at.block()
+    let columns: Vec<(i32, i32)> = [(feet.x, feet.z)]
+    // Where each column was reached from.
+    let origins: Vec<u64> = [0]
+    let seen: Set<(i32, i32)> = Set.new()
+    let _ = seen.insert((feet.x, feet.z))
+    let next: u64 = 0
+    while next < columns.len() {
+        let (x, z) = columns[next]
+        if player.top(x, z) is .Some(top) && top <= feet.y {
+            let way: Vec<(i32, i32)> = [(x, z)]
+            while next > 0 {
+                next = origins[next]
+                way.push(columns[next])
+            }
+            return .Some(way)
+        }
+        for (dx, dz) in SIDES {
+            let column = (x + dx, z + dz)
+            let pos = world.BlockPos { x: x + dx, y: feet.y, z: z + dz }
+            if seen.contains(column) || !player.is_free(pos) || !player.is_free(above(pos)) { continue }
+            let _ = seen.insert(column)
+            columns.push(column)
+            origins.push(next)
+        }
+        next += 1
+    }
+    .None
+}
+
+priv fn Player.is_free(player: Player, pos: world.BlockPos) -> bool {
+    if player.block(pos) is .Some(state) { state.is_air() || is_cover(state) } else { false }
+}
+
+/// Flies straight up, once no tree hangs overhead.
+pub fn Stage.rise(mut stage: Stage, who: u64, height: f64) needs { Outside } fails { Trouble } {
+    stage.players[who].fly()
+    let y = stage.players[who].at.y
+    let way = stage.find(who, "a way to the open sky") { player => player.way_out() }?
+    way.reverse()
+    for (x, z) in way {
+        stage.walk(who, world.Vec3 { x: x.to_f64() + 0.5, y, z: z.to_f64() + 0.5 })?
+    }
+    let at = stage.players[who].at
+    stage.walk(who, world.Vec3 { y: height, ..at }, 0.8)?
+}
+
+/// Flies over the trees and hills, then down.
+pub fn Stage.fly_to(mut stage: Stage, who: u64, to: world.Vec3) needs { Outside } fails { Trouble } {
+    let height = std.num.max(to.y, stage.players[who].at.y) + 25.0
+    stage.rise(who, height)?
+    stage.walk(who, world.Vec3 { y: height, ..to }, 0.9)?
+    stage.walk(who, to, 0.9)?
+}
+
+/// The middle of the nearest three by three blocks of level, firm ground under the sky, out of reach of
+/// the players who stand around. Cattle can walk at least `run` blocks to some side of it.
+pub fn Stage.clearing(mut stage: Stage, who: u64, run: i32 = 0) -> world.BlockPos needs { Outside } fails { Trouble } {
+    stage.see_around(who)?
+    let found = stage.players[who].nearest_clearing(run)
+    let .Some(pos) = found else { fail .Unmet { why: "there is no level ground near ${stage.players[who].at}" } }
+    pos
+}
+
+priv fn Player.nearest_clearing(player: Player, run: i32) -> Option<world.BlockPos> {
+    let feet = player.at.block()
+    let best: Option<world.BlockPos> = .None
+    let least: i32 = 0
+    for dx in -40i32..=40 {
+        for dz in -40i32..=40 {
+            let distance = dx * dx + dz * dz
+            if best is .Some(_) && distance >= least { continue }
+            let (x, z) = (feet.x + dx, feet.z + dz)
+            let .Some(y) = player.top(x, z) else { continue }
+            if !player.is_level(x, y, z) || player.has_company(x, z) { continue }
+            let pos = world.BlockPos { x, y, z }
+            if player.open_side(pos, run) is .None { continue }
+            best = .Some(pos)
+            least = distance
+        }
+    }
+    best
+}
+
+priv fn Player.is_level(player: Player, x: i32, y: i32, z: i32) -> bool {
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            if player.top(x + dx, z + dz) != .Some(y) { return false }
+            let .Some(state) = player.block(world.BlockPos { x: x + dx, y, z: z + dz }) else { return false }
+            if !is_firm(state) { return false }
+        }
+    }
+    true
+}
+
+priv fn Player.has_company(player: Player, x: i32, z: i32) -> bool {
+    player.entities.any { entity =>
+        entity.kind == gamedata.entity.PLAYER
+            && (entity.at.x - x.to_f64()).abs() <= 6.0 && (entity.at.z - z.to_f64()).abs() <= 6.0
+    }
+}
+
+/// A side of a block on the ground where cattle can walk so far, and a player can fly above them.
+pub fn Player.open_side(player: Player, ground: world.BlockPos, steps: i32) -> Option<(i32, i32)> {
+    for (dx, dz) in SIDES {
+        if player.is_open(ground, dx, dz, steps) { return .Some((dx, dz)) }
+    }
+    .None
+}
+
+priv fn Player.is_open(player: Player, ground: world.BlockPos, dx: i32, dz: i32, steps: i32) -> bool {
+    for wide in -1i32..=1 {
+        let last = ground.y
+        for step in 1..=steps {
+            let (x, z) = (ground.x + dx * step + dz * wide, ground.z + dz * step + dx * wide)
+            let .Some(y) = player.top(x, z) else { return false }
+            // One block at a time, and never far up or down.
+            if (y - ground.y).abs() > 1 || (y - last).abs() > 1 { return false }
+            let .Some(state) = player.block(world.BlockPos { x, y, z }) else { return false }
+            if !is_firm(state) { return false }
+            last = y
+        }
+    }
+    true
+}
+
+/// Hovers over level ground that is far enough from where the others are to leave holes in it, and
+/// answers the middle of that ground. `run` is as for `clearing`.
+pub fn Stage.workshop(mut stage: Stage, who: u64, run: i32 = 0) -> world.BlockPos needs { Outside } fails { Trouble } {
+    let at = stage.players[who].at
+    stage.fly_to(who, world.Vec3 { x: at.x + 40.0, y: at.y + 25.0, z: at.z + 40.0 })?
+    let ground = stage.clearing(who, run)?
+    // Across above the trees, and then straight down.
+    stage.walk(who, world.Vec3 { y: stage.players[who].at.y, ..over(ground, 0.0) }, 0.9)?
+    stage.walk(who, over(ground, 4.0), 0.9)?
+    ground
+}
+
+/// Removes the plant or the snow that lies on some ground.
+pub fn Stage.bare(mut stage: Stage, who: u64, ground: world.BlockPos) needs { Outside } fails { Trouble } {
+    let spot = above(ground)
+    if stage.players[who].sees_air(spot) { return }
+    let _ = stage.players[who].dig(spot)
+    stage.wait(who, "the plant at $spot to break") { player => player.sees_air(spot) }?
+}
+
+/// Places a block on another one, and answers where it is. The last slot of the hotbar is empty after it.
+pub fn Stage.put(mut stage: Stage, who: u64, item: gamedata.Item, ground: world.BlockPos) -> world.BlockPos
+    needs { Outside } fails { Trouble }
+{
+    let spot = above(ground)
+    stage.bare(who, ground)?
+    stage.players[who].select(8)
+    stage.players[who].set_creative(44, item)
+    for _ in 0..20 {
+        let _ = stage.players[who].place_on(ground)
+        stage.settle(200)?
+        if !stage.players[who].sees_air(spot) {
+            stage.players[who].set_creative(44, gamedata.item.AIR, 0)
+            return spot
+        }
+        stage.settle(300)? // An animal may stand there.
+    }
+    fail .Unmet { why: "there is no ${item.name()} at $spot" }
+}
+
+/// Puts walls around one block of ground, too high for an animal to get out. `clearing` answers ground
+/// that has room for them.
+pub fn Stage.pen(mut stage: Stage, who: u64, ground: world.BlockPos) needs { Outside } fails { Trouble } {
+    let sides: Vec<(i32, i32)> = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+    for (dx, dz) in sides {
+        let foot = stage.put(who, gamedata.item.STONE, world.BlockPos { x: ground.x + dx, z: ground.z + dz, ..ground })?
+        let _ = stage.put(who, gamedata.item.STONE, foot)?
+    }
+}
+
+/// Like `put`, on the ground nearby.
+pub fn Stage.put_nearby(mut stage: Stage, who: u64, item: gamedata.Item) -> world.BlockPos needs { Outside } fails { Trouble } {
+    let ground = stage.players[who].building_site()?
+    stage.put(who, item, ground)?
+}

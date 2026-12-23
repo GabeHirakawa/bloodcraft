@@ -369,6 +369,27 @@ async def nether_portal(target: Target) -> None:
 
 
 @scenario
+async def portal_mob(target: Target) -> None:
+    """A mob goes through a portal by itself, and is the same one at the other end."""
+    async with target.operator() as chief, target.player("bob") as bob:
+        x, y, z = await _light_portal(chief, bob)
+        await _pass_portal(chief, bob, (x + 2, y + 1, z + 0.5), "minecraft:the_nether")
+        await bob.wait_for(lambda: _is_in_portal(bob), "the portal in the Nether", timeout=30)
+        chief.command(f"summon cow {x + 2}.0 {y + 1} {z + 0.5}")
+        # Other cows live on the ground, far below.
+        find = lambda: next(
+            (e for e in chief.entities.values() if e.kind == protocol.COW_ENTITY and e.position[1] > y - 2), None
+        )
+        cow = await chief.wait_for(find, "the cow to appear")
+        across = lambda: next((e for e in bob.entities.values() if e.uuid == cow.uuid), None)
+        arrived = await bob.wait_for(across, "the cow in the Nether", timeout=30)
+        expect(arrived.kind == protocol.COW_ENTITY and arrived.id != cow.id, f"{arrived} came out")
+        expect(math.dist(arrived.position, bob.position) < 6, f"it came out at {arrived.position}, not {bob.position}")
+        await chief.wait_for(lambda: cow.id not in chief.entities, "the cow to leave")
+        await _clear_portal(chief, (x, y, z))
+
+
+@scenario
 async def respawn_anchor(target: Target) -> None:
     """A charge in an anchor brings a player who died back to the Nether, once."""
     async with target.operator() as chief, target.player("bob") as bob:
@@ -402,10 +423,13 @@ async def respawn_anchor(target: Target) -> None:
         expect(bob.position == (ax + 0.5, ay, az - 0.5), f"came back at {bob.position}, the anchor is at {anchor}")
         await bob.wait_for(lambda: bob.block(anchor) == protocol.BLOCKS["respawn_anchor[charges=0]"], "the charge to go")
         bob.game_events.clear()
-        # The server hears from both players in any order, and nothing hurts someone who is still loading.
-        await bob.settle(0.5)
-        chief.command(f"kill {bob.name}")
-        await bob.wait_for(lambda: len(bob.deaths) == 2, "another death")
+        # Nothing hurts someone who is still loading, and a busy server may take a while to hear that they are done.
+        for _ in range(10):
+            chief.command(f"kill {bob.name}")
+            await bob.settle(1)
+            if len(bob.deaths) == 2:
+                break
+        expect(len(bob.deaths) == 2, "bob cannot be killed")
         await bob.respawn()
         expect(bob.dimension == "minecraft:overworld", f"an empty anchor led to {bob.dimension}")
         expect(0 in bob.game_events, "nobody said that the anchor is empty")

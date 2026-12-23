@@ -1,0 +1,81 @@
+namespace players
+
+/// What fits the three bytes of a frame's length.
+priv const MOST_FRAME: u64 = 0x1F_FFFF
+/// The most that a client unpacks.
+priv const MOST_PACKET: u64 = 0x80_0000
+
+/// Cuts the server's bytes into packets and packs the client's, with or without compression.
+pub struct Wire {
+    priv incoming: std.bytes.Bytes
+    /// How much of `incoming` was handed out.
+    priv at: u64
+    /// Bytes for the socket.
+    pub outgoing: std.bytes.Bytes
+    /// From which size on packets are compressed, once they may be.
+    pub threshold: Option<u64>
+}
+
+pub fn Wire.new() -> Wire {
+    Wire { incoming: std.bytes.Bytes.new(), at: 0, outgoing: std.bytes.Bytes.new(), threshold: .None }
+}
+
+/// Adds what came from the socket.
+pub fn Wire.feed(mut wire: Wire, bytes: [u8]) {
+    if wire.at > 0 {
+        wire.incoming.consume(wire.at)
+        wire.at = 0
+    }
+    wire.incoming.push_bytes(bytes)
+}
+
+/// Puts the next whole packet into `packet`, its id first. False if more bytes have to come in before.
+pub fn Wire.next(mut wire: Wire, mut packet: Vec<u8>) -> bool fails { Trouble } {
+    let length: u64 = 0
+    let start = wire.at
+    loop {
+        if start == wire.incoming.len() { return false }
+        let byte = wire.incoming.byte(start).to_u64()
+        length |= (byte & 0x7F) << (7 * (start - wire.at))
+        start += 1
+        if byte < 0x80 { break }
+        if start - wire.at == 3 { fail broken("a frame length that takes more than 3 bytes") }
+    }
+    if wire.incoming.len() - start < length { return false }
+    let r = Reader.new(wire.incoming.view_range(start, start + length))
+    packet.clear()
+    let size: u64 = if wire.threshold is .Some(_) { r.count(MOST_PACKET)? } else { 0 }
+    let bytes = r.raw(r.remaining())?
+    if size == 0 {
+        packet.push_bytes(bytes)
+    } else {
+        // Like the real client, this takes packets that are smaller than the threshold.
+        let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+        let written = std.compress.deflate.inflate_zlib_into(bytes, options, mut packet) catch {
+            e => fail broken("a compressed packet that does not unpack: $e")
+        }
+        if written != size { fail broken("a packet of $written bytes that announced $size") }
+    }
+    wire.at = start + length
+    true
+}
+
+/// Adds a packet to the outgoing bytes.
+pub fn Wire.send(mut wire: Wire, id: u64, body: Body) {
+    let packet = std.bytes.Bytes.with_capacity(body.view_of().len() + 5)
+    push_varint(mut packet, id.to_u32())
+    packet.push_bytes(body.view_of())
+    if wire.threshold is .Some(threshold) {
+        let framed = std.bytes.Bytes.with_capacity(packet.len() + 5)
+        if packet.len() >= threshold {
+            push_varint(mut framed, packet.len().to_u32())
+            framed.push_bytes(std.compress.deflate.deflate_zlib(packet))
+        } else {
+            framed.push_byte(0)
+            framed.push_bytes(packet)
+        }
+        packet = framed
+    }
+    push_varint(mut wire.outgoing, packet.len().to_u32())
+    wire.outgoing.push_bytes(packet)
+}

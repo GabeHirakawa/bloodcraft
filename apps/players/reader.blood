@@ -1,0 +1,174 @@
+/// The primitive values of the Minecraft Java protocol. This package reads and writes them by itself and
+/// shares no code with the server under test, so that a mistake there cannot hide here.
+namespace players
+
+/// The most entries or bytes that a length may announce, if nothing narrower applies.
+priv const MOST: u64 = 0x20_0000
+/// The deepest nesting that clients take in NBT.
+priv const MOST_DEPTH: u32 = 512
+
+/// Reads one packet from front to back and refuses to run past its end.
+@derive(Copy)
+pub struct Reader { priv bytes: std.bytes.Reader }
+
+pub fn Reader.new(bytes: [u8]) -> Reader { Reader { bytes: std.bytes.Reader.new(bytes) } }
+
+pub fn Reader.remaining(r: Reader) -> u64 { r.bytes.remaining() }
+
+/// Real clients disconnect when a packet has bytes left over.
+pub fn Reader.finish(r: Reader) fails { Trouble } {
+    if r.remaining() > 0 { fail broken("${r.remaining()} unread bytes at the end") }
+}
+
+priv fn Reader.short_of(r: Reader, wanted: u64) -> Trouble {
+    broken("wanted $wanted bytes, ${r.remaining()} left")
+}
+
+pub fn Reader.raw(mut r: Reader, count: u64) -> [u8] fails { Trouble } {
+    let .Some(bytes) = r.bytes.take(count) else { fail r.short_of(count) }
+    bytes
+}
+
+/// Passes over everything that is left.
+pub fn Reader.skip_rest(mut r: Reader) { let _ = r.bytes.skip(r.bytes.remaining()) }
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { Trouble } {
+    let .Some(value) = r.bytes.u8() else { fail r.short_of(1) }
+    value
+}
+
+pub fn Reader.i8(mut r: Reader) -> i8 fails { Trouble } { signed(r.u8()?.to_u64(), 8).to_i8() }
+
+pub fn Reader.i16(mut r: Reader) -> i16 fails { Trouble } {
+    let .Some(value) = r.bytes.i16_be() else { fail r.short_of(2) }
+    value
+}
+
+pub fn Reader.u16(mut r: Reader) -> u16 fails { Trouble } {
+    let .Some(value) = r.bytes.u16_be() else { fail r.short_of(2) }
+    value
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 fails { Trouble } {
+    let .Some(value) = r.bytes.i32_be() else { fail r.short_of(4) }
+    value
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { Trouble } {
+    let .Some(value) = r.bytes.u32_be() else { fail r.short_of(4) }
+    value
+}
+
+pub fn Reader.i64(mut r: Reader) -> i64 fails { Trouble } {
+    let .Some(value) = r.bytes.i64_be() else { fail r.short_of(8) }
+    value
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { Trouble } {
+    let .Some(value) = r.bytes.u64_be() else { fail r.short_of(8) }
+    value
+}
+
+pub fn Reader.f32(mut r: Reader) -> f32 fails { Trouble } { std.f32.from_bits(r.u32()?) }
+
+pub fn Reader.f64(mut r: Reader) -> f64 fails { Trouble } { std.f64.from_bits(r.u64()?) }
+
+pub fn Reader.boolean(mut r: Reader) -> bool fails { Trouble } {
+    match r.u8()? {
+        0 => false,
+        1 => true,
+        other => fail broken("a yes or no with the value $other"),
+    }
+}
+
+/// Seven bits to a byte, the low ones first, over at most `most_bytes`. Bits past the 64th are lost.
+priv fn Reader.varying(mut r: Reader, most_bytes: u32) -> u64 fails { Trouble } {
+    let value: u64 = 0
+    for index in 0..most_bytes {
+        let byte = r.u8()?.to_u64()
+        value |= (byte & 0x7F) << (7 * index)
+        if byte < 0x80 { return value }
+    }
+    fail broken("a number of varying length that takes more than $most_bytes bytes")
+}
+
+pub fn Reader.varint(mut r: Reader) -> i32 fails { Trouble } {
+    (r.varying(5)? & 0xFFFF_FFFF).to_u32().cast_signed()
+}
+
+pub fn Reader.varlong(mut r: Reader) -> u64 fails { Trouble } { r.varying(10)? }
+
+/// A VarInt that numbers something, so it cannot be negative.
+pub fn Reader.number(mut r: Reader) -> u32 fails { Trouble } {
+    let value = r.varint()?
+    if value < 0 { fail broken("the number $value") }
+    value.to_u32()
+}
+
+/// The length of what follows.
+pub fn Reader.count(mut r: Reader, most: u64 = MOST) -> u64 fails { Trouble } {
+    let value = r.varint()?
+    if value < 0 || value.to_u64() > most { fail broken("the length $value is outside 0..$most") }
+    value.to_u64()
+}
+
+/// Text of at most `most` UTF-16 units, which is how Java counts.
+pub fn Reader.string(mut r: Reader, most: u64 = 32767) -> str fails { Trouble } {
+    let bytes = r.raw(r.count(most * 3)?)?
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail broken("text that is not UTF-8") }
+    let units: u64 = 0
+    for c in text.chars() { units += if c > 0xFFFF { 2 } else { 1 } }
+    if units > most { fail broken("text of $units characters, where $most may be") }
+    text
+}
+
+/// A name such as `minecraft:stone`, without the usual namespace.
+pub fn Reader.name(mut r: Reader) -> str fails { Trouble } { without_namespace(r.string()?) }
+
+priv fn without_namespace(name: str) -> str {
+    let prefix = "minecraft:"
+    let out = ""
+    out.push(name[if name.starts_with(prefix) { prefix.len() } else { 0 }..name.len()])
+    out
+}
+
+pub fn Reader.uuid(mut r: Reader) -> std.Uuid fails { Trouble } {
+    let hi = r.u64()?
+    std.Uuid { hi, lo: r.u64()? }
+}
+
+pub fn Reader.byte_array(mut r: Reader, most: u64 = MOST) -> [u8] fails { Trouble } { r.raw(r.count(most)?)? }
+
+pub fn Reader.block_pos(mut r: Reader) -> world.BlockPos fails { Trouble } {
+    let value = r.u64()?
+    world.BlockPos { x: signed(value >> 38, 26), y: signed(value, 12), z: signed(value >> 12, 26) }
+}
+
+/// The lowest `bits` of a value as a number that may be negative.
+priv fn signed(value: u64, bits: u32) -> i32 {
+    let half = 1u64 << (bits - 1)
+    let low = value & (half * 2 - 1)
+    if low >= half { (low.to_i64() - (half * 2).to_i64()).to_i32() } else { low.to_i32() }
+}
+
+pub fn Reader.point(mut r: Reader) -> world.Vec3 fails { Trouble } {
+    let x = r.f64()?
+    let y = r.f64()?
+    world.Vec3 { x, y, z: r.f64()? }
+}
+
+/// Three 15-bit fractions that share a scale. A single 0 byte stands for no movement.
+pub fn Reader.velocity(mut r: Reader) -> world.Vec3 fails { Trouble } {
+    let low = r.u8()?.to_u64()
+    if low == 0 { return world.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let middle = r.u8()?.to_u64()
+    let bits = r.u32()?.to_u64() << 16 | middle << 8 | low
+    let scale = low & 3
+    if low & 4 != 0 { scale |= (r.varying(5)? & 0xFFFF_FFFF) << 2 }
+    world.Vec3 { x: fraction(bits >> 3, scale), y: fraction(bits >> 18, scale), z: fraction(bits >> 33, scale) }
+}
+
+priv fn fraction(bits: u64, scale: u64) -> f64 {
+    let part = std.num.min(bits & 0x7FFF, 32766)
+    (part.to_f64() * 2.0 / 32766.0 - 1.0) * scale.to_f64()
+}

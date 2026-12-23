@@ -1,9 +1,12 @@
 # Test players
 
 Headless Minecraft 26.4.1 clients that join a server over the network and check what a player would
-see: the server list, login, registries, chunks, movement, chat, other players and block changes.
+see.
 
-CI runs them against Bloodcraft on every pull request. They need Python 3.11 or later and nothing else. They are not written in Blood and share no code with
+These scenarios are moving to Blood, in [`apps/players`](../../apps/players/README.md). **Write new ones
+there.** This older version goes away soon. CI runs only what has no scenario of the same name there.
+
+CI runs them against Bloodcraft on every pull request. They need Python 3.11 or later and nothing else. They share no code with
 the server on purpose: a misreading of the protocol in `pkg/protocol` cannot hide in the tests.
 
 ## Run them
@@ -15,12 +18,9 @@ about commands, and the caretaker, who removes every item on the ground after ea
 ```sh
 python3 -m tests.players.operators DIRECTORY_OF_THE_SERVER
 python3 -m tests.players 127.0.0.1:25565
-python3 -m tests.players --only join --only chunks 127.0.0.1:25565
+python3 -m tests.players --only anvils --only looms 127.0.0.1:25565
 python3 -m tests.players --list
 ```
-
-`--mode survival` runs the scenarios about health and combat, which need a server that puts new
-players in survival (`bloodcraft --survival`).
 
 Against Mojang's own server, which checks the players themselves. It downloads the server into the
 directory you name (keep that outside the repository), and needs Java 25 and your acceptance of the
@@ -30,7 +30,7 @@ directory you name (keep that outside the repository), and needs Java 25 and you
 python3 -m tests.players.reference /tmp/reference run --accept-eula
 ```
 
-Add `--mode survival` as above, or `--world normal` for natural terrain, whose mixed blocks and biomes a flat world never sends. CI
+Add `--world normal` for natural terrain, whose mixed blocks and biomes a flat world never sends. CI
 runs both whenever `tests/players` changes. **A new or changed scenario must pass on Mojang's
 server before it may fail Bloodcraft.**
 
