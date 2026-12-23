@@ -306,6 +306,8 @@ class Player:
         self.modifiers: dict[str, float] = {}
         #: Each push of the player's own body.
         self.pushes: list[tuple[float, float, float]] = []
+        #: The numbers of the sounds that this client heard, from the registry.
+        self.sounds: list[int] = []
         #: Each explosion: where, its power and how many blocks it reached.
         self.explosions: list[tuple[tuple[float, float, float], float, int]] = []
         #: The messages on the player's own death screens.
@@ -655,12 +657,17 @@ class Player:
         entity = Entity(number, profile, kind, position, position, position, None, velocity, r.varint())
         self.entities[entity.id] = entity
 
+    def _play_sound(self, r: Reader) -> None:
+        if number := r.varint():
+            self.sounds.append(number - 1)
+        r.raw(r.remaining)  # Where it is and how loud.
+
     def _play_set_entity_data(self, r: Reader) -> None:
         entity = self.entities.get(r.varint())
         if entity is not None and entity.kind in (protocol.FRAME_ENTITY, protocol.PAINTING_ENTITY, protocol.STAND_ENTITY):
-            # A byte, a number, a fraction, an item, a flag, three angles, a direction and a painting.
+            # A byte, a number, a fraction, a text, an item, a flag, three angles, a direction and a painting.
             angles = lambda: (r.f32(), r.f32(), r.f32())
-            readers = {0: r.u8, 1: r.varint, 3: r.f32, 9: angles, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
+            readers = {0: r.u8, 1: r.varint, 3: r.f32, 6: lambda: r.optional(r.nbt), 9: angles, 7: lambda: self._item(r), 8: r.boolean, 12: r.varint, 34: r.varint}
             while (index := r.u8()) != 0xFF:
                 entity.looks[index] = readers[r.varint()]()
             return
@@ -1045,10 +1052,13 @@ class Player:
     def swap_hands(self) -> None:
         self.connection.send("player_action", Writer().varint(8).block_pos((0, 0, 0)).u8(0).varint(0))
 
-    def set_creative(self, slot: int, item: int, count: int, damage: int = 0) -> None:
+    def set_creative(self, slot: int, item: int, count: int, damage: int = 0, name: str = "") -> None:
         body = Writer().i16(slot).varint(count)
         if count:
-            body.varint(item).varint(1 if damage else 0).varint(0)
+            body.varint(item).varint(bool(damage) + bool(name)).varint(0)
+        if name:
+            value = Writer().u8(8).u16(len(name)).raw(name.encode()).bytes()  # A string tag.
+            body.varint(protocol.COMPONENTS["custom_name"]).varint(len(value)).raw(value)
         if damage:
             value = Writer().varint(damage).bytes()
             body.varint(protocol.COMPONENTS["damage"]).varint(len(value)).raw(value)

@@ -2168,12 +2168,18 @@ async def armor_stands(target: Target) -> None:
         spot = (x + 0.5, ground + 1.0, z + 0.5)
         there = lambda: next((e for e in player.entities.values() if e.kind == protocol.STAND_ENTITY and e.position == spot), None)
         stand = await player.wait_for(there, "the stand on the ground")
+        await player.wait_for(lambda: protocol.SOUNDS["entity.armor_stand.place"] in player.sounds, "the sound of the stand")
         # What is as usual may go without saying.
         expect(stand.looks.get(15, 0) == 0, f"a new stand looks like {stand.looks.get(15)}")
         head = lambda: player.equipment.get(stand.id, {}).get(5)
+        await player.settle(0.2)  # Vanilla dresses a stand without a sound in its first tick.
         player.hold(protocol.ITEMS["iron_helmet"])
         player.use_on_entity(stand.id, 0.5)
         await player.wait_for(lambda: head() == stack("iron_helmet"), "the helmet on the stand")
+        await player.wait_for(lambda: protocol.SOUNDS["item.armor.equip_iron"] in player.sounds, "the clink of the helmet")
+        player.set_creative(36, protocol.ITEMS["name_tag"], 1, name="Mannequin")
+        player.use_on_entity(stand.id)
+        await player.wait_for(lambda: stand.looks.get(2) == "Mannequin", "the name on the stand")
         async with target.player("customer") as other:
             worn = lambda: other.equipment.get(stand.id, {}).get(5)
             await other.wait_for(lambda: worn() == stack("iron_helmet"), "the helmet for who comes later")
