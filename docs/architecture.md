@@ -42,6 +42,7 @@ All in `pkg/world`:
 - **`pack_bits`, `unpack_bits`** are the long arrays that both packets and saves put palettes and
   heightmaps in.
 - **`GameMode`, `Difficulty`**: `id` gives the number that packets and files use.
+- **`GameRules`** holds the value of every `GameRule`, starting from vanilla's defaults.
 
 ## Game data
 
@@ -139,6 +140,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | System | File | Where it plugs in |
 |---|---|---|
 | Commands | `commands.blood` | `Game.run_command`, called for every command |
+| Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Redstone, fluids, block ticks | `block_ticks.blood` | A field on `Game` for what is due, and one call in step 2; `ChunkStore.set_block` reports every change |
 | Mobs, items on the ground, combat | `entities.blood`, `combat.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
