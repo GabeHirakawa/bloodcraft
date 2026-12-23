@@ -1,0 +1,238 @@
+/// `/item`, which puts items in slots by name, and `execute if items`.
+namespace bloodcraft
+
+/// A place for items that a command named.
+@derive(Copy)
+priv enum ItemPlace {
+    Carried { who: u64, slot: u64 }
+    Ender { who: u64, slot: u64 }
+    Cursor { who: u64 }
+    Block { pos: world.BlockPos, slot: u64 }
+    Dropped { id: u32 }
+    /// Something could be there, but this server does not know it yet, as with what mobs wear.
+    Missing
+}
+
+/// A player's slot for one of the numbers in `command.Slots`.
+priv fn Game.place_on(game: Game, who: u64, number: u32) -> Option<ItemPlace> {
+    let n = number.to_u64()
+    if n < 9 { return .Some(.Carried { who, slot: menus.HOTBAR_START + n }) }
+    if n < 36 { return .Some(.Carried { who, slot: n }) }
+    if number == command.HAND_SLOT {
+        let slot = menus.equipment_index(.Mainhand, game.players[who].slot) ?? 0
+        return .Some(.Carried { who, slot })
+    }
+    if number == command.HAND_SLOT + 1 { return .Some(.Carried { who, slot: menus.OFFHAND_SLOT }) }
+    // Vanilla counts armor from the feet up, windows from the head down.
+    if number >= command.ARMOR_SLOT && number < command.BODY_SLOT - 1 {
+        return .Some(.Carried { who, slot: menus.ARMOR_END - 1 - (number - command.ARMOR_SLOT).to_u64() })
+    }
+    if number == command.BODY_SLOT || number == command.SADDLE_SLOT { return .Some(.Missing) }
+    if number >= command.ENDER_SLOT && n < command.ENDER_SLOT.to_u64() + CHEST_SLOTS {
+        return .Some(.Ender { who, slot: (number - command.ENDER_SLOT).to_u64() })
+    }
+    if number == command.CURSOR_SLOT { return .Some(.Cursor(who)) }
+    if number >= command.GRID_SLOT && number < command.GRID_SLOT + 4 {
+        return .Some(.Carried { who, slot: menus.GRID_START + (number - command.GRID_SLOT).to_u64() })
+    }
+    .None
+}
+
+/// The slots of a player, a mob or an item on the ground that `slots` names.
+priv fn Game.places_on(game: Game, target: Target, slots: command.Slots) -> Vec<ItemPlace> {
+    let places: Vec<ItemPlace> = []
+    for number in slots.numbers {
+        let found: Option<ItemPlace> = match target {
+            .Player(who) => game.place_on(who, number),
+            .Thing(id) => if game.is_mob(id) {
+                let is_worn = number >= command.HAND_SLOT && number <= command.SADDLE_SLOT
+                if is_worn { .Some(.Missing) } else { .None }
+            } else if number == 0 && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Item(_) {
+                .Some(.Dropped(id))
+            } else {
+                .None
+            },
+        }
+        if found is .Some(place) { places.push(place) }
+    }
+    places
+}
+
+/// The slots of a block. `side` says which of the two blocks of a command it is, for the answer if it
+/// holds no items.
+priv fn Game.places_in(
+    mut game: Game, pos: world.BlockPos, slots: command.Slots, side: str,
+) -> Vec<ItemPlace> fails { Refusal } {
+    let kind = game.storage_at(pos) ?? { fail Refusal.new("commands.item.$side.not_a_container", block_words(pos)) }
+    // Whoever looks into a chest finds its loot.
+    game.unpack_loot(pos)
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    [.Block { pos, slot: number.to_u64() } for number in slots.numbers if number.to_u64() < kind.size]
+}
+
+priv fn block_words(pos: world.BlockPos) -> Vec<protocol.Text> {
+    [protocol.Text.literal("${pos.x}"), protocol.Text.literal("${pos.y}"), protocol.Text.literal("${pos.z}")]
+}
+
+priv fn Game.stack_at(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+    match place {
+        .Carried { who, slot } => game.players[who].inventory[slot].clone(),
+        .Ender { who, slot } => game.players[who].ender_chest[slot].clone(),
+        .Cursor(who) => game.players[who].window.menu.carried.clone(),
+        .Block { pos, slot } => {
+            let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return .None }
+            storage.slots[slot].clone()
+        }
+        .Dropped(id) => {
+            let at = game.entities.find(id)?
+            if game.entities.list[at].what is .Item(item) { .Some(item.stack.clone()) } else { .None }
+        }
+        .Missing => .None,
+    }
+}
+
+/// Replaces what is in a slot. Answers false if the slot does not take it.
+priv fn Game.put_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
+    match place {
+        .Carried { who, slot } => {
+            if !fits(slot, stack) { return false }
+            game.players[who].inventory[slot] = stack.clone()
+            if slot >= menus.GRID_START && slot < menus.GRID_END { game.players[who].update_result() }
+        }
+        .Ender { who, slot } => game.players[who].ender_chest[slot] = stack.clone(),
+        .Cursor(who) => game.players[who].window.menu.carried = stack.clone(),
+        .Block { pos, slot } => {
+            let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+                storage.slots[slot] = stack.clone()
+            }
+            game.slots_changed(pos)
+        }
+        .Dropped(id) => {
+            let .Some(at) = game.entities.find(id) else { return false }
+            let .Item(item) = game.entities.list[at].what.clone() else { return false }
+            let .Some(new) = stack else {
+                game.remove_entity(id)
+                return true
+            }
+            game.entities.list[at].what = .Item(DroppedItem { stack: new.clone(), ..item })
+            game.entities.list[at].changed = true
+        }
+        .Missing => return false,
+    }
+    true
+}
+
+/// Commands put anything on a head. The rest of the body only takes its own armor.
+priv fn fits(slot: u64, stack: Option<items.ItemStack>) -> bool {
+    if slot <= menus.ARMOR_START || slot >= menus.ARMOR_END { return true }
+    let .Some(new) = stack else { return true }
+    let place = new.item.equipment_slot() ?? return false
+    menus.equipment_index(place, 0) == .Some(slot)
+}
+
+priv fn named_slots(stage: command.Stage, name: str) -> command.Slots {
+    if stage.find(name) is .Some(value) && value is .Slots(slots) { return slots.clone() }
+    command.Slots { name: "", numbers: [] }
+}
+
+/// The stacks in the slots that a command takes from, empty ones too.
+priv fn Game.stacks_from(
+    mut game: Game, source: Source, stage: command.Stage,
+) -> Vec<Option<items.ItemStack>> fails { Refusal } {
+    let slots = named_slots(stage, "sourceSlots")
+    let places: Vec<ItemPlace> = []
+    if stage.has("sourcePos") {
+        places = game.places_in(game.loaded_block(source, stage, "sourcePos")?, slots, "source")?
+    } else {
+        for each in game.any_targets(source, stage, "source")? { places.append_move(game.places_on(each, slots)) }
+    }
+    if places.is_empty() { fail Refusal.new("commands.item.source.no_such_slot", [protocol.Text.literal(slots.name)]) }
+    [game.stack_at(place) for place in places]
+}
+
+/// Puts stacks in slots, in order. `replace` stops after the last stack, `fill` starts over with the
+/// first one, and `override` empties the slots that are left.
+pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let how = stage.words[1].clone()
+    let given: Option<items.ItemStack> = .None
+    if stage.find("item") is .Some(value) && value is .Stack(one) {
+        let count = stage.whole("count") ?? 1
+        if count > one.max_stack().to_i32() {
+            fail Refusal.new("arguments.item.overstacked", [
+                protocol.Text.literal(one.item.name()), protocol.Text.literal("${one.max_stack()}"),
+            ])
+        }
+        given = .Some(items.ItemStack { count: count.to_u8(), ..one.clone() })
+    }
+    let slots = named_slots(stage, "slots")
+    // Each with the slots that it has.
+    let targets: Vec<(Option<Target>, Vec<ItemPlace>)> = []
+    let pos: Option<world.BlockPos> = .None
+    if stage.has("targetPos") {
+        let at = game.loaded_block(source, stage, "targetPos")?
+        pos = .Some(at)
+        targets.push((.None, game.places_in(at, slots, "target")?))
+    } else {
+        for each in game.any_targets(source, stage, "targets")? { targets.push((.Some(each), game.places_on(each, slots))) }
+    }
+    let stacks: Vec<Option<items.ItemStack>> = if given is .Some(one) {
+        [if one.item == gamedata.item.AIR { .None } else { .Some(one.clone()) }]
+    } else {
+        game.stacks_from(source, stage)?
+    }
+    if targets.all({ each => each.1.is_empty() }) {
+        fail Refusal.new("commands.item.target.no_such_slot", [protocol.Text.literal(slots.name)])
+    }
+    let total: u64 = 0
+    let changed: Vec<Target> = []
+    for (target, places) in targets {
+        let count: u64 = 0
+        for i in 0..places.len() {
+            if i >= stacks.len() && how == "replace" { break }
+            let stack: Option<items.ItemStack> = if i < stacks.len() || how == "fill" { stacks[i % stacks.len()].clone() } else { .None }
+            if game.put_at(places[i], stack) { count += 1 }
+        }
+        total += count
+        if count > 0 && target is .Some(each) { changed.push(each) }
+    }
+    if total == 0 {
+        let .Some(one) = given else { fail Refusal.new("commands.item.target.failed") }
+        fail Refusal.new("commands.item.target.failed.known_item", [
+            protocol.Text.literal("${one.count} ${one.item.name()}"),
+        ])
+    }
+    game.counted(total)
+    let known = if given is .Some(_) { ".known_item" } else { "" }
+    let words: Vec<protocol.Text> = [protocol.Text.literal("$total")]
+    let what: Vec<protocol.Text> = if given is .Some(one) { [item_text(one)] } else { [] }
+    if pos is .Some(at) {
+        words.append_move(block_words(at))
+        words.append_move(what)
+        game.report(source, protocol.Text.translated("commands.item.block.replace.success$known", words))
+        return
+    }
+    // Of several entities vanilla tells the number, but not that of their slots.
+    if changed.len() > 1 { words.clear() }
+    words.push(game.target_or_count(changed))
+    words.append_move(what)
+    let key = single_or_multiple("commands.item.entity.replace.success", changed.len())
+    game.report(source, protocol.Text.translated("$key$known", words))
+}
+
+/// How many items in some slots are of a kind, for `execute if items`.
+pub fn Game.count_items(mut game: Game, source: Source, stage: command.Stage) -> u64 fails { Refusal } {
+    let slots = named_slots(stage, "slots")
+    let places: Vec<ItemPlace> = []
+    if stage.has("sourcePos") {
+        places = game.places_in(game.loaded_block(source, stage, "sourcePos")?, slots, "source")?
+    } else {
+        for each in game.any_targets(source, stage, "entities")? { places.append_move(game.places_on(each, slots)) }
+    }
+    let count: u64 = 0
+    if stage.find("item_predicate") is .Some(value) && value is .Items(pattern) {
+        for place in places {
+            if game.stack_at(place) is .Some(stack) && pattern.matches(stack) { count += stack.count.to_u64() }
+        }
+    }
+    count
+}
