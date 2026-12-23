@@ -395,7 +395,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
-| Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
+| Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Beds, sleeping, respawn points | `sleep.blood`, `respawn.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on |

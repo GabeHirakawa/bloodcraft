@@ -1,0 +1,119 @@
+/// Trees from saplings, and what bone meal makes of the ground. The terrain generator grows them on a
+/// worker, because even a small tree needs a look at nine chunks.
+namespace bloodcraft
+
+/// How many may grow at once. Beyond that a sapling waits for its next chance, so that a crowd with
+/// bone meal cannot fill the memory with copies of chunks.
+priv const MOST_GROWING: u64 = 64
+
+/// Something for a worker to grow.
+pub enum Sprout {
+    Plant { growth: blocks.Growth }
+    /// One of the biome's flowers.
+    Flower { at: world.BlockPos, biome: world.Biome }
+}
+
+pub struct GrowJob {
+    /// The chunk to grow in and its neighbors, by x, then z.
+    chunks: Vec<world.Chunk>
+    sprouts: Vec<Sprout>
+    seed: u64
+}
+
+/// The blocks to change. A tree comes `whole` or not at all.
+pub struct Grown { whole: bool, writes: Vec<terrain.BlockWrite> }
+
+/// Grows what the job asks for. Nothing grows in a flat world, which has no features.
+pub fn ChunkSource.grow(source: ChunkSource, move job: GrowJob) -> Grown {
+    let GrowJob { chunks: around, sprouts, seed } = move job
+    let .Terrain { overworld } = source else { return Grown { whole: true, writes: [] } }
+    let random = std.rand.seeded(seed)
+    let land = overworld.region_of(move around)
+    let whole = false
+    for sprout in sprouts {
+        let luck = random.next().cast_signed()
+        match sprout {
+            .Plant { growth } => {
+                whole = true
+                let _ = overworld.grow(mut land, growth.feature, growth.at, growth.cleared, luck)
+            }
+            .Flower { at, biome } => {
+                let flowers = overworld.bone_meal_flowers(biome)
+                if flowers.is_empty() { continue }
+                let _ = overworld.grow(mut land, flowers[random.below(flowers.len())], at, [], luck)
+            }
+        }
+    }
+    Grown { whole, writes: land.take_writes() }
+}
+
+/// Lets what is at `pos` grow, as `blocks.Effect` asks. It appears in one of the next ticks.
+pub fn Game.sprout(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    if state == gamedata.state.GRASS_BLOCK {
+        game.sprouting.push(pos)
+        return
+    }
+    let rules = game.chunks.lend_rules()
+    let growth = rules.choose_growth(game, pos, state)
+    game.chunks.return_rules(rules)
+    if growth is .Some(found) { game.chunks.grow(found.at.chunk(), [.Plant(found.clone())], game.random.next()) }
+}
+
+/// Puts what the workers grew into the world, and hands them the flowers that bone meal asked for.
+pub fn Game.tick_growth(mut game: Game) {
+    for grown in move game.chunks.take_grown() { game.plant(grown) }
+    let flowers: Map<world.ChunkPos, Vec<Sprout>> = []
+    for at in std.mem.replace(mut game.sprouting, []) {
+        let sprout: Sprout = .Flower { at, biome: world.Biome { id: game.chunks.biome(at) } }
+        let list = flowers.take_or(at.chunk(), [])
+        list.push(sprout)
+        flowers.insert(at.chunk(), list)
+    }
+    for (chunk, sprouts) in move flowers.into_entries() { game.chunks.grow(chunk, move sprouts, game.random.next()) }
+}
+
+priv fn Game.is_unchanged(game: Game, write: terrain.BlockWrite) -> bool {
+    game.chunks.can_change(write.at) && game.chunks.block(write.at) == .Some(world.BlockState { id: write.old })
+}
+
+priv fn Game.plant(mut game: Game, grown: Grown) {
+    // The world went on while the worker was at it. A block that someone changed stays as it is, and
+    // a tree that no longer fits does not come at all.
+    let free = [write for write in grown.writes if game.is_unchanged(write)]
+    if grown.whole && free.len() < grown.writes.len() { return }
+    let rules = game.chunks.lend_rules()
+    for write in free { let _ = rules.set_block(mut game, write.at, world.BlockState { id: write.new }, blocks.GROWN) }
+    // The ground may have changed too, which the worker did not write to. What lost it goes without a
+    // drop, and so does what stood on that, such as the upper half of a flower.
+    let settled = false
+    while !settled {
+        settled = true
+        for write in free {
+            let new = world.BlockState { id: write.new }
+            if new.id == write.old || game.chunks.block(write.at) != .Some(new) || blocks.survives(game, write.at, new) { continue }
+            if rules.set_block(mut game, write.at, world.BlockState { id: write.old }, blocks.GROWN) { settled = false }
+        }
+    }
+    game.finish_rules(rules)
+}
+
+/// Hands a worker something to grow in the chunk at `middle`.
+priv fn ChunkStore.grow(mut store: ChunkStore, middle: world.ChunkPos, move sprouts: Vec<Sprout>, seed: u64) {
+    if store.growing_now >= MOST_GROWING { return }
+    let around: Vec<world.Chunk> = []
+    for x in middle.x - 1..middle.x + 2 {
+        for z in middle.z - 1..middle.z + 2 {
+            let .Some(entry) = store.map.get_view(world.ChunkPos { x, z }) else { return }
+            around.push(entry.chunk.clone())
+        }
+    }
+    store.growing_now += 1
+    store.jobs.push(.Grow(GrowJob { chunks: around, sprouts, seed }))
+}
+
+/// What the workers grew since the last call.
+priv fn ChunkStore.take_grown(mut store: ChunkStore) -> Vec<Grown> {
+    let grown = std.mem.replace(mut store.grown, [])
+    store.growing_now -= grown.len()
+    grown
+}

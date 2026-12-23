@@ -348,7 +348,8 @@ async def redstone_lamp(target: Target) -> None:
     """A lever lights the lamp under it for everyone, and turns it off again."""
     lit, unlit = protocol.BLOCKS["redstone_lamp[lit=true]"], protocol.BLOCKS["redstone_lamp"]
     async with target.player("watcher") as watcher, target.player("builder") as builder:
-        ground = _building_site(builder)
+        ground = await _clearing(builder)
+        await _fly_to(builder, ground[0] + 0.5, ground[1] + 4, ground[2] + 0.5)
         lamp = (ground[0], ground[1] + 1, ground[2])
         lever = (lamp[0], lamp[1] + 1, lamp[2])
         await watcher.wait_for(lambda: watcher.block(lamp) is not None, "the building site's chunk")
@@ -380,10 +381,10 @@ async def redstone_lamp(target: Target) -> None:
             await builder.settle(0.7)
             if not lying():
                 break
-            # In the middle of its block, there is room beside whatever it lies against.
+            # From above, since the ground may rise around the clearing. In the middle of its block, there
+            # is room beside whatever it lies against.
             x, y, z = lying()[0].position
-            await builder.walk_to(x // 1 + 0.5, lamp[1] + 3, z // 1 + 0.5)
-            await builder.walk_to(x // 1 + 0.5, y, z // 1 + 0.5)
+            await _fly_to(builder, x // 1 + 0.5, y, z // 1 + 0.5)
         expect(not lying(), "the builder cannot pick the lever up")
 
 
