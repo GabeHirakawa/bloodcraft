@@ -1,0 +1,112 @@
+/// Files that hold one compressed NBT tree, and where they are in a world directory.
+namespace anvil
+
+/// Far more than any real file of this kind.
+priv const MAX_FILE_BYTES: u64 = 0x400_0000
+
+/// The directory of a dimension such as `minecraft:overworld`.
+pub fn dimension_dir(world_dir: str, dimension: str) -> str fails { Error } {
+    std.path.join(std.path.join(world_dir, "dimensions"), id_path(dimension)?)
+}
+
+/// Where the region files of a dimension are.
+pub fn region_dir(world_dir: str, dimension: str) -> str fails { Error } {
+    std.path.join(dimension_dir(world_dir, dimension)?, "region")
+}
+
+/// `namespace:path` as a relative path. Ids can come from a saved file, so one that could leave the
+/// world directory is an error.
+priv fn id_path(id: str) -> str fails { Error } {
+    let parts = id.split_once(":") catch { _ => fail .BadId { id: id.clone() } }
+    for part in [parts.before.clone(), parts.after.clone()] {
+        if part.is_empty() || part.contains("..") || part.starts_with("/") { fail .BadId { id: id.clone() } }
+        for c in part.chars() {
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '_' || c == '-' || c == '.' || c == '/'
+            if !ok { fail .BadId { id: id.clone() } }
+        }
+    }
+    std.path.join(parts.before, parts.after)
+}
+
+/// The tree in the file at `path`, or `.None` if there is no such file.
+priv fn read_tag_file(path: str) -> Option<nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let .Some(packed) = read_packed(path)? else { fail .NotASave }
+    .Some(unpack(packed.view_of())?)
+}
+
+/// The bytes of the file at `path`, or `.None` if it is not a regular file or is too large. That is
+/// damage and not a failure to read, since no later try would succeed.
+priv fn read_packed(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch {
+        e => {
+            if e.kind is .Invalid { return .None }
+            fail e
+        }
+    }
+    .Some(move bytes)
+}
+
+priv fn unpack(packed: [u8]) -> nbt.Compound fails { Error } {
+    let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed, MAX_FILE_BYTES)
+    let .Some(raw) = unpacked else { fail .BadCompression }
+    let decoded = nbt.decode_named(raw) catch { e => fail .BadNbt { error: e } }
+    move decoded.value
+}
+
+/// Like `read_tag_file`, but uses the previous save if the file is missing or damaged.
+priv fn read_tag_file_or_old(path: str) -> Option<nbt.Compound>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let newest = try {
+        read_tag_file(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at }
+        e => {
+            // Report the damage unless the previous save can stand in for it.
+            let .Some(old) = read_tag_file("${path}_old")? else { fail e }
+            return .Some(move old)
+        }
+    }
+    if newest is .Some(root) { return .Some(move root) }
+    read_tag_file("${path}_old")?
+}
+
+/// Replaces the file at `path` in one step, and creates its directory if needed.
+priv fn write_tag_file(path: str, root: nbt.Compound) needs { std.sys.Fs } fails { std.sys.IoError, nbt.Error } {
+    make_parent(path)?
+    std.sys.Fs.write_durable(path, pack(root)?, .Ordered)?
+}
+
+/// Like `write_tag_file`, but keeps the previous save with `_old` after its name, as Minecraft does.
+priv fn write_tag_file_keep_old(path: str, root: nbt.Compound)
+    needs { std.sys.Fs } fails { std.sys.IoError, nbt.Error }
+{
+    make_parent(path)?
+    let new = "${path}_new"
+    std.sys.Fs.write_durable(new, pack(root)?, .Ordered)?
+    // A crash between the renames leaves only the old file, which reading falls back to.
+    // A damaged file must not take the place of the good save that stood in for it.
+    if is_good(path)? { std.sys.Fs.rename(path, "${path}_old")? }
+    std.sys.Fs.rename(new, path)?
+}
+
+/// Whether there is an undamaged file at `path`. One that cannot be read may be good, so that is a
+/// failure and not an answer.
+priv fn is_good(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let .Some(packed) = read_packed(path)? else { return false }
+    (try unpack(packed.view_of())).is_ok()
+}
+
+priv fn pack(root: nbt.Compound) -> Vec<u8> fails { nbt.Error } {
+    let raw: Vec<u8> = []
+    nbt.encode_named_into(root, mut raw)?
+    std.compress.gzip.compress(raw)
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: Option<str> = try std.path.parent_in(std.path.host_flavor(), path)
+    if dir is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+}

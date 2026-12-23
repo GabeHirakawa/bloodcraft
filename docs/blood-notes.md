@@ -11,3 +11,5 @@ entry when the pinned compiler no longer needs it.
   `str` constant does not allocate.
 - A test's title lives in the same namespace as functions, so `test "rows"` clashes with `fn rows`.
   Titles with spaces avoid this.
+- A `priv` method can only be called with a dot in the file that defines it (`dot_call`). Methods that
+  several files of a package share are `pub`, as `LootWriter`'s are in `apps/datagen`.
