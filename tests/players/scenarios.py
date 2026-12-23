@@ -423,10 +423,13 @@ async def respawn_anchor(target: Target) -> None:
         expect(bob.position == (ax + 0.5, ay, az - 0.5), f"came back at {bob.position}, the anchor is at {anchor}")
         await bob.wait_for(lambda: bob.block(anchor) == protocol.BLOCKS["respawn_anchor[charges=0]"], "the charge to go")
         bob.game_events.clear()
-        # The server hears from both players in any order, and nothing hurts someone who is still loading.
-        await bob.settle(0.5)
-        chief.command(f"kill {bob.name}")
-        await bob.wait_for(lambda: len(bob.deaths) == 2, "another death")
+        # Nothing hurts someone who is still loading, and a busy server may take a while to hear that they are done.
+        for _ in range(10):
+            chief.command(f"kill {bob.name}")
+            await bob.settle(1)
+            if len(bob.deaths) == 2:
+                break
+        expect(len(bob.deaths) == 2, "bob cannot be killed")
         await bob.respawn()
         expect(bob.dimension == "minecraft:overworld", f"an empty anchor led to {bob.dimension}")
         expect(0 in bob.game_events, "nobody said that the anchor is empty")
