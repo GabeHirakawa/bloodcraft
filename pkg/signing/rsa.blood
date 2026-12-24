@@ -1,0 +1,219 @@
+/// Checks RSA signatures (PKCS #1 v1.5), which `std.crypto` has nothing for. Everything here is public, so
+/// nothing has to take the same time for every input.
+namespace signing
+
+/// Bits of the numbers that keys may have. Clients have 2048 and Mojang 4096.
+priv const LEAST_BITS: u64 = 1024
+priv const MOST_BITS: u64 = 4096
+
+/// How a key that says it is for RSA begins, in DER: the algorithm by its number, without parameters.
+priv const RSA_ALGORITHM: [u8; 15] = [0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00]
+/// What stands before the hash in a signature, also in DER.
+priv const SHA1_NAME: [u8; 15] = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14]
+priv const SHA256_NAME: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
+]
+
+@derive(Eq, Show)
+pub enum KeyError {
+    /// It is no RSA key, or one of an odd size.
+    BadKey
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hash { Sha1, Sha256 }
+
+/// A public key, ready to check signatures. Numbers are in parts of 32 bits, the lowest first.
+pub struct PublicKey {
+    priv modulus: Vec<u32>
+    priv exponent: u32
+    /// What makes the lowest part of a product 0, for Montgomery's way to multiply.
+    priv inverse: u32
+    /// The square of 2 to the power of the modulus' size, from which numbers get into Montgomery's form.
+    priv square: Vec<u32>
+}
+
+/// Reads a key in the form that Java calls X.509.
+pub fn PublicKey.from_der(der: [u8]) -> PublicKey fails { KeyError } {
+    let outer = Der { rest: der.to_vec() }
+    let inner = Der { rest: outer.take(0x30)? }
+    if !outer.rest.is_empty() || inner.rest.len() < RSA_ALGORITHM.len() { fail .BadKey }
+    if inner.rest[0..RSA_ALGORITHM.len()] != RSA_ALGORITHM[0..RSA_ALGORITHM.len()] { fail .BadKey }
+    inner.rest = inner.rest[RSA_ALGORITHM.len()..inner.rest.len()].to_vec()
+    let bits = inner.take(0x03)?
+    if !inner.rest.is_empty() || bits.is_empty() || bits[0] != 0 { fail .BadKey }
+    let whole = Der { rest: bits[1..bits.len()].to_vec() }
+    let numbers = Der { rest: whole.take(0x30)? }
+    let modulus = numbers.number()?
+    let exponent = numbers.number()?
+    if !numbers.rest.is_empty() || !whole.rest.is_empty() { fail .BadKey }
+    let size = modulus.len() * 8
+    if size < LEAST_BITS || size > MOST_BITS || size % 32 != 0 || modulus[0] < 0x80 || modulus[modulus.len() - 1] % 2 == 0 {
+        fail .BadKey
+    }
+    // Larger ones exist, but nobody has them, and they would keep the server busy.
+    if exponent.is_empty() || exponent.len() > 4 { fail .BadKey }
+    let power: u32 = 0
+    for byte in exponent { power = power << 8 | byte.to_u32() }
+    if power < 3 || power % 2 == 0 { fail .BadKey }
+    let parts = parts_of(modulus)
+    let inverse = negative_inverse(parts[0])
+    let square = square_for(parts)
+    PublicKey { modulus: parts, exponent: power, inverse, square }
+}
+
+/// Whether whoever has the other half of the key signed `data`.
+pub fn PublicKey.verify(key: PublicKey, hash: Hash, data: [u8], signature: [u8]) -> bool {
+    let size = key.modulus.len() * 4
+    if signature.len != size { return false }
+    let number = parts_of(signature)
+    if !is_less(number, key.modulus) { return false }
+    let expected: Vec<u8> = [0, 1]
+    let ending: Vec<u8> = [0]
+    match hash {
+        .Sha1 => {
+            ending.push_bytes(SHA1_NAME)
+            ending.push_bytes(std.crypto.sha1(data))
+        }
+        .Sha256 => {
+            ending.push_bytes(SHA256_NAME)
+            ending.push_bytes(std.crypto.sha256(data))
+        }
+    }
+    while expected.len() + ending.len() < size { expected.push(0xFF) }
+    expected.push_bytes(ending)
+    key.power(number) == parts_of(expected)
+}
+
+/// `number` to the power of the key's exponent, modulo the modulus.
+priv fn PublicKey.power(key: PublicKey, number: Vec<u32>) -> Vec<u32> {
+    let base = key.times(number, key.square)
+    let result = base.clone()
+    let bit = 31 - key.exponent.leading_zeros()
+    while bit > 0 {
+        bit -= 1
+        result = key.times(result, result)
+        if key.exponent >> bit & 1 == 1 { result = key.times(result, base) }
+    }
+    let one: Vec<u32> = std.Vec.filled(key.modulus.len(), 0)
+    one[0] = 1
+    key.times(result, one)
+}
+
+/// Montgomery's product of two numbers that are less than the modulus.
+priv fn PublicKey.times(key: PublicKey, a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let count = key.modulus.len()
+    let sum: Vec<u32> = std.Vec.filled(count + 2, 0)
+    for i in 0..count {
+        let factor = a[i].to_u64()
+        let carry: u64 = 0
+        for j in 0..count {
+            let part = sum[j].to_u64() + factor * b[j].to_u64() + carry
+            sum[j] = (part & 0xFFFF_FFFF).to_u32()
+            carry = part >> 32
+        }
+        let top = sum[count].to_u64() + carry
+        sum[count] = (top & 0xFFFF_FFFF).to_u32()
+        sum[count + 1] = (top >> 32).to_u32()
+        // Adds as often the modulus as makes the lowest part 0, and drops that.
+        let times = sum[0].wrapping_mul(key.inverse).to_u64()
+        carry = (sum[0].to_u64() + times * key.modulus[0].to_u64()) >> 32
+        for j in 1..count {
+            let part = sum[j].to_u64() + times * key.modulus[j].to_u64() + carry
+            sum[j - 1] = (part & 0xFFFF_FFFF).to_u32()
+            carry = part >> 32
+        }
+        top = sum[count].to_u64() + carry
+        sum[count - 1] = (top & 0xFFFF_FFFF).to_u32()
+        sum[count] = sum[count + 1] + (top >> 32).to_u32()
+    }
+    let is_over = sum[count] != 0
+    sum.truncate(count)
+    if is_over || !is_less(sum, key.modulus) { subtract(mut sum, key.modulus) }
+    sum
+}
+
+/// Doubles 1 until it is the square that `PublicKey.square` stands for.
+priv fn square_for(modulus: Vec<u32>) -> Vec<u32> {
+    let number: Vec<u32> = std.Vec.filled(modulus.len(), 0)
+    number[0] = 1
+    for _ in 0..modulus.len() * 64 {
+        let carry: u32 = 0
+        for i in 0..number.len() {
+            let next = number[i] >> 31
+            number[i] = number[i] << 1 | carry
+            carry = next
+        }
+        if carry == 1 || !is_less(number, modulus) { subtract(mut number, modulus) }
+    }
+    number
+}
+
+/// What times the odd number `part` is -1, modulo 2 to the power of 32.
+priv fn negative_inverse(part: u32) -> u32 {
+    // Each round makes twice as many bits right.
+    let inverse: u32 = 1
+    for _ in 0..5 { inverse = inverse.wrapping_mul(2u32.wrapping_sub(part.wrapping_mul(inverse))) }
+    0u32.wrapping_sub(inverse)
+}
+
+priv fn is_less(a: Vec<u32>, b: Vec<u32>) -> bool {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// Takes `b` off `a`, and forgets what is borrowed at the top.
+priv fn subtract(mut a: Vec<u32>, b: Vec<u32>) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let part = (1u64 << 32) + a[i].to_u64() - b[i].to_u64() - borrow
+        a[i] = (part & 0xFFFF_FFFF).to_u32()
+        borrow = 1 - (part >> 32)
+    }
+}
+
+/// The parts of a number whose highest byte comes first, and whose bytes fill whole parts.
+priv fn parts_of(bytes: [u8]) -> Vec<u32> {
+    let parts: Vec<u32> = []
+    let end = bytes.len
+    while end >= 4 {
+        parts.push(std.bytes.load_u32_be(bytes, end - 4))
+        end -= 4
+    }
+    parts
+}
+
+/// What is left of some DER.
+priv struct Der { rest: Vec<u8> }
+
+/// Takes the next value, which has to be of this type.
+priv fn Der.take(mut der: Der, kind: u8) -> Vec<u8> fails { KeyError } {
+    if der.rest.len() < 2 || der.rest[0] != kind { fail .BadKey }
+    let start: u64 = 2
+    let length = der.rest[1].to_u64()
+    if length >= 0x80 {
+        // Two bytes of length are enough for every key.
+        let more = length - 0x80
+        if more == 0 || more > 2 || der.rest.len() < 2 + more { fail .BadKey }
+        length = 0
+        for i in 0..more { length = length << 8 | der.rest[2 + i].to_u64() }
+        start += more
+    }
+    if der.rest.len() - start < length { fail .BadKey }
+    let value = der.rest[start..start + length].to_vec()
+    der.rest = der.rest[start + length..der.rest.len()].to_vec()
+    value
+}
+
+/// Takes a number above 0, without the zeros in front.
+priv fn Der.number(mut der: Der) -> Vec<u8> fails { KeyError } {
+    let bytes = der.take(0x02)?
+    if bytes.is_empty() || bytes[0] >= 0x80 { fail .BadKey }
+    let first: u64 = 0
+    while first < bytes.len() && bytes[first] == 0 { first += 1 }
+    bytes[first..bytes.len()].to_vec()
+}
