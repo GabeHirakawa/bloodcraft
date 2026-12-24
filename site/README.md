@@ -12,6 +12,7 @@ npm run build && npm run preview
 
 - **Numbers** are all in [`src/lib/numbers.ts`](src/lib/numbers.ts). State what isn't equal between the
   servers wherever they are shown.
+- **The address to play on**, the game's version and the downloads are in [`src/lib/links.ts`](src/lib/links.ts).
 - **The island** at the top runs the server's own `blocks` and `physics` packages. They are compiled from
   [`pkg/island`](../pkg/island) to `src/lib/island/rules.wasm`, which is committed so that the site builds
   without Blood. Run `./build-rules.sh` after a change to `pkg/island`, or to pick up newer rules.
