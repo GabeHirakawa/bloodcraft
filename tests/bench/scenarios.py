@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from .lands import EDGE
 
 VIEW = 10
-JAVA = ("vanilla", "paper")
-# With natural terrain, Paper needs its number of threads raised. See the README.
-ALL = ("bloodcraft", *JAVA, "paper-tuned")
+USUAL = ("bloodcraft", "vanilla", "paper")
+# To make terrain, Paper needs its number of threads raised. See the README.
+ALL = (*USUAL, "paper-tuned")
 
 
 @dataclass(frozen=True)
@@ -31,11 +31,11 @@ WITHIN = EDGE - 16 * (VIEW + 5) - 16
 SCENARIOS = {
     "crowd": Scenario(
         "Everyone walks within sight of everyone on flat land.",
-        (10, 50, 100, 200), ("bloodcraft", *JAVA), world="flat", height=None,
+        (10, 50, 100, 200), USUAL, world="flat", height=None,
     ),
     "travel": Scenario(
         "Everyone flies at 20 blocks a second over natural land that is on the disk.",
-        (10, 50, 100), land="land", roam=WITHIN, speed=1,
+        (10, 100), USUAL, land="land", roam=WITHIN, speed=1,
     ),
     "frontier": Scenario(
         "Everyone flies apart at 20 blocks a second into natural land that nobody has seen.",
@@ -43,10 +43,10 @@ SCENARIOS = {
     ),
     "herd": Scenario(
         "Everyone hovers near the same 500 mobs.",
-        (10, 50, 100), ("bloodcraft", *JAVA), land="herd",
+        (10, 100), USUAL, land="herd",
     ),
     "everything": Scenario(
         "Natural land from the disk with every server's own game rules: mobs, growth, weather.",
-        (10, 50, 100), ("bloodcraft", *JAVA), land="land", matched=False,
+        (10, 50, 100), USUAL, land="land", matched=False,
     ),
 }

@@ -16,9 +16,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .cores import busy_seconds
 from .lands import prepare
 from .scenarios import SCENARIOS, VIEW, Scenario
 from .servers import PORT, SERVERS, Server, Settings
+from .summary import table
 
 TICK_QUERY_EVERY = 5.0
 
@@ -26,11 +28,11 @@ TICK_QUERY_EVERY = 5.0
 class Workers:
     """Load processes, each with an equal share of the bots."""
 
-    def __init__(self, count: int, cpus: str) -> None:
+    def __init__(self, count: int, cpus: str, port: int) -> None:
         prefix = ["taskset", "-c", cpus] if cpus else []
         self._processes = [
             subprocess.Popen(
-                [*prefix, sys.executable, "-m", "tests.bench.load", "127.0.0.1", str(PORT), f"bot{index}_"],
+                [*prefix, sys.executable, "-m", "tests.bench.load", "127.0.0.1", str(port), f"bot{index}_"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             )
             for index in range(count)
@@ -75,7 +77,7 @@ def _merge(answers: list[dict[str, Any]], key: str) -> list[Any]:
 
 def watch(server: Server, seconds: float) -> dict[str, Any]:
     """The server's own cost over the next `seconds`."""
-    before, begun = server.usage(), time.perf_counter()
+    before, begun, busy_before = server.usage(), time.perf_counter(), busy_seconds() - time.process_time()
     ticks: list[dict[str, float]] = []
     peak = before.memory_bytes
     while (left := begun + seconds - time.perf_counter()) > 0:
@@ -85,8 +87,9 @@ def watch(server: Server, seconds: float) -> dict[str, Any]:
         if left > 0 and (tick := server.tick_times(left)) is not None:
             ticks.append(tick)
         peak = max(peak, server.usage().memory_bytes)
-    after, ended = server.usage(), time.perf_counter()
+    after, ended, busy_after = server.usage(), time.perf_counter(), busy_seconds() - time.process_time()
     return {
+        "machine_cores": (busy_after - busy_before) / (ended - begun),
         "cores": (after.cpu_seconds - before.cpu_seconds) / (ended - begun),
         "memory_mb": peak / 1e6,
         # Medians of what the server said about its last 100 ticks.
@@ -96,18 +99,22 @@ def watch(server: Server, seconds: float) -> dict[str, Any]:
 
 def bench(kind: str, scenario_name: str, options: argparse.Namespace) -> dict[str, Any]:
     scenario = SCENARIOS[scenario_name]
-    saved = prepare(options.directory, scenario.land) if scenario.land else None
-    settings = Settings(scenario.world, VIEW, options.compression, scenario.matched, cpus=options.server_cpus, saved=saved)
+    saved = prepare(options.directory, scenario.land, options.server_cpus, options.port) if scenario.land else None
+    settings = Settings(
+        scenario.world, VIEW, options.compression, scenario.matched, cpus=options.server_cpus, port=options.port, saved=saved,
+        program=options.program, program_version=options.program_version,
+    )
     server = SERVERS[kind](options.directory / kind, settings)
-    server.start()
-    result: dict[str, Any] = {
-        "scenario": scenario_name, "server": server.name, "version": server.version, "startup_s": server.startup, "steps": [],
-    }
-    workers = Workers(options.workers, options.load_cpus)
+    workers: Workers | None = None
     try:
+        server.start()
+        result: dict[str, Any] = {
+            "scenario": scenario_name, "server": server.name, "version": server.version, "startup_s": server.startup, "steps": [],
+        }
+        workers = Workers(options.workers, options.load_cpus, options.port)
         print(f"{scenario_name}, {server.name}: started in {server.startup:.1f} s", file=sys.stderr)
-        time.sleep(options.warmup)
-        result["idle"] = watch(server, options.seconds)
+        time.sleep(5)
+        result["idle"] = watch(server, 10)
         online = 0
         for target in options.players or scenario.players:
             step = take_step(server, workers, scenario, options, online, target)
@@ -118,7 +125,8 @@ def bench(kind: str, scenario_name: str, options: argparse.Namespace) -> dict[st
                 break
         return result
     finally:
-        workers.close()
+        if workers is not None:
+            workers.close()
         server.stop()
 
 
@@ -137,7 +145,8 @@ def take_step(
         "loaded_s": {"p50": percentile(loaded, 0.5), "max": max(loaded)},
         "chunks_each": statistics.median(_merge(joins, "chunks")),
     }
-    time.sleep(options.warmup)
+    # Java compiles most of what it needs while it has its first players.
+    time.sleep(options.warmup if online else 2 * options.warmup)
     workers.tell([{"do": "measure", "seconds": options.seconds}] * options.workers)
     step.update(watch(server, options.seconds - 1))
     loads = workers.hear()
@@ -154,6 +163,8 @@ def take_step(
         corrections=sum(l["corrections"] for l in loads),
         # Above about 0.8 the bots, not the server, may be the limit.
         load_cores=[round(l["own_cpu"], 2) for l in loads],
+        # What the rest of the machine did meanwhile. It should be next to nothing.
+        other_cores=max(0.0, step.pop("machine_cores") - step["cores"] - sum(l["own_cpu"] for l in loads)),
         load_late_ms=(percentile(_merge(loads, "late"), 0.99) or 0) * 1000,
         # Counted after the measurement, which it would disturb.
         entities=server.entities(),
@@ -163,8 +174,17 @@ def take_step(
 
 
 def machine() -> dict[str, Any]:
+    """What matters about it. Results get shared, so nothing here may say whose it is."""
     model = next((l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")), "unknown")
-    return {"cpu": model, "cores": os.cpu_count(), "memory_gb": round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1e9)}
+    cache = Path("/sys/devices/system/cpu/cpu0/cache/index3/size")
+    governor = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    return {
+        "cpu": model,
+        "threads": os.cpu_count(),
+        "l3": cache.read_text().strip() if cache.exists() else None,
+        "governor": governor.read_text().strip() if governor.exists() else None,
+        "memory_gb": round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1e9),
+    }
 
 
 def main() -> None:
@@ -174,12 +194,15 @@ def main() -> None:
     parser.add_argument("--server", action="append", choices=list(SERVERS), help="those of the scenario if you name none")
     parser.add_argument("--accept-eula", action="store_true", help="you accept https://aka.ms/MinecraftEULA")
     parser.add_argument("--players", type=lambda text: [int(n) for n in text.split(",")], help="instead of the scenario's own")
-    parser.add_argument("--seconds", type=float, default=60, help="how long each step is measured")
-    parser.add_argument("--warmup", type=float, default=30, help="seconds before each measurement, for Java to compile")
+    parser.add_argument("--seconds", type=float, default=15, help="how long each step is measured")
+    parser.add_argument("--warmup", type=float, default=15, help="seconds before each measurement, and twice that before the first, for Java to compile")
     parser.add_argument("--compression", type=int, default=256, help="threshold in bytes, or -1 for none")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--server-cpus", default="", help="as for taskset, such as 0-2")
     parser.add_argument("--load-cpus", default="")
+    parser.add_argument("--program", type=lambda text: Path(text).resolve(), help="a Bloodcraft that is built already, instead of building it")
+    parser.add_argument("--program-version", default="", help="what to call it in the results")
+    parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--out", type=Path, required=True)
     options = parser.parse_args()
@@ -191,15 +214,27 @@ def main() -> None:
     report = {
         "when": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "machine": machine(),
-        "options": {k: v for k, v in vars(options).items() if k not in ("directory", "out", "accept_eula")},
+        "options": {k: v for k, v in vars(options).items() if k not in ("directory", "out", "accept_eula", "program", "port")},
         "runs": [],
     }
     # Rounds alternate servers, so that a slow spell of the machine hits them all.
-    for _ in range(options.rounds):
-        for scenario in options.scenario or SCENARIOS:
-            for kind in options.server or SCENARIOS[scenario].servers:
-                report["runs"].append(bench(kind, scenario, options))
-                options.out.write_text(json.dumps(report, indent=1) + "\n")
+    plan = [
+        (round_, scenario, kind)
+        for round_ in range(1, options.rounds + 1)
+        for scenario in options.scenario or SCENARIOS
+        for kind in options.server or SCENARIOS[scenario].servers
+    ]
+    for done, (round_, scenario, kind) in enumerate(plan, 1):
+        try:
+            run = bench(kind, scenario, options)
+        except (Exception, SystemExit) as error:
+            # One failure must not cost the hours that the others took.
+            print(f"{scenario}, {kind} failed: {error}", file=sys.stderr)
+            run = {"scenario": scenario, "server": kind, "failed": type(error).__name__, "steps": []}
+        report["runs"].append({"round": round_, **run})
+        options.out.write_text(json.dumps(report, indent=1) + "\n")
+        text = f"{done} of {len(plan)} runs done, in round {round_} of {options.rounds}.\n\n{table(report)}"
+        options.out.with_suffix(".txt").write_text(text)
 
 
 if __name__ == "__main__":
