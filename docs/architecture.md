@@ -502,6 +502,16 @@ are. `Me` holds both places for the length of a tick.
 - A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
   someone and may come back.
 
+## Elytras and rockets
+
+- Clients fly by themselves. `gliding.blood` says who may, wears the wings down, and keeps the speed that
+  the player should have by now in `Vitals.glide`, because clients only say where they are. Crashes and
+  pushes start from that speed. `physics.glided` has how wings carry.
+- What pushes a player goes through `Vitals.shove`, or through `Vitals.drift_by` if their client already
+  knows. Both keep the speed of a glider right.
+- `rockets.blood` has firework rockets, which start on a block, in a dispenser, on a crossbow or in the hand
+  of someone who flies.
+
 ## Boats, minecarts and riding
 
 - `riding.blood` knows who sits on what. `Game.mount` and `Game.dismount` are the way on and off;
