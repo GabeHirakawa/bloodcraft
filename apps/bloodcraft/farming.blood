@@ -1,0 +1,301 @@
+/// What villagers take along, and how farmers work their fields.
+namespace bloodcraft
+
+/// A plant that a farmer is busy with.
+@derive(Copy)
+pub struct Chore {
+    pos: world.BlockPos
+    /// Whether it gives the plant bone meal, rather than reaps and sows.
+    feeds: bool
+    /// For how many more ticks it goes on with this.
+    left: u32
+    /// When it may do the next thing.
+    next_at: u64
+}
+
+/// What a farmer remembers of its fields.
+pub struct Farming {
+    chore: Option<Chore>
+    /// The farmland around, as last seen.
+    field: Vec<world.BlockPos>
+    stroll_at: u64
+    reap_at: u64
+    feed_at: u64
+    /// Something that lies nearby and is worth having.
+    wanted: Option<u32>
+}
+
+priv const CHORE_LASTS: u32 = 60
+priv const FARM_PACE: f64 = 0.5
+/// How far a farmer sees its fields, to the sides and up and down.
+priv const FIELD_SIDE: i32 = 4
+priv const FIELD_UP: i32 = 2
+/// How near its workplace a farmer has to be to go for a walk to the fields.
+priv const FIELD_WALKS: f64 = 6.0
+/// How near someone has to be to a plant to do anything with it.
+priv const REACHES_PLANT: f64 = 1.0
+/// How far villagers go for what lies around.
+priv const FETCHES_WITHIN: f64 = 4.0
+/// A farmer bakes no more bread than this, up to so many loaves at once.
+priv const ENOUGH_BREAD: u32 = 36
+priv const LOAVES_AT_ONCE: u32 = 3
+priv const WHEAT_FOR_BREAD: u32 = 3
+/// How many seeds go into the composter at once, and how many of each kind a farmer keeps.
+priv const COMPOSTS_AT_ONCE: u32 = 20
+priv const KEEPS_SEEDS: u32 = 10
+
+priv const FARMER_WANTS: [gamedata.Item; 4] = [
+    gamedata.item.WHEAT, gamedata.item.WHEAT_SEEDS, gamedata.item.BEETROOT_SEEDS, gamedata.item.BONE_MEAL,
+]
+
+pub fn Farming.new() -> Farming {
+    Farming { chore: .None, field: [], stroll_at: 0, reap_at: 0, feed_at: 0, wanted: .None }
+}
+
+/// How many points of food an item is to a villager.
+pub fn villager_food(item: gamedata.Item) -> u32 {
+    if item == gamedata.item.BREAD { return 4 }
+    if item == gamedata.item.POTATO || item == gamedata.item.CARROT || item == gamedata.item.BEETROOT { 1 } else { 0 }
+}
+
+/// Whether farmers ask others for it.
+pub fn is_farm_good(item: gamedata.Item) -> bool { FARMER_WANTS.any({ each => each == item }) }
+
+pub fn is_farmer(villager: Mob) -> bool {
+    gamedata.registry.VILLAGER_PROFESSION.id_of("minecraft:farmer") == .Some(villager.trade.profession)
+}
+
+/// Whether a villager would pick something up.
+priv fn Mob.has_use_for(villager: Mob, stack: items.ItemStack) -> bool {
+    let likes = gamedata.item_tag.VILLAGER_PICKS_UP.contains(stack.item.id) || villager_food(stack.item) > 0
+        || is_farmer(villager) && is_farm_good(stack.item)
+    likes && villager.has_space_for(stack)
+}
+
+/// Lets a villager pick up what lies around it.
+pub fn Game.gather_food(mut game: Game, me: Me) {
+    if !game.rules.on(.MobGriefing) { return }
+    let space = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: 1.0, y: 0.0, z: 1.0 })
+    for at in game.entities.touching(space) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay > 0 || !game.entities.mobs[me.slot].has_use_for(item.stack) { continue }
+        let stack = item.stack.clone()
+        let taken = game.entities.mobs[me.slot].put_away(stack)
+        if taken > 0 { game.take_from_ground(me, at, taken) }
+    }
+}
+
+/// Notes the nearest thing around that it would like to have.
+pub fn Game.look_for_food(mut game: Game, me: Me) {
+    let around = world.Vec3 { x: FETCHES_WITHIN, y: FETCHES_WITHIN, z: FETCHES_WITHIN }
+    let position = game.entities.list[me.at].body.position
+    let eyes = world.Vec3 { y: position.y + game.entities.list[me.at].eye_height(), ..position }
+    let nearest = FETCHES_WITHIN
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        let Entity { id, gone, body, .. } = game.entities.list[at]
+        let .Item(item) = game.entities.list[at].what else { continue }
+        let gap = game.distance_to(me, body.position)
+        if gone || gap >= nearest || !game.entities.mobs[me.slot].has_use_for(item.stack) { continue }
+        if !physics.is_clear(game.chunks, eyes, body.position) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    game.entities.mobs[me.slot].farming.wanted = found
+}
+
+/// Goes to get what lies nearby, unless it is on its way somewhere.
+pub fn Game.fetch_food(mut game: Game, me: Me) {
+    let .Some(id) = game.entities.mobs[me.slot].farming.wanted else { return }
+    if game.is_going(me) || game.entities.mobs[me.slot].routine.bed is .Some(_) { return }
+    let .Some(at) = game.entities.find(id) else {
+        game.entities.mobs[me.slot].farming.wanted = .None
+        return
+    }
+    let place = game.entities.list[at].body.position
+    if game.distance_to(me, place) >= FETCHES_WITHIN { return }
+    game.set_way(me, place.block(), FARM_PACE, 0)
+    game.entities.mobs[me.slot].legs.look_at(place)
+}
+
+/// Looks for farmland around a farmer.
+pub fn Game.look_for_fields(mut game: Game, me: Me) {
+    if !is_farmer(game.entities.mobs[me.slot]) { return }
+    let feet = game.entities.list[me.at].body.position.block()
+    let field: Vec<world.BlockPos> = []
+    for x in -FIELD_SIDE..FIELD_SIDE + 1 {
+        for y in -FIELD_UP..FIELD_UP + 1 {
+            for z in -FIELD_SIDE..FIELD_SIDE + 1 {
+                let pos = world.BlockPos { x: feet.x + x, y: feet.y + y, z: feet.z + z }
+                if game.is_farmland(pos) { field.push(pos) }
+            }
+        }
+    }
+    game.entities.mobs[me.slot].farming.field = field
+}
+
+priv fn Game.is_farmland(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos) is .Some(state) && gamedata.block_of(state) == gamedata.block.FARMLAND
+}
+
+/// Walks to one of its fields now and then. False if there is none, or if the workplace is far away.
+pub fn Game.strolls_to_field(mut game: Game, me: Me, workplace: f64) -> bool {
+    let count = game.entities.mobs[me.slot].farming.field.len()
+    if count == 0 || workplace >= FIELD_WALKS { return false }
+    let pos = game.entities.mobs[me.slot].farming.field[game.entities.random.below(count)]
+    if game.age > game.entities.mobs[me.slot].farming.stroll_at {
+        game.set_way(me, pos, FARM_PACE, 1)
+        game.entities.mobs[me.slot].farming.stroll_at = game.age + 100
+    }
+    true
+}
+
+/// Starts to work on a plant beside it. False if there is nothing to do.
+pub fn Game.starts_chore(mut game: Game, me: Me, feeds: bool) -> bool {
+    let mob = game.entities.mobs[me.slot]
+    if game.is_going(me) || mob.mind.watch_left > 0 && mob.mind.watched is .Some(_) { return false }
+    if feeds {
+        if game.age < mob.farming.feed_at || mob.count_in_pouch(gamedata.item.BONE_MEAL) == 0 { return false }
+    } else if mob.farming.field.is_empty() || !game.rules.on(.MobGriefing) {
+        return false
+    }
+    let next_at = if feeds { game.age } else { mob.farming.reap_at }
+    let .Some(pos) = game.plant_beside(me, feeds, .None) else { return false }
+    game.entities.mobs[me.slot].farming.chore = .Some(Chore { pos, feeds, left: CHORE_LASTS, next_at })
+    if feeds { game.put_on_mob(me, .Mainhand, .Some(items.ItemStack.new(gamedata.item.BONE_MEAL))) }
+    if game.age >= next_at { game.turn_to_plant(me, pos) }
+    true
+}
+
+priv fn Game.turn_to_plant(mut game: Game, me: Me, pos: world.BlockPos) {
+    game.set_way(me, pos, FARM_PACE, 1)
+    game.entities.mobs[me.slot].legs.look_at(physics.add(middle_of(pos), world.Vec3 { x: 0.0, y: 0.5, z: 0.0 }))
+}
+
+/// Any place right around a farmer where there is something to do for it.
+priv fn Game.plant_beside(mut game: Game, me: Me, feeds: bool, but: Option<world.BlockPos>) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    let found: Vec<world.BlockPos> = []
+    for x in -1i32..2 {
+        for y in -1i32..2 {
+            for z in -1i32..2 {
+                let pos = world.BlockPos { x: feet.x + x, y: feet.y + y, z: feet.z + z }
+                let state = game.chunks.block(pos) ?? continue
+                let suits = if feeds {
+                    blocks.is_crop(state) && !blocks.is_ripe(state)
+                } else {
+                    blocks.is_ripe(state) || state.is_air() && game.is_farmland(pos.neighbor(.Down))
+                }
+                if suits && but != .Some(pos) { found.push(pos) }
+            }
+        }
+    }
+    if found.is_empty() { .None } else { .Some(found[game.entities.random.below(found.len())]) }
+}
+
+/// Goes on with what it does on the field. False if there is nothing.
+pub fn Game.is_at_chore(mut game: Game, me: Me) -> bool {
+    let .Some(chore) = game.entities.mobs[me.slot].farming.chore else { return false }
+    if chore.left == 0 {
+        game.end_chore(me)
+        return false
+    }
+    chore.left -= 1
+    game.entities.mobs[me.slot].farming.chore = .Some(chore)
+    if game.away_from(me, chore.pos) >= REACHES_PLANT || game.age < chore.next_at { return true }
+    if chore.feeds { game.feed_plant(me, chore) } else { game.reap_and_sow(me, chore) }
+    true
+}
+
+pub fn Game.end_chore(mut game: Game, me: Me) {
+    let .Some(chore) = game.entities.mobs[me.slot].farming.chore.take() else { return }
+    game.stop_way(me)
+    if chore.feeds {
+        game.put_on_mob(me, .Mainhand, .None)
+        game.entities.mobs[me.slot].farming.feed_at = game.age + 160
+    } else {
+        game.entities.mobs[me.slot].farming.reap_at = game.age + 40
+    }
+}
+
+priv fn Game.reap_and_sow(mut game: Game, me: Me, chore: Chore) {
+    let pos = chore.pos
+    let state = game.chunks.block(pos) ?? return
+    if blocks.is_ripe(state) {
+        let _ = game.destroy_block(pos, true)
+        return
+    }
+    if state.is_air() && game.is_farmland(pos.neighbor(.Down)) { return game.sow(me, pos) }
+    if !blocks.is_crop(state) { return }
+    let .Some(next) = game.plant_beside(me, false, .Some(pos)) else { return }
+    game.entities.mobs[me.slot].farming.chore = .Some(Chore { pos: next, next_at: game.age + 20, ..chore })
+    game.turn_to_plant(me, next)
+}
+
+/// Plants the first seeds that it carries.
+priv fn Game.sow(mut game: Game, me: Me, pos: world.BlockPos) {
+    let seeds: Option<gamedata.Item> = .None
+    for held in game.entities.mobs[me.slot].pouch {
+        if gamedata.item_tag.VILLAGER_PLANTABLE_SEEDS.contains(held.item.id) {
+            seeds = .Some(held.item)
+            break
+        }
+    }
+    let .Some(item) = seeds else { return }
+    let .Some(block) = item.block() else { return }
+    let plant = block.default_state()
+    if !game.change_block(pos, plant) { return }
+    let _ = game.entities.mobs[me.slot].take_from_pouch(item, 1)
+    game.emit(gamedata.game_event.BLOCK_PLACE, middle_of(pos), .Some(game.entities.list[me.at].id), .Some(plant))
+    game.play_block_sound(pos, gamedata.sound.ITEM_CROP_PLANT, 1.0, 1.0, .None)
+}
+
+priv fn Game.feed_plant(mut game: Game, me: Me, chore: Chore) {
+    let rules = game.chunks.lend_rules()
+    let grew = rules.fertilize(mut game, chore.pos, .Up)
+    game.finish_rules(rules)
+    if !grew { return game.end_chore(me) }
+    let _ = game.entities.mobs[me.slot].take_from_pouch(gamedata.item.BONE_MEAL, 1)
+    let has_more = game.entities.mobs[me.slot].count_in_pouch(gamedata.item.BONE_MEAL) > 0
+    let next: Option<world.BlockPos> = if has_more { game.plant_beside(me, true, .None) } else { .None }
+    let .Some(pos) = next else { return game.end_chore(me) }
+    game.entities.mobs[me.slot].farming.chore = .Some(Chore { pos, next_at: game.age + 40, ..chore })
+    game.turn_to_plant(me, pos)
+}
+
+/// A farmer at its composter bakes bread and gets rid of seeds.
+pub fn Game.use_composter(mut game: Game, me: Me, pos: world.BlockPos) {
+    if !(game.chunks.block(pos) is .Some(state) && gamedata.block_of(state) == gamedata.block.COMPOSTER) { return }
+    game.bake(me)
+    let rules = game.chunks.lend_rules()
+    let _ = rules.empty_composter(mut game, pos)
+    let left = COMPOSTS_AT_ONCE
+    let grew = false
+    for item in [gamedata.item.BEETROOT_SEEDS, gamedata.item.WHEAT_SEEDS] {
+        let spare = std.u32.saturating_sub(game.entities.mobs[me.slot].count_in_pouch(item), KEEPS_SEEDS)
+        for _ in 0..std.num.min(spare, left) {
+            let state = game.chunks.block(pos) ?? break
+            if blocks.number_of(state, .Level) >= 7 { break }
+            let _ = game.entities.mobs[me.slot].take_from_pouch(item, 1)
+            rules.compost(mut game, pos, state, item.compost_percent())
+            if game.chunks.block(pos) != .Some(state) { grew = true }
+            left -= 1
+        }
+    }
+    // One puff for all of it.
+    rules.effects.retain { effect => !(effect is .Show { event: .ComposterFills, .. }) }
+    rules.effects.push(.Show { event: .ComposterFills, pos, data: if grew { 1 } else { 0 } })
+    game.finish_rules(rules)
+}
+
+priv fn Game.bake(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].count_in_pouch(gamedata.item.BREAD) > ENOUGH_BREAD { return }
+    let wheat = game.entities.mobs[me.slot].count_in_pouch(gamedata.item.WHEAT)
+    let loaves = std.num.min(wheat / WHEAT_FOR_BREAD, LOAVES_AT_ONCE)
+    if loaves == 0 { return }
+    let _ = game.entities.mobs[me.slot].take_from_pouch(gamedata.item.WHEAT, loaves * WHEAT_FOR_BREAD)
+    let bread = items.ItemStack { count: loaves.to_u8(), ..items.ItemStack.new(gamedata.item.BREAD) }
+    let kept = game.entities.mobs[me.slot].put_away(bread)
+    if kept < bread.count { game.let_fall(me, items.ItemStack { count: bread.count - kept, ..bread }) }
+}
