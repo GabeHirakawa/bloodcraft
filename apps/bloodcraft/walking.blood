@@ -167,7 +167,7 @@ pub fn Game.go_to(
     let traits = game.traits(me)
     // Copper golems walk up to chests, not onto them.
     let kind = game.entities.list[me.at].kind
-    let goes_there = kind == gamedata.entity.DROWNED || is_amphibian(kind) || is_porter(kind) || traits.flies
+    let goes_there = is_amphibious(kind) || is_porter(kind) || traits.flies
     let goal = if goes_there { target } else { game.surface_at(target) }
     if game.entities.mobs[me.slot].legs.path is .Some(path) && !path.is_done() && path.target == goal {
         game.entities.mobs[me.slot].legs.pace = pace
@@ -180,16 +180,21 @@ pub fn Game.go_to(
     is_way
 }
 
-/// Whether a mob could walk to within `close_enough` steps of a block.
-pub fn Game.has_way_to(mut game: Game, me: Me, target: world.BlockPos, close_enough: i32) -> bool {
-    game.may_set_out(me, target) && game.find_way(me, target, close_enough, false).reached
+/// Whether a mob could walk to within `close_enough` steps of a block, on a way of up to `longest` blocks if that
+/// is given.
+pub fn Game.has_way_to(mut game: Game, me: Me, target: world.BlockPos, close_enough: i32, longest: Option<f32> = .None) -> bool {
+    game.may_set_out(me, target) && game.find_way(me, target, close_enough, false, 1.0, longest).reached
 }
 
-/// Mobs in the air have to come down first, unless they fly.
+/// Whether it gets about in water as well as on land.
+priv fn is_amphibious(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.DROWNED || is_frog(kind) || is_amphibian(kind) }
+
+/// Mobs in the air have to come down first, unless they fly or hop.
 priv fn Game.may_set_out(game: Game, me: Me, target: world.BlockPos) -> bool {
     let body = game.entities.list[me.at].body
     let depth = body.depth(game.chunks, 0.0)
-    (body.on_ground || depth.water > 0.0 || depth.lava > 0.0 || game.traits(me).flies) && game.chunks.is_loaded(target.chunk())
+    (body.on_ground || depth.water > 0.0 || depth.lava > 0.0 || game.traits(me).flies || is_frog(game.entities.list[me.at].kind))
+        && game.chunks.is_loaded(target.chunk())
 }
 
 /// How far villagers, bees, allays and copper golems go to their places, whatever else they notice from there.
@@ -198,12 +203,14 @@ priv const WORKER_WALKS: f64 = 48.0
 /// `effort` is how much longer than usual it looks.
 priv fn Game.find_way(
     mut game: Game, me: Me, goal: world.BlockPos, close_enough: i32, determined: bool, effort: f64 = 1.0,
+    longest: Option<f32> = .None,
 ) -> pathing.Path {
     let body = game.entities.list[me.at].body
     let traits = game.traits(me)
     let depth = body.depth(game.chunks, 0.0)
     let walker = game.entities.list[me.at].kind
-    let is_amphibious = walker == gamedata.entity.DROWNED || is_amphibian(walker)
+    let hops = is_frog(walker)
+    let is_amphibious = is_amphibious(walker)
     let is_worker = walker == gamedata.entity.VILLAGER || is_bee(walker) || is_allay(walker) || is_porter(walker)
     let sight = if is_worker { WORKER_WALKS } else { std.f64.max(traits.sight, 16.0) }
     let costs = pathing.Costs.usual()
@@ -247,6 +254,7 @@ priv fn Game.find_way(
         costs.set(.Walkable, 6.0)
         costs.set(.NearWater, 4.0)
     }
+    if hops { costs.set(.DropDown, -1.0) }
     if game.entities.list[me.at].kind == gamedata.entity.WOLF || is_goat(game.entities.list[me.at].kind) {
         costs.set(.PowderSnow, -1.0)
         costs.set(.OnPowderSnow, -1.0)
@@ -259,6 +267,8 @@ priv fn Game.find_way(
         floats: game.floats(me)
         treads_lava: body.treads_lava
         is_amphibious
+        starts_low: hops
+        leaps_onto: if hops { .Some(gamedata.block_tag.FROG_PREFER_JUMP_TO) } else { .None }
         opens_doors: is_worker
         passes_doors: true
         brave: 3
@@ -267,7 +277,7 @@ priv fn Game.find_way(
     let start = pathing.Start { feet: body.position, on_ground: body.on_ground, in_water: depth.water > 0.0 }
     let reach = pathing.Reach {
         close_enough
-        longest: sight.to_f32()
+        longest: longest ?? sight.to_f32()
         visits: ((if is_worker { sight } else { traits.sight }) * 16.0 * effort).to_u32()
     }
     game.entities.finder.find(game.chunks, walker, start, goal, reach)
@@ -307,6 +317,10 @@ priv fn Game.surface_at(game: Game, target: world.BlockPos) -> world.BlockPos {
 /// Steers a mob along its path and turns its head, after its goals had their say.
 pub fn Game.steer(mut game: Game, me: Me, depth: physics.Depth) {
     game.follow_path(me, depth)
+    if is_frog(game.entities.list[me.at].kind) {
+        game.steer_frog(me, depth)
+        return game.turn_head(me)
+    }
     let is_drowned = game.entities.list[me.at].kind == gamedata.entity.DROWNED
     if is_amphibian(game.entities.list[me.at].kind) {
         game.steer_amphibian(me, depth)
@@ -334,7 +348,7 @@ priv fn Game.follow_path(mut game: Game, me: Me, depth: physics.Depth) {
     }
     let .Some(next) = game.next_place(me) else { return }
     let under = game.chunks.block(world.Vec3 { y: next.y - 1.0, ..next }.block()) ?? world.AIR
-    let y = if flies || is_amphibian(game.entities.list[me.at].kind) || under.is_air() { next.y } else { pathing.floor_height(game.chunks, next.block()) }
+    let y = if flies || under.is_air() || is_frog(game.entities.list[me.at].kind) || is_amphibian(game.entities.list[me.at].kind) { next.y } else { pathing.floor_height(game.chunks, next.block()) }
     game.entities.mobs[me.slot].legs.wanted = world.Vec3 { y, ..next }
     game.entities.mobs[me.slot].legs.heading = .To
 }
@@ -379,10 +393,11 @@ priv fn Game.pass_stops(mut game: Game, me: Me) {
     let is_there = (body.position.x - middle.x).abs() < near
         && (body.position.z - middle.z).abs() < near
         && (body.position.y - middle.y).abs() < 1.0
-    let may_cut = !(stop.ground is .NearFire | .NearDamage | .WalkableDoor)
+    let hops = is_frog(game.entities.list[me.at].kind)
+    let may_cut = !(stop.ground is .NearFire | .NearDamage | .WalkableDoor) && !(hops && stop.ground is .NearWater)
     let at = if flies { body.position } else { world.Vec3 { y: (body.position.y + 0.5).floor(), ..body.position } }
     let cuts = may_cut && path.next + 1 < path.stops.len()
-        && (flies && game.flies_straight_to(me, middle) || is_past(at, middle, middle_of(path.stops[path.next + 1].pos)))
+        && (flies && game.flies_straight_to(me, middle) || hops && game.swims_straight_to(me, middle) || is_past(at, middle, middle_of(path.stops[path.next + 1].pos)))
     if is_there || cuts { game.entities.mobs[me.slot].legs.advance(body.position) }
 }
 
@@ -569,7 +584,7 @@ priv fn Game.turn_head(mut game: Game, me: Me) {
     } else {
         head = turned_towards(head, chest, CALM_TURN)
     }
-    if !game.entities.mobs[me.slot].legs.has_arrived() { head = kept_near(head, chest, NECK) }
+    if !game.entities.mobs[me.slot].legs.has_arrived() { head = kept_near(head, chest, neck_of(game.entities.list[me.at].kind)) }
     game.entities.list[me.at].head_yaw = head
     game.entities.list[me.at].rotation.pitch = pitch
 }
@@ -577,10 +592,11 @@ priv fn Game.turn_head(mut game: Game, me: Me) {
 /// Turns the chest after the head or the legs, as clients do by themselves.
 pub fn Game.turn_chest(mut game: Game, me: Me, moved: world.Vec3) {
     let head = game.entities.list[me.at].head_yaw
+    let neck = neck_of(game.entities.list[me.at].kind)
     if moved.x * moved.x + moved.z * moved.z > 0.00000025 {
         let yaw = game.entities.list[me.at].rotation.yaw
         game.entities.mobs[me.slot].legs.chest = yaw
-        game.entities.list[me.at].head_yaw = kept_near(head, yaw, NECK)
+        game.entities.list[me.at].head_yaw = kept_near(head, yaw, neck)
         game.entities.mobs[me.slot].legs.still_yaw = head
         game.entities.mobs[me.slot].legs.still = 0
         return
@@ -589,11 +605,11 @@ pub fn Game.turn_chest(mut game: Game, me: Me, moved: world.Vec3) {
     if wrapped(head - still_yaw).abs() > 15.0 {
         game.entities.mobs[me.slot].legs.still = 0
         game.entities.mobs[me.slot].legs.still_yaw = head
-        game.entities.mobs[me.slot].legs.chest = kept_near(chest, head, NECK)
+        game.entities.mobs[me.slot].legs.chest = kept_near(chest, head, neck)
     } else {
         game.entities.mobs[me.slot].legs.still = still + 1
         if still < 10 { return }
-        let room = NECK * (1.0 - std.f32.min((still - 9).to_f32() / 10.0, 1.0))
+        let room = neck * (1.0 - std.f32.min((still - 9).to_f32() / 10.0, 1.0))
         game.entities.mobs[me.slot].legs.chest = kept_near(chest, head, room)
     }
 }
@@ -610,6 +626,7 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
         game.swim_like_drowned(me)
         return
     }
+    if depth.water > 0.0 && is_frog(game.entities.list[me.at].kind) { return game.swim_like_frog(me) }
     if is_allay(game.entities.list[me.at].kind) {
         game.glide_like_allay(me, depth)
         return
@@ -686,8 +703,8 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
             sinking(slowed, gravity, falls)
         }
         body.velocity.y -= gravity / 4.0
-    } else if game.entities.mobs[me.slot].goat.look.leaps || game.entities.mobs[me.slot].breeze.act == .Leap {
-        // Nothing slows a leaping goat or breeze down.
+    } else if game.entities.mobs[me.slot].goat.look.leaps || game.entities.mobs[me.slot].breeze.act == .Leap || game.is_leaping_frog(me) {
+        // Nothing slows down what leaps.
         body.velocity.y = game.sinks_or_floats(me, body.velocity.y, gravity)
     } else {
         body.velocity = world.Vec3 {
