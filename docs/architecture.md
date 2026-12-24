@@ -541,6 +541,9 @@ are. `Me` holds both places for the length of a tick.
   `Game.shape_entity` uses the same two for the `entity_data` of an item that puts an entity in the world.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
+- `withers.blood` has withers from the shape of soul sand and skulls to the roses that they leave. What a wither
+  has on its minds is `Mob.storm`. Its bar follows whoever sees it: `Game.show_wither_health` puts it up, and
+  tracking takes it away again.
 
 ## Explosions and loose blocks
 
