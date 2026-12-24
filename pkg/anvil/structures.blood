@@ -1,160 +1,101 @@
-/// Which structures a saved chunk belongs to.
-///
-/// Minecraft gives each chunk references to the chunks where its structures start, and only those have the
-/// rooms. We write the references too, but keep the rooms that matter to a chunk with the chunk itself, in a field
-/// of our own. So nobody has to read, or even make, another chunk to know where someone is.
+/// The structure files that a world's own structure blocks made, in its `generated` directory.
 namespace anvil
 
-priv const STRUCTURES: str = "structures"
-priv const STARTS: str = "starts"
-priv const REFERENCES: str = "References"
-/// Our own field. Minecraft drops it when it saves the chunk.
-priv const HERE: str = "bloodcraft:structures"
+/// Far more than a building of the largest size takes, unless its chests are full of books. The reader in
+/// pkg/terrain unpacks no more than this either.
+priv const MOST_STRUCTURE_FILE: u64 = 16_777_216
+/// All of them stay in memory.
+priv const MOST_STRUCTURE_BYTES: u64 = 268_435_456
+/// Links could lead around in circles.
+priv const DEEPEST_FOLDER: u64 = 32
 
-/// How many chunks away from its first one Minecraft looks for a structure.
-priv const REFERENCE_REACH: i32 = 8
+/// Names that Windows keeps for devices. Vanilla refuses them everywhere, so that worlds can move.
+priv const RESERVED_NAMES: [str; 5] = ["con", "prn", "aux", "nul", "com"]
 
-priv fn box_ints(box: world.BlockBox) -> [i32; 6] { [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z] }
-
-/// The box in 6 numbers from `at` on, as Minecraft writes one.
-priv fn box_at(ints: [i32], at: u64) -> world.BlockBox {
-    world.BlockBox {
-        min: world.BlockPos { x: ints[at], y: ints[at + 1], z: ints[at + 2] }
-        max: world.BlockPos { x: ints[at + 3], y: ints[at + 4], z: ints[at + 5] }
+/// Reads the structure files of the world, as they are packed, with their names such as `minecraft:my/house`.
+/// Adds to `problems` what it leaves out.
+pub fn read_structures(world_dir: str, mut problems: Vec<str>) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let files: Vec<(str, Vec<u8>)> = []
+    let left = MOST_STRUCTURE_BYTES
+    let root = std.path.join(world_dir, "generated")
+    for space in folders_in(root, mut problems) {
+        read_structures_in(std.path.join(std.path.join(root, space), "structure"), "$space:", mut files, mut left, mut problems, 0)
     }
+    files
 }
 
-priv fn write_here(all: [world.StructureHere]) -> nbt.Tag {
-    let list: Vec<nbt.Tag> = []
-    for one in all {
-        let rooms: Vec<i32> = []
-        for room in one.rooms { for number in box_ints(room) { rooms.push(number) } }
-        let entry = nbt.Compound.new()
-        entry.push("id", .String(one.name.clone()))
-        entry.push("start", .IntArray([one.start.x, one.start.z]))
-        entry.push("whole", .IntArray(std.slice.to_vec(box_ints(one.whole))))
-        entry.push("rooms", .IntArray(rooms))
-        list.push(.Compound(entry))
-    }
-    .List(list)
-}
-
-/// Takes our own field out of a chunk. `.None` if it is missing or makes no sense.
-priv fn take_here(mut root: nbt.Compound) -> Option<Vec<world.StructureHere>> {
-    let tag = root.remove(HERE)?
-    let found: Vec<world.StructureHere> = []
-    for entry in tag.as_list_view()? {
-        let .Compound(one) = entry else { return .None }
-        let whole = one.get_ints_view("whole")?
-        let numbers = one.get_ints_view("rooms")?
-        let start = one.get_ints_view("start")?
-        if start.len != 2 || whole.len != 6 || numbers.len % 6 != 0 { return .None }
-        found.push(world.StructureHere {
-            name: one.get_str_view("id")?.to_owned()
-            start: world.ChunkPos { x: start[0], z: start[1] }
-            whole: box_at(whole, 0)
-            rooms: [box_at(numbers, i * 6) for i in 0..numbers.len / 6]
-        })
-    }
-    .Some(found)
-}
-
-/// Adds Minecraft's references to a chunk that has none.
-priv fn add_references(mut root: nbt.Compound, all: [world.StructureHere]) {
-    let structures = match root.remove(STRUCTURES) { .Some(.Compound(known)) => known, _ => nbt.Compound.new() }
-    if !structures.contains(STARTS) { structures.push(STARTS.clone(), .Compound(nbt.Compound.new())) }
-    let has_some = if structures.get_compound_view(REFERENCES) is .Some(known) { !known.is_empty() } else { false }
-    if !has_some {
-        let starts: std.BTreeMap<str, Vec<i64>> = std.BTreeMap.new()
-        for one in all {
-            let list = starts.remove(one.name) ?? []
-            list.push(pack_chunk(one.start))
-            starts.insert(one.name.clone(), list)
-        }
-        let references = nbt.Compound.new()
-        for name in starts.keys_cloned() { references.push(name.clone(), .LongArray(starts.get_cloned(name) ?? [])) }
-        structures.insert(REFERENCES.clone(), .Compound(references))
-    }
-    root.push(STRUCTURES.clone(), .Compound(structures))
-}
-
-/// Minecraft's number for a chunk: z in the upper half, x in the lower.
-priv fn pack_chunk(pos: world.ChunkPos) -> i64 { pos.z.to_i64() << 32 | pos.x.to_i64() & 0xFFFF_FFFF }
-
-priv fn unpack_chunk(number: i64) -> world.ChunkPos {
-    // Shifted up and down again, so that the sign of the lower half comes along.
-    world.ChunkPos { x: (number << 32 >> 32).to_i32(), z: (number >> 32).to_i32() }
-}
-
-/// The structures that Minecraft's references name, with their first chunks. Leaves out what is too far
-/// away, as Minecraft does.
-priv fn references_of(rest: nbt.Compound, pos: world.ChunkPos) -> Vec<(str, world.ChunkPos)> {
-    let found: Vec<(str, world.ChunkPos)> = []
-    let .Some(structures) = rest.get_compound_view(STRUCTURES) else { return found }
-    let .Some(references) = structures.get_compound_view(REFERENCES) else { return found }
-    for entry in references.entries_view() {
-        let .LongArray(numbers) = entry.tag else { continue }
-        for number in numbers {
-            let start = unpack_chunk(number)
-            let (x, z) = (start.x.to_i64() - pos.x.to_i64(), start.z.to_i64() - pos.z.to_i64())
-            let reach = REFERENCE_REACH.to_i64()
-            if x >= -reach && x <= reach && z >= -reach && z <= reach { found.push((entry.name.clone(), start)) }
+priv fn folders_in(dir: str, mut problems: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(dir)? { return [] }
+        [entry.name.clone() for entry in std.sys.Fs.list(dir)? if entry.kind is .Dir]
+    } catch {
+        std.sys.IoError { kind, path } => {
+            problems.push("$path: $kind")
+            []
         }
     }
-    found
 }
 
-/// The rooms of a structure that starts in the chunk with these fields. `.None` if it does not say.
-priv fn rooms_started(fields: nbt.Compound, name: str) -> Option<Vec<world.BlockBox>> {
-    let start = fields.get_compound_view(STRUCTURES)?.get_compound_view(STARTS)?.get_compound_view(name)?
-    let rooms: Vec<world.BlockBox> = []
-    for child in start.get_list_view("Children")? {
-        let .Compound(room) = child else { return .None }
-        let box = room.get_ints_view("BB")?
-        if box.len != 6 { return .None }
-        rooms.push(box_at(box, 0))
+priv fn read_structures_in(
+    dir: str, before: str, mut files: Vec<(str, Vec<u8>)>, mut left: u64, mut problems: Vec<str>, depth: u64,
+) needs { std.sys.Fs } {
+    if depth > DEEPEST_FOLDER { return }
+    try {
+        if !std.sys.Fs.exists(dir)? { return }
+        for entry in std.sys.Fs.list(dir)? {
+            let path = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                read_structures_in(path, "$before${entry.name}/", mut files, mut left, mut problems, depth + 1)
+                continue
+            }
+            if !entry.name.ends_with(".nbt") { continue }
+            let bytes = std.sys.Fs.read_regular_bounded(path, std.num.min(left, MOST_STRUCTURE_FILE)) catch {
+                std.sys.IoError { kind, path: at } => {
+                    problems.push("$at: $kind")
+                    continue
+                }
+            }
+            left -= bytes.len()
+            files.push(("$before${entry.name[0..entry.name.len() - 4]}", bytes.view_of().to_vec()))
+        }
+    } catch {
+        std.sys.IoError { kind, path } => problems.push("$path: $kind")
     }
-    if rooms.is_empty() { .None } else { .Some(rooms) }
 }
 
-/// Finds out from Minecraft's fields, in the region files in `dir`, which structures a chunk belongs to that does
-/// not have it in `SavedChunk.structures`. `margin` tells how far vanilla goes around a structure of a name.
-/// `.None` means that the files do not say: older versions of this server did not write it down.
-pub fn recall_structures(dir: str, saved: SavedChunk, margin: (str) -> i32) -> Option<Vec<world.StructureHere>>
+/// Saves a structure file under a name such as `minecraft:my/house`, and answers what is in it. Refuses one that
+/// is too large to be read back.
+pub fn write_structure(world_dir: str, name: str, move root: nbt.Compound) -> Vec<u8>
     needs { std.sys.Fs } fails { std.sys.IoError, Error }
 {
-    let pos = saved.chunk.pos
-    let references = references_of(saved.rest, pos)
-    if references.is_empty() {
-        // Minecraft has an entry for each section in this list, and those versions wrote it without any.
-        return if saved.rest.get_list_view("PostProcessing") is .Some(list) && list.len > 0 { .Some([]) } else { .None }
-    }
-    let found: Vec<world.StructureHere> = []
-    for (name, start) in references {
-        let known: Option<Vec<world.BlockBox>> = if start == pos { rooms_started(saved.rest, name) } else {
-            // Minecraft may not have finished that chunk, but it has the rooms from the first step on.
-            match read_region_chunk(dir, start)? {
-                .Some(raw) => {
-                    let decoded = nbt.decode_named(raw) catch { e => fail .BadNbt { error: e } }
-                    rooms_started(decoded.value, name)
-                }
-                .None => .None
-            }
-        }
-        let .Some(rooms) = known else { return .None }
-        let whole = rooms[0]
-        for room in rooms { whole = around_both(whole, room) }
-        let by = margin(name)
-        whole.min = world.BlockPos { x: whole.min.x - by, y: whole.min.y - by, z: whole.min.z - by }
-        whole.max = world.BlockPos { x: whole.max.x + by, y: whole.max.y + by, z: whole.max.z + by }
-        found.push(world.StructureHere { name: name.clone(), start, whole, rooms: [room for room in rooms if room.is_over(pos)] })
-    }
-    .Some(found)
+    let path = structure_path(world_dir, name)?
+    root.insert("DataVersion", .Int(DATA_VERSION))
+    let raw = encode_tree(root)?
+    if raw.len() > MOST_STRUCTURE_FILE { fail .TooLarge }
+    let packed = std.compress.gzip.compress(raw)
+    if packed.len() > MOST_STRUCTURE_FILE { fail .TooLarge }
+    make_parent(path)?
+    std.sys.Fs.write_durable(path, packed, .Ordered)?
+    packed
 }
 
-priv fn around_both(a: world.BlockBox, b: world.BlockBox) -> world.BlockBox {
-    world.BlockBox {
-        min: world.BlockPos { x: std.num.min(a.min.x, b.min.x), y: std.num.min(a.min.y, b.min.y), z: std.num.min(a.min.z, b.min.z) }
-        max: world.BlockPos { x: std.num.max(a.max.x, b.max.x), y: std.num.max(a.max.y, b.max.y), z: std.num.max(a.max.z, b.max.z) }
+priv fn structure_path(world_dir: str, name: str) -> str fails { Error } {
+    // Checks the letters, and that it stays in the folder.
+    let _ = id_path(name)?
+    let parts = name.split_once(":") catch { _ => fail .BadId { id: name.clone() } }
+    for part in parts.after.split("/") {
+        if !is_portable(part) { fail .BadId { id: name.clone() } }
     }
+    if parts.before == "." { fail .BadId { id: name.clone() } }
+    std.path.join(world_dir, "generated/${parts.before}/structure/${parts.after}.nbt")
+}
+
+/// Whether every system can have a file of this name.
+priv fn is_portable(part: str) -> bool {
+    if part.is_empty() || part.ends_with(".") { return false }
+    let first = "${part.split(".")[0]}"
+    if RESERVED_NAMES.any({ name => name == first }) { return false }
+    // com1 to com9 and lpt1 to lpt9.
+    let is_port = first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt"))
+    !(is_port && first[3..4] >= "1" && first[3..4] <= "9")
 }

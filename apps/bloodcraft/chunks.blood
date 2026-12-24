@@ -51,6 +51,7 @@ pub struct ChunkSystems {
     /// block may want random ticks; see `blocks.RandomSection`.
     pub growing: Map<world.ChunkPos, Vec<u16>>
     pub containers: Containers
+    pub sculk: Sculk
     pub beacons: Map<world.BlockPos, BeaconState>
     pub conduits: Map<world.BlockPos, Conduit>
 }
@@ -63,11 +64,13 @@ impl chunks.LiveData for ChunkSystems {
             add_ticks(rules, pos, mut fields)
             for entity in save_redstone(rules, pos) { entities.push(entity.clone()) }
         }
+        for entity in data.sculk.save_chunk(pos) { entities.push(entity.clone()) }
         if !entities.is_empty() { fields.insert("block_entities", .List(entities)) }
     }
 
     fn unloaded(mut data: ChunkSystems, pos: world.ChunkPos) {
         data.containers.forget_chunk(pos)
+        data.sculk.forget_chunk(pos)
         data.beacons.retain { at, _ => at.chunk() != pos }
         data.conduits.retain { at, _ => at.chunk() != pos }
         let _ = data.growing.remove(pos)
@@ -92,7 +95,9 @@ pub fn ChunkStore.new(
         growing_now: 0
         arrived: 0
         pace: 0
-        systems: ChunkSystems { rules: .Some(rules), growing: [], containers: Containers.new(), beacons: [], conduits: [] }
+        systems: ChunkSystems {
+            rules: .Some(rules), growing: [], containers: Containers.new(), sculk: Sculk.new(), beacons: [], conduits: []
+        }
         portals: PortalIndex.new()
         jobs: []
         threshold
@@ -195,8 +200,10 @@ pub fn ChunkStore.rain_height(store: ChunkStore, x: i32, z: i32) -> Option<i32> 
 }
 
 /// Takes the rules of blocks, to call them with the game as their level. Give them back at once.
-pub fn ChunkStore.lend_rules(mut store: ChunkStore) -> blocks.Rules {
+/// `by` is the entity or player who acts on the blocks, for whoever hears of it.
+pub fn ChunkStore.lend_rules(mut store: ChunkStore, by: Option<u32> = .None) -> blocks.Rules {
     let .Some(rules) = store.systems.rules.take() else { assert false }
+    rules.actor = by
     rules
 }
 
@@ -220,11 +227,40 @@ pub fn ChunkStore.start_blocks(mut store: ChunkStore) -> Vec<world.BlockPos> {
             rules.wake_chunk(pos)
             store.systems.rules = .Some(rules)
         }
+        let surveys: Vec<Survey> = []
         if store.map.get_view(pos) is .Some(chunk) {
-            store.systems.growing.insert(pos, [growing_layers(section.blocks()) for section in chunk.chunk.sections()])
+            surveys = [surveyed(section.blocks()) for section in chunk.chunk.sections()]
         }
+        store.start_sculk(pos, surveys)
+        store.systems.growing.insert(pos, [survey.growing for survey in surveys])
     }
     restless
+}
+
+/// Finds the blocks of a chunk that hear. Those that terrain generation placed have no save of their own.
+priv fn ChunkStore.start_sculk(mut store: ChunkStore, pos: world.ChunkPos, surveys: Vec<Survey>) {
+    let saved = store.systems.containers.take_others(pos, is_sculk)
+    let .Some(chunk) = store.map.get_view(pos) else { return }
+    let bottom = store.map.height().min_y()
+    let sections = chunk.chunk.sections()
+    for i in 0..sections.len() {
+        if !surveys[i].hears { continue }
+        let cells = sections[i].blocks()
+        for at in 0..cells.len() {
+            let state = world.BlockState { id: cells.at(at) }
+            if listener_kind(state) is .None { continue }
+            let place = world.BlockPos {
+                x: pos.x * 16 + (at & 15).to_i32()
+                y: bottom + i.to_i32() * 16 + (at >> 8).to_i32()
+                z: pos.z * 16 + (at >> 4 & 15).to_i32()
+            }
+            // Someone may have changed the chunk since it became ready.
+            if store.systems.sculk.at(place) is .Some(_) { continue }
+            let data: Option<nbt.Compound> = .None
+            for each in saved { if saved_pos(each) == .Some(place) { data = .Some(each.clone()) } }
+            store.systems.sculk.restore(place, state, data)
+        }
+    }
 }
 
 /// The sections that need random ticks now.
@@ -247,12 +283,24 @@ pub fn ChunkStore.growing_sections(store: ChunkStore) -> Vec<blocks.RandomSectio
     found
 }
 
-/// The layers of a section with a block that wants random ticks.
-priv fn growing_layers(cells: world.Cells) -> u16 {
+/// What a section has that this server must know about.
+@derive(Copy)
+priv struct Survey {
+    /// The layers with a block that wants random ticks.
+    growing: u16 = 0
+    /// Whether any block listens.
+    hears: bool = false
+}
+
+priv fn surveyed(cells: world.Cells) -> Survey {
     if cells.uniform_id() is .Some(id) {
-        return if gamedata.facts(world.BlockState { id }).has(.RandomTicks) { 0xFFFF } else { 0 }
+        let state = world.BlockState { id }
+        return Survey {
+            growing: if gamedata.facts(state).has(.RandomTicks) { 0xFFFF } else { 0 }
+            hears: listener_kind(state) is .Some(_)
+        }
     }
-    let layers: u16 = 0
+    let survey = Survey {}
     // Most blocks are the same as the one before.
     let last: u16 = 0
     let grows = gamedata.facts(world.BlockState { id: last }).has(.RandomTicks)
@@ -260,11 +308,13 @@ priv fn growing_layers(cells: world.Cells) -> u16 {
         let id = cells.at(i)
         if id != last {
             last = id
-            grows = gamedata.facts(world.BlockState { id }).has(.RandomTicks)
+            let state = world.BlockState { id }
+            grows = gamedata.facts(state).has(.RandomTicks)
+            if listener_kind(state) is .Some(_) { survey.hears = true }
         }
-        if grows { layers = layers | 1u16 << (i >> 8).to_u16() }
+        if grows { survey.growing = survey.growing | 1u16 << (i >> 8).to_u16() }
     }
-    layers
+    survey
 }
 
 /// Call this after a change to what `systems` keeps about a chunk, so that it is saved.

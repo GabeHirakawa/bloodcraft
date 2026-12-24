@@ -1,89 +1,51 @@
-/// Structures of chunks, in our own field and in Minecraft's.
 namespace anvil
 
-priv const HOME: world.ChunkPos = world.ChunkPos { x: -3, z: 2 }
-priv const START: world.ChunkPos = world.ChunkPos { x: -5, z: 2 }
+priv const MADE_WORLD: str = "/worlds/home"
 
-priv fn box(low: (i32, i32, i32), high: (i32, i32, i32)) -> world.BlockBox {
-    world.BlockBox {
-        min: world.BlockPos { x: low.0, y: low.1, z: low.2 }, max: world.BlockPos { x: high.0, y: high.1, z: high.2 }
-    }
+priv fn small_tree() -> nbt.Compound {
+    let root = nbt.Compound.new()
+    root.push("size", .List([.Int(1), .Int(1), .Int(1)]))
+    root
 }
 
-priv fn empty_chunk(pos: world.ChunkPos) -> SavedChunk {
-    let chunk = world.Chunk.empty(pos, world.NETHER_HEIGHT, gamedata.biome.NETHER_WASTES)
-    let heightmaps = world.Heightmaps.from_chunk(chunk, stops_heightmap)
-    SavedChunk.from_generated(move chunk, move heightmaps, .None)
-}
-
-priv fn parsed(text: str) -> nbt.Tag {
-    let (tag, _) = nbt.read_snbt(text) catch { _ => { assert false } }
-    tag
-}
-
-/// A chunk as Minecraft leaves it, with these structures.
-priv fn from_minecraft(pos: world.ChunkPos, structures: str) -> SavedChunk {
-    let saved = empty_chunk(pos)
-    saved.rest.insert("structures", parsed(structures))
-    saved.rest.insert("PostProcessing", parsed("[[],[]]"))
-    saved
-}
-
-/// The chunk after it was saved and loaded.
-priv fn again(saved: SavedChunk) -> SavedChunk fails { Error } {
-    let .Some(loaded) = decode_chunk(encode_chunk(saved, 0)?, saved.chunk.pos, world.NETHER_HEIGHT)? else { assert false }
-    loaded
-}
-
-test "a chunk keeps its structures, and Minecraft finds references to them" {
-    let saved = empty_chunk(HOME)
-    let fort = world.StructureHere {
-        name: "minecraft:fortress", start: START, whole: box((-90, 48, 20), (-20, 80, 60))
-        rooms: [box((-50, 48, 30), (-40, 57, 40)), box((-45, 60, 20), (-35, 70, 33))]
-    }
-    let fossil = world.StructureHere { name: "minecraft:nether_fossil", start: HOME, whole: fort.whole, rooms: [] }
-    saved.structures = .Some([fort.clone(), fossil.clone()])
-    let loaded = again(saved)?
-    assert loaded.structures == .Some([fort, fossil])
-    // -5 and 2, then -3 and 2, with z in the upper half.
-    let want = parsed("{starts:{},References:{'minecraft:fortress':[L;12884901883L],'minecraft:nether_fossil':[L;12884901885L]}}")
-    assert loaded.rest.get_view("structures") is .Some(found) && found == want
-    // Nothing is told from nobody knowing.
-    saved.structures = .Some([])
-    assert again(saved)?.structures == .Some([])
-    saved.structures = .None
-    assert again(saved)?.structures is .None
-}
-
-test "a field that makes no sense counts as missing" {
-    for bad in ["3", "[3]", "[{id:'a',start:[I;1],whole:[I;1,2,3,4,5,6],rooms:[I;]}]", "[{id:'a',start:[I;1,2],whole:[I;1,2,3,4,5,6],rooms:[I;1]}]"] {
-        let saved = empty_chunk(HOME)
-        saved.rest.insert(HERE.clone(), parsed(bad))
-        assert again(saved)?.structures is .None
-    }
-}
-
-test "the rooms of Minecraft's structures come from the chunk where they start" {
+test "structure files are where vanilla has them, and are found again" {
     provide { std.sys.MemFs } {
-        let dir = "/w/region"
-        std.sys.Fs.make_dir_all(dir)?
-        let rooms = "{BB:[I;-80,48,32,-41,57,40]},{BB:[I;-80,60,32,-60,69,40]}"
-        let start = "{starts:{'minecraft:fortress':{Children:[$rooms]}},References:{'minecraft:fortress':[L;12884901883L]}}"
-        save_chunk(dir, from_minecraft(START, start), 0, 0)?
-        // The second is farther away than Minecraft looks.
-        let home = from_minecraft(HOME, "{starts:{},References:{'minecraft:fortress':[L;12884901883L,12884901983L]}}")
-        let found = recall_structures(dir, home) { name => if name == "minecraft:fortress" { 2 } else { 0 } }?
-        let fort = world.StructureHere {
-            name: "minecraft:fortress", start: START, whole: box((-82, 46, 30), (-39, 71, 42)), rooms: [box((-80, 48, 32), (-41, 57, 40))]
+        let packed = write_structure(MADE_WORLD, "minecraft:my/house", small_tree())?
+        let _ = write_structure(MADE_WORLD, "town:hall", small_tree())?
+        assert std.sys.Fs.exists("$MADE_WORLD/generated/minecraft/structure/my/house.nbt")?
+        let problems: Vec<str> = []
+        let files = read_structures(MADE_WORLD, mut problems)
+        files.sort_by_key { file => file.0.clone() }
+        assert problems.is_empty() && files.len() == 2
+        assert files[0].0 == "minecraft:my/house" && files[0].1 == packed && files[1].0 == "town:hall"
+        assert unpack(packed.view_of())?.get_i64("DataVersion") == .Some(DATA_VERSION.to_i64())
+    }
+}
+
+test "a name cannot lead out of the folder, nor to what some systems keep for devices" {
+    provide { std.sys.MemFs } {
+        for name in ["a:../../level", "a:..", "a:/etc", "a:b//c", "a:b/", "a:./b", "..:b", "a:con", "a:x/com1.old", "a:b.", "nothing"] {
+            let written: Option<Vec<u8>> = try write_structure(MADE_WORLD, name, small_tree())
+            assert written is .None
         }
-        assert found == .Some([fort])
-        let first = recall_structures(dir, from_minecraft(START, start)) { _ => 0 }?
-        assert first is .Some(all) && all.len() == 1 && all[0].rooms.len() == 2
-        // Nobody saved this one's first chunk.
-        let lost = from_minecraft(HOME, "{starts:{},References:{'minecraft:fortress':[L;12884901882L]}}")
-        assert recall_structures(dir, lost) { _ => 0 }? is .None
-        assert recall_structures(dir, from_minecraft(HOME, "{starts:{},References:{}}")) { _ => 0 }? == .Some([])
-        // One that an older version of this server made says nothing at all.
-        assert recall_structures(dir, again(empty_chunk(HOME))?) { _ => 0 }? is .None
+        let _ = write_structure(MADE_WORLD, "a:com0", small_tree())?
+    }
+}
+
+test "a structure that could not be read back is not saved" {
+    provide { std.sys.MemFs } {
+        let books: Vec<u8> = []
+        for _ in 0..17_000_000 { books.push(7) }
+        let root = small_tree()
+        root.push("books", .ByteArray(books))
+        let written: Option<Vec<u8>> = try write_structure(MADE_WORLD, "a:library", root)
+        assert written is .None && !std.sys.Fs.exists("$MADE_WORLD/generated/a/structure/library.nbt")?
+    }
+}
+
+test "a world without structure files has none" {
+    provide { std.sys.MemFs } {
+        let problems: Vec<str> = []
+        assert read_structures(MADE_WORLD, mut problems).is_empty() && problems.is_empty()
     }
 }

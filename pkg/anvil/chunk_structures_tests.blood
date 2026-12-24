@@ -1,0 +1,89 @@
+/// Structures of chunks, in our own field and in Minecraft's.
+namespace anvil
+
+priv const HOME: world.ChunkPos = world.ChunkPos { x: -3, z: 2 }
+priv const START: world.ChunkPos = world.ChunkPos { x: -5, z: 2 }
+
+priv fn box(low: (i32, i32, i32), high: (i32, i32, i32)) -> world.BlockBox {
+    world.BlockBox {
+        min: world.BlockPos { x: low.0, y: low.1, z: low.2 }, max: world.BlockPos { x: high.0, y: high.1, z: high.2 }
+    }
+}
+
+priv fn empty_chunk(pos: world.ChunkPos) -> SavedChunk {
+    let chunk = world.Chunk.empty(pos, world.NETHER_HEIGHT, gamedata.biome.NETHER_WASTES)
+    let heightmaps = world.Heightmaps.from_chunk(chunk, stops_heightmap)
+    SavedChunk.from_generated(move chunk, move heightmaps, .None)
+}
+
+priv fn parsed(text: str) -> nbt.Tag {
+    let (tag, _) = nbt.read_snbt(text) catch { _ => { assert false } }
+    tag
+}
+
+/// A chunk as Minecraft leaves it, with these structures.
+priv fn from_minecraft(pos: world.ChunkPos, structures: str) -> SavedChunk {
+    let saved = empty_chunk(pos)
+    saved.rest.insert("structures", parsed(structures))
+    saved.rest.insert("PostProcessing", parsed("[[],[]]"))
+    saved
+}
+
+/// The chunk after it was saved and loaded.
+priv fn again(saved: SavedChunk) -> SavedChunk fails { Error } {
+    let .Some(loaded) = decode_chunk(encode_chunk(saved, 0)?, saved.chunk.pos, world.NETHER_HEIGHT)? else { assert false }
+    loaded
+}
+
+test "a chunk keeps its structures, and Minecraft finds references to them" {
+    let saved = empty_chunk(HOME)
+    let fort = world.StructureHere {
+        name: "minecraft:fortress", start: START, whole: box((-90, 48, 20), (-20, 80, 60))
+        rooms: [box((-50, 48, 30), (-40, 57, 40)), box((-45, 60, 20), (-35, 70, 33))]
+    }
+    let fossil = world.StructureHere { name: "minecraft:nether_fossil", start: HOME, whole: fort.whole, rooms: [] }
+    saved.structures = .Some([fort.clone(), fossil.clone()])
+    let loaded = again(saved)?
+    assert loaded.structures == .Some([fort, fossil])
+    // -5 and 2, then -3 and 2, with z in the upper half.
+    let want = parsed("{starts:{},References:{'minecraft:fortress':[L;12884901883L],'minecraft:nether_fossil':[L;12884901885L]}}")
+    assert loaded.rest.get_view("structures") is .Some(found) && found == want
+    // Nothing is told from nobody knowing.
+    saved.structures = .Some([])
+    assert again(saved)?.structures == .Some([])
+    saved.structures = .None
+    assert again(saved)?.structures is .None
+}
+
+test "a field that makes no sense counts as missing" {
+    for bad in ["3", "[3]", "[{id:'a',start:[I;1],whole:[I;1,2,3,4,5,6],rooms:[I;]}]", "[{id:'a',start:[I;1,2],whole:[I;1,2,3,4,5,6],rooms:[I;1]}]"] {
+        let saved = empty_chunk(HOME)
+        saved.rest.insert(HERE.clone(), parsed(bad))
+        assert again(saved)?.structures is .None
+    }
+}
+
+test "the rooms of Minecraft's structures come from the chunk where they start" {
+    provide { std.sys.MemFs } {
+        let dir = "/w/region"
+        std.sys.Fs.make_dir_all(dir)?
+        let rooms = "{BB:[I;-80,48,32,-41,57,40]},{BB:[I;-80,60,32,-60,69,40]}"
+        let start = "{starts:{'minecraft:fortress':{Children:[$rooms]}},References:{'minecraft:fortress':[L;12884901883L]}}"
+        save_chunk(dir, from_minecraft(START, start), 0, 0)?
+        // The second is farther away than Minecraft looks.
+        let home = from_minecraft(HOME, "{starts:{},References:{'minecraft:fortress':[L;12884901883L,12884901983L]}}")
+        let found = recall_structures(dir, home) { name => if name == "minecraft:fortress" { 2 } else { 0 } }?
+        let fort = world.StructureHere {
+            name: "minecraft:fortress", start: START, whole: box((-82, 46, 30), (-39, 71, 42)), rooms: [box((-80, 48, 32), (-41, 57, 40))]
+        }
+        assert found == .Some([fort])
+        let first = recall_structures(dir, from_minecraft(START, start)) { _ => 0 }?
+        assert first is .Some(all) && all.len() == 1 && all[0].rooms.len() == 2
+        // Nobody saved this one's first chunk.
+        let lost = from_minecraft(HOME, "{starts:{},References:{'minecraft:fortress':[L;12884901882L]}}")
+        assert recall_structures(dir, lost) { _ => 0 }? is .None
+        assert recall_structures(dir, from_minecraft(HOME, "{starts:{},References:{}}")) { _ => 0 }? == .Some([])
+        // One that an older version of this server made says nothing at all.
+        assert recall_structures(dir, again(empty_chunk(HOME))?) { _ => 0 }? is .None
+    }
+}

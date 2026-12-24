@@ -31,6 +31,7 @@ priv fn on_place<L: Level>(
         .SnifferEgg => {
             let boosted = has_tag(level.get_block(pos.neighbor(.Down)), gamedata.block_tag.SNIFFER_EGG_HATCH_BOOST)
             if boosted { rules.effects.push(.Show { event: .EggWarms, pos, data: 0 }) }
+            note_event(mut rules, gamedata.game_event.BLOCK_PLACE, pos)
             rules.schedule(pos, state, if boosted { 4000 } else { 8000 } + rules.random.below(300))
         }
         .Shelf => {
@@ -207,6 +208,7 @@ priv fn on_neighbor_changed<L: Level>(
 ) {
     match kind_of(state) {
         .Command => rules.check_command(mut level, pos)
+        .Structure => rules.effects.push(.PowerStructure { pos, on: rules.is_powered(level, pos) }),
         .RedstoneWire => {
             if survives(level, pos, state) {
                 update_wire_power(mut rules, mut level, pos, state)
@@ -275,7 +277,10 @@ priv fn on_neighbor_changed<L: Level>(
         .Bell => {
             let powered = rules.is_powered(level, pos)
             if powered == is_on(state, .Powered) { return }
-            if powered { rules.effects.push(.Ring { pos, face: facing_of(state) }) }
+            if powered {
+                rules.effects.push(.Ring { pos, face: facing_of(state) })
+                note_event(mut rules, gamedata.game_event.BLOCK_CHANGE, pos)
+            }
             let _ = rules.set_block(mut level, pos, with_on(state, .Powered, powered), CHANGE)
         }
         .Skull | .WallSkull | .WitherSkull | .WitherWallSkull | .PlayerHead | .PlayerWallHead
@@ -290,6 +295,8 @@ priv fn on_neighbor_changed<L: Level>(
             let new = with_on(state, .Powered, powered)
             if !powered { new = with_index(new, .SideChain, CHAIN_ALONE) }
             let _ = rules.set_block(mut level, pos, new, CHANGE)
+            let event = if powered { gamedata.game_event.BLOCK_ACTIVATE } else { gamedata.game_event.BLOCK_DEACTIVATE }
+            note_event(mut rules, event, pos)
         }
         .Jukebox => {
             let is_list = has_disc_chest(level, pos)
@@ -328,7 +335,11 @@ priv fn Rules.swing<L: Level>(
     mut rules: Rules, mut level: L, pos: world.BlockPos, state: world.BlockState, powered: bool,
 ) {
     if powered == is_on(state, .Powered) { return }
-    if powered != is_on(state, .Open) { rules.effects.push(.Swing { pos, state, open: powered }) }
+    if powered != is_on(state, .Open) {
+        rules.effects.push(.Swing { pos, state, open: powered })
+        let event = if powered { gamedata.game_event.BLOCK_OPEN } else { gamedata.game_event.BLOCK_CLOSE }
+        note_event(mut rules, event, pos)
+    }
     let new = with_on(with_on(state, .Powered, powered), .Open, powered)
     let _ = rules.set_block(mut level, pos, new, QUIET)
     if is_waterlogged(new) { rules.schedule_fluid(pos, new) }
@@ -337,6 +348,7 @@ priv fn Rules.swing<L: Level>(
 priv fn Rules.check_tnt<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
     if rules.options.tnt_explodes && rules.is_powered(level, pos) {
         rules.effects.push(.Prime { pos })
+        note_event(mut rules, gamedata.game_event.PRIME_FUSE, pos)
         let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
     }
 }
@@ -366,6 +378,7 @@ pub fn Rules.play_note<L: Level>(
 ) {
     if index_of(note, .Instrument) >= FIRST_HEAD_INSTRUMENT || level.get_block(pos.neighbor(.Up)).is_air() {
         add_event(mut rules, BlockEvent { pos, block: gamedata.block_of(note).id, action: 0, data: 0 })
+        note_act(mut rules, gamedata.game_event.NOTE_BLOCK_PLAY, pos)
     }
 }
 
@@ -400,6 +413,10 @@ priv fn on_tick<L: Level>(
         .Lectern => set_lectern(mut rules, mut level, pos, state, false),
         .Dispenser | .Dropper | .Crafter => rules.effects.push(.Dispense { pos }),
         .SculkSensor | .CalibratedSculkSensor => rules.tick_sculk(mut level, pos, state),
+        .SculkShrieker => if is_on(state, .Shrieking) {
+            let _ = rules.set_block(mut level, pos, with_on(state, .Shrieking, false), CHANGE)
+            rules.effects.push(.Shrieked { pos })
+        }
         .Sand | .ColoredFalling | .ConcretePowder | .Anvil | .DragonEgg | .Brushable => {
             if falls_through(level.get_block(pos.neighbor(.Down))) && pos.y >= rules.options.min_y {
                 rules.let_fall(mut level, pos, state)
@@ -543,6 +560,7 @@ priv fn drop_stalactite<L: Level>(mut rules: Rules, mut level: L, start: world.B
 
 priv fn turn_to_dirt<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
     let _ = rules.set_block(mut level, pos, gamedata.state.DIRT, CHANGE)
+    note_act(mut rules, gamedata.game_event.BLOCK_CHANGE, pos)
 }
 
 priv const TILT_NONE: u16 = 0
@@ -555,6 +573,7 @@ pub fn Rules.tilt<L: Level>(
     mut rules: Rules, mut level: L, pos: world.BlockPos, leaf: world.BlockState, tilt: u16,
 ) {
     let _ = rules.set_block(mut level, pos, with_index(leaf, .Tilt, tilt), QUIET)
+    if tilt != TILT_UNSTABLE && tilt != index_of(leaf, .Tilt) { note_event(mut rules, gamedata.game_event.BLOCK_CHANGE, pos) }
     let delay: u64 = match tilt {
         TILT_UNSTABLE => 10,
         TILT_PARTIAL => 10,
@@ -578,24 +597,6 @@ priv fn Rules.tick_dripleaf<L: Level>(
         }
     }
     rules.tilt(mut level, pos, leaf, next)
-}
-
-priv fn Rules.tick_sculk<L: Level>(
-    mut rules: Rules, mut level: L, pos: world.BlockPos, sensor: world.BlockState,
-) {
-    match index_of(sensor, .SculkSensorPhase) {
-        SCULK_ACTIVE => {
-            let new = with_number(with_index(sensor, .SculkSensorPhase, SCULK_COOLDOWN), .Power, 0)
-            let _ = rules.set_block(mut level, pos, new, CHANGE)
-            rules.schedule(pos, sensor, 10)
-            update_behind(mut rules, mut level, pos, sensor, .Down)
-        }
-        SCULK_COOLDOWN => {
-            let new = with_index(sensor, .SculkSensorPhase, SCULK_INACTIVE)
-            let _ = rules.set_block(mut level, pos, new, CHANGE)
-        }
-        _ => (),
-    }
 }
 
 /// Water from this far is soaked up, and this many blocks of it at most, the sponge included.
@@ -728,6 +729,7 @@ priv fn Rules.break_egg<L: Level>(
     }
     let _ = rules.set_block(mut level, pos, with_number(eggs, .Eggs, count - 1), QUIET)
     rules.effects.push(.BreakShown { pos, state: eggs })
+    note_event(mut rules, gamedata.game_event.BLOCK_DESTROY, pos)
 }
 
 /// Another crack in thin ice. True if that melted it.
@@ -737,6 +739,7 @@ priv fn Rules.crack<L: Level>(
     let age = number_of(ice, .Age)
     if age < 3 {
         let _ = rules.set_block(mut level, pos, with_number(ice, .Age, age + 1), QUIET)
+        note_event(mut rules, gamedata.game_event.BLOCK_CHANGE, pos)
         if kind_of(ice) is .BrittleIce {
             rules.sound(pos, gamedata.sound.BLOCK_BRITTLE_ICE_CRACK)
             if age == 0 { rules.effects.push(.Show { event: .IceCracks, pos, data: ice.id.to_i32() }) }
@@ -752,7 +755,10 @@ priv fn melt<L: Level>(
 ) {
     if kind_of(ice) is .BrittleIce {
         let _ = rules.destroy(mut level, pos, false, MAX_SHAPE_DEPTH)
-    } else if rules.options.ultra_warm {
+        return
+    }
+    note_event(mut rules, gamedata.game_event.BLOCK_DESTROY, pos)
+    if rules.options.ultra_warm {
         let _ = rules.set_block(mut level, pos, world.AIR, CHANGE)
     } else {
         let _ = rules.set_block(mut level, pos, gamedata.state.WATER, CHANGE)
