@@ -419,6 +419,10 @@ are. `Me` holds both places for the length of a tick.
   out what comes from eggs, spawn, dried ghasts and portals. `pkg/blocks` asks for both in `rules.effects`.
 - `endermen.blood` has whom endermen notice, how they teleport and the blocks that they carry (`Mob.haunt`).
   `witches.blood` has the potions that witches throw and drink (`Mob.brew`).
+- `blazes.blood` has how blazes and ghasts hover, aim and shoot (`Mob.embers`). `grudges.blood` has the
+  anger of zombified piglins, which outlives a restart (`Mob.grudge`), and what bites and blades pass on.
+- `shulkers.blood` has how shulkers open, hold on and teleport (`Mob.shell`, `Entity.stretch` for the lid).
+  `bullets.blood` flies what they shoot. `vermin.blood` has silverfish, which hide in stone, and endermites.
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
@@ -427,8 +431,14 @@ are. `Me` holds both places for the length of a tick.
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
   animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
+- `riding.blood` says who rides what: `Game.mount`, `Game.dismount` for getting off onto the ground, and
+  `Game.leave_seat` for whoever is put somewhere else right after. `Entity.riders` and `Player.vehicle` or
+  `Entity.vehicle` always agree, so change them only through these. After something with riders moved,
+  `Game.seat_riders` takes them along; `Game.tick_entities` does so by itself. Seats come from
+  `EntityType.seat`.
 - `entity_saves.blood` saves entities of every kind with their chunk, in vanilla's format, and wakes them
-  when the chunk loads. Kinds and fields that this server does not know stay in the save as they were.
+  when the chunk loads. Kinds and fields that this server does not know stay in the save as they were. Riders
+  are saved with what they ride, and what one player alone rides is saved with that player.
   Whoever adds state to an entity adds it there: `Entities.saved` writes it and `Game.wake_entity` reads it.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
@@ -445,6 +455,8 @@ are. `Me` holds both places for the length of a tick.
 - `projectiles.blood` has what they share: how a shot starts and strays, whom it meets on its way, and
   when it may hit whoever shot it. `pkg/physics` finds the block that it hits.
 - `arrows.blood` and `thrown.blood` fly them. `bows.blood` and `archers.blood` shoot for players and mobs.
+- `fireballs.blood` flies what ghasts, blazes, dispensers and the Ender Dragon shoot. Nothing pulls it down, and a blow turns
+  it around.
 - What a hit does to a block is up to `Rules.take_shot` in `pkg/blocks`.
 - A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
   someone and may come back.
@@ -551,6 +563,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | World border | `border.blood` | `game.border`: `Game.may_change` keeps players from blocks outside, and `Border.depth` says how far inside a place is |
 | Tick rate, freezing, racing | `pace.blood` | `game.pace`. While the world is frozen, only players tick. `game.time()` leaves those ticks out and `game.age` does not, so what waits for a time in the world asks `game.time()` |
 | Game rules | `pkg/world` | Any system reads `game.rules.on(.MobGriefing)`, `game.rules.number(.RandomTickSpeed)` and `game.difficulty` |
+| Moving, steps | `moves.blood`, `physics.reach` and `physics.enters_more` | `Move` in `Game.handle`. Clients move themselves; a move into or through blocks sends them back, with vanilla's two checks |
+| Crowds | `crowds.blood` | `Game.push_players` in step 2; mobs push players with `Game.drift_player`. Players' own clients work a push out, so only those who see them hear of it |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |

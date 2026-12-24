@@ -1,0 +1,249 @@
+/// Shulkers: they cling to a block, open to shoot, and teleport away when things go badly.
+namespace bloodcraft
+
+/// How a shulker sits. Nothing for other mobs.
+@derive(Copy)
+pub struct Shell {
+    /// The side of its block where it holds on.
+    pub face: world.Face
+    /// How far it wants to be open, in percent.
+    pub gape: u8
+    /// From 0 to 15 for the color of a dye.
+    pub color: u8
+    /// How far open it is, from 0 to 1.
+    lid: f64
+    shot_wait: i32
+    /// Looks until it stops peeking.
+    peek_left: u32
+}
+
+/// The number for a shulker that nobody dyed.
+pub const UNDYED: u8 = 16
+priv const PEEK: u8 = 30
+priv const WIDE_OPEN: u8 = 100
+/// How much of its lid opens or closes in a tick.
+priv const LID_SPEED: f64 = 0.05
+/// The armor of a closed shell.
+priv const COVER: f64 = 20.0
+/// The square of the distance up to which it shoots.
+priv const SHULKER_RANGE: f64 = 400.0
+priv const SHULKER_TURN: f32 = 180.0
+/// How far it teleports at most, on each axis.
+priv const SHULKER_JUMP: i32 = 8
+priv const SHULKER_TRAIL: i32 = 2016
+/// So many others nearby keep it from having young.
+priv const CROWD_OF_SHULKERS: f32 = 5.0
+
+pub fn Shell.new() -> Shell {
+    Shell { face: .Down, gape: 0, color: UNDYED, lid: 0.0, shot_wait: 0, peek_left: 0 }
+}
+
+/// What its shell adds to its armor.
+pub fn Game.cover_of(game: Game, me: Me) -> f64 { if game.is_shut(me) { COVER } else { 0.0 } }
+
+pub fn Game.is_shut(game: Game, me: Me) -> bool {
+    game.entities.list[me.at].kind == gamedata.entity.SHULKER && game.entities.mobs[me.slot].shell.gape == 0
+}
+
+/// A tick of a shulker's life. It never moves by itself, whatever pushes it.
+pub fn Game.cling(mut game: Game, me: Me, depth: physics.Depth) {
+    game.entities.list[me.at].body.velocity = physics.ZERO
+    game.entities.list[me.at].rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+    if game.entities.list[me.at].vehicle is .Some(_) {
+        game.entities.mobs[me.slot].shell.face = .Down
+    } else {
+        let pos = game.entities.list[me.at].body.position.block()
+        if !game.can_cling(pos, game.entities.mobs[me.slot].shell.face) {
+            if game.face_to_cling(pos) is .Some(face) {
+                game.entities.mobs[me.slot].shell.face = face
+            } else {
+                let _ = game.teleport_shulker(me)
+            }
+        }
+    }
+    game.move_lid(me)
+    game.decide(me, depth)
+    game.turn_in_shell(me)
+}
+
+/// Opens or closes a shulker, with the sound.
+pub fn Game.open_shell(mut game: Game, me: Me, gape: u8) {
+    game.entities.mobs[me.slot].shell.gape = gape
+    game.mob_sound(me, .Some(if gape == 0 {
+        gamedata.sound.ENTITY_SHULKER_CLOSE
+    } else {
+        gamedata.sound.ENTITY_SHULKER_OPEN
+    }))
+}
+
+/// Opens up to fight.
+pub fn Game.show_fight(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].shell.shot_wait = 20
+    game.open_shell(me, WIDE_OPEN)
+}
+
+/// Opens a little to look around.
+pub fn Game.peek_out(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].shell.peek_left = 10 * (1 + game.entities.random.below(3).to_u32())
+    game.open_shell(me, PEEK)
+}
+
+/// The lid follows what the shulker wants, and pushes away what is in front of it.
+priv fn Game.move_lid(mut game: Game, me: Me) {
+    let shell = game.entities.mobs[me.slot].shell
+    let goal = shell.gape.to_f64() / 100.0
+    if shell.lid == goal { return }
+    let was = lid_way(shell)
+    let opens = goal > shell.lid
+    shell.lid = if shell.lid < goal {
+        std.f64.min(shell.lid + LID_SPEED, goal)
+    } else {
+        std.f64.max(shell.lid - LID_SPEED, goal)
+    }
+    game.entities.mobs[me.slot].shell = shell
+    let way = lid_way(shell)
+    game.entities.list[me.at].stretch = way
+    if !opens { return }
+    let push = physics.subtract(way, was)
+    for other in game.entities.touching(game.entities.list[me.at].bounds()) {
+        if other == me.at || game.entities.list[other].kind == gamedata.entity.SHULKER { continue }
+        if game.entities.list[other].what is .Hanging(_) { continue }
+        let body = game.entities.list[other].body
+        let pushed = physics.Body { velocity: push, ..body }
+        pushed.advance(game.chunks)
+        game.entities.list[other].body.position = pushed.position
+    }
+}
+
+/// How far the lid sticks out of the block, and where to.
+priv fn lid_way(shell: Shell) -> world.Vec3 {
+    let out = 0.5 - ((0.5 + shell.lid) * std.f64.PI).sin() * 0.5
+    physics.scale(unit(shell.face.opposite()), out)
+}
+
+pub fn unit(face: world.Face) -> world.Vec3 {
+    world.Vec3 { x: face.dx().to_f64(), y: face.dy().to_f64(), z: face.dz().to_f64() }
+}
+
+/// Whether a shulker can hold on to that side of a block, with room to open.
+pub fn Game.can_cling(game: Game, pos: world.BlockPos, face: world.Face) -> bool {
+    if !((game.chunks.block(pos) ?? return false).is_air()) { return false }
+    let hold = game.chunks.block(pos.neighbor(face)) ?? return false
+    if !blocks.is_sturdy(hold, face.opposite()) { return false }
+    let lid = gamedata.Box { min: physics.corner(pos.neighbor(face.opposite())), max: physics.corner(pos.neighbor(face.opposite())) }
+    let shrink = 0.000001
+    lid.min = physics.add(lid.min, world.Vec3 { x: shrink, y: shrink, z: shrink })
+    lid.max = physics.add(lid.max, world.Vec3 { x: 1.0 - shrink, y: 1.0 - shrink, z: 1.0 - shrink })
+    if !physics.is_free(game.chunks, lid) { return false }
+    // Another shulker is in the way like a block.
+    !game.entities.touching(lid).any { at =>
+        game.entities.list[at].kind == gamedata.entity.SHULKER && game.entities.list[at].body.position.block() != pos
+    }
+}
+
+priv fn Game.face_to_cling(game: Game, pos: world.BlockPos) -> Option<world.Face> {
+    for face in world.FACES { if game.can_cling(pos, face) { return .Some(face) } }
+    .None
+}
+
+/// Tries a few places nearby. Answers whether it went to one.
+priv fn Game.teleport_shulker(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].life.is_dead() { return false }
+    let was = game.entities.list[me.at].body.position.block()
+    for _ in 0..5 {
+        let pos = world.BlockPos {
+            x: was.x + game.entities.random.range_i32(-SHULKER_JUMP, SHULKER_JUMP + 1)
+            y: was.y + game.entities.random.range_i32(-SHULKER_JUMP, SHULKER_JUMP + 1)
+            z: was.z + game.entities.random.range_i32(-SHULKER_JUMP, SHULKER_JUMP + 1)
+        }
+        if pos.y <= game.here.height().min_y() || !game.border.holds(pos) { continue }
+        let .Some(face) = game.face_to_cling(pos) else { continue }
+        let hold = gamedata.block_of(game.chunks.block(pos.neighbor(face)) ?? world.AIR)
+        if gamedata.block_tag.SHULKER_DOES_NOT_TELEPORT_TO.contains(hold.id) { continue }
+        let _ = game.leave_seat(game.entities.list[me.at].id)
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_SHULKER_TELEPORT))
+        game.entities.list[me.at].body.position = in_block(pos, 0.5, 0.0, 0.5)
+        game.entities.list[me.at].passage.has_jumped = true
+        game.entities.list[me.at].needs_sync = true
+        game.entities.mobs[me.slot].shell.face = face
+        game.entities.mobs[me.slot].shell.gape = 0
+        game.end_quarrel(me)
+        game.show_event(was, SHULKER_TRAIL, packed_way(was, pos, SHULKER_JUMP))
+        return true
+    }
+    false
+}
+
+/// What a blow that hurt it makes a shulker do.
+pub fn Game.stir_shulker(mut game: Game, me: Me, damage: Damage) {
+    let life = game.entities.mobs[me.slot].life
+    if life.is_dead() { return }
+    if life.health < life.most_health / 2.0 && game.entities.random.below(4) == 0 {
+        let _ = game.teleport_shulker(me)
+        return
+    }
+    let is_bullet = damage.direct is .Some(id) && game.kind_of(id) == .Some(gamedata.entity.SHULKER_BULLET)
+    if !is_bullet || game.is_shut(me) { return }
+    // The bullet of another shulker may leave a young one in its place.
+    let place = game.entities.list[me.at].body.position
+    let color = game.entities.mobs[me.slot].shell.color
+    let around = physics.inflated(game.entities.list[me.at].bounds(), world.Vec3 { x: 8.0, y: 8.0, z: 8.0 })
+    if !game.teleport_shulker(me) { return }
+    game.entities.move_index(me.at)
+    let others = 0.0f32
+    for at in game.entities.touching(around) {
+        if game.entities.list[at].kind == gamedata.entity.SHULKER { others += 1.0 }
+    }
+    if game.entities.random.unit_f32() < (others - 1.0) / CROWD_OF_SHULKERS { return }
+    let .Some(id) = game.spawn_mob(gamedata.entity.SHULKER, place) else { return }
+    let .Some(at) = game.entities.find(id) else { return }
+    if game.mob_at(at) is .Some(young) { game.entities.mobs[young.slot].shell.color = color }
+}
+
+/// A tick of a shulker's fight.
+pub fn Game.shoot_bullets(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    game.entities.mobs[me.slot].shell.shot_wait -= 1
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, SHULKER_TURN)
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    if physics.distance_squared(being.position, body.position) >= SHULKER_RANGE {
+        game.end_quarrel(me)
+        return
+    }
+    if game.entities.mobs[me.slot].shell.shot_wait > 0 { return }
+    game.entities.mobs[me.slot].shell.shot_wait = 20 + game.entities.random.below(10).to_i32() * 10
+    let box = game.entities.list[me.at].bounds()
+    let middle = physics.scale(physics.add(box.min, box.max), 0.5)
+    game.shoot_bullet(id, middle, target, game.entities.mobs[me.slot].shell.face.axis())
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.ENTITY_SHULKER_SHOOT
+        source: .Hostile
+        at: body.position
+        volume: 2.0
+        pitch: game.entities.triangle(1.0, 0.2).to_f32()
+    })
+}
+
+/// The head turns around the axis on which the shulker sits, so its yaw is not one of the world's.
+priv fn Game.turn_in_shell(mut game: Game, me: Me) {
+    let .Some(gaze) = game.entities.mobs[me.slot].legs.take_gaze() else { return }
+    let entity = game.entities.list[me.at]
+    let position = entity.body.position
+    let way = physics.subtract(gaze, world.Vec3 { y: position.y + entity.eye_height(), ..position })
+    let up = game.entities.mobs[me.slot].shell.face.opposite()
+    let ahead = match up {
+        .Up => unit(.South),
+        .Down => unit(.North),
+        _ => unit(.Down),
+    }
+    let right = cross(unit(up), ahead)
+    let (across, along) = (dot(right, way), dot(ahead, way))
+    if across.abs() <= 0.00001 && along.abs() <= 0.00001 { return }
+    game.entities.list[me.at].head_yaw = (std.f64.atan2(-across, along) * 180.0 / std.f64.PI).to_f32()
+}
+
+
+priv fn cross(a: world.Vec3, b: world.Vec3) -> world.Vec3 {
+    world.Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}

@@ -46,6 +46,7 @@ import net.minecraft.sounds.SoundEvent;
 import net.minecraft.tags.TagNetworkSerialization;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.entity.EntityAttachment;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
@@ -76,6 +77,7 @@ import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.pathfinder.PathComputationType;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
@@ -492,6 +494,17 @@ public final class Extract {
             o.addProperty("width", type.getWidth());
             o.addProperty("height", type.getHeight());
             o.addProperty("eye_height", type.getDimensions().eyeHeight());
+            var attachments = type.getDimensions().attachments();
+            JsonArray seats = new JsonArray();
+            for (int i = 0; attachments.getNullable(EntityAttachment.PASSENGER, i, 0) instanceof Vec3 seat; i++) {
+                JsonArray place = new JsonArray();
+                place.add((float) (seat.x + 0.0));
+                place.add((float) (seat.y + 0.0));
+                place.add((float) (seat.z + 0.0));
+                seats.add(place);
+            }
+            o.add("seats", seats);
+            o.addProperty("sinks", (float) attachments.get(EntityAttachment.VEHICLE, 0, 0).y);
             o.addProperty("tracking_range", type.clientTrackingRange());
             o.addProperty("update_interval", type.updateInterval());
             o.addProperty("track_deltas", type.trackDeltas());
