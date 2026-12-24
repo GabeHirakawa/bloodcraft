@@ -36,8 +36,8 @@ blood build bloodcraft.main --release -o bloodcraft
 ./bloodcraft 0.0.0.0:25565
 ```
 
-The first build needs about 3 GB of free memory. It took a minute and a half on four cores. The result is
-one file of about 11 MB, which you can copy to another machine with the same system.
+The first build needs about 7 GB of free memory. It took four minutes on four cores. The result is one
+file of about 15 MB, which you can copy to another machine with the same system.
 
 The address is optional. The server accepts players once it prints this line, on standard error:
 
@@ -47,12 +47,28 @@ bloodcraft: Minecraft 26.4.1 server on 0.0.0.0:25565
 
 ## What works
 
-Players can play in survival and creative mode, with crafting, mining, hunger, combat, enchantments and
-potions. Redstone, fluids, farming, many animals and monsters, villages, the Nether, the End and its
-dragon are there, and so are most commands, data pack functions and advancements.
+You can play the game from the first tree to the dragon and the wither, in survival or creative mode:
 
-Much is still missing, such as fishing, trading with villagers, raids, beacons, sculk sensors, flying with
-elytra, command blocks, trial spawners and RCON. Some mobs do not exist yet.
+- **Creatures:** every animal and monster of the game, with taming, riding, breeding, villagers who work and
+  trade, raids and patrols.
+- **Blocks and items:** crafting, enchanting, brewing, redstone, fluids, farming, fishing, beacons, sculk,
+  trial chambers, elytra and fireworks.
+- **Worlds:** the Overworld, the Nether and the End, with the original's terrain and structures if you give
+  the server Mojang's data (see below).
+- **For operators and map makers:** commands, functions, command, structure and jigsaw blocks,
+  advancements, statistics, scoreboards, and data packs that change loot, tags, biomes and terrain.
+- **For server owners:** whitelist, bans, RCON, server queries, spawn protection, resource packs and signed
+  chat.
+
+What it does is compared with the official server, but details still differ and there will be bugs. The
+known limits:
+
+- Plugins and mods for other servers, such as Paper's or Fabric's, do not run here.
+- Data packs cannot add dimensions beyond the game's three. Tags that they change do not reach the rules
+  built into the server, and `/datapack` cannot turn the game's own data off.
+- The original's profiling commands `/perf`, `/jfr` and `/debug` do not exist.
+- Some of the original's settings in `server.properties`, such as `hardcore`, `simulation-distance`, `allow-flight` and
+  `generate-structures`, have no effect.
 
 ## Worlds and settings
 
@@ -73,8 +89,9 @@ cities.
 ```
 
 Options win over `server.properties`, which the server reads where it starts and writes there if it is
-missing. It understands the names and values of the original. `ops.json`, `whitelist.json`,
-`banned-players.json` and `banned-ips.json` have the original's format too, so you can copy them over.
+missing. That file lists every setting that it knows, under the original's names. `ops.json`,
+`whitelist.json`, `banned-players.json` and `banned-ips.json` have the original's format too, so you can
+copy them over.
 
 Type commands in the server's terminal, without the slash. `op NAME` makes a player an operator, who
 can then use commands in the game. `stop` saves the world and ends the server. To copy a world in use,
@@ -83,6 +100,11 @@ type `save-off` and `save-all` first and `save-on` afterwards.
 As in the original, `enable-rcon` with an `rcon.password` lets programs run commands from outside, and
 `enable-query` lets server lists ask who is playing. Both are off by default. RCON is not encrypted, so
 don't open its port to the internet.
+
+Once the server has an operator, only operators can build within 16 blocks of the spawn point, as
+in the original. `spawn-protection=0` turns that off. `resource-pack` offers a
+resource pack to everyone who joins, and `require-resource-pack` insists on it. `bug-report-link` puts a
+link in the game's menu.
 
 Without `--seed`, the server picks one and prints it. A world keeps the seed it began with, and a flat
 world stays flat.
