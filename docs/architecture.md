@@ -23,7 +23,7 @@ A package may depend only on packages above it in this table.
 | `pkg/trials` | Vaults: who had their reward, what is still to come out, their form in saves | none | Add trial spawners and vaults |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
-| `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
+| `pkg/anvil` | Region files, `level.dat`, player data, structure files | files | Save and load Minecraft worlds |
 | `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
@@ -633,6 +633,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
 | Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
 | Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
+| Command blocks and their minecart | `command_blocks.blood` | `Game.power_command_block` hears of power, `Game.start_command` of a new or changed block and `Game.tick_command_block` runs it; `Game.run_command_carts` once a tick for the minecarts. They run commands like everyone else, with a `Source` of their own |
+| Structure blocks, jigsaw blocks, `/place` | `structure_blocks.blood`, `jigsaws.blood`, `command_place.blood`, `buildings.blood`, `pkg/anvil/structures.blood`, `pkg/terrain/placing.blood` | `Game.copy_building` and `Game.place_building` turn a part of the world into a structure file and back; `Game.build_structure`, `build_from_pool` and `build_feature` have the terrain generator build in finished chunks. That needs vanilla's data (`--server-jar`), read for each dimension on first use |
 | Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
