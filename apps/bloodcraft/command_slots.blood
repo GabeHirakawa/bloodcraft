@@ -105,7 +105,7 @@ pub fn block_words(pos: world.BlockPos) -> Vec<protocol.Text> {
 }
 
 /// What is in a slot, in whichever dimension.
-priv fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+pub fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStack> {
     let .Worn { id, .. } | .Bag { id, .. } | .Chest(id) = place else { return game.stack_here(place) }
     let back = game.here
     game.visit(.Thing(id))
@@ -131,6 +131,15 @@ pub fn Game.stack_here(game: Game, place: ItemPlace) -> Option<items.ItemStack> 
         .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => game.stack_on_body(id, place),
         .Unused => .None,
     }
+}
+
+/// How many slots the bags of an animal have.
+pub fn Game.bag_count(mut game: Game, id: u32) -> u64 {
+    let back = game.here
+    game.visit(.Thing(id))
+    let count = match game.mob_of(id) { .Some(me) => game.entities.mobs[me.slot].bags.len(), .None => 0 }
+    game.enter(back)
+    count
 }
 
 priv fn Game.stack_on_body(game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
@@ -223,7 +232,7 @@ pub fn Game.put_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemSta
 
 /// The same, but no advancement notices yet. Every slot takes back what it had, so `is_undo` skips the
 /// rules of mobs and stands: a locked stand gives its armor away, but takes none.
-priv fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>, is_undo: bool = false) -> bool {
+pub fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>, is_undo: bool = false) -> bool {
     match place {
         .Carried { who, slot } => {
             if !fits(slot, stack) { return false }
@@ -270,19 +279,39 @@ pub fn named_slots(stage: command.Stage, name: str) -> command.Slots {
     command.Slots { name: "", numbers: [] }
 }
 
-/// The stacks in the slots that a command takes from, empty ones too.
-priv fn Game.stacks_from(
-    mut game: Game, source: Source, stage: command.Stage,
-) -> Vec<Option<items.ItemStack>> fails { Refusal } {
-    let slots = named_slots(stage, "sourceSlots")
-    let places: Vec<ItemPlace> = []
-    if stage.has("sourcePos") {
-        places = game.places_in(game.loaded_block(source, stage, "sourcePos")?, slots, "source")?
-    } else {
-        for each in game.any_targets(source, stage, "source")? { places.append_move(game.places_of(each, slots)) }
+/// The slot source of a command, which has one.
+priv fn slots_of(library: drops.Library, stage: command.Stage, name: str) -> WantedSlots fails { Refusal } {
+    slots_in(library, stage, name)? ?? WantedSlots { source: .Nothing }
+}
+
+priv fn WantedSlots.missing(slots: WantedSlots, side: str) -> Refusal {
+    match slots.name {
+        .Some(name) => Refusal.new("commands.item.$side.no_such_slot", [protocol.Text.literal(name)])
+        .None => Refusal.new("commands.item.$side.no_such_slot.unnamed")
     }
-    if places.is_empty() { fail Refusal.new("commands.item.source.no_such_slot", [protocol.Text.literal(slots.name)]) }
-    [game.stack_at(place) for place in places]
+}
+
+/// The stacks in the slots that a command looks into, empty ones too. `entities` is what its entities are called.
+priv fn Game.stacks_from(
+    mut game: Game, source: Source, stage: command.Stage, slots: drops.SlotSource, entities: str,
+) -> Vec<Option<items.ItemStack>> fails { Refusal } {
+    let event = game.event_of(source)
+    let run = game.new_run()
+    if stage.has("sourcePos") {
+        let pos = game.loaded_block(source, stage, "sourcePos")?
+        let all = command.Slots { name: "container.*", numbers: command.slots_named("container.*") ?? [] }
+        event.container = .Some(.Block([game.stack_at(place) for place in game.places_in(pos, all, "source")?]))
+        return slots.stacks(game.runs.library.loot, game, event, mut run)
+    }
+    let stacks: Vec<Option<items.ItemStack>> = []
+    let back = game.here
+    for each in game.any_targets(source, stage, entities)? {
+        event.container = .Some(.Entity(game.entity_id(each)))
+        game.visit(each)
+        stacks.append_move(slots.stacks(game.runs.library.loot, game, event, mut run))
+    }
+    game.enter(back)
+    stacks
 }
 
 /// Puts stacks in slots, in order. `replace` stops after the last stack, `fill` starts over with the
@@ -300,52 +329,45 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
         }
         given = .Some(items.ItemStack { count: count.to_u8(), ..one.clone() })
     }
-    let slots = named_slots(stage, "slots")
-    // Each with the slots that it has.
-    let targets: Vec<(Option<Target>, Vec<ItemPlace>)> = []
+    let slots = slots_of(game.runs.library.loot, stage, "slots")?
+    let targets: Vec<Target> = []
     let pos: Option<world.BlockPos> = .None
     if stage.has("targetPos") {
         let at = game.loaded_block(source, stage, "targetPos")?
+        // Whether it holds anything at all.
+        let _ = game.places_in(at, command.Slots { name: "", numbers: [] }, "target")?
         pos = .Some(at)
-        targets.push((.None, game.places_in(at, slots, "target")?))
     } else {
-        for each in game.any_targets(source, stage, "targets")? { targets.push((.Some(each), game.places_of(each, slots))) }
+        targets = game.any_targets(source, stage, "targets")?
     }
     let run = game.command_run()
     let stacks: Vec<Option<items.ItemStack>> = if given is .Some(one) {
         [if one.item == gamedata.item.AIR { .None } else { .Some(one.clone()) }]
+    } else if how == "modify" {
+        []
     } else {
-        let found = if how == "modify" { [] } else { game.stacks_from(source, stage)? }
+        let wanted = slots_of(game.runs.library.loot, stage, "sourceSlots")?
+        let found = game.stacks_from(source, stage, wanted.source, "source")?
+        if found.is_empty() && how != "override" { fail wanted.missing("source") }
         if modifier is .Some(change) { [game.modified(source, change, one, mut run) for one in found] } else { found }
     }
-    if targets.all({ each => each.1.is_empty() }) {
-        fail Refusal.new("commands.item.target.no_such_slot", [protocol.Text.literal(slots.name)])
-    }
     game.await_maps(run.charts)?
-    let total: u64 = 0
-    let modified = ModifiedSlots { before: [], gone: [] }
+    let after = match how { "fill" => AfterLast.Repeat, "override" => AfterLast.Empty, _ => AfterLast.Stop }
+    let change: Option<drops.Modifier> = if how == "modify" { modifier.clone() } else { .None }
+    let walk = SlotWalk.new(source, change, Supply.new(stacks, after), run)
     let changed: Vec<Target> = []
-    for (target, places) in targets {
-        let count = if modifier is .Some(change) && how == "modify" { game.modify_slots(source, change, places, mut run, mut modified) } else { 0 }
-        for i in 0..places.len() {
-            if i >= stacks.len() && how != "fill" && how != "override" { break }
-            let stack: Option<items.ItemStack> = if i < stacks.len() || how == "fill" {
-                stacks[i % stacks.len()].clone()
-            } else {
-                .None
-            }
-            if game.put_at(places[i], stack) { count += 1 }
-        }
-        total += count
-        if count > 0 && target is .Some(each) { changed.push(each) }
+    if pos is .Some(_) { let _ = game.walk_slots(slots.source, .None, pos, mut walk)? }
+    for each in targets {
+        if game.walk_slots(slots.source, .Some(each), .None, mut walk)? > 0 { changed.push(each) }
     }
-    if run.charts.missing is .Some(_) {
+    if walk.run.charts.missing is .Some(_) {
         // It starts over once the map is there, so nothing may have changed.
-        while modified.before.try_pop() is .Some((place, before)) { let _ = game.write_at(place, before, true) }
-        game.await_maps(run.charts)?
+        game.undo_walk(mut walk)
+        game.await_maps(walk.run.charts)?
     }
-    for (place, _) in modified.before { if place is .Carried { who, .. } { game.notice_items(who) } }
-    for place in modified.gone { let _ = game.put_at(place, .None) }
+    game.finish_walk(walk)
+    if walk.found == 0 { fail slots.missing("target") }
+    let total = walk.changed
     if total == 0 {
         let .Some(one) = given else { fail Refusal.new("commands.item.target.failed") }
         fail Refusal.new("commands.item.target.failed.known_item", [
@@ -371,51 +393,18 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
     game.report(source, protocol.Text.translated("$key$known", words))
 }
 
-/// What a modifier did so far.
-priv struct ModifiedSlots {
-    /// What was in the slots, the last change at the end.
-    before: Vec<(ItemPlace, Option<items.ItemStack>)>
-    /// Items on the ground that it leaves nothing of. They vanish at the end, because that cannot be undone.
-    gone: Vec<ItemPlace>
-}
-
-/// Changes one slot after the other, since a condition may look at those before. Stops where a map is missing.
-/// Answers how many took their new item.
-priv fn Game.modify_slots(
-    mut game: Game, source: Source, change: drops.Modifier, places: [ItemPlace], mut run: drops.Run,
-    mut modified: ModifiedSlots,
-) -> u64 {
-    let count: u64 = 0
-    for place in places {
-        let before = game.stack_at(place)
-        let after = game.modified(source, change, before, mut run)
-        if run.charts.missing is .Some(_) { return count }
-        if place is .Dropped(_) && after is .None {
-            count += 1
-            modified.gone.push(place)
-        } else if game.write_at(place, after) {
-            count += 1
-            modified.before.push((place, before))
-        }
-    }
-    count
-}
-
-/// The slots that `/execute if` names, whether something is in them or not.
-pub fn Game.item_places(mut game: Game, source: Source, stage: command.Stage) -> Vec<ItemPlace> fails { Refusal } {
-    let slots = named_slots(stage, "slots")
-    if stage.has("sourcePos") { return game.places_in(game.loaded_block(source, stage, "sourcePos")?, slots, "source")? }
-    let places: Vec<ItemPlace> = []
-    for each in game.any_targets(source, stage, "entities")? { places.append_move(game.places_of(each, slots)) }
-    places
+/// What is in the slots that `/execute if` names, whether something is in them or not.
+pub fn Game.asked_slots(mut game: Game, source: Source, stage: command.Stage) -> Vec<Option<items.ItemStack>> fails { Refusal } {
+    let slots = slots_of(game.runs.library.loot, stage, "slots")?
+    game.stacks_from(source, stage, slots.source, "entities")?
 }
 
 /// How many items in some slots are of a kind, for `execute if items`.
 pub fn Game.count_items(mut game: Game, source: Source, stage: command.Stage) -> u64 fails { Refusal } {
     let count: u64 = 0
     if stage.find("item_predicate") is .Some(value) && value is .Items(pattern) {
-        for place in game.item_places(source, stage)? {
-            if game.stack_at(place) is .Some(stack) && pattern.matches(stack) { count += stack.count.to_u64() }
+        for slot in game.asked_slots(source, stage)? {
+            if slot is .Some(stack) && pattern.matches(stack) { count += stack.count.to_u64() }
         }
     }
     count
