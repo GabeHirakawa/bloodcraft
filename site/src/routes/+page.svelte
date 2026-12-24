@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Copy from '#lib/Copy.svelte';
 	import DepthGauge from '#lib/DepthGauge.svelte';
 	import Wordmark from '#lib/Wordmark.svelte';
 	import Island from '#lib/island/Island.svelte';
@@ -9,7 +10,7 @@
 	import Sky from '#lib/sections/Sky.svelte';
 	import Ticks from '#lib/sections/Ticks.svelte';
 	import Works from '#lib/sections/Works.svelte';
-	import { source } from '#lib/numbers.ts';
+	import { address, source, version } from '#lib/links.ts';
 
 	const title = 'Bloodcraft: a Minecraft server written in Blood';
 	const description = 'A Minecraft server written from scratch in Blood. Play with its block rules in your browser.';
@@ -41,13 +42,17 @@
 				<a href="#crowd">Speed</a>
 				<a href="#same">Same world</a>
 				<a href="#works">What works</a>
-				<a href="#run">Run it</a>
+				<a href="#run">Download</a>
 				<a href={source}>GitHub</a>
 			</nav>
 			<h1><Wordmark /></h1>
 			<p>
 				A Minecraft server written from scratch in <a href="https://blood-lang.org/">Blood</a>. Join it with the normal game.
 			</p>
+			<div class="play">
+				<Copy text={address} main />
+				<p>Minecraft: Java Edition {version}. Go to Multiplayer, then Add Server.</p>
+			</div>
 			<Island />
 		</div>
 	</header>
@@ -103,6 +108,22 @@
 		text-align: center;
 		text-wrap: balance;
 	}
+	.play {
+		max-width: 560px;
+		margin: 22px auto 0;
+	}
+	.play p {
+		margin-top: 10px;
+		font-size: 15px;
+		text-align: center;
+	}
+	.play :global(.copy) {
+		flex-wrap: nowrap;
+	}
+	.play :global(code) {
+		flex-basis: 0;
+		font: 400 32px/1 var(--pixel);
+	}
 	/* The crowd's layer starts right under the players, without a stepped edge. */
 	main > :global(#crowd) {
 		padding-top: 40px;
@@ -113,6 +134,17 @@
 		}
 		nav a {
 			font-size: 18px;
+		}
+		.play :global(.copy) {
+			gap: 10px;
+			padding: 12px 12px 12px 16px;
+		}
+		.play :global(code) {
+			font-size: clamp(18px, 6.4vw, 32px);
+		}
+		.play :global(.button) {
+			min-width: 84px;
+			padding-inline: 10px;
 		}
 	}
 </style>
