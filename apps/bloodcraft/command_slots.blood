@@ -9,6 +9,11 @@ pub enum ItemPlace {
     Cursor { who: u64 }
     Block { pos: world.BlockPos, slot: u64 }
     Dropped { id: u32 }
+    /// The saddle or the armor of an animal.
+    Worn { id: u32, slot: gamedata.EquipmentSlot }
+    /// The chest that an animal carries, and a slot in it.
+    Chest { id: u32 }
+    Bag { id: u32, slot: u64 }
     /// Something could be there, but this server does not know it yet, as with what mobs wear.
     Missing
 }
@@ -38,6 +43,17 @@ priv fn Game.place_on(game: Game, who: u64, number: u32) -> Option<ItemPlace> {
     .None
 }
 
+/// An animal's slot for one of the numbers in `command.Slots`, if it has that one.
+priv fn Game.place_on_animal(game: Game, id: u32, number: u32) -> Option<ItemPlace> {
+    if number == command.BODY_SLOT { return .Some(.Worn { id, slot: .Body }) }
+    if number == command.SADDLE_SLOT { return .Some(.Worn { id, slot: .Saddle }) }
+    let me = game.mob_of(id)?
+    if number == command.CURSOR_SLOT && carries_chest(game.entities.list[me.at].kind) { return .Some(.Chest(id)) }
+    let bags = game.entities.mobs[me.slot].bags.len()
+    if number < command.GRID_SLOT || (number - command.GRID_SLOT).to_u64() >= bags { return .None }
+    .Some(.Bag { id, slot: (number - command.GRID_SLOT).to_u64() })
+}
+
 /// The slots of a player, a mob or an item on the ground that `slots` names, in whichever dimension.
 pub fn Game.places_on(mut game: Game, target: Target, slots: command.Slots) -> Vec<ItemPlace> {
     let back = game.here
@@ -54,6 +70,10 @@ pub fn Game.places_here(game: Game, target: Target, slots: command.Slots) -> Vec
         let found: Option<ItemPlace> = match target {
             .Player(who) => game.place_on(who, number),
             .Thing(id) => if game.is_mob(id) {
+                if game.place_on_animal(id, number) is .Some(place) {
+                    places.push(place)
+                    continue
+                }
                 let is_worn = number >= command.HAND_SLOT && number <= command.SADDLE_SLOT
                 if is_worn { .Some(.Missing) } else { .None }
             } else if number == 0 && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Item(_) {
@@ -83,7 +103,18 @@ pub fn block_words(pos: world.BlockPos) -> Vec<protocol.Text> {
     [protocol.Text.literal("${pos.x}"), protocol.Text.literal("${pos.y}"), protocol.Text.literal("${pos.z}")]
 }
 
-pub fn Game.stack_at(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+/// What is in a slot, in whichever dimension.
+priv fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+    let .Worn { id, .. } | .Bag { id, .. } | .Chest(id) = place else { return game.stack_here(place) }
+    let back = game.here
+    game.visit(.Thing(id))
+    let stack = game.stack_here(place)
+    game.enter(back)
+    stack
+}
+
+/// What is in a slot. Finds those of animals only in the game's dimension.
+pub fn Game.stack_here(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
     match place {
         .Carried { who, slot } => game.players[who].inventory[slot].clone(),
         .Ender { who, slot } => game.players[who].ender_chest[slot].clone(),
@@ -96,8 +127,49 @@ pub fn Game.stack_at(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
             let entity = game.thing(id)?
             if entity.what is .Item(item) { .Some(item.stack.clone()) } else { .None }
         }
+        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => game.stack_on_animal(id, place),
         .Missing => .None,
     }
+}
+
+priv fn Game.stack_on_animal(game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
+    let mob = game.mob_of(id)?.slot
+    match place {
+        .Worn { slot, .. } => game.entities.mobs[mob].gear.copy_of(slot),
+        .Chest(_) if game.entities.mobs[mob].pet.steed.chested => .Some(items.ItemStack.new(gamedata.item.CHEST)),
+        .Bag { slot, .. } => game.entities.mobs[mob].bags[slot].clone(),
+        _ => .None,
+    }
+}
+
+/// `put_at` for the slots of an animal, in whichever dimension it is.
+priv fn Game.put_in_animal(mut game: Game, id: u32, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
+    let back = game.here
+    game.visit(.Thing(id))
+    defer game.enter(back)
+    let .Some(me) = game.mob_of(id) else { return false }
+    match place {
+        .Worn { slot, .. } => {
+            if stack is .Some(new) && new.item.equipment_slot() != .Some(slot) { return false }
+            // Of these kinds, vanilla has commands saddle foals and wild ones too.
+            let kind = game.entities.list[me.at].kind
+            let is_patient = kind == gamedata.entity.HORSE || kind == gamedata.entity.ZOMBIE_HORSE
+                || kind == gamedata.entity.SKELETON_HORSE || is_llama(kind)
+            if stack is .Some(_) && slot is .Saddle && !is_patient && !game.entities.mobs[me.slot].takes_saddle(kind) { return false }
+            game.wear_on_animal(me, slot, stack.clone())
+        }
+        .Chest(_) => {
+            if stack is .Some(new) && new.item != gamedata.item.CHEST { return false }
+            game.entities.mobs[me.slot].set_chest(game.entities.list[me.at].kind, stack is .Some(_))
+        }
+        .Bag { slot, .. } => {
+            // The same command may have taken the chest away.
+            if slot >= game.entities.mobs[me.slot].bags.len() { return false }
+            game.entities.mobs[me.slot].bags[slot] = stack.clone()
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Replaces what is in a slot. Answers false if the slot does not take it.
@@ -130,6 +202,7 @@ pub fn Game.put_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemSta
             game.entities.list[at].what = .Item(DroppedItem { stack: new.clone(), ..item })
             game.entities.list[at].changed = true
         }
+        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => return game.put_in_animal(id, place, stack),
         .Missing => return false,
     }
     true
