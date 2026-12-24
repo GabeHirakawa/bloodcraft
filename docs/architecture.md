@@ -19,6 +19,7 @@ A package may depend only on packages above it in this table.
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
+| `pkg/trials` | Vaults: who had their reward, what is still to come out, their form in saves | none | Add trial spawners and vaults |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
@@ -319,6 +320,16 @@ players put single items in without a window. `displays.blood` has what a click 
 - Clients see the items on shelves and campfires through `Game.send_block_data`. What a pot holds stays secret.
 - `books.blood` takes what players write. Only the server signs a book, because the author must be true.
 
+## Vaults
+
+`pkg/trials` has what a vault remembers, and `vaults.blood` what it does to the world. A vault is a container
+without slots: `containers.blood` loads, saves and ticks it like a furnace, but `Containers.storage_at` hides
+it from hoppers, comparators and commands that count slots.
+
+- It is always awake, because it has to notice who comes near.
+- Clients get only the `shared_data` of its save. Who had a reward, and what else will come out, stays secret.
+- `trials.blood` has what vaults will share with trial spawners.
+
 ## Blocks with words and looks
 
 Signs, banners, heads and decorated pots have no slots, but they keep components of the item that they
@@ -425,6 +436,7 @@ are. `Me` holds both places for the length of a tick.
   anger of zombified piglins, which outlives a restart (`Mob.grudge`), and what bites and blades pass on.
 - `shulkers.blood` has how shulkers open, hold on and teleport (`Mob.shell`, `Entity.stretch` for the lid).
   `bullets.blood` flies what they shoot. `vermin.blood` has silverfish, which hide in stone, and endermites.
+- `gear.blood` has what mobs hold and wear (`Mob.gear`): what they come with, pick up, and leave behind.
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
