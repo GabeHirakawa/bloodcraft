@@ -70,21 +70,41 @@ pub struct TemplateBlock {
     at: world.BlockPos
     state: u16
     holds: Holds
+    /// What a processor can put in for a jigsaw block that was loaded like others. A structure void is nothing.
+    stands_for: Option<u16> = .None
 }
 
 /// More than the largest structure file unpacks to.
 const MOST_TEMPLATE: u64 = 16_777_216
-/// Vanilla's structure blocks save at most 48 blocks each way, and its own files stay within that.
-const MOST_WIDTH: i64 = 64
+/// Vanilla's structure blocks save at most 48 blocks each way, and its own files stay within that. Other programs make
+/// larger ones for data packs.
+const MOST_WIDTH: i64 = 512
 
 /// Reads a structure file, named as in data packs.
 priv fn load_template(data: WorldgenData, name: str, use: Joints = .Keep) -> Template fails { DataError } {
     let file = "structure/${local_name(name)}.nbt"
     let .Some(packed) = data.templates.get_view(local_name(name)) else { fail .Missing { file } }
-    let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed.view_of(), MOST_TEMPLATE)
-    let .Some(raw) = unpacked else { fail .Invalid { file, reason: "it cannot be unpacked" } }
-    let decoded = nbt.decode_named(raw) catch { _ => fail .Invalid { file, reason: "it is not NBT" } }
+    match (try parse_template(packed.view_of(), file, use)) {
+        .Ok(template) => template
+        .Err(e) => {
+            let .Some(own) = data.covered.get_view(local_name(name)) else { fail e }
+            parse_template(own.view_of(), file, use)?
+        }
+    }
+}
+
+priv fn parse_template(packed: [u8], file: str, use: Joints) -> Template fails { DataError } {
+    let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed, MOST_TEMPLATE)
+    let .Some(raw) = unpacked else { fail .Invalid { file: file.clone(), reason: "it cannot be unpacked" } }
+    let decoded = nbt.decode_named(raw) catch { _ => fail .Invalid { file: file.clone(), reason: "it is not NBT" } }
     read_template(decoded.value, use) catch { e => fail in_file(e, file) }
+}
+
+priv fn is_jigsaw(state: u16) -> bool { gamedata.block_of(world.BlockState { id: state }) == gamedata.block.JIGSAW }
+
+/// What a jigsaw block stands for. As in vanilla, that is nothing if its state cannot be read.
+priv fn read_final_state(joint: nbt.Compound) -> u16 {
+    read_state_text(joint.get_str_view("final_state") ?? "minecraft:air") ?? gamedata.state.STRUCTURE_VOID.id
 }
 
 /// Unpacks a structure file, whoever made it. `.None` if it is damaged or far too large.
@@ -92,6 +112,14 @@ pub fn unpack_template(packed: [u8]) -> Option<nbt.Compound> {
     let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed, MOST_TEMPLATE)
     let .Ok(decoded) = (try nbt.decode_named(unpacked?)) else { return .None }
     .Some(decoded.value)
+}
+
+/// The other way around. `.None` if it is nested too deeply for a file.
+pub fn pack_template(root: nbt.Compound) -> Option<Vec<u8>> {
+    let raw: Vec<u8> = []
+    let written = try nbt.encode_named_into(root, mut raw)
+    if written is .Err(_) { return .None }
+    .Some(std.compress.gzip.compress(raw))
 }
 
 /// The building in an unpacked structure file, with its jigsaw blocks as they are.
@@ -227,8 +255,12 @@ priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataE
                     continue
                 }
             }
+            let stands_for: Option<u16> = .None
+            if use == .Keep && is_jigsaw(state) && block.get_compound_view("nbt") is .Some(joint) {
+                stands_for = .Some(read_final_state(joint))
+            }
             let group: u64 = if has_data { 2 } else if is_laid_first(state) { 0 } else { 1 }
-            groups[group].push(TemplateBlock { at: world.BlockPos { x, y, z }, state, holds: holds[i] })
+            groups[group].push(TemplateBlock { at: world.BlockPos { x, y, z }, state, holds: holds[i], stands_for })
         }
         let all: Vec<TemplateBlock> = []
         for i in 0..groups.len {
@@ -307,9 +339,17 @@ priv fn read_palette(tags: [nbt.Tag]) -> Vec<u16> fails { DataError } {
     let states: Vec<u16> = []
     for tag in tags {
         let .Some(entry) = tag.as_compound_view() else { fail unsupported("a block state is not a compound") }
-        let .Some(name) = entry.get_str_view("id") else { fail unsupported("a block state has no name") }
-        let state = block_named(name.to_owned())?.default_state()
-        if entry.get_compound_view("properties") is .Some(properties) {
+        // Files from before 26.1 have other names for both.
+        let given_name = if entry.contains("id") { entry.get_str_view("id") } else { entry.get_str_view("Name") }
+        let .Some(name) = given_name else { fail unsupported("a block state has no name") }
+        // Vanilla has air for what it does not know, such as blocks of other versions.
+        let .Some(block) = gamedata.Block.from_name("minecraft:${local_name(name.to_owned())}") else {
+            states.push(AIR)
+            continue
+        }
+        let state = block.default_state()
+        let given = if entry.contains("properties") { entry.get_compound_view("properties") } else { entry.get_compound_view("Properties") }
+        if given is .Some(properties) {
             for property in properties.entries_view() {
                 // Vanilla passes over what a block does not have.
                 let .Some(value) = property.tag.as_str_view() else { continue }
@@ -422,11 +462,30 @@ priv fn fill_from(t: Template, finds: Vec<Find>, block: TemplateBlock, mut land:
             if seed is .Some(own) && data.contains("LootTable") { data.insert("LootTableSeed", .Long(own)) }
             land.fill_block(block.at, data)
         }
-        .Found { index } => {
-            let found = finds[index.to_u64()]
-            land.hide_loot(block.at, found.table, seed ?? found.seed)
+        .Found { .. } => {
+            let data = found_contents(t, finds, block.holds)
+            if seed is .Some(own) && data.contains("LootTable") { data.insert("LootTableSeed", .Long(own)) }
+            land.fill_block(block.at, data)
         }
     }
+}
+
+/// What a block holds once the processors are through with it.
+priv fn found_contents(t: Template, finds: Vec<Find>, holds: Holds) -> nbt.Compound {
+    let find = match holds {
+        .Nothing => return nbt.Compound.new()
+        .Saved { index } => return t.contents[index.to_u64()].clone()
+        .Found { index } => finds[index.to_u64()]
+    }
+    // Every one refers to an earlier one, so this ends.
+    let data = found_contents(t, finds, find.old)
+    match find.change {
+        .Keep => {}
+        .Clear => data = nbt.Compound.new()
+        .Add { data: more } => data.merge(more)
+        .Loot { table } => add_loot(mut data, table, find.seed)
+    }
+    data
 }
 
 /// Puts what jigsaw blocks stand for in their places, whatever became of those. As in vanilla, it does
@@ -452,7 +511,7 @@ priv fn process_all(
         let place = how.stance.move_place(block.at)
         let start = TemplateBlock { at: moved(at, place.x, place.y, place.z), ..block }
         if !needs_all && !how.holds(start.at) { continue }
-        let .Some(result) = process_block(processors, land, mut r, middle, start, mut finds) else { continue }
+        let .Some(result) = process_block(processors, land, mut r, middle, start, block.at.y, mut finds) else { continue }
         if how.piece is .Some(p) {
             if p.follows_ground { result.at.y = land.height_of(.Before { map: .WorldSurface }, result.at.x, result.at.z) - 1 + block.at.y }
             if p.skips_air && result.state == AIR { continue }
@@ -461,10 +520,10 @@ priv fn process_all(
     }
     if !needs_all { return kept }
     for processor in processors {
-        let .Capped { rules, limit } = processor else { continue }
+        let .Capped { change, limit } = processor else { continue }
         let source = Random.legacy(land.seed)
         let own = source.fork_positional().at(at.x, at.y, at.z)
-        process_capped(rules, limit, land, mut own, middle, mut kept, mut finds)
+        process_capped(change, limit, land, mut own, middle, mut kept, mut finds)
     }
     kept
 }
