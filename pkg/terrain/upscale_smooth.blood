@@ -1,0 +1,78 @@
+/// Filling in volumes along curves. Vanilla's own terrain does without them, but packs can ask for them.
+namespace terrain
+
+/// How much each of up to four samples in a row counts.
+@derive(Copy)
+priv struct Weights { count: u64, parts: [f32; 4] }
+
+/// The weights of the samples around a point that is `t` of the way from one to the next.
+priv fn weights(m: UpscaleMode, t: f32) -> Weights {
+    match m {
+        .Nearest => Weights { count: 1, parts: [1.0, 0.0, 0.0, 0.0] }
+        .Linear => Weights { count: 2, parts: [1.0 - t, t, 0.0, 0.0] }
+        .Cosine => {
+            let eased = -(table_cos((std.f32.PI * t).to_f64()) - 1.0) / 2.0
+            Weights { count: 2, parts: [1.0 - eased, eased, 0.0, 0.0] }
+        }
+        .Cubic => Weights { count: 4, parts: [
+            -0.5 * (t * t * t) + t * t - 0.5 * t
+            1.5 * (t * t * t) - 2.5 * (t * t) + 1.0
+            -1.5 * (t * t * t) + 2.0 * (t * t) + 0.5 * t
+            0.5 * (t * t * t) - 0.5 * (t * t)
+        ] }
+        .Spline => {
+            let u = 1.0 - t
+            Weights { count: 4, parts: [
+                u * u * u / 6.0
+                (3.0 * (t * t * t) - 6.0 * (t * t) + 4.0) / 6.0
+                (-3.0 * (t * t * t) + 3.0 * (t * t) + 3.0 * t + 1.0) / 6.0
+                t * t * t / 6.0
+            ] }
+        }
+    }
+}
+
+/// Adds up samples that lie `stride` apart from `first` on. Those after the `last` one repeat it.
+@inline(always)
+priv fn weigh(w: Weights, samples: [f32], first: u64, stride: u64, last: u64) -> f32 {
+    let sum = w.parts[0] * samples[first]
+    for k in 1..w.count { sum += w.parts[k] * samples[first + std.num.min(k, last) * stride] }
+    sum
+}
+
+/// Like `interpolate`, for all modes.
+priv fn blend(
+    mut scratch: Scratch, from: [f32], samples: Volume, x: AxisPlan, y: AxisPlan, z: AxisPlan, mut out: [f32], volume: Volume,
+) {
+    let rows = samples.size_y
+    let slab = scratch.take(samples.size_z * rows)
+    let column = scratch.take(rows)
+    let index: u64 = 0
+    for ix in 0..volume.size_x {
+        let bx = samples_around(x, ix)
+        let by_x = weights(x.mode, bx.alpha)
+        for i in 0..slab.len() { slab[i] = weigh(by_x, from, bx.low * slab.len() + i, slab.len(), samples.size_x - 1 - bx.low) }
+        for iz in 0..volume.size_z {
+            let bz = samples_around(z, iz)
+            let by_z = weights(z.mode, bz.alpha)
+            for i in 0..rows {
+                column[i] = if z.linear && y.mode == .Nearest {
+                    slab[bz.low * rows + i] + (slab[bz.high * rows + i] - slab[bz.low * rows + i]) * (1.0 / z.cell.to_f32()) * bz.part.to_f32()
+                } else {
+                    weigh(by_z, slab, bz.low * rows + i, rows, samples.size_z - 1 - bz.low)
+                }
+            }
+            for iy in 0..volume.size_y {
+                let to = samples_around(y, iy)
+                out[index] = if y.linear {
+                    column[to.low] + (column[to.high] - column[to.low]) * (1.0 / y.cell.to_f32()) * to.part.to_f32()
+                } else {
+                    weigh(weights(y.mode, to.alpha), column, to.low, 1, rows - 1 - to.low)
+                }
+                index += 1
+            }
+        }
+    }
+    scratch.give(move slab)
+    scratch.give(move column)
+}

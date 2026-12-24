@@ -1,16 +1,29 @@
-/// Where loot takes items that something already holds.
+/// Which slots loot takes items from, and commands put them into.
 namespace drops
 
 pub enum SlotSource {
     Nothing
     /// From a file.
     Named(str)
-    Range { source: Source, slots: str }
+    Range { owner: SlotOwner, slots: str }
     /// What is in the items of other slots.
     Inside { holder: Holding, slots: Box<SlotSource> }
     Filtered { rule: predicates.ItemTest, slots: Box<SlotSource> }
     Limited { limit: u64, slots: Box<SlotSource> }
     Group(Vec<SlotSource>)
+}
+
+/// Who has the slots of a range.
+@derive(Copy, Eq, Show)
+pub enum SlotOwner {
+    /// What a command looks into, the `container` of an event.
+    Container
+    From(Source)
+}
+
+priv fn read_slot_owner(fields: nbt.Compound) -> SlotOwner fails { predicates.Malformed } {
+    let .Some(owner) = fields.get_view("source") else { return .Container }
+    if owner is .String(name) && name == "container" { .Container } else { .From(read_source(owner)?) }
 }
 
 pub fn read_slot_source(tag: nbt.Tag) -> SlotSource fails { predicates.Malformed } {
@@ -27,7 +40,7 @@ pub fn read_slot_source(tag: nbt.Tag) -> SlotSource fails { predicates.Malformed
         "slot_range" => {
             let slots = predicates.read_str(need(fields, "slots")?, "slots")?
             if command.slots_named(slots) is .None { fail predicates.malformed("there are no slots $slots") }
-            .Range { source: read_source(need(fields, "source")?)?, slots }
+            .Range { owner: read_slot_owner(fields)?, slots }
         }
         "contents" => .Inside { holder: read_holding(fields)?, slots: Box.new(read_slot_source(need(fields, "slot_source")?)?) }
         "filtered" => .Filtered {
@@ -49,10 +62,10 @@ priv fn read_slot_sources(tag: nbt.Tag) -> Vec<SlotSource> fails { predicates.Ma
     sources
 }
 
-/// Copies of the stacks in the slots, without the empty ones.
+/// What is in the slots, in order.
 pub fn SlotSource.stacks<W: World>(
     source: SlotSource, library: Library, game: W, event: Event, mut run: Run,
-) -> Vec<items.ItemStack> {
+) -> Vec<Option<items.ItemStack>> {
     match source {
         .Nothing => []
         .Named(name) => {
@@ -62,36 +75,47 @@ pub fn SlotSource.stacks<W: World>(
             leave(mut run)
             stacks
         }
-        .Range { source: from_, slots } => match from_ {
-            .Party(party) => match id_of(event, party) { .Some(id) => game.entity_slots(id, slots), .None => [] }
-            .Block => match event.held { .Some(held) => stacks_in(held.slots, slots), .None => [] }
+        .Range { owner, slots } => match owner {
+            .Container => match event.container {
+                .Some(.Entity(id)) => game.entity_slots(id, slots)
+                .Some(.Block(all)) => stacks_in(all, slots)
+                .None => []
+            }
+            .From(.Party(party)) => match id_of(event, party) { .Some(id) => game.entity_slots(id, slots), .None => [] }
+            .From(.Block) => match event.held { .Some(held) => stacks_in(held.slots, slots), .None => [] }
         }
         .Inside { holder, slots } => {
-            let out: Vec<items.ItemStack> = []
-            for stack in slots.view().stacks(library, game, event, mut run) {
-                for slot in held(Batch.of(stack), holder) { if slot is .Some(inner) { out.push(inner.clone()) } }
+            let out: Vec<Option<items.ItemStack>> = []
+            for slot in slots.view().stacks(library, game, event, mut run) {
+                if slot is .Some(stack) && !add_slots(mut out, held(Batch.of(stack), holder), mut run) { break }
             }
             out
         }
         .Filtered { rule, slots } =>
-            [stack.clone() for stack in slots.view().stacks(library, game, event, mut run) if rule.matches(stack)]
+            [slot.clone() for slot in slots.view().stacks(library, game, event, mut run) if rule.matches_slot(slot)]
         .Limited { limit, slots } => {
             let found = slots.view().stacks(library, game, event, mut run)
             found[0..std.num.min(limit, found.len())].to_vec()
         }
         .Group(terms) => {
-            let out: Vec<items.ItemStack> = []
-            for term in terms { out.append_move(term.stacks(library, game, event, mut run)) }
+            let out: Vec<Option<items.ItemStack>> = []
+            for term in terms { if !add_slots(mut out, term.stacks(library, game, event, mut run), mut run) { break } }
             out
         }
     }
 }
 
-/// The stacks in the slots that a name such as `container.*` stands for.
-priv fn stacks_in(all: [Option<items.ItemStack>], name: str) -> Vec<items.ItemStack> {
-    let out: Vec<items.ItemStack> = []
-    for number in command.slots_named(name) ?? [] {
-        if number.to_u64() < all.len && all[number.to_u64()] is .Some(stack) { out.push(stack.clone()) }
-    }
-    out
+/// Answers false once there are too many. A few files of a pack that name each other twice could ask for billions.
+priv fn add_slots(mut out: Vec<Option<items.ItemStack>>, more: Vec<Option<items.ItemStack>>, mut run: Run) -> bool {
+    // A group of nothing takes time as well.
+    let cost = more.len() + 1
+    if cost > run.left.to_u64() { return false }
+    run.left -= cost.to_u32()
+    for slot in more { out.push(slot.clone()) }
+    true
+}
+
+/// What is in the slots that a name such as `container.*` stands for.
+priv fn stacks_in(all: [Option<items.ItemStack>], name: str) -> Vec<Option<items.ItemStack>> {
+    [all[number.to_u64()].clone() for number in command.slots_named(name) ?? [] if number.to_u64() < all.len]
 }

@@ -3,11 +3,15 @@ namespace terrain
 
 /// How one axis is filled in between samples `cell` blocks apart.
 @derive(Copy, Eq, std.Hash)
-priv struct Upscaling { linear: bool, cell: i32 }
+priv struct Upscaling { mode: UpscaleMode, cell: i32 }
+
+/// How the values between samples come about. `Spline` does not even keep those at the samples.
+@derive(Copy, Eq, std.Hash) priv enum UpscaleMode { Nearest, Linear, Cosine, Cubic, Spline }
 
 /// How one axis of an output volume maps to the samples to take along it.
 @derive(Copy)
 priv struct AxisPlan {
+    mode: UpscaleMode
     linear: bool
     sample_count: u64
     sample_min: i32
@@ -22,8 +26,9 @@ priv struct AxisPlan {
 priv fn Upscaling.plan(u: Upscaling, min: i32, size: u64, output_step: i32) -> Option<AxisPlan> {
     let step = if size == 1 { u.cell } else { output_step }
     let max = min + (size.to_i32() - 1) * step
-    if step % u.cell == 0 && min % u.cell == 0 {
-        return .Some(AxisPlan { linear: false, sample_count: size, sample_min: min, sample_step: step, offset: 0, cell: 1 })
+    let is_exact = u.mode != .Spline
+    if is_exact && step % u.cell == 0 && min % u.cell == 0 {
+        return .Some(AxisPlan { mode: .Nearest, linear: false, sample_count: size, sample_min: min, sample_step: step, offset: 0, cell: 1 })
     }
     if u.cell % step != 0 { return .None }
     let min_cell = floor_div(min, u.cell)
@@ -32,11 +37,14 @@ priv fn Upscaling.plan(u: Upscaling, min: i32, size: u64, output_step: i32) -> O
     // A single output can lie anywhere in its cell; several must fall on whole steps from its start.
     let unit = if size == 1 { 1 } else { step }
     if before % unit != 0 { return .None }
-    let after = if u.linear && max % u.cell != 0 { 1 } else { 0 }
+    let more_before = u.mode.reach_before()
+    let more_after = u.mode.reach_after()
+    if more_after > 0 && is_exact && max % u.cell == 0 { more_after -= 1 }
     .Some(AxisPlan {
-        linear: u.linear
-        sample_count: (max_cell - min_cell + 1 + after).to_u64()
-        sample_min: min_cell * u.cell
+        mode: u.mode
+        linear: u.mode == .Linear
+        sample_count: (more_before + max_cell - min_cell + 1 + more_after).to_u64()
+        sample_min: (min_cell - more_before) * u.cell
         sample_step: u.cell
         offset: (before / unit).to_u64()
         cell: (u.cell / unit).to_u64()
@@ -44,14 +52,23 @@ priv fn Upscaling.plan(u: Upscaling, min: i32, size: u64, output_step: i32) -> O
 }
 
 /// How many samples along this axis an output can depend on.
-priv fn Upscaling.reach(u: Upscaling) -> u64 { if u.linear { 2 } else { 1 } }
+priv fn Upscaling.reach(u: Upscaling) -> u64 { (u.mode.reach_before() + 1 + u.mode.reach_after()).to_u64() }
+
+priv fn UpscaleMode.reach_before(m: UpscaleMode) -> i32 { if m == .Cubic || m == .Spline { 1 } else { 0 } }
+
+priv fn UpscaleMode.reach_after(m: UpscaleMode) -> i32 {
+    match m { .Nearest => 0, .Linear | .Cosine => 1, .Cubic | .Spline => 2 }
+}
+
+/// Whether the terrain of vanilla uses this mode, for which there are faster ways.
+@inline priv fn UpscaleMode.is_plain(m: UpscaleMode) -> bool { m == .Nearest || m == .Linear }
 
 /// The two samples around an output, and how far it is from the first to the second.
 @derive(Copy)
 priv struct Between { low: u64, high: u64, part: u64, alpha: f32 }
 
 @inline(always)
-priv fn AxisPlan.between(p: AxisPlan, output: u64) -> Between {
+priv fn samples_around(p: AxisPlan, output: u64) -> Between {
     let at = output + p.offset
     let low = at / p.cell
     let part = at % p.cell
@@ -71,13 +88,17 @@ pub fn DensityGraph.upscale_volume(
             min_x: x.sample_min, min_y: y.sample_min, min_z: z.sample_min
             step_x: x.sample_step, step_y: y.sample_step, step_z: z.sample_step
         }
-        if x.cell == 1 && y.cell == 1 && z.cell == 1 {
+        if x.cell == 1 && y.cell == 1 && z.cell == 1 && x.mode != .Spline && y.mode != .Spline && z.mode != .Spline {
             g.sample_volume(mut scratch, input, mut out, volume)
             return
         }
         let buffer = scratch.take(samples.len())
         g.sample_volume(mut scratch, input, mut buffer, samples)
-        interpolate(mut scratch, buffer, samples, x, y, z, mut out, volume)
+        if x.mode.is_plain() && y.mode.is_plain() && z.mode.is_plain() {
+            interpolate(mut scratch, buffer, samples, x, y, z, mut out, volume)
+        } else {
+            blend(mut scratch, buffer, samples, x, y, z, mut out, volume)
+        }
         scratch.give(move buffer)
         return
     }
@@ -116,7 +137,7 @@ priv fn interpolate(
     let inverse_z = 1.0 / z.cell.to_f32()
     let index: u64 = 0
     for ix in 0..volume.size_x {
-        let bx = x.between(ix)
+        let bx = samples_around(x, ix)
         let low_slab = from[bx.low * slab_len..(bx.low + 1) * slab_len]
         if x.linear {
             weigh_all(mut slab, low_slab, from[bx.high * slab_len..(bx.high + 1) * slab_len], bx.alpha)
@@ -124,7 +145,7 @@ priv fn interpolate(
             let _ = std.slice.copy_from(mut slab, low_slab)
         }
         for iz in 0..volume.size_z {
-            let bz = z.between(iz)
+            let bz = samples_around(z, iz)
             let low_column = slab[bz.low * rows..(bz.low + 1) * rows]
             let high_column = slab[bz.high * rows..(bz.high + 1) * rows]
             if !z.linear {
@@ -149,7 +170,7 @@ priv fn interpolate(
 priv fn fill_between(samples: [f32], y: AxisPlan, inverse: f32, mut out: [f32]) {
     let at: u64 = 0
     while at < out.len() {
-        let b = y.between(at)
+        let b = samples_around(y, at)
         let end = std.num.min(at + y.cell - b.part, out.len())
         let low = samples[b.low]
         if y.linear {
@@ -167,11 +188,29 @@ pub fn DensityGraph.upscale_point(
     let part_x = floor_mod(x, by.0.cell)
     let part_y = floor_mod(y, by.1.cell)
     let part_z = floor_mod(z, by.2.cell)
-    if part_x == 0 && part_y == 0 && part_z == 0 { return g.sample(mut scratch, input, x, y, z) }
+    if part_x == 0 && part_y == 0 && part_z == 0 && by.0.mode != .Spline && by.1.mode != .Spline && by.2.mode != .Spline {
+        return g.sample(mut scratch, input, x, y, z)
+    }
     let samples = Volume {
         size_x: by.0.reach(), size_y: by.1.reach(), size_z: by.2.reach()
-        min_x: x - part_x, min_y: y - part_y, min_z: z - part_z
+        min_x: x - part_x - by.0.mode.reach_before() * by.0.cell
+        min_y: y - part_y - by.1.mode.reach_before() * by.1.cell
+        min_z: z - part_z - by.2.mode.reach_before() * by.2.cell
         step_x: by.0.cell, step_y: by.1.cell, step_z: by.2.cell
+    }
+    if !by.0.mode.is_plain() || !by.1.mode.is_plain() || !by.2.mode.is_plain() {
+        let values = scratch.take(samples.len())
+        g.sample_volume(mut scratch, input, mut values, samples)
+        let parts = [(by.0, part_x), (by.2, part_z), (by.1, part_y)]
+        let left = values.len()
+        for (each, part) in parts {
+            let by_part = weights(each.mode, part.to_f32() / each.cell.to_f32())
+            left = left / each.reach()
+            for i in 0..left { values[i] = weigh(by_part, values, i, left, each.reach() - 1) }
+        }
+        let value = values[0]
+        scratch.give(move values)
+        return value
     }
     let corners: [f32; 8] = [0.0; 8]
     let used = samples.len()
@@ -185,7 +224,7 @@ pub fn DensityGraph.upscale_point(
 }
 
 priv fn halve(mut corners: [f32; 8], used: u64, by: Upscaling, part: i32) -> u64 {
-    if !by.linear { return used }
+    if by.mode != .Linear { return used }
     let alpha = part.to_f32() / by.cell.to_f32()
     let half = used / 2
     for i in 0..half { corners[i] = (1.0 - alpha) * corners[i] + alpha * corners[half + i] }
