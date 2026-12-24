@@ -47,29 +47,29 @@ priv fn Game.place_on(game: Game, who: u64, number: u32) -> Option<ItemPlace> {
 priv fn Game.place_on_animal(game: Game, id: u32, number: u32) -> Option<ItemPlace> {
     if number == command.BODY_SLOT { return .Some(.Worn { id, slot: .Body }) }
     if number == command.SADDLE_SLOT { return .Some(.Worn { id, slot: .Saddle }) }
-    let me = game.mob_of(id)?
-    if number == command.CURSOR_SLOT && carries_chest(game.entities.list[me.at].kind) { return .Some(.Chest(id)) }
-    let bags = game.entities.mobs[me.slot].bags.len()
+    let there = game.entities_around(id)?
+    let entity = there.list[there.place_of(id)?]
+    let .Mob { slot: mob } = entity.what else { return .None }
+    if number == command.CURSOR_SLOT && carries_chest(entity.kind) { return .Some(.Chest(id)) }
+    let bags = there.mobs[mob].bags.len()
     if number < command.GRID_SLOT || (number - command.GRID_SLOT).to_u64() >= bags { return .None }
     .Some(.Bag { id, slot: (number - command.GRID_SLOT).to_u64() })
 }
 
 /// The slots of a player, a mob or an item on the ground that `slots` names, in whichever dimension.
-pub fn Game.places_on(mut game: Game, target: Target, slots: command.Slots) -> Vec<ItemPlace> {
-    let back = game.here
-    game.visit(target)
+pub fn Game.places_of(game: Game, target: Target, slots: command.Slots) -> Vec<ItemPlace> {
     let places: Vec<ItemPlace> = []
     for number in slots.numbers {
         let found: Option<ItemPlace> = match target {
             .Player(who) => game.place_on(who, number),
-            .Thing(id) => if game.is_mob(id) {
+            .Thing(id) => if game.thing(id) is .Some(entity) && entity.what is .Mob { .. } {
                 if game.place_on_animal(id, number) is .Some(place) {
                     places.push(place)
                     continue
                 }
                 let is_worn = number >= command.HAND_SLOT && number <= command.SADDLE_SLOT
                 if is_worn { .Some(.Missing) } else { .None }
-            } else if number == 0 && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Item(_) {
+            } else if number == 0 && game.thing(id) is .Some(entity) && entity.what is .Item(_) {
                 .Some(.Dropped(id))
             } else {
                 .None
@@ -77,7 +77,6 @@ pub fn Game.places_on(mut game: Game, target: Target, slots: command.Slots) -> V
         }
         if found is .Some(place) { places.push(place) }
     }
-    game.enter(back)
     places
 }
 
@@ -97,7 +96,18 @@ pub fn block_words(pos: world.BlockPos) -> Vec<protocol.Text> {
     [protocol.Text.literal("${pos.x}"), protocol.Text.literal("${pos.y}"), protocol.Text.literal("${pos.z}")]
 }
 
+/// What is in a slot, in whichever dimension.
 priv fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+    let .Worn { id, .. } | .Bag { id, .. } | .Chest(id) = place else { return game.stack_here(place) }
+    let back = game.here
+    game.visit(.Thing(id))
+    let stack = game.stack_here(place)
+    game.enter(back)
+    stack
+}
+
+/// What is in a slot. Finds those of animals only in the game's dimension.
+pub fn Game.stack_here(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
     match place {
         .Carried { who, slot } => game.players[who].inventory[slot].clone(),
         .Ender { who, slot } => game.players[who].ender_chest[slot].clone(),
@@ -115,16 +125,15 @@ priv fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStac
     }
 }
 
-/// `stack_at` for the slots of an animal, in whichever dimension it is.
-priv fn Game.stack_on_animal(mut game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
-    let back = game.here
-    game.visit(.Thing(id))
-    defer game.enter(back)
-    let mob = game.mob_of(id)?.slot
+priv fn Game.stack_on_animal(game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
+    let there = game.entities_around(id)?
+    let entity = there.list[there.place_of(id)?]
+    let .Mob { slot: mob } = entity.what else { return .None }
+    let animal: view Mob = there.mobs[mob]
     match place {
-        .Worn { slot, .. } => game.entities.mobs[mob].gear.copy_of(slot),
-        .Chest(_) if game.entities.mobs[mob].pet.steed.chested => .Some(items.ItemStack.new(gamedata.item.CHEST)),
-        .Bag { slot, .. } => game.entities.mobs[mob].bags[slot].clone(),
+        .Worn { slot, .. } => animal.gear.copy_of(slot),
+        .Chest(_) if animal.pet.steed.chested => .Some(items.ItemStack.new(gamedata.item.CHEST)),
+        .Bag { slot, .. } => animal.bags[slot].clone(),
         _ => .None,
     }
 }
@@ -217,7 +226,7 @@ priv fn Game.stacks_from(
     if stage.has("sourcePos") {
         places = game.places_in(game.loaded_block(source, stage, "sourcePos")?, slots, "source")?
     } else {
-        for each in game.any_targets(source, stage, "source")? { places.append_move(game.places_on(each, slots)) }
+        for each in game.any_targets(source, stage, "source")? { places.append_move(game.places_of(each, slots)) }
     }
     if places.is_empty() { fail Refusal.new("commands.item.source.no_such_slot", [protocol.Text.literal(slots.name)]) }
     [game.stack_at(place) for place in places]
@@ -227,6 +236,7 @@ priv fn Game.stacks_from(
 /// first one, and `override` empties the slots that are left.
 pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
     let how = stage.words[1].clone()
+    let modifier = modifier_in(game.runs.library.loot, stage)?
     let given: Option<items.ItemStack> = .None
     if stage.find("item") is .Some(value) && value is .Stack(one) {
         let count = stage.whole("count") ?? 1
@@ -246,12 +256,13 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
         pos = .Some(at)
         targets.push((.None, game.places_in(at, slots, "target")?))
     } else {
-        for each in game.any_targets(source, stage, "targets")? { targets.push((.Some(each), game.places_on(each, slots))) }
+        for each in game.any_targets(source, stage, "targets")? { targets.push((.Some(each), game.places_of(each, slots))) }
     }
     let stacks: Vec<Option<items.ItemStack>> = if given is .Some(one) {
         [if one.item == gamedata.item.AIR { .None } else { .Some(one.clone()) }]
     } else {
-        game.stacks_from(source, stage)?
+        let found = if how == "modify" { [] } else { game.stacks_from(source, stage)? }
+        if modifier is .Some(change) { [game.modified(source, change, one) for one in found] } else { found }
     }
     if targets.all({ each => each.1.is_empty() }) {
         fail Refusal.new("commands.item.target.no_such_slot", [protocol.Text.literal(slots.name)])
@@ -262,7 +273,13 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
         let count: u64 = 0
         for i in 0..places.len() {
             if i >= stacks.len() && how == "replace" { break }
-            let stack: Option<items.ItemStack> = if i < stacks.len() || how == "fill" { stacks[i % stacks.len()].clone() } else { .None }
+            let stack: Option<items.ItemStack> = if modifier is .Some(change) && how == "modify" {
+                game.modified(source, change, game.stack_at(places[i]))
+            } else if i < stacks.len() || how == "fill" {
+                stacks[i % stacks.len()].clone()
+            } else {
+                .None
+            }
             if game.put_at(places[i], stack) { count += 1 }
         }
         total += count
@@ -276,19 +293,20 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
     }
     game.counted(total)
     let known = if given is .Some(_) { ".known_item" } else { "" }
+    let done = if how == "modify" { "modify" } else { "replace" }
     let words: Vec<protocol.Text> = [protocol.Text.literal("$total")]
     let what: Vec<protocol.Text> = if given is .Some(one) { [item_text(one)] } else { [] }
     if pos is .Some(at) {
         words.append_move(block_words(at))
         words.append_move(what)
-        game.report(source, protocol.Text.translated("commands.item.block.replace.success$known", words))
+        game.report(source, protocol.Text.translated("commands.item.block.$done.success$known", words))
         return
     }
     // Of several entities vanilla tells the number, but not that of their slots.
     if changed.len() > 1 { words.clear() }
     words.push(game.target_or_count(changed))
     words.append_move(what)
-    let key = single_or_multiple("commands.item.entity.replace.success", changed.len())
+    let key = single_or_multiple("commands.item.entity.$done.success", changed.len())
     game.report(source, protocol.Text.translated("$key$known", words))
 }
 
@@ -297,7 +315,7 @@ pub fn Game.item_places(mut game: Game, source: Source, stage: command.Stage) ->
     let slots = named_slots(stage, "slots")
     if stage.has("sourcePos") { return game.places_in(game.loaded_block(source, stage, "sourcePos")?, slots, "source")? }
     let places: Vec<ItemPlace> = []
-    for each in game.any_targets(source, stage, "entities")? { places.append_move(game.places_on(each, slots)) }
+    for each in game.any_targets(source, stage, "entities")? { places.append_move(game.places_of(each, slots)) }
     places
 }
 

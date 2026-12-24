@@ -1,0 +1,226 @@
+/// Loot tables: pools of entries that are picked at random.
+namespace drops
+
+pub struct Table { pools: Vec<Pool>, modifiers: Vec<Modifier> }
+
+pub struct Pool {
+    entries: Vec<Entry>
+    rule: Option<Rule>
+    modifiers: Vec<Modifier>
+    rolls: Number
+    /// More rolls for each point of luck.
+    bonus: Number
+}
+
+pub struct Entry { rule: Option<Rule>, what: Choice }
+
+pub enum Choice {
+    /// The first of them that may be picked.
+    Alternatives(Vec<Entry>)
+    /// All up to the first that may not be picked.
+    Sequence(Vec<Entry>)
+    Group(Vec<Entry>)
+    /// Each of these is an entry of its own.
+    Each { items: Vec<u16>, weight: Weight, modifiers: Vec<Modifier> }
+    One { gift: Gift, weight: Weight, modifiers: Vec<Modifier> }
+}
+
+@derive(Copy)
+pub struct Weight { weight: i64, quality: i64 }
+
+pub enum Gift {
+    Nothing
+    Items(Vec<u16>)
+    /// Another table, by name.
+    Table(str)
+    Inline(Box<Table>)
+    /// What only code knows.
+    Special(str)
+    Slots(SlotSource)
+}
+
+/// An entry that may be picked now.
+priv struct Candidate { weight: i64, gift: Gift, modifiers: Vec<Modifier> }
+
+pub fn read_table(tag: nbt.Tag) -> Table fails { predicates.Malformed } {
+    let fields = predicates.read_compound(tag, "a loot table")?
+    let table = Table { pools: [], modifiers: read_modifiers_in(fields, "modifier")? }
+    let .Some(pools) = fields.get_view("pools") else { return table }
+    for one in predicates.read_list(pools, "pools")? {
+        let pool = predicates.read_compound(one, "a pool")?
+        table.pools.push(Pool {
+            entries: read_entries_of(need(pool, "entries")?)?
+            rule: read_own_rule(pool)?
+            modifiers: read_modifiers_in(pool, "modifier")?
+            rolls: read_whole(need(pool, "rolls")?)?
+            bonus: match pool.get_view("bonus_rolls") { .Some(bonus) => read_fraction(bonus)?, .None => .Constant(0.0) }
+        })
+    }
+    table
+}
+
+priv fn read_entries_of(tag: nbt.Tag) -> Vec<Entry> fails { predicates.Malformed } {
+    let entries: Vec<Entry> = []
+    for one in predicates.read_list(tag, "entries")? {
+        let fields = predicates.read_compound(one, "an entry")?
+        entries.push(Entry { rule: read_own_rule(fields)?, what: read_choice(fields)? })
+    }
+    entries
+}
+
+priv fn read_choice(fields: nbt.Compound) -> Choice fails { predicates.Malformed } {
+    let name = kind_of(fields, "an entry")?
+    match name {
+        "alternatives" => return .Alternatives(read_entries_of(need(fields, "children")?)?)
+        "sequence" => return .Sequence(read_entries_of(need(fields, "children")?)?)
+        "group" => return .Group(read_entries_of(need(fields, "children")?)?)
+        _ => ()
+    }
+    let weight = Weight { weight: whole_in(fields, "weight", .Some(1))?, quality: whole_in(fields, "quality", .Some(0))? }
+    let modifiers = read_modifiers_in(fields, "modifier")?
+    let gift: Gift = match name {
+        "empty" => .Nothing
+        "item" => .Items([predicates.read_entry(need(fields, "name")?, gamedata.registry.ITEM)?])
+        "tag" => {
+            let all = predicates.read_entries(need(fields, "items")?, gamedata.registry.ITEM)?.ids()
+            if flag_in(fields, "expand", false)? { return .Each { items: all, weight, modifiers } }
+            .Items(all)
+        }
+        "loot_table" => match need(fields, "value")? {
+            .String(other) => .Table(predicates.full_name(other))
+            inline => .Inline(Box.new(read_table(inline)?))
+        }
+        "dynamic" => .Special(predicates.full_name(predicates.read_str(need(fields, "name")?, "name")?))
+        "slots" => .Slots(read_slot_source(need(fields, "slot_source")?)?)
+        _ => fail predicates.malformed("there is no entry of the type $name")
+    }
+    .One { gift, weight, modifiers }
+}
+
+/// Rolls the table called `name`, or the game's own if no pack has it. `.None` if there is no such table.
+pub fn Library.roll<W: World>(
+    library: Library, name: str, game: W, event: Event, mut run: Run,
+) -> Option<Vec<items.ItemStack>> {
+    let .Some(table) = library.tables.get_view(name) else { return game.roll_own(name, event, mut run.random) }
+    if !enter(mut run, "table", name) { return .Some([]) }
+    let found = table.roll(library, game, event, mut run)
+    leave(mut run)
+    .Some(found)
+}
+
+pub fn Table.roll<W: World>(table: Table, library: Library, game: W, event: Event, mut run: Run) -> Vec<items.ItemStack> {
+    let out: Vec<items.ItemStack> = []
+    for pool in table.pools {
+        if !may(pool.rule, library, game, event, mut run) { continue }
+        let picked: Vec<items.ItemStack> = []
+        let more = (pool.bonus.fraction(library, game, event, mut run) * event.luck).floor()
+        let rolls = pool.rolls.whole(library, game, event, mut run).to_i64() + std.num.clamp(more, -1e9, 1e9).to_i64()
+        for _i: i64 in 0..rolls {
+            if run.left == 0 { break }
+            run.left -= 1
+            pool.pick(mut picked, library, game, event, mut run)
+        }
+        out.append_move(modified(picked, pool.modifiers, library, game, event, mut run))
+    }
+    modified(out, table.modifiers, library, game, event, mut run)
+}
+
+/// Changes each stack, and splits what then no longer fits in a slot.
+priv fn modified<W: World>(
+    stacks: Vec<items.ItemStack>, modifiers: [Modifier], library: Library, game: W, event: Event, mut run: Run,
+) -> Vec<items.ItemStack> {
+    if modifiers.is_empty() { return stacks.clone() }
+    let out: Vec<items.ItemStack> = []
+    for stack in stacks {
+        let batch = Batch.of(stack)
+        apply_all(modifiers, mut batch, library, game, event, mut run)
+        split(batch, mut out, mut run)
+    }
+    out
+}
+
+priv fn Pool.pick<W: World>(
+    pool: Pool, mut out: Vec<items.ItemStack>, library: Library, game: W, event: Event, mut run: Run,
+) {
+    let candidates: Vec<Candidate> = []
+    let total: u64 = 0
+    for entry in pool.entries {
+        for each in expand(entry, library, game, event, mut run) {
+            if each.weight <= 0 { continue }
+            total += each.weight.to_u64()
+            candidates.push(each.clone())
+        }
+    }
+    if candidates.is_empty() { return }
+    let at = if candidates.len() == 1 { 0u64 } else { run.random.below(total) }
+    for each in candidates {
+        if at < each.weight.to_u64() {
+            give(each, mut out, library, game, event, mut run)
+            return
+        }
+        at -= each.weight.to_u64()
+    }
+}
+
+/// What may be picked of an entry. Empty if its condition does not hold.
+priv fn expand<W: World>(entry: Entry, library: Library, game: W, event: Event, mut run: Run) -> Vec<Candidate> {
+    let found: Vec<Candidate> = []
+    let _ = entry.collect(mut found, library, game, event, mut run)
+    found
+}
+
+/// Adds what may be picked, and answers whether the entry could be.
+priv fn Entry.collect<W: World>(
+    entry: Entry, mut found: Vec<Candidate>, library: Library, game: W, event: Event, mut run: Run,
+) -> bool {
+    if !may(entry.rule, library, game, event, mut run) { return false }
+    match entry.what {
+        .Alternatives(children) => {
+            for child in children { if child.collect(mut found, library, game, event, mut run) { return true } }
+            false
+        }
+        .Sequence(children) => {
+            for child in children { if !child.collect(mut found, library, game, event, mut run) { return false } }
+            true
+        }
+        .Group(children) => {
+            for child in children { let _ = child.collect(mut found, library, game, event, mut run) }
+            true
+        }
+        .Each { items: ids, weight, modifiers } => {
+            for id in ids {
+                found.push(Candidate { weight: weight.at(event.luck), gift: .Items([id]), modifiers: modifiers.clone() })
+            }
+            true
+        }
+        .One { gift, weight, modifiers } => {
+            found.push(Candidate { weight: weight.at(event.luck), gift: gift.clone(), modifiers: modifiers.clone() })
+            true
+        }
+    }
+}
+
+priv fn Weight.at(weight: Weight, luck: f32) -> i64 {
+    std.num.clamp((weight.weight.to_f32() + weight.quality.to_f32() * luck).floor(), 0.0, 2e9).to_i64()
+}
+
+priv fn give<W: World>(
+    candidate: Candidate, mut out: Vec<items.ItemStack>, library: Library, game: W, event: Event, mut run: Run,
+) {
+    let stacks: Vec<items.ItemStack> = match candidate.gift {
+        .Nothing => []
+        .Items(ids) => [items.ItemStack.new(gamedata.Item { id }) for id in ids if id != gamedata.item.AIR.id]
+        .Table(name) => library.roll(name, game, event, mut run) ?? []
+        .Inline(table) => {
+            // The depth of tables in one another counts, too.
+            if !enter(mut run, "inline table", "${run.open.len()}") { return }
+            let found = table.view().roll(library, game, event, mut run)
+            leave(mut run)
+            found
+        }
+        .Special(name) => game.special(name, event)
+        .Slots(source) => source.stacks(library, game, event, mut run)
+    }
+    out.append_move(modified(stacks, candidate.modifiers, library, game, event, mut run))
+}
+
