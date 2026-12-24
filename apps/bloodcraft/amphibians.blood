@@ -1,0 +1,177 @@
+/// Animals that swim smoothly and walk on land, on one path through both.
+namespace bloodcraft
+
+/// How such a kind moves itself, as shares of its usual speed.
+@derive(Copy)
+priv struct Stroke { in_water: f64, on_land: f64 }
+
+priv const AXOLOTL_STROKE: Stroke = Stroke { in_water: 0.1, on_land: 0.5 }
+
+/// How far it turns in a tick, to the sides and up or down, and how steeply it swims.
+priv const SWERVES_BY: f32 = 10.0
+priv const DIPS_BY: f32 = 5.0
+priv const STEEPEST_DIVE: f32 = 85.0
+/// It walks at full speed only if no more than this is left to turn, and stops for the second.
+priv const TURNS_WALKING: f32 = 10.0
+priv const TURNS_STANDING: f32 = 60.0
+/// How much of its speed is left after a tick in water.
+priv const GLIDES: f64 = 0.9
+
+/// Where it looks for a place to swim to: farther and farther out, as long as that is still in the water.
+priv const SWIM_TIERS: [(i32, i32); 6] = [(1, 1), (3, 3), (5, 5), (6, 5), (7, 7), (10, 7)]
+/// How far it looks for water, and how many looks lie between two times.
+priv const WATER_WITHIN: i32 = 6
+priv const WATER_LOOKS: u32 = 20
+/// Looks for which it stays where it is when it found no way.
+priv const WAITS_FOR: u64 = 10
+
+pub fn is_amphibian(kind: gamedata.EntityType) -> bool { is_axolotl(kind) }
+
+/// Turns towards the next stop of its path and sets how hard it pushes itself on.
+pub fn Game.steer_amphibian(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let is_going = game.entities.mobs[me.slot].legs.heading is .To && !game.entities.mobs[me.slot].legs.has_arrived()
+    game.entities.mobs[me.slot].legs.heading = .Wait
+    game.entities.mobs[me.slot].legs.stand()
+    if !is_going {
+        game.entities.mobs[me.slot].legs.set_speed(0.0)
+        game.entities.list[me.at].rotation.pitch = turned_towards(rotation.pitch, 0.0, DIPS_BY)
+        return
+    }
+    let way = physics.subtract(game.entities.mobs[me.slot].legs.wanted, body.position)
+    if physics.length_squared(way) < 0.00000025 { return }
+    let course = yaw_of(way)
+    let yaw = turned_towards(rotation.yaw, course, SWERVES_BY)
+    game.entities.list[me.at].rotation.yaw = yaw
+    game.entities.list[me.at].head_yaw = yaw
+    game.entities.mobs[me.slot].legs.chest = yaw
+    let stroke = AXOLOTL_STROKE
+    let is_dry = depth.water == 0.0
+    let pace = game.entities.mobs[me.slot].legs.pace
+    let speed = (if is_dry { pace_on_land(pace) } else { pace }) * game.walking_speed(me)
+    if is_dry {
+        let left = std.f32.clamp((wrapped(course - yaw).abs() - TURNS_WALKING) / (TURNS_STANDING - TURNS_WALKING), 0.0, 1.0)
+        game.entities.mobs[me.slot].legs.set_speed(speed * stroke.on_land * (1.0 - left.to_f64()))
+        return
+    }
+    let climb = -(way.y.atan2((way.x * way.x + way.z * way.z).sqrt()) * 180.0 / std.f64.PI).to_f32()
+    let pitch = turned_towards(rotation.pitch, std.f32.clamp(climb, -STEEPEST_DIVE, STEEPEST_DIVE), DIPS_BY)
+    game.entities.list[me.at].rotation.pitch = pitch
+    game.entities.mobs[me.slot].legs.speed = speed * stroke.in_water
+    game.entities.mobs[me.slot].legs.forward = radians(pitch).cos() * speed
+    game.entities.mobs[me.slot].legs.rise = -radians(pitch).sin() * speed
+}
+
+/// A tick in the water, which carries it.
+pub fn Game.swim_as_amphibian(mut game: Game, me: Me) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let start = body.position
+    let yaw = radians(rotation.yaw)
+    let Legs { speed, forward, rise, .. } = game.entities.mobs[me.slot].legs
+    let push = world.Vec3 { x: -yaw.sin() * forward * 0.98, y: rise, z: yaw.cos() * forward * 0.98 }
+    if physics.length_squared(push) > 1.0 { push = physics.normalize(push) }
+    body.velocity = physics.add(body.velocity, physics.scale(push, speed))
+    game.move_body(me.at, mut body)
+    body.velocity = physics.scale(body.velocity, GLIDES)
+    game.entities.list[me.at].body = body
+    game.entities.mobs[me.slot].legs.wants_jump = false
+    game.turn_chest(me, physics.subtract(body.position, start))
+}
+
+/// Whether it has the time to go somewhere, and a place to go to: anywhere in water, and on land another place
+/// on land. Unlike most animals, it never stands still for long.
+pub fn Game.wants_to_paddle(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    if !game.has_arrived(me) || game.entities.mobs[me.slot].mind.parent is .Some(_) { return false }
+    let rests = game.entities.mobs[me.slot].gills.rests
+    if rests > 0 {
+        game.entities.mobs[me.slot].gills.rests = rests - 1
+        return false
+    }
+    let place = if depth.water > 0.0 { game.place_to_swim(me) } else { game.random_place(me, 10, 7) }
+    let .Some(pos) = place else { return false }
+    game.entities.mobs[me.slot].mind.wish = pos
+    true
+}
+
+/// Sets out for the place that it chose, or stays for a while if there is no way.
+pub fn Game.paddle_off(mut game: Game, me: Me, pace: f64) {
+    if !game.go_to(me, game.entities.mobs[me.slot].mind.wish, 0, pace) {
+        game.entities.mobs[me.slot].gills.rests = game.entities.random.below(2 * WAITS_FOR).to_u32()
+    }
+}
+
+/// A place in the water around, as far away in one direction as the water goes.
+priv fn Game.place_to_swim(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let start = game.entities.list[me.at].body.position
+    let (side, up) = SWIM_TIERS[0]
+    let first = game.wet_place(start.block(), side, up)?
+    let way = physics.subtract(middle_of(first), start)
+    if physics.length_squared(way) < physics.EPSILON { return .Some(first) }
+    way = physics.normalize(way)
+    let found = first
+    for (side, up) in SWIM_TIERS {
+        if side == 1 { continue }
+        let ahead = world.Vec3 { x: way.x * side.to_f64(), y: way.y * up.to_f64(), z: way.z * side.to_f64() }
+        let pos = physics.add(start, ahead).block()
+        if physics.fluid_at(game.chunks, pos) is .None { break }
+        found = pos
+    }
+    .Some(found)
+}
+
+/// The first place in the water that it thinks of.
+priv fn Game.wet_place(mut game: Game, feet: world.BlockPos, side: i32, up: i32) -> Option<world.BlockPos> {
+    for _ in 0..10 {
+        let pos = world.BlockPos {
+            x: feet.x + game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side
+            y: feet.y + game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up
+            z: feet.z + game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side
+        }
+        if pos != feet && physics.fluid_at(game.chunks, pos) is .Some(fluid) && !fluid.is_lava { return .Some(pos) }
+    }
+    .None
+}
+
+/// Whether it is out of the water, and knows where some is.
+pub fn Game.wants_pool(mut game: Game, me: Me) -> bool {
+    let feet = game.entities.list[me.at].body.position.block()
+    if game.is_pool(feet) || game.entities.mobs[me.slot].target is .Some(_) || !game.has_arrived(me) { return false }
+    let wait = game.entities.mobs[me.slot].gills.water_wait
+    if wait > 0 {
+        game.entities.mobs[me.slot].gills.water_wait = wait - 1
+        return false
+    }
+    game.entities.mobs[me.slot].gills.water_wait = WATER_LOOKS
+    let .Some(pos) = game.pool_near(feet) else { return false }
+    game.entities.mobs[me.slot].mind.wish = pos
+    true
+}
+
+/// The nearest still water with air above it, or else any that is not right here.
+priv fn Game.pool_near(game: Game, feet: world.BlockPos) -> Option<world.BlockPos> {
+    let (nearest, nearest_covered) = (std.i32.MAX, std.i32.MAX)
+    let (found, covered): (Option<world.BlockPos>, Option<world.BlockPos>) = (.None, .None)
+    for y in -WATER_WITHIN..WATER_WITHIN + 1 {
+        for x in -WATER_WITHIN..WATER_WITHIN + 1 {
+            for z in -WATER_WITHIN..WATER_WITHIN + 1 {
+                let far = x.abs() + y.abs() + z.abs()
+                if x == 0 && z == 0 || far >= nearest { continue }
+                let pos = world.BlockPos { x: feet.x + x, y: feet.y + y, z: feet.z + z }
+                if !game.is_pool(pos) { continue }
+                if (game.chunks.block(pos.neighbor(.Up)) ?? world.AIR).is_air() {
+                    nearest = far
+                    found = .Some(pos)
+                } else if far > 1 && far < nearest_covered {
+                    nearest_covered = far
+                    covered = .Some(pos)
+                }
+            }
+        }
+    }
+    if found is .Some(_) { found } else { covered }
+}
+
+/// Whether this is a block of water that does not flow.
+priv fn Game.is_pool(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos) == .Some(gamedata.state.WATER)
+}

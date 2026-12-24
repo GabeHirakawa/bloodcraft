@@ -1,0 +1,213 @@
+/// Axolotls: how they hunt in the water, play dead, thank whoever helps them, and dry out on land.
+namespace bloodcraft
+
+/// What an axolotl keeps between ticks.
+@derive(Copy)
+pub struct Gills {
+    /// Ticks for which it still plays dead.
+    pub feigns: u32
+    /// Ticks for which it leaves small animals alone. Its enemies it always attacks.
+    pub sated: u32
+    /// Looks for which it stays where it is.
+    rests: u32
+    /// Looks until it searches for water again.
+    water_wait: u32
+}
+
+/// Ticks for which it can be out of the water, and how many of them a splash gives back.
+priv const AXOLOTL_AIR: i32 = 6000
+priv const SPLASH_AIR: i32 = 1800
+priv const DRY_DAMAGE: f32 = 2.0
+/// Ticks for which it plays dead, and for which it has had enough after a hunt.
+priv const FEIGNS_FOR: u32 = 200
+priv const SATED_FOR: u32 = 2400
+/// How far it sees prey.
+priv const STALKS_WITHIN: f64 = 8.0
+/// Looks without getting anywhere near its prey after which it gives up.
+priv const LOSES_HOPE_AFTER: u32 = 100
+/// How near a player has to be for its thanks, how much longer each time they last, and how long at most.
+priv const THANKS_WITHIN: f64 = 20.0
+priv const THANKS_LAST: i32 = 100
+priv const MOST_THANKS: i32 = 2400
+/// One in so many young ones is blue.
+priv const RARELY_BLUE: u64 = 1200
+
+priv const FEIGNING_MEMORY: str = "minecraft:play_dead_ticks"
+priv const SATED_MEMORY: str = "minecraft:has_hunting_cooldown"
+
+pub fn Gills.new() -> Gills { Gills { feigns: 0, sated: 0, rests: 0, water_wait: 0 } }
+
+pub fn is_axolotl(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.AXOLOTL }
+
+pub fn axolotl_goals() -> Vec<Goal> {
+    [
+        Goal { rank: 0, kind: .PlayDead },
+        Goal { rank: 1, kind: .Breed { pace: 0.2 } },
+        Goal { rank: 2, kind: .Melee { pace: 0.6, stubborn: true } },
+        Goal { rank: 3, kind: .Tempt { pace: 0.5, shy: false } },
+        Goal { rank: 4, kind: .FollowParent { pace: 0.6 } },
+        Goal { rank: 5, kind: .SeekPool { pace: 0.15 } },
+        Goal { rank: 6, kind: .Paddle { pace: 0.5 } },
+        Goal { rank: 7, kind: .WatchPlayer { range: 6.0 } },
+    ]
+}
+
+/// On land it crawls, whatever it is about.
+pub fn pace_on_land(pace: f64) -> f64 { std.f64.min(pace, 0.15) }
+
+pub fn Gills.add_fields(gills: Gills, mut out: nbt.Compound) {
+    let memories = nbt.Compound.new()
+    if gills.feigns > 0 {
+        let memory = nbt.Compound.new()
+        memory.insert("value", .Int(gills.feigns.to_i32()))
+        memories.insert(FEIGNING_MEMORY.clone(), .Compound(memory))
+    }
+    if gills.sated > 0 {
+        let memory = nbt.Compound.new()
+        memory.insert("value", nbt.Tag.from_bool(true))
+        memory.insert("ttl", .Long(gills.sated.to_i64()))
+        memories.insert(SATED_MEMORY.clone(), .Compound(memory))
+    }
+    let brain = nbt.Compound.new()
+    brain.insert("memories", .Compound(memories))
+    out.insert("Brain", .Compound(brain))
+}
+
+/// Reads what `Gills.add_fields` wrote, and its breath, which lasts longer than that of other animals.
+pub fn Mob.restore_axolotl(mut mob: Mob, saved: nbt.Compound) {
+    mob.gills = Gills.new()
+    mob.life.air = (saved_number(saved, "Air", -20.0, AXOLOTL_AIR.to_f64()) ?? AXOLOTL_AIR.to_f64()).to_i32()
+    let .Some(brain) = saved.get_compound_view("Brain") else { return }
+    let .Some(memories) = brain.get_compound_view("memories") else { return }
+    if memories.get_compound_view(FEIGNING_MEMORY) is .Some(memory) {
+        mob.gills.feigns = (saved_number(memory, "value", 0.0, FEIGNS_FOR.to_f64()) ?? 0.0).to_u32()
+    }
+    if memories.get_compound_view(SATED_MEMORY) is .Some(memory) {
+        mob.gills.sated = (saved_number(memory, "ttl", 0.0, 1.0e9) ?? 0.0).to_u32()
+    }
+}
+
+/// Prepares a new one.
+pub fn Mob.raise_axolotl(mut mob: Mob) { mob.life.air = AXOLOTL_AIR }
+
+/// Settles the color of a young one, which stays for good.
+pub fn Game.color_axolotl(mut game: Game, child: Me, me: Me, partner: Me) {
+    let look = if game.entities.random.below(RARELY_BLUE) == 0 {
+        std.arena.Ordinal.index(items.AxolotlVariant.Blue).to_u32()
+    } else if game.entities.random.below(2) == 0 {
+        game.entities.mobs[me.slot].fish.look
+    } else {
+        game.entities.mobs[partner.slot].fish.look
+    }
+    game.entities.mobs[child.slot].fish.look = look
+    game.entities.mobs[child.slot].persistent = true
+}
+
+/// Dries out a little, or takes in all the water that it can. Answers whether that hurts it.
+pub fn Game.dry_out(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    if game.entities.mobs[me.slot].is_still { return false }
+    if depth.water > 0.0 || game.is_rained_on(game.entities.list[me.at].body) {
+        game.entities.mobs[me.slot].life.air = AXOLOTL_AIR
+        return false
+    }
+    game.entities.mobs[me.slot].life.breathe(true)
+}
+
+/// What a splash of water does for an axolotl.
+pub fn Mob.rehydrate(mut mob: Mob) { mob.life.air = std.num.min(mob.life.air + SPLASH_AIR, AXOLOTL_AIR) }
+
+/// Counts how long it plays dead, and until it hunts again.
+pub fn Game.tick_axolotl(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].gills.sated = std.u32.saturating_sub(game.entities.mobs[me.slot].gills.sated, 1)
+    let left = game.entities.mobs[me.slot].gills.feigns
+    if left == 0 { return }
+    game.entities.mobs[me.slot].gills.feigns = left - 1
+    if left == 1 { game.entities.mobs[me.slot].hurt_by = .None }
+}
+
+/// Whether this is an axolotl that plays dead. Nobody fights those.
+pub fn Game.feigns_death(game: Game, id: u32) -> bool {
+    game.mob_of(id) is .Some(me) && game.entities.mobs[me.slot].gills.feigns > 0
+}
+
+/// May have an axolotl play dead when somebody is about to hurt it, the more likely the harder.
+pub fn Game.may_play_dead(mut game: Game, me: Me, damage: Damage) {
+    let Mob { life, is_still, gills, mind, .. } = game.entities.mobs[me.slot]
+    if is_still || gills.feigns > 0 || mind.partner is .Some(_) || damage.cause is .None && damage.direct is .None { return }
+    if game.entities.random.below(3) != 0 { return }
+    let is_hard = game.entities.random.below(3).to_f32() < damage.amount
+    if !is_hard && life.health / life.most_health >= 0.5 || damage.amount >= life.health { return }
+    if game.entities.list[me.at].body.depth(game.chunks, 0.0).water == 0.0 { return }
+    game.entities.mobs[me.slot].gills.feigns = FEIGNS_FOR
+    // That ends its hunt for now.
+    if game.entities.mobs[me.slot].target is .Some(_) { game.entities.mobs[me.slot].gills.sated = SATED_FOR }
+    let cure = items.Effect { id: gamedata.effect.REGENERATION, amplifier: 0, ticks: FEIGNS_FOR.to_i32() }
+    let _ = game.add_effect(.Mob(me), cure)
+}
+
+/// Goes on with its hunt, or looks for something in the water to attack.
+pub fn Game.choose_water_prey(mut game: Game, me: Me) {
+    let is_courting = game.entities.mobs[me.slot].mind.partner is .Some(_)
+    if game.entities.mobs[me.slot].target is .Some(id) {
+        if is_courting || !game.is_fair_game(id) || !game.gets_near(me, id) { game.leave_prey(me, id) }
+        return
+    }
+    if is_courting || game.entities.mobs[me.slot].gills.feigns > 0 || game.entities.random.below(10) != 0 { return }
+    let body = game.entities.list[me.at].body
+    let around = world.Vec3 { x: STALKS_WITHIN, y: STALKS_WITHIN, z: STALKS_WITHIN }
+    let nearest = STALKS_WITHIN * STALKS_WITHIN
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(body.bounds(), around)) {
+        let Entity { id, kind, body: theirs, .. } = game.entities.list[at]
+        let is_enemy = gamedata.entity_tag.AXOLOTL_ALWAYS_HOSTILES.contains(kind.id)
+        let is_food = gamedata.entity_tag.AXOLOTL_HUNT_TARGETS.contains(kind.id)
+            && game.entities.mobs[me.slot].gills.sated == 0
+        if !is_enemy && !is_food { continue }
+        let gap = physics.distance_squared(theirs.position, body.position)
+        if gap > nearest || theirs.depth(game.chunks, 0.0).water == 0.0 { continue }
+        if !(game.being(id) is .Some(being) && game.sees_being(me, being)) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    if found is .Some(id) { game.pick_quarrel(me, id, .Prey) }
+}
+
+/// Whether there is still hope to catch its prey.
+priv fn Game.gets_near(mut game: Game, me: Me, id: u32) -> bool {
+    let .Some(being) = game.being(id) else { return false }
+    if !game.has_arrived(me) || game.can_strike(me, being) {
+        game.entities.mobs[me.slot].mind.unseen = 0
+        return true
+    }
+    game.entities.mobs[me.slot].mind.unseen += 1
+    game.entities.mobs[me.slot].mind.unseen <= LOSES_HOPE_AFTER
+}
+
+/// Ends a hunt. If a player killed the prey, that player gets better for it.
+priv fn Game.leave_prey(mut game: Game, me: Me, prey: u32) {
+    game.end_quarrel(me)
+    game.entities.mobs[me.slot].gills.sated = SATED_FOR
+    let .Some(at) = game.entities.find(prey) else { return }
+    let .Some(it) = game.mob_at(at) else { return }
+    let Mob { life, harm, hurt_by, .. } = game.entities.mobs[it.slot]
+    let (.Some((killer, hit_at)), .Some((_, harmed_at))) = (hurt_by, harm) else { return }
+    if !life.is_dead() || hit_at != harmed_at { return }
+    let .Some(who) = game.find_player(killer) else { return }
+    let around = physics.inflated(
+        game.entities.list[me.at].body.bounds(), world.Vec3 { x: THANKS_WITHIN, y: THANKS_WITHIN, z: THANKS_WITHIN },
+    )
+    if physics.overlaps(around, game.players[who].bounds()) { game.thank(me, who) }
+}
+
+/// Heals a player for a while, longer with every kill, and takes the curse of the guardians from them.
+priv fn Game.thank(mut game: Game, me: Me, who: u64) {
+    let now = game.players[who].vitals.effects.find(gamedata.effect.REGENERATION)
+    let left: i32 = if now is .Some(effect) { effect.ticks } else { 0 }
+    // Below zero it lasts forever.
+    if left >= 0 && left < MOST_THANKS {
+        let ticks = std.num.min(THANKS_LAST + left, MOST_THANKS)
+        let _ = game.add_effect(.Player(who), items.Effect { id: gamedata.effect.REGENERATION, amplifier: 0, ticks })
+        game.note_effects(who, .Some(game.entities.list[me.at].id))
+    }
+    let _ = game.end_effect(.Player(who), gamedata.effect.MINING_FATIGUE)
+}
