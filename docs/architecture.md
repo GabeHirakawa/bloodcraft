@@ -128,6 +128,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 
 - `WorldgenData.from_server_jar` finds the files in the jar's bytes. Then make one `WorldGenerator`
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- Files of data packs go into the same `WorldgenData`, before the generators are made. One that cannot be
+  used gives way to the game's own file, and `WorldGenerator.problems` says why. Without packs, a broken file fails.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed. A world remembers its seed and whether it is
   flat, so the server refuses to mix the two.
@@ -505,7 +507,9 @@ are. `Me` holds both places for the length of a tick.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
   `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
   Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
-- `fish.blood` has the looks of fish, and how they and tadpoles get into buckets and out again
+- `fish.blood` has the looks of fish and axolotls, and how they and tadpoles get into buckets and out again
+- `axolotls.blood` has how axolotls hunt, play dead, thank players and dry out (`Mob.gills`), as goals of the usual engine
+- `amphibians.blood` moves animals that swim smoothly and also walk, along one path through water and over land
 - `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
   (`Mob.fins`). A worker looks for the wreck or ruin that a fed one leads to, for one dolphin at a time.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
@@ -743,7 +747,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Lightning | `lightning.blood` | `What.Bolt` in the entities; `Game.tick_thunder` in step 2 after the blocks |
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
-| Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, structures and features once at the start, as vanilla does, for commands and jigsaw blocks only |
+| Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
