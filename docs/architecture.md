@@ -16,6 +16,7 @@ A package may depend only on packages above it in this table.
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/maps` | The maps that players draw: colors, markers, their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
+| `pkg/vibrations` | What sculk hears: how loud each game event is, what wool stops, which vibration counts and when it arrives | none | Add sculk sensors and shriekers |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
@@ -533,6 +534,22 @@ are. `Me` holds both places for the length of a tick.
 
 `lightning.blood` picks what a thunderstorm strikes, and hurts or changes the beings there. Fire, rods
 and copper are up to `Rules.strike` and `Rules.scorch` in `pkg/blocks`.
+
+## Game events
+
+`Game.emit(event, at, by, state)` in `sculk.blood` tells sculk that something happened, with an id of
+`gamedata.game_event`. Call it wherever vanilla calls `gameEvent`; it costs nothing while no sculk is
+loaded. `by` is the entity or player who did it, since who sneaks is not heard and only players set off
+shriekers. `state` is the block that it happened to, since nobody hears wool.
+
+- What the block rules cause arrives as `Effect.Event`. `lend_rules(by)` says who acts, for these events.
+- `footfalls.blood` compares where entities are with where they were a tick ago, so steps, splashes and
+  landings of new kinds of entities need no calls.
+- `pkg/vibrations` has the `Ear` of a listener: `hear` offers it a vibration, and `tick` says when one
+  arrives. It knows no blocks, so a warden or an allay can have one too.
+- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` answers whether a
+  warden comes, and `Game.darken_around` brings the darkness.
+- Generated sculk has no block entity until it is saved, so `ChunkStore.start_blocks` looks for the blocks.
 
 ## Commands
 
