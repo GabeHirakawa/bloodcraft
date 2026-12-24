@@ -1,0 +1,298 @@
+/// Cushions: where they lie, who sits on them, and what breaks them.
+namespace bloodcraft
+
+@derive(Copy)
+pub struct Cushion { pub color: items.Dye = items.Dye.White }
+
+/// Ticks between two looks at what a cushion lies on and in.
+priv const CUSHION_CHECK: u32 = 101
+/// How far below a cushion something has to be to carry it, and how much of its bottom has to be free.
+priv const THIN: f64 = 0.015625
+/// How far below that the blocks begin that may reach up to it.
+priv const BLOCKS_BELOW: f64 = 0.140625
+/// Keeps blocks out that a box only touches.
+priv const JUST_INSIDE: f64 = 0.0000001
+/// How far behind a click its line goes on, so that it meets what it touches.
+priv const BEHIND_CLICK: f64 = 0.001
+/// Lightning does nothing to the item that it makes of a cushion for so many ticks.
+priv const SPARED_BY_BOLTS: u32 = 20
+
+/// The cushion that an item turns into.
+priv fn cushion_in(item: gamedata.Item) -> Option<Cushion> {
+    if !gamedata.item_tag.CUSHIONS.contains(item.id) { return .None }
+    // They have the order of the dyes.
+    .Some(Cushion { color: std.arena.Ordinal.of((item.id - gamedata.item.WHITE_CUSHION.id).to_u64()) })
+}
+
+pub fn Cushion.item(cushion: Cushion) -> gamedata.Item {
+    gamedata.Item { id: gamedata.item.WHITE_CUSHION.id + std.arena.Ordinal.index(cushion.color).to_u16() }
+}
+
+pub fn Cushion.data(cushion: Cushion) -> Vec<protocol.EntityData> {
+    [protocol.EntityData { index: protocol.CUSHION_COLOR, value: .Dye(cushion.color) }]
+}
+
+/// Uses a cushion on a block. `.None` if the item is something else, or whether one lies there now.
+pub fn Game.lay_cushion(mut game: Game, who: u64, use_: protocol.BlockUse, stack: items.ItemStack) -> Option<bool> {
+    let cushion = cushion_in(stack.item)?
+    let (face, clicked) = game.cushion_click(who, use_)
+    if face != world.Face.Up || !game.border.holds(use_.pos) { return .Some(false) }
+    let middle = physics.corner(use_.pos)
+    let at = world.Vec3 { x: middle.x + 0.5, y: clicked.y, z: middle.z + 0.5 }
+    let kind = gamedata.entity.CUSHION
+    let room = physics.box_at(at, kind.width().to_f64(), kind.height().to_f64())
+    if !game.carries_cushion(room) || game.is_buried_below(room) { return .Some(false) }
+    if game.entities.touching(room).any({ other => game.entities.list[other].what is .Cushion(_) }) { return .Some(false) }
+    let id = game.add_entity(kind, at, physics.ZERO, .Cushion(cushion))
+    if game.entities.find(id) is .Some(place) {
+        let yaw = ((game.players[who].rotation.yaw / 90.0 + 0.5).floor() * 90.0) % 360.0
+        let turned = if yaw < 0.0 { yaw + 360.0 } else { yaw }
+        game.entities.list[place].rotation = world.Rotation { yaw: turned, pitch: 0.0 }
+        game.entities.list[place].head_yaw = turned
+        game.entities.list[place].seen = game.entities.list[place].now_seen()
+    }
+    game.entities.name_after(id, stack)
+    let laid = game.shape_entity(id, stack)
+    let .Some(place) = game.entities.find(laid) else { return .Some(true) }
+    game.burn_cushion(place)
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.ENTITY_CUSHION_PLACE, source: .Blocks, at, volume: 0.75, pitch: 0.8
+    })
+    game.emit_at(gamedata.game_event.ENTITY_PLACE, place, .Some(game.players[who].entity))
+    .Some(true)
+}
+
+/// The side and the point that a click means. In a cauldron, a hopper or a composter that is the ground
+/// inside, which is not what the crosshair hits.
+priv fn Game.cushion_click(game: Game, who: u64, use_: protocol.BlockUse) -> (world.Face, world.Vec3) {
+    let clicked = physics.add(physics.corner(use_.pos), use_.cursor)
+    let block = gamedata.block_of(game.chunks.block(use_.pos) ?? world.AIR)
+    if !gamedata.block_tag.CUSHION_USES_COLLISION_SHAPE.contains(block.id) { return (use_.face, clicked) }
+    let player = game.players[who]
+    let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+    let way = physics.normalize(physics.subtract(clicked, eyes))
+    let hit = physics.cast(game.chunks, eyes, physics.add(clicked, physics.scale(way, BEHIND_CLICK)))
+    if hit is .Some(met) && met.pos == use_.pos { (met.face, met.at) } else { (use_.face, clicked) }
+}
+
+/// Whether a cushion can stay in a box: something carries it, and it is not all inside of solid blocks.
+/// Where blocks are not loaded, it stays.
+priv fn Game.carries_cushion(game: Game, room: gamedata.Box) -> bool {
+    let under = gamedata.Box { min: world.Vec3 { y: room.min.y - THIN, ..room.min }, max: world.Vec3 { y: room.min.y, ..room.max } }
+    let is_carried = false
+    for pos in blocks_in(gamedata.Box { min: world.Vec3 { y: room.min.y - BLOCKS_BELOW, ..room.min }, max: under.max }) {
+        let .Some(state) = game.chunks.block(pos) else { return true }
+        // The whole of a hopper counts, although the cushion lies inside.
+        if outer_box(gamedata.facts(state).outline) is .Some(whole) && physics.overlaps(physics.shifted(whole, physics.corner(pos)), under) {
+            is_carried = true
+            break
+        }
+    }
+    is_carried && blocks_in(just_inside(room)).any({ pos =>
+        game.chunks.block(pos) is .Some(state) && !gamedata.facts(state).has(.Suffocates)
+    })
+}
+
+/// Whether solid blocks cover all of the bottom of a box, so that nobody could see a cushion in it.
+priv fn Game.is_buried_below(game: Game, room: gamedata.Box) -> bool {
+    let slice = just_inside(gamedata.Box { min: room.min, max: world.Vec3 { y: room.min.y + THIN, ..room.max } })
+    let covers: Vec<gamedata.Box> = []
+    // The shapes of fences and walls reach into the block above them.
+    for pos in blocks_in(gamedata.Box { min: world.Vec3 { y: slice.min.y - 1.0, ..slice.min }, max: slice.max }) {
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        let shape = gamedata.facts(state).collision
+        for i in 0..shape.len() {
+            let part = physics.shifted(shape.box_at(i), physics.corner(pos))
+            if physics.overlaps(part, slice) { covers.push(part) }
+        }
+    }
+    is_covered(slice, covers)
+}
+
+/// Whether several boxes together cover all of another one. Cuts that along all their edges, so that each
+/// piece is either inside of a box or outside.
+priv fn is_covered(whole: gamedata.Box, covers: Vec<gamedata.Box>) -> bool {
+    if covers.is_empty() { return false }
+    let xs = pieces(whole.min.x, whole.max.x, [(each.min.x, each.max.x) for each in covers])
+    let ys = pieces(whole.min.y, whole.max.y, [(each.min.y, each.max.y) for each in covers])
+    let zs = pieces(whole.min.z, whole.max.z, [(each.min.z, each.max.z) for each in covers])
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let is_in = covers.any({ each =>
+                    each.min.x <= x && x <= each.max.x && each.min.y <= y && y <= each.max.y && each.min.z <= z && z <= each.max.z
+                })
+                if !is_in { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The middles of the pieces into which these edges cut a line.
+priv fn pieces(from_: f64, to: f64, edges: Vec<(f64, f64)>) -> Vec<f64> {
+    let cuts: Vec<f64> = [from_, to]
+    for (low, high) in edges {
+        if low > from_ && low < to { cuts.push(low) }
+        if high > from_ && high < to { cuts.push(high) }
+    }
+    cuts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let middles: Vec<f64> = []
+    for i in 1..cuts.len() { if cuts[i] > cuts[i - 1] { middles.push((cuts[i - 1] + cuts[i]) / 2.0) } }
+    middles
+}
+
+priv fn just_inside(box: gamedata.Box) -> gamedata.Box {
+    physics.inflated(box, world.Vec3 { x: -JUST_INSIDE, y: -JUST_INSIDE, z: -JUST_INSIDE })
+}
+
+priv fn blocks_in(box: gamedata.Box) -> Vec<world.BlockPos> {
+    let low = box.min.block()
+    let high = box.max.block()
+    let found: Vec<world.BlockPos> = []
+    for y in low.y..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 { found.push(world.BlockPos { x, y, z }) }
+        }
+    }
+    found
+}
+
+/// The smallest box around a shape. `.None` if the shape is empty.
+priv fn outer_box(shape: gamedata.Shape) -> Option<gamedata.Box> {
+    if shape.len() == 0 { return .None }
+    let all = shape.box_at(0)
+    for i in 1..shape.len() {
+        let part = shape.box_at(i)
+        all = gamedata.Box {
+            min: world.Vec3 {
+                x: std.f64.min(all.min.x, part.min.x), y: std.f64.min(all.min.y, part.min.y), z: std.f64.min(all.min.z, part.min.z)
+            }
+            max: world.Vec3 {
+                x: std.f64.max(all.max.x, part.max.x), y: std.f64.max(all.max.y, part.max.y), z: std.f64.max(all.max.z, part.max.z)
+            }
+        }
+    }
+    .Some(all)
+}
+
+/// Looks every five seconds whether the cushion can stay, as vanilla does.
+pub fn Game.tick_cushion(mut game: Game, at: u64) {
+    let Entity { ticks, body, .. } = game.entities.list[at]
+    if ticks % CUSHION_CHECK != 0 { return }
+    if body.depth(game.chunks, 0.0).lava > 0.0 {
+        let _ = game.hurt_cushion(at, Damage { kind: gamedata.damage.LAVA, amount: 4.0 })
+    }
+    game.burn_cushion(at)
+    if !game.entities.list[at].gone && !game.carries_cushion(body.bounds()) {
+        game.entities.list[at].gone = true
+        let _ = game.leave_cushion(at, .None)
+    }
+}
+
+/// Breaks a cushion that lies in fire.
+priv fn Game.burn_cushion(mut game: Game, at: u64) {
+    if !game.touched_blocks(game.entities.list[at].body).in_flames { return }
+    let _ = game.hurt_cushion(at, Damage { kind: gamedata.damage.IN_FIRE, amount: 1.0 })
+}
+
+/// Has a player sit down. Answers whether they did.
+pub fn Game.sit_on_cushion(mut game: Game, who: u64, at: u64, hand: protocol.Hand) -> bool {
+    if game.players[who].posture.sneaking || !game.entities.list[at].riders.is_empty() { return false }
+    let id = game.entities.list[at].id
+    game.mount(game.players[who].entity, id)
+    game.cushion_sound(at, gamedata.sound.ENTITY_CUSHION_SIT)
+    game.swing_hand(who, hand)
+    true
+}
+
+/// Someone got up from an entity, which is heard if it is a cushion that is still there.
+pub fn Game.rise_from_cushion(mut game: Game, at: u64) {
+    if game.entities.list[at].gone || !(game.entities.list[at].what is .Cushion(_)) { return }
+    game.cushion_sound(at, gamedata.sound.ENTITY_CUSHION_GET_UP)
+}
+
+/// Any hit breaks a cushion, unless a player did it who may not build there. Answers whether it broke.
+pub fn Game.hurt_cushion(mut game: Game, at: u64, damage: Damage) -> bool {
+    if damage.cause is .Some(id) && game.find_player(id) is .Some(who) {
+        if !(game.players[who].mode is .Survival | .Creative) { return false }
+        if !game.is_open_to(who, game.entities.list[at].body.position.block()) { return false }
+    }
+    if game.outlasts(at, damage) { return false }
+    game.end_attached(at)
+    let _ = game.leave_cushion(at, damage.cause)
+    true
+}
+
+/// Lightning breaks even those that nothing else can.
+pub fn Game.strike_cushion(mut game: Game, at: u64) {
+    if game.entities.list[at].gone { return }
+    game.end_attached(at)
+    let .Some(dropped) = game.leave_cushion(at, .None) else { return }
+    let .Some(place) = game.entities.find(dropped) else { return }
+    if game.entities.list[place].what is .Item(item) {
+        game.entities.list[place].what = .Item(DroppedItem { spared_until: SPARED_BY_BOLTS, ..item.clone() })
+    }
+}
+
+/// Whether a hit does nothing to a cushion or a knot.
+pub fn Game.outlasts(game: Game, at: u64, damage: Damage) -> bool {
+    if game.entities.list[at].gone { return true }
+    let is_protected = game.entities.list[at].rest.get_bool("Invulnerable") ?? false
+    let stops_at_nothing = game.is_creative(damage.cause) || gamedata.damage_tag.BYPASSES_INVULNERABILITY.contains(damage.kind)
+    if is_protected && !stops_at_nothing { return true }
+    !game.rules.on(.MobGriefing) && damage.cause is .Some(id) && game.is_mob(id)
+}
+
+/// A piston or a shulker moved a cushion or a knot, which ends it.
+pub fn Game.dislodge(mut game: Game, at: u64) {
+    if game.entities.list[at].gone { return }
+    if game.entities.list[at].what is .Knot(_) {
+        game.break_knot(at)
+        return
+    }
+    game.end_attached(at)
+    let _ = game.leave_cushion(at, .None)
+}
+
+/// Has a cushion or a knot leave the world.
+pub fn Game.end_attached(mut game: Game, at: u64) {
+    game.entities.list[at].gone = true
+    game.emit_at(gamedata.game_event.ENTITY_DIE, at, .Some(game.entities.list[at].id))
+}
+
+/// What is left of a broken cushion. Answers the id of the item, if one falls.
+priv fn Game.leave_cushion(mut game: Game, at: u64, by: Option<u32>) -> Option<u32> {
+    let .Cushion(cushion) = game.entities.list[at].what else { return .None }
+    game.cushion_sound(at, gamedata.sound.ENTITY_CUSHION_BREAK)
+    let body = game.entities.list[at].body
+    let wool = gamedata.Block.from_name("minecraft:${cushion.color.name()}_wool") ?? gamedata.block.WHITE_WOOL
+    game.show_particles(protocol.ParticleCloud {
+        particle: protocol.Particle { kind: gamedata.particle.BLOCK, options: .Block { state: wool.default_state() } }
+        at: world.Vec3 { y: body.position.y + body.height * 2.0 / 3.0, ..body.position }
+        spread: world.Vec3 { x: body.width / 4.0, y: body.height / 4.0, z: body.width / 4.0 }
+        speed: 0.05
+        count: 10
+        force: false
+    })
+    if !game.rules.on(.EntityDrops) || game.is_creative(by) { return .None }
+    let stack = items.ItemStack.new(cushion.item())
+    if game.entities.list[at].name.clone() is .Some(name) { stack.components.set(.CustomName(name)) }
+    let velocity = game.scatter()
+    .Some(game.drop_item(body.position, velocity, stack, USUAL_PICKUP_DELAY))
+}
+
+priv fn Game.cushion_sound(mut game: Game, at: u64, sound: u16) {
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[at].body.position })
+}
+
+pub fn Cushion.add_fields(cushion: Cushion, at: world.Vec3, mut out: nbt.Compound) {
+    let pos = at.block()
+    out.insert("block_pos", .IntArray([pos.x, pos.y, pos.z]))
+    out.insert("color", .String(cushion.color.name()))
+}
+
+pub fn Cushion.from_nbt(saved: nbt.Compound) -> Cushion {
+    let .Some(name) = saved.get_str_view("color") else { return Cushion {} }
+    Cushion { color: items.Dye.from_name(name.to_owned()) ?? items.Dye.White }
+}
