@@ -1,0 +1,169 @@
+/// The cold of powder snow and of frostbites. How snow slows is in clingy.blood.
+namespace bloodcraft
+
+/// Whether a mob is in powder snow, and how far the cold has changed it.
+@derive(Copy)
+pub struct Cold {
+    pub in_snow: bool
+    pub chill: Soak
+    /// Whether it throws things now rather than run at its target.
+    pub lobs: bool
+}
+
+pub fn Cold.new() -> Cold {
+    Cold { in_snow: false, chill: Soak.new(), lobs: false }
+}
+
+/// Ticks in powder snow before a mob starts to change.
+priv const CHILLS_FOR: i32 = 140
+/// Level events with the sounds of the changes.
+priv const ZOMBIE_FREEZES: i32 = 1056
+priv const DROWNED_FREEZES: i32 = 1058
+priv const HUSK_COOLS: i32 = 1041
+priv const SKELETON_FREEZES: i32 = 1048
+
+/// How much slower the cold makes everyone, at most.
+priv const NUMBNESS: f64 = 0.05
+priv const NUMB: str = "minecraft:powder_snow"
+
+/// Frostbites throw from this far. They start farther away than they go on.
+priv const ICE_RANGE: f64 = 16.0
+priv const SNOWS_FROM: f64 = 5.0
+priv const THROWS_ON_FROM: f64 = 3.0
+priv const ICE_FLIES: f64 = 1.6
+
+/// Notes the powder snow around a mob, which also puts out its fire.
+pub fn Game.note_snow(mut game: Game, me: Me, snow: Vec<world.BlockPos>) {
+    let kind = game.entities.list[me.at].kind
+    game.entities.mobs[me.slot].cold.in_snow = !snow.is_empty()
+    game.entities.list[me.at].body.treads_snow = gamedata.entity_tag.POWDER_SNOW_WALKABLE_MOBS.contains(kind.id)
+        || game.entities.mobs[me.slot].gear.holds(.Feet, gamedata.item.LEATHER_BOOTS)
+    if snow.is_empty() || game.entities.mobs[me.slot].life.burning <= 0 { return }
+    if game.rules.on(.MobGriefing) { for pos in snow { let _ = game.destroy_block(pos, false) } }
+    game.entities.mobs[me.slot].life.cool(0)
+}
+
+/// Whether a player is in powder snow, which also puts out their fire.
+pub fn Game.sinks_into_snow(mut game: Game, who: u64) -> bool {
+    let snow = game.touched_blocks(game.players[who].body()).powder_snow
+    if snow.is_empty() { return false }
+    if game.players[who].vitals.life.burning > 0 {
+        for pos in snow { if !game.is_protected(who, pos) { let _ = game.destroy_block(pos, false) } }
+        game.players[who].vitals.life.cool(FIRE_RESISTANCE_TICKS)
+    }
+    true
+}
+
+/// Whether leather or the like keeps somebody warm.
+priv fn Game.is_wrapped_up(game: Game, body: Patient) -> bool {
+    for place in [gamedata.EquipmentSlot.Head, .Chest, .Legs, .Feet, .Body] {
+        let item = match body {
+            .Player(who) => match game.players[who].worn(place) { .Some(stack) => stack.item, .None => continue },
+            .Mob(me) => match game.entities.mobs[me.slot].gear.at(place) { .Some(stack) => stack.item, .None => continue },
+        }
+        if gamedata.item_tag.FREEZE_IMMUNE_WEARABLES.contains(item.id) { return true }
+    }
+    false
+}
+
+/// A tick of the cold on a player or a mob, or of thawing.
+pub fn Game.freeze_body(mut game: Game, body: Patient, in_snow: bool) {
+    let is_ill = match body {
+        .Player(who) => game.players[who].vitals.effects.has(gamedata.effect.FREEZING),
+        .Mob(me) => game.entities.mobs[me.slot].effects.has(gamedata.effect.FREEZING),
+    }
+    let life = game.life_of(body)
+    if !in_snow && !is_ill && life.frost == 0 { return }
+    let feels_it = match body {
+        .Player(_) => true,
+        .Mob(me) => {
+            let kind = game.entities.list[me.at].kind
+            kind != gamedata.entity.SKELETON && !gamedata.entity_tag.IMMUNE_TO_FREEZING.contains(kind.id)
+        }
+    }
+    let cold: i32 = if !feels_it || life.burning > 0 || game.is_wrapped_up(body) { 0 } else { (if in_snow { 1 } else { 0 }) + (if is_ill { 1 } else { 0 }) }
+    life.chill(cold)
+    game.set_life(body, life)
+    if cold > 0 && life.is_frostbitten(game.age) {
+        game.harm_patient(body, Damage { kind: gamedata.damage.FREEZE, amount: if is_ill { 1.5 } else { 1.0 } })
+    }
+}
+
+/// Adds what the cold does to the speed of a body.
+pub fn push_frost(life: combat.Life, attribute: u16, mut found: Vec<protocol.AttributeModifier>) {
+    if life.frost == 0 || attribute != gamedata.attribute.MOVEMENT_SPEED { return }
+    found.push(protocol.AttributeModifier { id: NUMB, amount: slowdown_of(life), operation: .AddValue })
+}
+
+/// What the cold adds to the speed of a body: nothing, or less than that.
+pub fn slowdown_of(life: combat.Life) -> f64 { -NUMBNESS * life.frost.to_f64() / combat.FROZEN.to_f64() }
+
+pub fn frost_data(life: combat.Life) -> protocol.EntityData {
+    protocol.EntityData { index: protocol.FROST, value: .Int(life.frost.to_u32()) }
+}
+
+/// What this kind turns into in powder snow, and the event that goes with it.
+pub fn freezes_into(kind: gamedata.EntityType) -> Option<(gamedata.EntityType, i32)> {
+    if kind == gamedata.entity.ZOMBIE { return .Some((gamedata.entity.FROSTBITE, ZOMBIE_FREEZES)) }
+    if kind == gamedata.entity.DROWNED { return .Some((gamedata.entity.FROSTBITE, DROWNED_FREEZES)) }
+    if kind == gamedata.entity.HUSK { return .Some((gamedata.entity.ZOMBIE, HUSK_COOLS)) }
+    if kind == gamedata.entity.SKELETON { return .Some((gamedata.entity.STRAY, SKELETON_FREEZES)) }
+    .None
+}
+
+/// The name of the time that is left, in saves.
+pub fn changing_tag(kind: gamedata.EntityType) -> str {
+    if kind == gamedata.entity.SKELETON { "StrayConversionTime" } else { "FrostbiteConversionTime" }
+}
+
+/// A tick of a mob that may turn into another in the cold. Answers whether it did.
+pub fn Game.chill(mut game: Game, me: Me) -> bool {
+    let .Some((becomes, event)) = freezes_into(game.entities.list[me.at].kind) else { return false }
+    if game.entities.mobs[me.slot].is_still { return false }
+    if !game.entities.mobs[me.slot].cold.in_snow || game.is_wrapped_up(.Mob(me)) {
+        game.entities.mobs[me.slot].cold.chill = Soak { under: -1, left: .None }
+        return false
+    }
+    let chill = game.entities.mobs[me.slot].cold.chill
+    let is_done = chill.goes_on(CHILLS_FOR)
+    game.entities.mobs[me.slot].cold.chill = chill
+    is_done && game.change_into(me, becomes, event)
+}
+
+/// Whether a frostbite throws ice at its target rather than run there.
+pub fn Game.throws_ice(game: Game, me: Me) -> bool {
+    if !game.entities.mobs[me.slot].gear.holds(.Mainhand, gamedata.item.ICE_BALL) { return false }
+    let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+    let .Some(being) = game.being(target) else { return false }
+    let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    if gap > ICE_RANGE * ICE_RANGE { return false }
+    let near = if game.entities.mobs[me.slot].cold.lobs { THROWS_ON_FROM } else { SNOWS_FROM }
+    gap >= near * near || !game.can_strike(me, being) && game.entities.mobs[me.slot].legs.is_cut_off()
+}
+
+/// Ticks until the next throw at something so far away.
+pub fn Game.wait_of_frostbite(game: Game, gap: f64) -> i32 {
+    let (least, most): (f64, f64) = match game.difficulty {
+        .Easy => (60.0, 60.0),
+        .Hard => (15.0, 30.0),
+        _ => (20.0, 40.0),
+    }
+    (least + (most - least) * gap / ICE_RANGE).floor().to_i32()
+}
+
+pub fn Game.throw_ice(mut game: Game, me: Me, target: Being) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let (from_, way) = game.line_up(me, target)
+    // Ice falls slower than the arrows for which that aims.
+    way.y -= (way.x * way.x + way.z * way.z).sqrt() * 0.08
+    let velocity = game.shot_velocity(way, ICE_FLIES, 14.0 - game.difficulty.id().to_f64() * 4.0)
+    let stack = game.entities.mobs[me.slot].gear.copy_of(.Mainhand) ?? items.ItemStack.new(gamedata.item.ICE_BALL)
+    let _ = game.launch(gamedata.entity.ICE_BALL, from_, velocity, .Thrown(Thrown {
+        shooter: Shooter { id: .Some(id), is_past: false }, stack
+    }))
+    let pitch = 0.4 / (game.entities.random.unit_f32() * 0.4 + 0.8)
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_FROSTBITE_THROW, source: .Hostile, at: body.position, pitch })
+    let packets = game.packets()
+    packets.swing(id, .Main)
+    game.send_to_watchers(id, packets)
+}
