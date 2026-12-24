@@ -55,9 +55,10 @@ pub fn Game.send_through(mut game: Game, at: u64) -> bool {
     let passage = game.entities.list[at].passage
     // Nearly always.
     if passage.cooldown == 0 && passage.entry is .None { return false }
-    let entry = game.entities.list[at].passage.tick(0) ?? return false
+    let rides = game.entities.list[at].vehicle is .Some(_)
+    let entry = game.entities.list[at].passage.tick(0, rides) ?? return false
     game.entities.list[at].passage.cooldown = game.portal_cooldown(at)
-    if game.entities.list[at].vehicle is .Some(_) || !game.may_leave(at, entry) { return false }
+    if !game.may_leave(at, entry) { return false }
     let Entity { id, body, what, .. } = game.entities.list[at]
     let traveler = Traveler {
         who: id
@@ -82,7 +83,7 @@ priv fn Game.portal_cooldown(game: Game, at: u64) -> u32 {
 /// Whoever has not seen the credits cannot leave the End in a vehicle or with a pearl, or they would miss them.
 pub fn Game.may_leave(game: Game, at: u64, entry: world.BlockPos) -> bool {
     if !(game.here is .End) || game.chunks.block(entry) != .Some(gamedata.state.END_PORTAL) { return true }
-    for rider in game.entities.list[at].riders {
+    for rider in game.tower_on(game.entities.list[at].id) {
         if game.find_player(rider) is .Some(who) && !game.players[who].passage.seen_credits { return false }
     }
     if game.entities.list[at].kind != gamedata.entity.ENDER_PEARL { return true }
@@ -105,12 +106,14 @@ pub fn Game.shooter_of(game: Game, at: u64) -> Option<Shooter> {
 /// Notes the portal that an entity got into on its way from `before`.
 pub fn Game.find_portal(mut game: Game, at: u64, before: world.Vec3) {
     if game.entities.list[at].gone || game.entities.list[at].what is .Cloud(_) | .Hanging(_) | .Bolt(_) { return }
+    if game.entities.list[at].vehicle is .Some(_) { return }
     if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() { return }
     let Entity { body, .. } = game.entities.list[at]
-    let way = physics.subtract(body.position, before)
+    let start = if game.entities.list[at].passage.has_jumped { body.position } else { before }
+    let way = physics.subtract(body.position, start)
     let strides = std.f64.clamp((physics.length_squared(way).sqrt() / STRIDE).ceil(), 1.0, MOST_STRIDES)
     for i in 1..strides.to_i32() + 1 {
-        let place = physics.add(before, physics.scale(way, i.to_f64() / strides))
+        let place = physics.add(start, physics.scale(way, i.to_f64() / strides))
         let pos = game.portal_around(physics.box_at(place, body.width, body.height)) ?? continue
         if game.chunks.block(pos) == .Some(gamedata.state.END_GATEWAY) && !game.use_gateway(pos) { continue }
         let cooldown = game.portal_cooldown(at)
@@ -119,11 +122,12 @@ pub fn Game.find_portal(mut game: Game, at: u64, before: world.Vec3) {
     }
 }
 
-/// Which way an entity looks that waits for the other end of its portal. `.None` if it is gone, dead or
-/// was unloaded meanwhile.
+/// Which way an entity looks that waits for the other end of its portal. `.None` if it is gone or dead,
+/// was unloaded, or got on something meanwhile.
 pub fn Game.look_of_waiting(mut game: Game, id: u32) -> Option<world.Rotation> {
     let at = game.entities.find(id)?
-    if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() {
+    let is_dead = game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead()
+    if is_dead || game.entities.list[at].vehicle is .Some(_) {
         game.entities.list[at].passage.is_leaving = false
         return .None
     }
@@ -135,7 +139,7 @@ pub fn Game.stop_waiting(mut game: Game, id: u32) {
     if game.entities.find(id) is .Some(at) { game.entities.list[at].passage.is_leaving = false }
 }
 
-/// Puts an entity where its journey ends, with those who ride it.
+/// Puts an entity where its journey ends, with everyone who rides it.
 pub fn Game.deliver_entity(mut game: Game, journey: Journey, to: world.Vec3, turn: world.Rotation) {
     game.enter(journey.from_)
     let at = game.entities.find(journey.traveler.who) ?? return
@@ -163,22 +167,22 @@ pub fn Game.deliver_entity(mut game: Game, journey: Journey, to: world.Vec3, tur
 pub fn Game.carry(mut game: Game, id: u32, to: world.Dimension) -> Option<u32> {
     let at = game.entities.find(id)?
     let saved = game.entities.saved(at)
-    let players = game.unload_players(at)
     let position = game.entities.list[at].body.position
     // Saves do not name the player who shot it.
     let shooter = game.shooter_of(at)
-    game.entities.list[at].gone = true
-    // The save has them, too.
-    for rider in game.entities.list[at].riders.clone() {
-        if game.entities.find(rider) is .Some(mob) { game.entities.list[mob].gone = true }
-    }
-    for who in players {
-        let look = game.players[who].rotation
-        game.travel(who, to, position, look, true)
-    }
+    let players = game.seated_players(at)
+    for (entity, _) in players { let _ = game.leave_seat(entity) }
+    game.entities.take_along(at)
     game.enter(to)
-    let new = game.wake_entity(saved)?
-    for who in players { game.mount(game.players[who].entity, new) }
+    let woken = game.wake_entity(saved)
+    for (entity, seat) in players {
+        let who = game.find_player(entity) ?? continue
+        game.travel(who, to, position, game.players[who].rotation, true)
+        for below in 0..game.entities.list.len() {
+            if game.entities.list[below].uuid == seat { game.mount(entity, game.entities.list[below].id) }
+        }
+    }
+    let new = woken?
     game.keep_loaded(position.block().chunk())
     let there = game.entities.find(new)?
     let known = shooter ?? return .Some(new)
@@ -206,15 +210,14 @@ pub fn Entity.remember(mut entity: Entity, shooter: Shooter) {
     }
 }
 
-/// Has the players get off an entity that vanishes, and answers who they are.
-priv fn Game.unload_players(mut game: Game, at: u64) -> Vec<u64> {
-    let players: Vec<u64> = []
-    for rider in game.entities.list[at].riders.clone() {
-        let who = game.find_player(rider) ?? continue
-        let _ = game.leave_seat(rider)
-        players.push(who)
+/// The players in a tower of riders, and the ids that saves have for what each sits on.
+priv fn Game.seated_players(game: Game, at: u64) -> Vec<(u32, std.Uuid)> {
+    let found: Vec<(u32, std.Uuid)> = []
+    for id in game.tower_on(game.entities.list[at].id) {
+        if game.find_player(id) is .None { continue }
+        if game.vehicle_of(id) is .Some(seat) && game.entities.find(seat) is .Some(below) { found.push((id, game.entities.list[below].uuid)) }
     }
-    players
+    found
 }
 
 /// What flies out of a portal turns with the portal.
