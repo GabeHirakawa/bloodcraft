@@ -1,8 +1,9 @@
 #!/bin/sh
 # Plays every scenario on a Bloodcraft that this starts, in parts on several servers at once.
-# Usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [PARTS]
+# Usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [SHARE]
 # With --short, plays only a few that everything else rests on, and stops and starts the server between them.
 # If SERVER_JAR names Mojang's server.jar, also plays what needs vanilla's data, on a server that reads it.
+# SHARE divides the servers over several machines: 1/2 plays on every second one, 2/2 on the others.
 # Leaves a log for each part in WORK_DIR. Fails if a scenario does, or if a server does not stop well.
 set -eu
 
@@ -12,14 +13,15 @@ if [ "${1:-}" = --short ]; then
     shift
 fi
 if [ $# -lt 3 ]; then
-    echo "usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [PARTS]" >&2
+    echo "usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [SHARE]" >&2
     exit 2
 fi
 players=$(realpath "$1")
 bloodcraft=$(realpath "$2")
 mkdir -p "$3"
 work=$(realpath "$3")
-parts=${4:-3}
+share=${4:-1/1}
+parts=4
 port=25565
 
 # play NAME PORT SERVER_OPTION PLAYERS_OPTION...
@@ -54,14 +56,26 @@ if [ $is_short ]; then
     exit $outcome
 fi
 
+# Whether the next server is in our share.
+servers=0
+is_ours() {
+    servers=$((servers + 1))
+    [ $(((servers - 1) % ${share#*/})) = $((${share%/*} - 1)) ]
+}
+
 runs=
 for part in $(seq "$parts"); do
+    is_ours || continue
     play "part$part" $((port + part)) "" --jar none --part "$part/$parts" &
     runs="$runs part$part:$!"
 done
-play survival $port --survival --survival &
-runs="$runs survival:$!"
-if [ -n "${SERVER_JAR:-}" ]; then
+if is_ours; then
+    play survival $port --survival --survival &
+    runs="$runs survival:$!"
+fi
+if ! is_ours; then
+    :
+elif [ -n "${SERVER_JAR:-}" ]; then
     # The parts take the ports after the first. The seed is that of official.sh, whose spawn has level ground.
     play jar $((port + parts + 1)) "--server-jar $(realpath "$SERVER_JAR") --seed 1" --jar only &
     runs="$runs jar:$!"

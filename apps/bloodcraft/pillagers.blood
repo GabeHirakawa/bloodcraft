@@ -1,0 +1,111 @@
+/// Crossbows in the hands of mobs, and how pillagers fight with theirs.
+namespace bloodcraft
+
+/// How hard mobs shoot with a crossbow.
+priv const CROSSBOW_POWER_OF_MOBS: f64 = 1.6
+/// Ticks of seeing the target before it stops to load.
+priv const LOADS_AFTER: i32 = 5
+
+/// Whether a crossbow has something to shoot.
+pub fn is_loaded(weapon: items.ItemStack) -> bool {
+    weapon.components.get_view(gamedata.component.CHARGED_PROJECTILES) is .Some(.ChargedProjectiles(bolts)) && !bolts.is_empty()
+}
+
+pub fn Game.has_crossbow(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].gear.holds(.Mainhand, gamedata.item.CROSSBOW)
+}
+
+/// A tick of coming near enough, loading the crossbow, waiting a little and shooting.
+pub fn Game.fight_with_crossbow(mut game: Game, me: Me, pace: f64, range: f64) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let .Some(weapon) = game.entities.mobs[me.slot].gear.copy_of(.Mainhand) else { return }
+    let aim = game.entities.mobs[me.slot].mind.aim
+    let sees = game.sees_being(me, being)
+    if sees != (aim.seen > 0) { aim.seen = 0 }
+    aim.seen += if sees { 1 } else { -1 }
+    game.entities.mobs[me.slot].mind.aim = aim
+
+    let is_ready = is_loaded(weapon)
+    let is_loading = game.entities.mobs[me.slot].mood.loading > 0
+    let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    let must_move = (gap > range * range || aim.seen < LOADS_AFTER) && game.entities.mobs[me.slot].mood.shot_wait == 0
+    if must_move {
+        let wait = game.entities.mobs[me.slot].mind.fight.path_wait
+        if wait > 1 {
+            game.entities.mobs[me.slot].mind.fight.path_wait = wait - 1
+        } else {
+            let _ = game.go_to(me, being.position.block(), 1, if is_ready || is_loading { pace * 0.5 } else { pace })
+            game.entities.mobs[me.slot].mind.fight.path_wait = 20 + game.entities.random.below(21).to_u32()
+        }
+    } else {
+        game.entities.mobs[me.slot].mind.fight.path_wait = 0
+        game.stop_walking(me)
+    }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, FIGHT_TURN)
+
+    if !is_ready {
+        if is_loading || !must_move { game.wind_crossbow(me, weapon) }
+        return
+    }
+    if game.entities.mobs[me.slot].mood.shot_wait > 0 {
+        game.entities.mobs[me.slot].mood.shot_wait -= 1
+        return
+    }
+    if sees { game.loose_bolts(me, being, weapon) }
+}
+
+/// Lowers the crossbow and forgets the target. What it was loading falls out.
+pub fn Game.lower_crossbow(mut game: Game, me: Me) {
+    game.end_quarrel(me)
+    game.entities.mobs[me.slot].mind.arms_up = false
+    game.entities.mobs[me.slot].mind.aim = Aim.new()
+    game.entities.mobs[me.slot].mind.fight.path_wait = 0
+    game.entities.mobs[me.slot].mood.loading = 0
+}
+
+/// A tick of loading a crossbow.
+pub fn Game.wind_crossbow(mut game: Game, me: Me, move weapon: items.ItemStack) {
+    let quick = weapon.enchantment_level(gamedata.enchantment.QUICK_CHARGE)
+    let whole = ((LOADING_TIME_OF_CROSSBOW - QUICK_CHARGE_SAVES * quick.to_f32()) * 20.0).to_u32()
+    game.entities.mobs[me.slot].mood.loading += 1
+    let ticks = game.entities.mobs[me.slot].mood.loading
+    if ticks == whole / 5 { game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_START)) }
+    if quick == 0 && ticks == whole / 2 { game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_MIDDLE)) }
+    if ticks < whole { return }
+    game.entities.mobs[me.slot].mood.loading = 0
+    game.entities.mobs[me.slot].mood.shot_wait = 20 + game.entities.random.below(20).to_u32()
+    weapon.components.set(.ChargedProjectiles([items.ItemStack.new(gamedata.item.ARROW)]))
+    game.put_on_mob(me, .Mainhand, .Some(weapon))
+    game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_END))
+}
+
+/// Shoots what is in the crossbow at somebody.
+pub fn Game.loose_bolts(mut game: Game, me: Me, target: Being, move weapon: items.ItemStack) {
+    weapon.components.reset(gamedata.component.CHARGED_PROJECTILES)
+    game.put_on_mob(me, .Mainhand, .Some(weapon.clone()))
+    game.entities.mobs[me.slot].idle = 0
+    let (from_, way) = game.line_up(me, target)
+    let id = game.entities.list[me.at].id
+    let spread = 14.0 - game.difficulty.id().to_f64() * 4.0
+    // Multishot sends two more to the sides.
+    let angles: Vec<f64> = if weapon.enchantment_level(gamedata.enchantment.MULTISHOT) > 0 { [0.0, -10.0, 10.0] } else { [0.0] }
+    for degrees in angles {
+        let turn = degrees * std.f64.PI / 180.0
+        let aside = world.Vec3 {
+            x: way.x * turn.cos() - way.z * turn.sin(), y: way.y, z: way.z * turn.cos() + way.x * turn.sin()
+        }
+        let velocity = game.shot_velocity(aside, CROSSBOW_POWER_OF_MOBS, spread)
+        let _ = game.launch(gamedata.entity.ARROW, from_, velocity, .Arrow(Arrow {
+            shooter: Shooter { id: .Some(id), is_past: false }
+            stack: items.ItemStack.new(gamedata.item.ARROW)
+            pickup: .Nobody
+            damage: ARROW_DAMAGE
+            weapon: .Some(weapon.clone())
+            pierces: weapon.enchantment_level(gamedata.enchantment.PIERCING)
+            burns: false
+            is_critical: false
+        }))
+    }
+    game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_SHOOT))
+}

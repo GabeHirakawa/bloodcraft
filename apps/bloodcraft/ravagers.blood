@@ -1,0 +1,153 @@
+/// Ravagers: beasts that break through leaves, and that a shield can stun.
+namespace bloodcraft
+
+/// Ticks for which a ravager stands still, for one reason or the other.
+@derive(Copy, Eq)
+pub struct Rampage {
+    pub bites: u32
+    pub stunned: u32
+    pub roars: u32
+}
+
+pub fn Rampage.new() -> Rampage { Rampage { bites: 0, stunned: 0, roars: 0 } }
+
+priv const RAVAGER_BITE: u32 = 10
+priv const STUNNED_FOR: u32 = 40
+priv const ROAR_TAKES: u32 = 20
+/// How much of the roar is left when it can be heard.
+priv const ROAR_HEARD_AT: u32 = 10
+priv const ROAR_HARM: f32 = 6.0
+priv const ROAR_REACH: f64 = 4.0
+priv const THROWS: f64 = 4.0
+priv const THROWS_UP: f64 = 0.2
+/// Its speed when it is after somebody and when it is not, and how much of the way there it gets in a tick.
+priv const RAVAGER_SPEED: f64 = 0.3
+priv const RAVAGER_ANGRY_SPEED: f64 = 0.35
+priv const SPEEDS_UP_BY: f64 = 0.1
+
+pub fn Rampage.is_held(rampage: Rampage) -> bool { rampage.bites > 0 || rampage.stunned > 0 || rampage.roars > 0 }
+
+pub fn Rampage.add_fields(rampage: Rampage, mut out: nbt.Compound) {
+    out.insert("AttackTick", .Int(rampage.bites.to_i32()))
+    out.insert("StunTick", .Int(rampage.stunned.to_i32()))
+    out.insert("RoarTick", .Int(rampage.roars.to_i32()))
+}
+
+pub fn Rampage.from_nbt(saved: nbt.Compound) -> Rampage {
+    Rampage {
+        bites: (saved_number(saved, "AttackTick", 0.0, 1.0e6) ?? 0.0).to_u32()
+        stunned: (saved_number(saved, "StunTick", 0.0, 1.0e6) ?? 0.0).to_u32()
+        roars: (saved_number(saved, "RoarTick", 0.0, 1.0e6) ?? 0.0).to_u32()
+    }
+}
+
+/// What a ravager does in every tick after it moved.
+pub fn Game.tick_ravager(mut game: Game, me: Me) {
+    let rampage = game.entities.mobs[me.slot].rampage
+    let fastest = if game.entities.mobs[me.slot].target is .Some(_) { RAVAGER_ANGRY_SPEED } else { RAVAGER_SPEED }
+    let speed = game.entities.mobs[me.slot].traits.speed
+    game.entities.mobs[me.slot].traits.speed = if rampage.is_held() { 0.0 } else { speed + (fastest - speed) * SPEEDS_UP_BY }
+    if game.entities.list[me.at].body.hit_side && game.rules.on(.MobGriefing) { game.crash_through(me) }
+    game.calm_ravager(me)
+}
+
+/// Counts down until a ravager can bite again, recovers and roars, also while it sits in something
+/// or has no mind.
+pub fn Game.calm_ravager(mut game: Game, me: Me) {
+    let rampage = game.entities.mobs[me.slot].rampage
+    if rampage.roars > 0 {
+        rampage.roars -= 1
+        if rampage.roars == ROAR_HEARD_AT { game.roar(me) }
+    }
+    rampage.bites = std.u32.saturating_sub(rampage.bites, 1)
+    if rampage.stunned > 0 {
+        rampage.stunned -= 1
+        if rampage.stunned == 0 {
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_RAVAGER_ROAR))
+            rampage.roars = ROAR_TAKES
+        }
+    }
+    game.entities.mobs[me.slot].rampage = rampage
+}
+
+/// Breaks the leaves in its way. Where there are none, it tries to jump over whatever it is.
+priv fn Game.crash_through(mut game: Game, me: Me) {
+    let room = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: 0.2, y: 0.2, z: 0.2 })
+    let low = room.min.block()
+    let high = room.max.block()
+    let has_broken = false
+    for x in low.x..high.x + 1 {
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let block = gamedata.block_of(game.chunks.block(pos) ?? world.AIR)
+                if gamedata.block_tag.LEAVES.contains(block.id) && game.destroy_block(pos, true) { has_broken = true }
+            }
+        }
+    }
+    if has_broken || !game.entities.list[me.at].body.on_ground { return }
+    let velocity = game.entities.list[me.at].body.velocity
+    let jump = game.mob_attribute(me, gamedata.attribute.JUMP_STRENGTH, game.traits(me).jump)
+    game.entities.list[me.at].body.velocity = world.Vec3 { y: std.f64.max(velocity.y, jump), ..velocity }
+}
+
+/// A blow of a ravager starts with a bite that clients show.
+pub fn Game.bite_down(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].rampage.bites = RAVAGER_BITE
+    game.tell_of(me, .SwingsArms)
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_RAVAGER_ATTACK))
+}
+
+priv fn Game.tell_of(mut game: Game, me: Me, event: protocol.EntityEvent) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, event)
+    game.send_to_watchers(id, packets)
+}
+
+/// A shield held off its blow. That stuns it, or throws whoever holds the shield far away.
+pub fn Game.is_held_off(mut game: Game, who: u64, damage: Damage) {
+    if damage.direct is .Some(_) { return }
+    let .Some(id) = damage.cause else { return }
+    let .Some(me) = game.mob_of(id) else { return }
+    if game.entities.list[me.at].kind != gamedata.entity.RAVAGER || game.entities.mobs[me.slot].rampage.roars > 0 { return }
+    if game.entities.random.below(2) == 0 {
+        game.entities.mobs[me.slot].rampage.stunned = STUNNED_FOR
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_RAVAGER_STUNNED))
+        game.tell_of(me, .RavagerStunned)
+        game.drift_player(who, push_between(game.entities.list[me.at].body.position, game.players[who].position))
+    } else {
+        let way = game.thrown_by(me, game.players[who].position)
+        let earlier = game.players[who].vitals.motion()
+        game.players[who].vitals.shove(physics.add(earlier, way))
+    }
+}
+
+/// How a ravager throws somebody at `place`.
+priv fn Game.thrown_by(game: Game, me: Me, place: world.Vec3) -> world.Vec3 {
+    let way = physics.subtract(place, game.entities.list[me.at].body.position)
+    let far = std.f64.max(way.x * way.x + way.z * way.z, 0.001)
+    world.Vec3 { x: way.x / far * THROWS, y: THROWS_UP, z: way.z / far * THROWS }
+}
+
+/// Hurts everybody around but illagers and other ravagers, and throws all but players. Those throw themselves.
+priv fn Game.roar(mut game: Game, me: Me) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let reach = world.Vec3 { x: ROAR_REACH, y: ROAR_REACH, z: ROAR_REACH }
+    for victim in game.entities_touching(physics.inflated(body.bounds(), reach)) {
+        let .Some(kind) = game.kind_of(victim) else { continue }
+        if kind == gamedata.entity.RAVAGER || game.being(victim) is .None { continue }
+        if kind == gamedata.entity.ARMOR_STAND && !game.rules.on(.MobGriefing) { continue }
+        if !is_illager(kind) {
+            let _ = game.hurt(victim, Damage {
+                kind: gamedata.damage.MOB_ATTACK, amount: ROAR_HARM, cause: .Some(id), from_: .Some(body.position)
+            })
+        }
+        if game.entities.find(victim) is .Some(at) {
+            game.nudge(at, game.thrown_by(me, game.entities.list[at].body.position))
+            game.entities.list[at].needs_sync = true
+        }
+    }
+    game.emit(gamedata.game_event.ENTITY_ACTION, body.position, .Some(id))
+    game.tell_of(me, .RavagerRoars)
+}

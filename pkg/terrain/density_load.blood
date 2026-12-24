@@ -78,7 +78,7 @@ pub fn DensityLoader.noise(mut l: DensityLoader, data: WorldgenData, name: str) 
         let random = Random.legacy(if local == "nether/temperature" { l.seed } else { wrapping_next(l.seed) })
         settings.create_legacy_nether(mut random)
     } else {
-        let random = l.random.named("minecraft:$local")
+        let random = l.random.named(full_name(local))
         settings.create(mut random)
     }
     let index = l.graph.add_noise(move made)
@@ -135,6 +135,11 @@ priv fn DensityLoader.read(
         let right = l.input(data, json, "right")?
         return l.graph.add(.Binary { op, left, right })
     }
+    if rounding(kind) is .Some(how) {
+        let input = l.input(data, json, "input")?
+        let multiple = if json.opt_field("multiple")? is .Some(told) { l.read(data, told)? } else { l.graph.constant(1.0) }
+        return l.graph.add(.Round { kind: how, input, multiple })
+    }
     let node: Node = match kind {
         "constant" => .Constant { value: json_f32(json.field("value")?)? }
         // Blending with chunks from older versions, and room for structures, are both off.
@@ -182,6 +187,20 @@ priv fn DensityLoader.read(
             .Distance { x: json_i32(point.index(0)?)?, y: json_i32(point.index(1)?)?, z: json_i32(point.index(2)?)?, metric }
         }
         "gradient" => l.gradient(json)?
+        "pow" => {
+            let base = l.input(data, json, "base")?
+            let exponent = l.input(data, json, "exponent")?
+            if l.graph.constant_of(base) is .None && l.graph.constant_of(exponent) is .Some(by) { return l.graph.add_power(base, by) }
+            .Power { base, exponent }
+        }
+        "domain_warp" => {
+            let x = l.shift(data, json, "offset_x")?
+            let y = l.shift(data, json, "offset_y")?
+            let z = l.shift(data, json, "offset_z")?
+            let zero = l.graph.constant(0.0)
+            if x == zero && y == zero && z == zero { fail unsupported("domain_warp has no offset") }
+            .Warp { input: l.input(data, json, "input")?, x, y, z }
+        }
         "clamp" => {
             let min = json_f32(json.field("min")?)?
             let max = json_f32(json.field("max")?)?
@@ -354,16 +373,18 @@ priv fn read_axis(json: std.json.Cursor) -> Axis fails { std.json.Bad, DataError
     }
 }
 
-/// Vanilla also knows smoother modes, but its own terrain does not use them.
 priv fn read_upscaling(json: std.json.Cursor) -> Upscaling fails { std.json.Bad, DataError } {
     let cell = json_i32(json.field("cell_size")?)?
     if cell < 1 || cell > 64 { fail unsupported("cell_size out of range") }
-    let linear = match json.field("mode")?.as_str()? {
-        "nearest_neighbor" => false
-        "interpolate_linear" => true
-        _ => fail unsupported("unsupported upscale mode")
+    let mode: UpscaleMode = match json.field("mode")?.as_str()? {
+        "nearest_neighbor" => .Nearest
+        "interpolate_linear" => .Linear
+        "interpolate_cosine" => .Cosine
+        "interpolate_cubic" => .Cubic
+        "b_spline_cubic" => .Spline
+        _ => fail unsupported("unknown upscale mode")
     }
-    Upscaling { linear, cell }
+    Upscaling { mode, cell }
 }
 
 priv fn unary_op(name: str) -> Option<UnaryOp> {
@@ -381,6 +402,34 @@ priv fn unary_op(name: str) -> Option<UnaryOp> {
         "sign" => .Some(.Sign)
         _ => .None
     }
+}
+
+priv fn rounding(name: str) -> Option<Rounding> {
+    match name {
+        "floor" => .Some(.Floor)
+        "round" => .Some(.Round)
+        "ceil" => .Some(.Ceil)
+        "truncate" => .Some(.Truncate)
+        _ => .None
+    }
+}
+
+/// `base` to a power that is always the same. As in vanilla, the simplest ones are multiplied out.
+priv fn DensityGraph.add_power(mut g: DensityGraph, base: Density, by: f32) -> Density {
+    let size = std.f32.abs(by)
+    let made = if size == 0.5 {
+        g.add(.Unary { op: .Sqrt, input: base })
+    } else if size == 1.0 {
+        base
+    } else if size == 2.0 {
+        g.add(.Unary { op: .Square, input: base })
+    } else if size == 3.0 {
+        g.add(.Unary { op: .Cube, input: base })
+    } else {
+        let exponent = g.constant(by)
+        return g.add(.Power { base, exponent })
+    }
+    if by >= 0.0 { made } else { g.add(.Unary { op: .Reciprocal, input: made }) }
 }
 
 priv fn binary_op(name: str) -> Option<BinaryOp> {

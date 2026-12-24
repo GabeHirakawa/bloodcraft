@@ -25,6 +25,7 @@ priv fn axis_mask(a: Axis) -> u8 {
 @derive(Copy, Eq, std.Hash)
 priv enum UnaryOp { Abs, Square, Cube, Sqrt, HalfNegative, QuarterNegative, Reciprocal, Negate, Squeeze, Log, Sign }
 @derive(Copy, Eq, std.Hash) priv enum BinaryOp { Add, Sub, Mul, Div, Min, Max }
+@derive(Copy, Eq, std.Hash) priv enum Rounding { Floor, Round, Ceil, Truncate }
 
 /// `noise` fields index the graph's noises, and `list` fields its lists of functions.
 @derive(Copy, Eq, std.Hash)
@@ -41,6 +42,9 @@ priv enum Node {
     Gradient { axis: Axis, tiling: Tiling, from: i32, to: i32, from_value: f32, to_value: f32 }
     Unary { op: UnaryOp, input: Density }
     Binary { op: BinaryOp, left: Density, right: Density }
+    Power { base: Density, exponent: Density }
+    /// Rounds to a multiple of another function.
+    Round { kind: Rounding, input: Density, multiple: Density }
     Clamp { input: Density, min: f32, max: f32 }
     Lerp { alpha: Density, first: Density, second: Density }
     RangeChoice { input: Density, min: f32, max: f32, inside: Density, outside: Density }
@@ -51,6 +55,8 @@ priv enum Node {
     Cache { cell: u32, input: Density }
     Upscale { input: Density, x: Upscaling, y: Upscaling, z: Upscaling }
     Slice { axis: Axis, coordinate: i32, input: Density }
+    /// Samples somewhere else, which the other functions tell in blocks.
+    Warp { input: Density, x: Density, y: Density, z: Density }
     /// Samples at 0 on `axes`, along which the input does not vary.
     Flatten { axes: u8, input: Density }
     /// The highest multiple of `cell` below `upper` where `density` is positive, or `lower`.
@@ -75,7 +81,7 @@ pub fn DensityGraph.new() -> DensityGraph { DensityGraph { ids: Map.new(), optim
 
 @inline pub fn DensityGraph.node(g: DensityGraph, d: Density) -> Node { g.nodes[d.id.to_u64()] }
 
-@inline priv fn DensityGraph.axes_of(g: DensityGraph, d: Density) -> u8 { g.axes[d.id.to_u64()] }
+@inline pub fn DensityGraph.axes_of(g: DensityGraph, d: Density) -> u8 { g.axes[d.id.to_u64()] }
 
 pub fn DensityGraph.constant_of(g: DensityGraph, d: Density) -> Option<f32> {
     if g.node(d) is .Constant { value } { .Some(value) } else { .None }
@@ -133,6 +139,9 @@ priv fn DensityGraph.domain(g: DensityGraph, node: Node) -> u8 {
         .Gradient { axis, .. } => axis_mask(axis)
         .Unary { input, .. } | .Clamp { input, .. } | .Cache { input, .. } | .Upscale { input, .. } => g.axes_of(input)
         .Binary { left, right, .. } => g.axes_of(left) | g.axes_of(right)
+        .Power { base, exponent } => g.axes_of(base) | g.axes_of(exponent)
+        .Round { input, multiple, .. } => g.axes_of(input) | g.axes_of(multiple)
+        .Warp { input, x, y, z } => g.axes_of(input) | g.axes_of(x) | g.axes_of(y) | g.axes_of(z)
         .Lerp { alpha, first, second } => g.axes_of(alpha) | g.axes_of(first) | g.axes_of(second)
         .RangeChoice { input, inside, outside, .. } => g.axes_of(input) | g.axes_of(inside) | g.axes_of(outside)
         .IntervalSelect { input, list, .. } => g.axes_of(input) | g.list_axes(list)
@@ -178,6 +187,23 @@ priv fn DensityGraph.optimize_node(mut g: DensityGraph, node: Node, own: u8) -> 
             let a = g.optimize_within(left, own)
             let b = g.optimize_within(right, own)
             .Binary { op, left: a, right: b }
+        }
+        .Power { base, exponent } => {
+            let a = g.optimize_within(base, own)
+            let b = g.optimize_within(exponent, own)
+            .Power { base: a, exponent: b }
+        }
+        .Round { kind, input, multiple } => {
+            let a = g.optimize_within(input, own)
+            let b = g.optimize_within(multiple, own)
+            .Round { kind, input: a, multiple: b }
+        }
+        .Warp { input, x, y, z } => {
+            let from = g.optimize_within(input, own)
+            let dx = g.optimize_within(x, own)
+            let dy = g.optimize_within(y, own)
+            let dz = g.optimize_within(z, own)
+            .Warp { input: from, x: dx, y: dy, z: dz }
         }
         .Clamp { input, min, max } => .Clamp { input: g.optimize_within(input, own), min, max }
         .Lerp { alpha, first, second } => {
@@ -259,6 +285,22 @@ priv fn apply_binary(op: BinaryOp, a: f32, b: f32) -> f32 {
         .Max => if b > a || std.f32.is_nan(b) { b } else { a }
     }
 }
+
+/// `x` as a multiple of `multiple`, unless that is 0.
+priv fn apply_rounding(kind: Rounding, x: f32, multiple: f32) -> f32 {
+    if multiple == 0.0 { return x }
+    let parts = x / multiple
+    let whole = match kind {
+        .Floor => std.f32.floor(parts)
+        // Java's way: halves go up, and the result is an integer.
+        .Round => std.f64.to_i32_sat(std.f64.floor(parts.to_f64() + 0.5)).to_f32()
+        .Ceil => std.f32.ceil(parts)
+        .Truncate => if parts > 0.0 { std.f32.floor(parts) } else { std.f32.ceil(parts) }
+    }
+    whole * multiple
+}
+
+priv fn power(base: f32, exponent: f32) -> f32 { std.f64.pow(base.to_f64(), exponent.to_f64()).to_f32() }
 
 @inline(always)
 priv fn clamp(x: f32, min: f32, max: f32) -> f32 { if x < min { min } else if x > max { max } else { x } }
