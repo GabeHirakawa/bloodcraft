@@ -16,6 +16,10 @@ pub struct Shop {
     faded_at: u64
     /// Ticks for which it still shakes its head.
     pub sulk: u32
+    /// When it last filled up, how often it did today, and which day that is.
+    pub restocked_at: u64
+    pub restocks: u32
+    seen_day: u64
 }
 
 /// What a villager has to learn for each level but the first.
@@ -26,11 +30,16 @@ priv const HUMS_AGAIN: i32 = 20
 priv const FORGETS_EVERY: u64 = 24000
 /// How far customers can walk away.
 priv const SHOP_LEEWAY: f64 = 4.0
-/// How near a villager comes to its customer.
-priv const COUNTER: f64 = 4.0
+/// How often villagers fill their shops up in a day, and how long after the last time at least.
+priv const RESTOCKS_A_DAY: u32 = 2
+priv const RESTOCKS_AFTER: u64 = 2400
+priv const HALF_DAY: u64 = 12000
 
 pub fn Shop.new() -> Shop {
-    Shop { offers: .None, xp: 0, customer: .None, sold_to: .None, rumors: trading.Rumors.new(), faded_at: 0, sulk: 0 }
+    Shop {
+        offers: .None, xp: 0, customer: .None, sold_to: .None, rumors: trading.Rumors.new(), faded_at: 0, sulk: 0, restocked_at: 0
+        restocks: 0, seen_day: 0
+    }
 }
 
 /// A right click on a villager. False if that means something else.
@@ -38,6 +47,7 @@ pub fn Game.visit_shop(mut game: Game, who: u64, me: Me, hand: protocol.Hand) ->
     if game.entities.list[me.at].kind != gamedata.entity.VILLAGER || game.entities.mobs[me.slot].shop.customer is .Some(_) {
         return false
     }
+    if game.entities.mobs[me.slot].routine.bed is .Some(_) { return false }
     // Clients try the other hand when nothing came of this one.
     if !(hand is .Main) { return true }
     if game.entities.mobs[me.slot].youth > 0 {
@@ -220,9 +230,9 @@ pub fn Game.tick_villager(mut game: Game, me: Me) {
     if game.entities.mobs[me.slot].shop.sulk > 0 { game.entities.mobs[me.slot].shop.sulk -= 1 }
     let faded_at = game.entities.mobs[me.slot].shop.faded_at
     if faded_at == 0 {
-        game.entities.mobs[me.slot].shop.faded_at = game.age
-    } else if game.age >= faded_at + FORGETS_EVERY {
-        game.entities.mobs[me.slot].shop.faded_at = game.age
+        game.entities.mobs[me.slot].shop.faded_at = game.clock()
+    } else if game.clock() >= faded_at + FORGETS_EVERY {
+        game.entities.mobs[me.slot].shop.faded_at = game.clock()
         game.entities.mobs[me.slot].shop.rumors.fade()
     }
     if game.entities.mobs[me.slot].shop.customer is .Some(customer) {
@@ -245,16 +255,56 @@ pub fn Game.has_customer(game: Game, me: Me) -> bool {
     game.entities.list[me.at].body.on_ground && game.gap(me, id) is .Some(gap) && gap <= 16.0
 }
 
-/// Turns to the customer, and comes near.
-pub fn Game.serve(mut game: Game, me: Me, pace: f64) {
-    let .Some(id) = game.entities.mobs[me.slot].shop.customer else { return }
-    let .Some(being) = game.being(id) else { return }
-    game.entities.mobs[me.slot].legs.look_at(being.eyes)
-    if physics.distance_squared(being.position, game.entities.list[me.at].body.position) <= COUNTER {
-        game.entities.mobs[me.slot].legs.rest()
-    } else {
-        let _ = game.go_to(me, being.position.block(), 2, pace)
+/// Whether the villager may fill its shop up now, and has something to fill up.
+pub fn Game.should_restock(mut game: Game, me: Me) -> bool {
+    let today = game.day_time() / DAY
+    let now = game.clock()
+    let seen_day = std.mem.replace(mut game.entities.mobs[me.slot].shop.seen_day, today)
+    let is_new_day = now > game.entities.mobs[me.slot].shop.restocked_at + HALF_DAY || seen_day > 0 && today > seen_day
+    if is_new_day {
+        game.entities.mobs[me.slot].shop.restocked_at = now
+        game.entities.mobs[me.slot].shop.catch_up()
+        game.update_prices(me)
     }
+    let shop = game.entities.mobs[me.slot].shop
+    let may = shop.restocks == 0 || shop.restocks < RESTOCKS_A_DAY && now > shop.restocked_at + RESTOCKS_AFTER
+    may && shop.offers is .Some(offers) && offers.any { offer => offer.uses > 0 }
+}
+
+/// Fills the shop up. What sold well costs more from now on, and the rest less.
+pub fn Game.restock(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].shop.fill_up(game.clock())
+    game.update_prices(me)
+}
+
+priv fn Shop.fill_up(mut shop: Shop, now: u64) {
+    let offers = shop.offers.take() ?? []
+    for offer in mut offers { offer.restock() }
+    shop.offers = .Some(offers)
+    shop.restocked_at = now
+    shop.restocks += 1
+}
+
+/// Makes up for the restocks that the villager missed yesterday.
+priv fn Shop.catch_up(mut shop: Shop) {
+    let missed = std.u32.saturating_sub(RESTOCKS_A_DAY, shop.restocks)
+    let offers = shop.offers.take() ?? []
+    if missed > 0 {
+        for offer in mut offers {
+            offer.uses = 0
+            for _ in 0..missed { offer.restock() }
+        }
+    }
+    shop.offers = .Some(offers)
+    shop.restocks = 0
+}
+
+/// Shows a customer what changed.
+priv fn Game.update_prices(mut game: Game, me: Me) {
+    let .Some(customer) = game.entities.mobs[me.slot].shop.customer else { return }
+    let .Some(who) = game.find_player(customer) else { return }
+    game.entities.mobs[me.slot].shop.set_prices(game.reputation_of(me, who), game.discount_of(who))
+    game.show_offers(who, me)
 }
 
 pub fn Shop.add_fields(shop: Shop, mut out: nbt.Compound) {
@@ -265,6 +315,8 @@ pub fn Shop.add_fields(shop: Shop, mut out: nbt.Compound) {
     }
     out.insert("Xp", .Int(shop.xp.to_i32()))
     out.insert("LastGossipDecay", .Long(shop.faded_at.to_i64()))
+    out.insert("LastRestock", .Long(shop.restocked_at.to_i64()))
+    out.insert("RestocksToday", .Int(shop.restocks.to_i32()))
     let rumors: Vec<nbt.Tag> = []
     for rumor in shop.rumors.list {
         let one = nbt.Compound.new()
@@ -286,6 +338,8 @@ pub fn Shop.from_nbt(saved: nbt.Compound) -> Shop {
     }
     shop.xp = (saved_number(saved, "Xp", 0.0, 1000000.0) ?? 0.0).to_u32()
     shop.faded_at = (saved_number(saved, "LastGossipDecay", 0.0, 1e15) ?? 0.0).to_u64()
+    shop.restocked_at = (saved_number(saved, "LastRestock", 0.0, 1e15) ?? 0.0).to_u64()
+    shop.restocks = (saved_number(saved, "RestocksToday", 0.0, 1000.0) ?? 0.0).to_u32()
     let .Some(rumors) = saved.get_list_view("Gossips") else { return shop }
     for tag in rumors {
         let .Some(one) = tag.as_compound_view() else { continue }

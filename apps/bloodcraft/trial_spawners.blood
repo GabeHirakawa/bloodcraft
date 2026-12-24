@@ -1,0 +1,320 @@
+/// Trial spawners at work: whom they notice, what they bring, and the reward. `pkg/trials` has the rules.
+namespace bloodcraft
+
+/// Sounds and particles that clients know by number. The number with it is 1 for an ominous fight.
+priv const SPAWNER_FLARES: i32 = 3011
+priv const TRIAL_MOB_APPEARS: i32 = 3012
+priv const PLAYERS_JOIN: i32 = 3013
+priv const SPAWNER_GIVES: i32 = 3014
+priv const PLAYERS_JOIN_OMINOUS: i32 = 3019
+/// 0 at the player who brings the omen, and 1 at the spawner.
+priv const OMEN_SPREADS: i32 = 3020
+/// How often it looks for players.
+priv const SPAWNER_LOOKS: i64 = 20
+/// A mob that strays farther from the spawner than this is not its business any more.
+priv const STRAYED: f64 = 47.0
+/// How long an omen lasts in a trial for each level that it had.
+priv const TRIAL_OMEN_LASTS: i32 = 18_000
+
+/// What clients hear of a trial spawner: the mob that turns in its cage, and when it comes out.
+pub fn shown_trial_spawner(saved: nbt.Compound) -> Option<nbt.Compound> {
+    let shown = nbt.Compound.new()
+    for name in ["spawn_data", "next_mob_spawns_at"] {
+        if saved.get_view(name) is .Some(tag) { shown.insert(name.clone(), tag.to_owned()) }
+    }
+    .Some(shown)
+}
+
+/// Takes out what the trial spawner at `pos` remembers. Give it back with `put_trial_spawner`.
+priv fn Game.take_trial_spawner(mut game: Game, pos: world.BlockPos) -> Option<trials.Spawner> {
+    let found: Option<trials.Spawner> = .None
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        let machine = std.mem.replace(mut storage.machine, .None)
+        match move machine {
+            .TrialSpawner(spawner) => { found = .Some(spawner) }
+            other => { storage.machine = other }
+        }
+    }
+    found
+}
+
+priv fn Game.put_trial_spawner(mut game: Game, pos: world.BlockPos, move spawner: trials.Spawner) {
+    let kept: Option<trials.Spawner> = .Some(spawner)
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if kept.take() is .Some(back) { storage.machine = .TrialSpawner(back) }
+    }
+}
+
+/// A trial spawner in this tick.
+priv struct Trial {
+    pos: world.BlockPos
+    now: i64
+    state: trials.SpawnerState
+    is_ominous: bool
+    /// Whether clients need to hear of it, and whether a save would differ.
+    is_news: bool = false
+    changed: bool = false
+}
+
+pub fn Game.tick_trial_spawner(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let .Some(spawner) = game.take_trial_spawner(pos) else { return }
+    let trial = Trial {
+        pos
+        now: game.time()
+        state: trials.SpawnerState.from_name(gamedata.property(state, "trial_spawner_state") ?? "")
+        is_ominous: has_flag(state, "ominous")
+    }
+    game.forget_lost_mobs(mut trial, mut spawner)
+    let next = game.work_trial_spawner(mut trial, mut spawner)
+    game.put_trial_spawner(pos, spawner)
+
+    let .Some(turned) = with_trial_state(state, next, trial.is_ominous) else { return }
+    if turned != state {
+        let _ = game.change_block(pos, turned)
+        trial.is_news = true
+    }
+    if trial.is_news || trial.changed { game.chunks.mark_unsaved(pos.chunk()) }
+    if trial.is_news { game.chunks.systems.containers.news.push(pos) }
+}
+
+priv fn with_trial_state(state: world.BlockState, next: trials.SpawnerState, is_ominous: bool) -> Option<world.BlockState> {
+    let named = gamedata.with_property(state, "trial_spawner_state", next.name())?
+    gamedata.with_property(named, "ominous", if is_ominous { "true" } else { "false" })
+}
+
+/// Counts mobs as beaten that are dead, far away or gone some other way.
+priv fn Game.forget_lost_mobs(game: Game, mut trial: Trial, mut spawner: trials.Spawner) {
+    if spawner.mobs.is_empty() { return }
+    let before = spawner.mobs.len()
+    let corner = physics.corner(trial.pos)
+    let left: Vec<std.Uuid> = []
+    for at in game.trial_mobs(spawner) {
+        let place = physics.corner(game.entities.list[at].body.position.block())
+        if physics.distance_squared(place, corner) <= STRAYED * STRAYED { left.push(game.entities.list[at].uuid) }
+    }
+    if left.len() == before { return }
+    spawner.mobs = left
+    spawner.next_mob_at = trial.now + spawner.config(trial.is_ominous).pause
+    trial.changed = true
+}
+
+/// The places in the list of entities of the mobs that a spawner brought and that still live.
+pub fn Game.trial_mobs(game: Game, spawner: trials.Spawner) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if spawner.mobs.is_empty() { return found }
+    for at in 0..game.entities.list.len() {
+        if game.entities.list[at].gone || !spawner.mobs.contains(game.entities.list[at].uuid) { continue }
+        if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.health <= 0.0 { continue }
+        found.push(at)
+    }
+    found
+}
+
+priv fn Game.work_trial_spawner(mut game: Game, mut trial: Trial, mut spawner: trials.Spawner) -> trials.SpawnerState {
+    match trial.state {
+        .Inactive => {
+            if spawner.choose(trial.is_ominous, mut game.entities.random) { trial.is_news = true }
+            if spawner.next_kind() is .Some(_) { .Waiting } else { .Inactive }
+        }
+        .Waiting => {
+            if !game.may_hold_trials() {
+                spawner.reset()
+                return .Waiting
+            }
+            if spawner.choose(trial.is_ominous, mut game.entities.random) { trial.is_news = true }
+            if !spawner.has_mobs(trial.is_ominous) { return .Inactive }
+            game.notice_players(mut trial, mut spawner)
+            if spawner.players.is_empty() { .Waiting } else { .Active }
+        }
+        .Active => game.hold_trial(mut trial, mut spawner),
+        .Won => {
+            if !spawner.may_open(trial.now) { return .Won }
+            game.play_block_sound(trial.pos, gamedata.sound.BLOCK_TRIAL_SPAWNER_OPEN_SHUTTER, 1.0, 1.0, .None)
+            .Giving
+        }
+        .Giving => {
+            if !spawner.may_give(trial.now) { return .Giving }
+            trial.changed = true
+            if spawner.players.is_empty() {
+                game.play_block_sound(trial.pos, gamedata.sound.BLOCK_TRIAL_SPAWNER_CLOSE_SHUTTER, 1.0, 1.0, .None)
+                spawner.reward = .None
+                return .Resting
+            }
+            if spawner.give(trial.is_ominous, mut game.entities.random) is .Some(table) {
+                let stacks = game.roll_table(table, Cause {})
+                if !stacks.is_empty() {
+                    for stack in stacks { game.throw_up(trial.pos, stack.clone()) }
+                    game.show_event(trial.pos, SPAWNER_GIVES)
+                }
+            }
+            .Giving
+        }
+        .Resting => {
+            game.notice_players(mut trial, mut spawner)
+            if !spawner.players.is_empty() {
+                spawner.brought = 0
+                spawner.next_mob_at = 0
+                return .Active
+            }
+            if trial.now < spawner.rested_at { return .Resting }
+            trial.is_ominous = false
+            spawner.reset()
+            .Waiting
+        }
+    }
+}
+
+/// Whether the rules of the world let trial spawners bring mobs.
+priv fn Game.may_hold_trials(game: Game) -> bool {
+    game.rules.on(.SpawnerBlocksWork) && game.rules.on(.SpawnMobs) && !(game.difficulty is .Peaceful)
+}
+
+/// Brings mobs until there were enough, and waits until the last of them is dead.
+priv fn Game.hold_trial(mut game: Game, mut trial: Trial, mut spawner: trials.Spawner) -> trials.SpawnerState {
+    if !game.may_hold_trials() {
+        spawner.reset()
+        return .Waiting
+    }
+    if spawner.choose(trial.is_ominous, mut game.entities.random) { trial.is_news = true }
+    if !spawner.has_mobs(trial.is_ominous) { return .Inactive }
+    let more = spawner.more_players()
+    game.notice_players(mut trial, mut spawner)
+    if trial.is_ominous { game.rain_item(trial, mut spawner) }
+    let config = spawner.config(trial.is_ominous)
+    if spawner.brought >= config.total(more) {
+        if !spawner.mobs.is_empty() { return .Active }
+        spawner.win(trial.now)
+        return .Won
+    }
+    if trial.now < spawner.next_mob_at || spawner.mobs.len() >= config.at_once(more) { return .Active }
+    let reach = config.reach
+    if spawner.next is .Some(next) && game.bring_trial_mob(trial, next, reach) is .Some(id) {
+        if game.entities.find(id) is .Some(at) {
+            spawner.note_mob(game.entities.list[at].uuid, trial.is_ominous, trial.now, mut game.entities.random)
+        }
+        trial.is_news = true
+    }
+    .Active
+}
+
+/// Looks for players now and then. One with an omen makes the spawner ominous.
+priv fn Game.notice_players(mut game: Game, mut trial: Trial, mut spawner: trials.Spawner) {
+    let pos = trial.pos
+    if (packed(pos) + trial.now) % SPAWNER_LOOKS != 0 { return }
+    let is_resting = trial.state is .Resting
+    if is_resting && trial.is_ominous { return }
+    let seen = game.players_for_trial(pos, spawner.reach, true)
+    let turns = !trial.is_ominous && game.find_omen(seen) is .Some(_)
+    if turns { game.spread_omen(mut trial, mut spawner, seen) }
+    if is_resting && !turns { return }
+    // The first one has to see it. Others may join from behind a wall.
+    let found = if spawner.players.is_empty() { seen } else { game.players_for_trial(pos, spawner.reach, false) }
+    if !spawner.join([game.players[who].profile.id for who in found], trial.now) { return }
+    trial.changed = true
+    if turns { return }
+    let event = if trial.is_ominous { PLAYERS_JOIN_OMINOUS } else { PLAYERS_JOIN }
+    game.show_event(pos, event, spawner.players.len().to_i32())
+}
+
+/// Those who fight for their lives near a trial spawner.
+priv fn Game.players_for_trial(game: Game, pos: world.BlockPos, reach: f64, must_see: bool) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for who in game.players_near(pos, reach) {
+        let player = game.players[who]
+        if player.mode is .Creative { continue }
+        let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+        if !must_see || game.is_in_sight(pos, eyes) { found.push(who) }
+    }
+    found
+}
+
+/// Whether nothing but glass and the like stands between the middle of a block and a point.
+priv fn Game.is_in_sight(game: Game, pos: world.BlockPos, point: world.Vec3) -> bool {
+    let middle = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let .Some(hit) = physics.cast(game.chunks, point, middle, true) else { return true }
+    hit.pos == pos
+}
+
+/// The first of them with an omen for trials, or else the first with a bad omen.
+priv fn Game.find_omen(game: Game, players: Vec<u64>) -> Option<u64> {
+    for omen in [gamedata.effect.TRIAL_OMEN, gamedata.effect.BAD_OMEN] {
+        for who in players { if game.has_effect(.Player(who), omen) { return .Some(who) } }
+    }
+    .None
+}
+
+/// Starts an ominous fight. The mobs that were there vanish.
+priv fn Game.spread_omen(mut game: Game, mut trial: Trial, mut spawner: trials.Spawner, players: Vec<u64>) {
+    let .Some(who) = game.find_omen(players) else { return }
+    if !game.has_effect(.Player(who), gamedata.effect.TRIAL_OMEN) {
+        let level = if game.players[who].vitals.effects.find(gamedata.effect.BAD_OMEN) is .Some(omen) { omen.amplifier.to_i32() + 1 } else { 1 }
+        let _ = game.end_effect(.Player(who), gamedata.effect.BAD_OMEN)
+        let _ = game.add_effect(.Player(who), items.Effect { id: gamedata.effect.TRIAL_OMEN, amplifier: 0, ticks: TRIAL_OMEN_LASTS * level })
+    }
+    let player = game.players[who]
+    let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+    game.show_event(eyes.block(), OMEN_SPREADS, 0)
+    game.show_event(trial.pos, OMEN_SPREADS, 1)
+    for at in game.trial_mobs(spawner) {
+        let Entity { id, body, .. } = game.entities.list[at]
+        game.show_event(body.position.block(), TRIAL_MOB_APPEARS, 0)
+        if game.mob_at(at) is .Some(me) { game.drop_kept_gear(me) }
+        game.remove_entity(id)
+    }
+    spawner.become_ominous(trial.now)
+    trial.is_ominous = true
+    trial.is_news = true
+}
+
+/// Tries to put a mob near the spawner, with what its settings give it to wear.
+priv fn Game.bring_trial_mob(mut game: Game, trial: Trial, next: nbt.Compound, reach: f64) -> Option<u32> {
+    let entity = next.get_compound_view("entity")?.to_owned()
+    let kind = gamedata.EntityType.from_name(entity.get_str_view("id")?)?
+    let place = vector(entity, "Pos") ?? game.place_by_spawner(trial.pos, reach)
+    if !game.chunks.is_ready(place.block().chunk()) || !game.is_in_sight(trial.pos, place) { return .None }
+    if !game.allows_trial_mob(next, kind, place.block()) || !game.has_space(kind, place) { return .None }
+    let id = game.bring(entity, kind, place)?
+    if game.entities.find(id) is .Some(at) && game.mob_at(at) is .Some(me) {
+        game.entities.mobs[me.slot].persistent = true
+        if next.get_compound_view("equipment") is .Some(equipment) { game.equip_from(me, equipment.to_owned()) }
+    }
+    let omen: i32 = if trial.is_ominous { 1 } else { 0 }
+    game.show_event(trial.pos, SPAWNER_FLARES, omen)
+    game.show_event(place.block(), TRIAL_MOB_APPEARS, omen)
+    .Some(id)
+}
+
+/// Gives a mob what a loot table draws for it, one thing for each slot.
+priv fn Game.equip_from(mut game: Game, me: Me, equipment: nbt.Compound) {
+    let .Some(table) = equipment.get_str_view("loot_table") else { return }
+    let entity = game.entities.list[me.at]
+    let cause = Cause {
+        own: loot.Event { this: .Some(loot.Entity { kind: entity.kind }) }
+        this: .Some(entity.id), origin: .Some(entity.body.position)
+    }
+    let stacks = game.roll_table(trials.with_namespace(table), cause)
+    let filled: Vec<gamedata.EquipmentSlot> = []
+    for stack in stacks {
+        let slot = stack.item.equipment_slot() ?? .Mainhand
+        if filled.contains(slot) { continue }
+        filled.push(slot)
+        game.entities.mobs[me.slot].gear.put(slot, .Some(stack.clone()))
+        game.entities.mobs[me.slot].gear.set_odds(slot, equipment)
+    }
+}
+
+/// A click with a spawn egg: from now on the spawner brings only that kind. Answers whether it did.
+pub fn Game.fill_trial_spawner(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState, kind: gamedata.EntityType,
+) -> bool {
+    if !game.rules.on(.SpawnerBlocksWork) { return false }
+    let .Some(spawner) = game.take_trial_spawner(pos) else { return false }
+    spawner.fill(kind.name())
+    game.put_trial_spawner(pos, spawner)
+    if gamedata.with_property(state, "trial_spawner_state", trials.SpawnerState.Inactive.name()) is .Some(idle) {
+        let _ = game.change_block(pos, idle)
+    }
+    game.chunks.mark_unsaved(pos.chunk())
+    game.chunks.systems.containers.news.push(pos)
+    true
+}

@@ -1,0 +1,249 @@
+/// Trial spawners, which bring as many mobs as there are players to fight them, reward each player and
+/// then rest.
+namespace trials
+
+/// The property `trial_spawner_state`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum SpawnerState { Inactive, Waiting, Active, Won, Giving, Resting }
+
+priv const SPAWNER_STATE_NAMES: [str; 6] = [
+    "inactive", "waiting_for_players", "active", "waiting_for_reward_ejection", "ejecting_reward", "cooldown",
+]
+
+pub fn SpawnerState.name(state: SpawnerState) -> str { SPAWNER_STATE_NAMES[std.arena.Ordinal.index(state)].clone() }
+
+pub fn SpawnerState.from_name(name: str) -> SpawnerState {
+    for state in [SpawnerState.Waiting, .Active, .Won, .Giving, .Resting] {
+        if SPAWNER_STATE_NAMES[std.arena.Ordinal.index(state)] == name { return state }
+    }
+    .Inactive
+}
+
+pub struct Spawner {
+    priv usual: SpawnerConfig
+    priv ominous: SpawnerConfig
+    /// The two as the save has them: a name or the settings themselves. `.None` for the usual ones.
+    priv usual_saved: Option<nbt.Tag>
+    priv ominous_saved: Option<nbt.Tag>
+    /// Who takes part. Each still gets a reward.
+    pub players: Vec<std.Uuid>
+    /// The mobs that somebody has to beat yet.
+    pub mobs: Vec<std.Uuid>
+    /// The time in the world when it has rested enough. In an ominous fight, when the next item rains down.
+    pub rested_at: i64
+    pub next_mob_at: i64
+    /// How many mobs it brought in this fight.
+    pub brought: u64
+    /// What it brings next. Clients see that turn in the cage.
+    pub next: Option<nbt.Compound>
+    /// The loot table that all players of this fight get their reward from.
+    pub reward: Option<str>
+    /// How long it rests after a fight.
+    pub rest: i64
+    /// How near players have to be.
+    pub reach: f64
+}
+
+priv const USUAL_REST: i64 = 36_000
+priv const USUAL_REACH: i64 = 14
+priv const FARTHEST_REACH: i64 = 128
+/// New players have this long to get ready.
+priv const WARM_UP: i64 = 40
+/// The shutter opens so long after the last mob died, and then a reward comes out this often.
+priv const SHUTTER_WAITS: i64 = 40
+priv const REWARD_EVERY: i64 = 30
+
+pub fn Spawner.new() -> Spawner {
+    Spawner {
+        usual: SpawnerConfig.new()
+        ominous: SpawnerConfig.new()
+        usual_saved: .None
+        ominous_saved: .None
+        players: []
+        mobs: []
+        rested_at: 0
+        next_mob_at: 0
+        brought: 0
+        next: .None
+        reward: .None
+        rest: USUAL_REST
+        reach: USUAL_REACH.to_f64()
+    }
+}
+
+/// The settings that count now.
+pub fn Spawner.config(spawner: Spawner, is_ominous: bool) -> view SpawnerConfig from { spawner } {
+    if is_ominous { spawner.ominous } else { spawner.usual }
+}
+
+/// How many players there are besides the first.
+pub fn Spawner.more_players(spawner: Spawner) -> u64 {
+    if spawner.players.is_empty() { 0 } else { spawner.players.len() - 1 }
+}
+
+/// Chooses what comes next, unless that is known already. Answers whether it changed.
+pub fn Spawner.choose(mut spawner: Spawner, is_ominous: bool, mut random: std.rand.Rng) -> bool {
+    if spawner.next is .Some(_) { return false }
+    spawner.next = .Some(spawner.config(is_ominous).draw_mob(mut random) ?? nbt.Compound.new())
+    true
+}
+
+priv fn SpawnerConfig.draw_mob(config: SpawnerConfig, mut random: std.rand.Rng) -> Option<nbt.Compound> {
+    let nth = draw([each.weight for each in config.potentials], mut random)?
+    .Some(config.potentials[nth].data.clone())
+}
+
+/// The kind of mob that comes next, as saves name it.
+pub fn Spawner.next_kind(spawner: Spawner) -> Option<str> {
+    let .Some(next) = spawner.next else { return .None }
+    .Some(next.get_compound_view("entity")?.get_str_view("id")?.to_owned())
+}
+
+/// Whether it knows any mobs at all.
+pub fn Spawner.has_mobs(spawner: Spawner, is_ominous: bool) -> bool {
+    spawner.next_kind() is .Some(_) || !spawner.config(is_ominous).potentials.is_empty()
+}
+
+/// Adds players to the fight. Answers whether any of them is new.
+pub fn Spawner.join(mut spawner: Spawner, found: Vec<std.Uuid>, now: i64) -> bool {
+    let before = spawner.players.len()
+    for player in found {
+        if spawner.players.len() < MOST_PLAYERS && !spawner.players.contains(player) { spawner.players.push(player) }
+    }
+    if spawner.players.len() == before { return false }
+    spawner.next_mob_at = std.num.max(now + WARM_UP, spawner.next_mob_at)
+    true
+}
+
+pub fn Spawner.has_brought_all(spawner: Spawner, is_ominous: bool) -> bool {
+    spawner.brought >= spawner.config(is_ominous).total(spawner.more_players())
+}
+
+/// Whether it is time for another mob.
+pub fn Spawner.wants_mob(spawner: Spawner, is_ominous: bool, now: i64) -> bool {
+    now >= spawner.next_mob_at && spawner.mobs.len() < spawner.config(is_ominous).at_once(spawner.more_players())
+}
+
+/// Counts a mob that came, and chooses the next one.
+pub fn Spawner.note_mob(mut spawner: Spawner, mob: std.Uuid, is_ominous: bool, now: i64, mut random: std.rand.Rng) {
+    spawner.mobs.push(mob)
+    spawner.brought += 1
+    spawner.next_mob_at = now + spawner.config(is_ominous).pause
+    if spawner.config(is_ominous).draw_mob(mut random) is .Some(next) { spawner.next = .Some(next) }
+}
+
+/// The last mob is dead: the rest begins now, though the rewards come first.
+pub fn Spawner.win(mut spawner: Spawner, now: i64) {
+    spawner.rested_at = now + spawner.rest
+    spawner.brought = 0
+    spawner.next_mob_at = 0
+}
+
+priv fn Spawner.won_for(spawner: Spawner, now: i64) -> i64 { now - (spawner.rested_at - spawner.rest) }
+
+pub fn Spawner.may_open(spawner: Spawner, now: i64) -> bool { spawner.won_for(now) >= SHUTTER_WAITS }
+
+pub fn Spawner.may_give(spawner: Spawner, now: i64) -> bool { spawner.won_for(now) % REWARD_EVERY == 0 }
+
+/// Takes a player off the list of those who get something, and answers the loot table for them. All
+/// get theirs from the same one.
+pub fn Spawner.give(mut spawner: Spawner, is_ominous: bool, mut random: std.rand.Rng) -> Option<str> {
+    if spawner.reward is .None {
+        let rewards = [each.weight for each in spawner.config(is_ominous).rewards]
+        if draw(rewards, mut random) is .Some(nth) {
+            spawner.reward = .Some(spawner.config(is_ominous).rewards[nth].table.clone())
+        }
+    }
+    if !spawner.players.is_empty() { spawner.players = [spawner.players[i] for i in 1..spawner.players.len()] }
+    spawner.reward.clone()
+}
+
+/// Starts over with the ominous settings. The mobs that were there have to go.
+pub fn Spawner.become_ominous(mut spawner: Spawner, now: i64) {
+    if !spawner.ominous.potentials.is_empty() { spawner.next = .None }
+    spawner.brought = 0
+    spawner.mobs = []
+    spawner.next_mob_at = now + spawner.ominous.pause
+    spawner.rested_at = now + spawner.ominous.item_pause
+}
+
+/// Forgets a fight.
+pub fn Spawner.reset(mut spawner: Spawner) {
+    spawner.players = []
+    spawner.brought = 0
+    spawner.next_mob_at = 0
+    spawner.rested_at = 0
+    spawner.mobs = []
+}
+
+/// Has it bring nothing but one kind of mob, whether it is ominous or not.
+pub fn Spawner.fill(mut spawner: Spawner, move kind: str) {
+    let entity = nbt.Compound.new()
+    entity.insert("id", .String(kind))
+    let data = nbt.Compound.new()
+    data.insert("entity", .Compound(entity))
+    let entry = nbt.Compound.new()
+    entry.insert("data", .Compound(data))
+    entry.insert("weight", .Int(1))
+    let only: nbt.Tag = .List([.Compound(entry)])
+    spawner.reset()
+    spawner.next = .None
+    spawner.reward = .None
+    spawner.usual_saved = .Some(with_mobs(spawner.usual_saved, only))
+    spawner.ominous_saved = .Some(with_mobs(spawner.ominous_saved, only))
+    spawner.usual = read_config(spawner.usual_saved)
+    spawner.ominous = read_config(spawner.ominous_saved)
+}
+
+/// The same settings, written out, with other mobs.
+priv fn with_mobs(saved: Option<nbt.Tag>, only: nbt.Tag) -> nbt.Tag {
+    let settings = nbt.Compound.new()
+    if saved is .Some(known) {
+        if known.as_compound_view() is .Some(written) {
+            settings = written.to_owned()
+        } else if known.as_str_view() is .Some(name) && settings_of(name) is .Some(found) {
+            settings = found
+        }
+    }
+    settings.insert("spawn_potentials", only.clone())
+    .Compound(settings)
+}
+
+priv fn read_config(saved: Option<nbt.Tag>) -> SpawnerConfig {
+    if saved is .Some(tag) && SpawnerConfig.from_nbt(tag) is .Some(config) { return config }
+    SpawnerConfig.new()
+}
+
+pub fn Spawner.from_saved(saved: nbt.Compound) -> Spawner {
+    let spawner = Spawner.new()
+    if saved.get_view("normal_config") is .Some(tag) { spawner.usual_saved = .Some(tag.to_owned()) }
+    if saved.get_view("ominous_config") is .Some(tag) { spawner.ominous_saved = .Some(tag.to_owned()) }
+    spawner.usual = read_config(spawner.usual_saved)
+    spawner.ominous = read_config(spawner.ominous_saved)
+    let rest = saved.get_i64("target_cooldown_length") ?? USUAL_REST
+    if rest >= 0 && rest <= MOST_TICKS { spawner.rest = rest }
+    let reach = saved.get_i64("required_player_range") ?? USUAL_REACH
+    if reach >= 1 && reach <= FARTHEST_REACH { spawner.reach = reach.to_f64() }
+    spawner.players = read_players(saved, "registered_players")
+    spawner.mobs = read_players(saved, "current_mobs")
+    spawner.rested_at = saved.get_i64("cooldown_ends_at") ?? 0
+    spawner.next_mob_at = saved.get_i64("next_mob_spawns_at") ?? 0
+    spawner.brought = std.num.clamp(saved.get_i64("total_mobs_spawned") ?? 0, 0, MOST_TICKS).to_u64()
+    if saved.get_compound_view("spawn_data") is .Some(next) { spawner.next = .Some(next.to_owned()) }
+    if saved.get_str_view("ejecting_loot_table") is .Some(name) { spawner.reward = .Some(with_namespace(name)) }
+    spawner
+}
+
+pub fn Spawner.add_fields(spawner: Spawner, mut saved: nbt.Compound) {
+    if spawner.usual_saved is .Some(tag) { saved.insert("normal_config", tag.clone()) }
+    if spawner.ominous_saved is .Some(tag) { saved.insert("ominous_config", tag.clone()) }
+    if spawner.rest != USUAL_REST { saved.insert("target_cooldown_length", .Int(spawner.rest.to_i32())) }
+    if spawner.reach != USUAL_REACH.to_f64() { saved.insert("required_player_range", .Int(spawner.reach.to_i32())) }
+    write_players(mut saved, "registered_players", spawner.players)
+    write_players(mut saved, "current_mobs", spawner.mobs)
+    if spawner.rested_at != 0 { saved.insert("cooldown_ends_at", .Long(spawner.rested_at)) }
+    if spawner.next_mob_at != 0 { saved.insert("next_mob_spawns_at", .Long(spawner.next_mob_at)) }
+    if spawner.brought != 0 { saved.insert("total_mobs_spawned", .Int(spawner.brought.to_i32())) }
+    if spawner.next is .Some(next) { saved.insert("spawn_data", .Compound(next.clone())) }
+    if spawner.reward is .Some(name) { saved.insert("ejecting_loot_table", .String(name.clone())) }
+}

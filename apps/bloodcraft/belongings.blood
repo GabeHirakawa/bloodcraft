@@ -1,0 +1,313 @@
+/// The beds, workplaces and bells that villagers call their own: how they find them, and how they lose them.
+namespace bloodcraft
+
+/// A block in some dimension that a villager remembers.
+@derive(Copy, Eq, Show)
+pub struct Site { pub dimension: world.Dimension, pub pos: world.BlockPos }
+
+/// What a villager has or hopes for.
+@derive(Copy, Eq, Show)
+pub enum Belonging {
+    Home
+    Work
+    /// A workplace that it is on its way to.
+    Hope
+    Bell
+}
+
+pub const BELONGINGS: [Belonging; 4] = [.Home, .Work, .Hope, .Bell]
+
+/// A point that a villager could not get to, and when it tries again.
+@derive(Copy)
+priv struct Miss { pos: world.BlockPos, tried_at: u64, again_at: u64, delay: u64 }
+
+pub struct Belongings {
+    pub home: Option<Site>
+    pub work: Option<Site>
+    pub hope: Option<Site>
+    pub bell: Option<Site>
+    misses: Vec<Miss>
+    /// When it next looks for a workplace, a home and a bell.
+    work_search: u64
+    home_search: u64
+    bell_search: u64
+}
+
+/// How far villagers look for something, and how many of the nearest they try to get to at once.
+priv const LOOKS_WITHIN: i32 = 48
+priv const TRIES_AT_ONCE: u64 = 5
+/// How near they have to be to notice that something of theirs is gone.
+priv const NOTICES_WITHIN: f64 = 16.0
+/// How near they have to get to a workplace to take it.
+priv const TAKES_WITHIN: f64 = 2.0
+/// The longest time until a villager tries again to get to a point, after which it also forgets about it.
+priv const MOST_DELAY: u64 = 400
+
+pub fn Belongings.new() -> Belongings {
+    Belongings {
+        home: .None, work: .None, hope: .None, bell: .None, misses: [], work_search: 0, home_search: 0, bell_search: 0
+    }
+}
+
+pub fn Belongings.place(own: Belongings, what: Belonging) -> Option<Site> {
+    match what { .Home => own.home, .Work => own.work, .Hope => own.hope, .Bell => own.bell }
+}
+
+pub fn Belongings.set(mut own: Belongings, what: Belonging, place: Option<Site>) {
+    match what { .Home => own.home = place, .Work => own.work = place, .Hope => own.hope = place, .Bell => own.bell = place }
+}
+
+/// What saves call it.
+pub fn Belonging.name(what: Belonging) -> str {
+    match what {
+        .Home => "minecraft:home", .Work => "minecraft:job_site", .Hope => "minecraft:potential_job_site"
+        .Bell => "minecraft:meeting_point"
+    }
+}
+
+/// Where the villager's own is, if that is in this dimension.
+pub fn Game.own_place(game: Game, me: Me, what: Belonging) -> Option<world.BlockPos> {
+    let place = game.entities.mobs[me.slot].routine.own.place(what)?
+    if place.dimension == game.here { .Some(place.pos) } else { .None }
+}
+
+/// How far the villager's feet are from the middle of a block.
+pub fn Game.away_from(game: Game, me: Me, pos: world.BlockPos) -> f64 {
+    let center = physics.add(middle(pos), world.Vec3 { x: 0.0, y: 0.5, z: 0.0 })
+    physics.distance_squared(center, game.entities.list[me.at].body.position).sqrt()
+}
+
+/// The profession of a villager that has any.
+priv fn trade_of(villager: Mob) -> Option<u16> {
+    let profession = villager.trade.profession
+    if profession == Trade.none().profession { .None } else { .Some(profession) }
+}
+
+/// Whether it never works.
+priv fn is_nitwit(villager: Mob) -> bool {
+    gamedata.registry.VILLAGER_PROFESSION.id_of("minecraft:nitwit") == .Some(villager.trade.profession)
+}
+
+/// The points that a villager may have as this.
+priv fn Mob.needs(villager: Mob, what: Belonging) -> Need {
+    match what {
+        .Home => .Home,
+        .Bell => .Meeting,
+        .Work => match trade_of(villager) { .Some(profession) => .Work(profession), .None => .Nothing },
+        .Hope => match trade_of(villager) {
+            .Some(profession) => if is_nitwit(villager) { .Nothing } else { .Work(profession) },
+            .None => .AnyWork,
+        },
+    }
+}
+
+/// Holds on to what a villager from a save remembers.
+pub fn Game.claim_belongings(mut game: Game, me: Me) {
+    for what in BELONGINGS {
+        if game.own_place(me, what) is .Some(pos) { game.chunks.points.hold(pos, game.entities.list[me.at].uuid) }
+    }
+}
+
+/// Gives something back, for others to take.
+pub fn Game.give_up(mut game: Game, me: Me, what: Belonging) {
+    if game.own_place(me, what) is .Some(pos) { game.chunks.points.let_go(pos, game.entities.list[me.at].uuid) }
+    game.entities.mobs[me.slot].routine.own.set(what, .None)
+}
+
+pub fn Game.give_up_all(mut game: Game, me: Me) { for what in BELONGINGS { game.give_up(me, what) } }
+
+/// Lets go of what is not there any more, or of a bed that someone else sleeps in.
+pub fn Game.check_belonging(mut game: Game, me: Me, what: Belonging) {
+    let .Some(pos) = game.own_place(me, what) else { return }
+    if game.away_from(me, pos) >= NOTICES_WITHIN || !game.chunks.is_loaded(pos.chunk()) { return }
+    let need = game.entities.mobs[me.slot].needs(what)
+    let is_there = game.chunks.points.kind_at(pos) is .Some(kind) && need.fits(kind)
+    let is_taken = game.is_bed_taken(pos) && game.entities.mobs[me.slot].routine.bed is .None
+    if !is_there || is_taken { game.give_up(me, what) }
+}
+
+/// Whether someone sleeps in the bed.
+pub fn Game.is_bed_taken(game: Game, head: world.BlockPos) -> bool {
+    gamedata.property(game.chunks.block(head) ?? world.AIR, "occupied") == .Some("true")
+}
+
+/// Looks for what the villager lacks, about once a second for each.
+pub fn Game.seek_belongings(mut game: Game, me: Me) {
+    let Belongings { home, work, hope, bell, .. } = game.entities.mobs[me.slot].routine.own
+    let (lacks_home, lacks_bell) = (home is .None, bell is .None)
+    if game.is_grown(me) && work is .None && hope is .None && game.is_time_to(me, .Hope) && game.acquire(me, .Hope) {
+        game.pass_on_hope(me)
+    }
+    if lacks_home && game.is_time_to(me, .Home) && game.acquire(me, .Home) { game.show_delight(me) }
+    if game.is_grown(me) && lacks_bell && game.is_time_to(me, .Bell) && game.acquire(me, .Bell) { game.show_delight(me) }
+}
+
+/// Whether it is time for the next look, not at once for all who came into the world together.
+priv fn Game.is_time_to(mut game: Game, me: Me, what: Belonging) -> bool {
+    let own = game.entities.mobs[me.slot].routine.own
+    let due = match what { .Home => own.home_search, .Bell => own.bell_search, .Work | .Hope => own.work_search }
+    if due != 0 && game.age < due { return false }
+    let next = game.age + game.entities.random.below(20) + (if due == 0 { 0 } else { 20 })
+    match what {
+        .Home => game.entities.mobs[me.slot].routine.own.home_search = next,
+        .Bell => game.entities.mobs[me.slot].routine.own.bell_search = next,
+        .Work | .Hope => game.entities.mobs[me.slot].routine.own.work_search = next,
+    }
+    due != 0
+}
+
+/// Takes the nearest free point that the villager can get to, if there is one.
+priv fn Game.acquire(mut game: Game, me: Me, what: Belonging) -> bool {
+    let feet = game.entities.list[me.at].body.position.block()
+    let need = game.entities.mobs[me.slot].needs(what)
+    if need is .Nothing { return false }
+    game.entities.mobs[me.slot].routine.own.forget_misses(game.age)
+    let chosen: Vec<world.BlockPos> = []
+    for point in game.chunks.points.near(feet, LOOKS_WITHIN, need) {
+        if chosen.len() == TRIES_AT_ONCE { break }
+        if game.chunks.points.is_free(point) && game.may_try(me, point.pos) { chosen.push(point.pos) }
+    }
+    let reach: i32 = if what is .Bell { 6 } else { 1 }
+    for pos in chosen {
+        if what is .Home && (!game.is_villager_bed(pos) || game.is_bed_taken(pos)) || !game.has_way_to(me, pos, reach) { continue }
+        game.chunks.points.hold(pos, game.entities.list[me.at].uuid)
+        game.entities.mobs[me.slot].routine.own.set(what, .Some(Site { dimension: game.here, pos }))
+        game.entities.mobs[me.slot].routine.own.misses.clear()
+        return true
+    }
+    for pos in chosen { game.note_miss(me, pos) }
+    false
+}
+
+pub fn Game.is_villager_bed(game: Game, pos: world.BlockPos) -> bool {
+    gamedata.block_tag.VILLAGERS_CAN_SLEEP_ON_BED.contains(gamedata.block_of(game.chunks.block(pos) ?? world.AIR).id)
+}
+
+priv fn Belongings.forget_misses(mut own: Belongings, now: u64) {
+    own.misses.retain { miss => now - miss.tried_at < MOST_DELAY }
+}
+
+/// Whether the villager did not fail to get there just now.
+priv fn Game.may_try(game: Game, me: Me, pos: world.BlockPos) -> bool {
+    for miss in game.entities.mobs[me.slot].routine.own.misses { if miss.pos == pos { return game.age >= miss.again_at } }
+    true
+}
+
+/// The more often it fails, the longer it waits.
+priv fn Game.note_miss(mut game: Game, me: Me, pos: world.BlockPos) {
+    let delay = 40 + game.entities.random.below(40)
+    let now = game.age
+    for miss in mut game.entities.mobs[me.slot].routine.own.misses {
+        if miss.pos != pos { continue }
+        miss.delay = std.num.min(miss.delay + delay, MOST_DELAY)
+        miss.tried_at = now
+        miss.again_at = now + miss.delay
+        return
+    }
+    game.entities.mobs[me.slot].routine.own.misses.push(Miss { pos, tried_at: now, again_at: now + delay, delay })
+}
+
+/// Clients show green sparks around it.
+priv fn Game.show_delight(mut game: Game, me: Me) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .VillagerPleased)
+    game.send_to_watchers(id, packets)
+}
+
+/// The living villagers around.
+pub fn Game.villagers_near(game: Game, me: Me) -> Vec<Me> {
+    [other for other in game.neighbors_of(me) if game.entities.list[other.at].kind == gamedata.entity.VILLAGER]
+}
+
+/// Someone without a profession leaves a workplace to somebody near who knows that work and has none.
+pub fn Game.pass_on_hope(mut game: Game, me: Me) {
+    if trade_of(game.entities.mobs[me.slot]) is .Some(_) { return }
+    let .Some(pos) = game.own_place(me, .Hope) else { return }
+    let .Some(kind) = game.chunks.points.kind_at(pos) else { return }
+    for other in game.villagers_near(me) {
+        let own = game.entities.mobs[other.slot].routine.own
+        if own.hope is .Some(_) || !game.entities.mobs[other.slot].needs(.Work).fits(kind) { continue }
+        if own.work is .Some(work) {
+            if work.pos != pos { continue }
+            game.give_up(me, .Hope)
+            game.chunks.points.hold(pos, game.entities.list[other.at].uuid)
+            return
+        }
+        if !game.has_way_to(other, pos, 1) { continue }
+        game.give_up(me, .Hope)
+        game.chunks.points.hold(pos, game.entities.list[other.at].uuid)
+        game.entities.mobs[other.slot].routine.own.hope = .Some(Site { dimension: game.here, pos })
+        return
+    }
+}
+
+/// Of two who work at the same place, which can come from saves, the one who learned more keeps it.
+pub fn Game.settle_rivalry(mut game: Game, me: Me) {
+    let .Some(place) = game.entities.mobs[me.slot].routine.own.work else { return }
+    for other in game.villagers_near(me) {
+        let theirs = game.entities.mobs[other.slot]
+        if theirs.routine.own.work != .Some(place) || theirs.trade.profession != game.entities.mobs[me.slot].trade.profession { continue }
+        if game.entities.mobs[me.slot].shop.xp > theirs.shop.xp {
+            game.give_up(other, .Work)
+        } else {
+            game.give_up(me, .Work)
+            return
+        }
+    }
+}
+
+/// Starts to work at the place that it hoped for, once it is there. Whoever had no profession learns one.
+pub fn Game.start_work(mut game: Game, me: Me) {
+    let .Some(pos) = game.own_place(me, .Hope) else { return }
+    if game.away_from(me, pos) >= TAKES_WITHIN { return }
+    game.entities.mobs[me.slot].routine.own.work = .Some(Site { dimension: game.here, pos })
+    game.entities.mobs[me.slot].routine.own.hope = .None
+    game.show_delight(me)
+    if trade_of(game.entities.mobs[me.slot]) is .None && game.chunks.points.kind_at(pos) is .Some(.Work(profession)) {
+        game.change_trade(me, profession)
+    }
+}
+
+/// Whoever lost their workplace before they learned anything is without a profession again.
+pub fn Game.forget_trade(mut game: Game, me: Me) {
+    let mob = game.entities.mobs[me.slot]
+    if mob.routine.own.work is .Some(_) || trade_of(mob) is .None || is_nitwit(mob) { return }
+    if mob.shop.xp == 0 && mob.trade.level <= 1 { game.change_trade(me, Trade.none().profession) }
+}
+
+/// The offers of the old profession are worth nothing now.
+priv fn Game.change_trade(mut game: Game, me: Me, profession: u16) {
+    game.entities.mobs[me.slot].trade.profession = profession
+    game.entities.mobs[me.slot].shop.offers = .None
+}
+
+pub fn Belongings.add_fields(own: Belongings, mut memories: nbt.Compound) {
+    for what in BELONGINGS {
+        let .Some(place) = own.place(what) else { continue }
+        let value = nbt.Compound.new()
+        value.insert("dimension", .String(place.dimension.name()))
+        value.insert("pos", .IntArray([place.pos.x, place.pos.y, place.pos.z]))
+        remember(mut memories, what.name(), .Compound(value))
+    }
+}
+
+/// Adds a memory to those of a brain.
+pub fn remember(mut memories: nbt.Compound, name: str, move value: nbt.Tag) {
+    let memory = nbt.Compound.new()
+    memory.insert("value", value)
+    memories.insert(name.clone(), .Compound(memory))
+}
+
+pub fn Belongings.from_nbt(memories: nbt.Compound) -> Belongings {
+    let own = Belongings.new()
+    for what in BELONGINGS {
+        let .Some(memory) = memories.get_compound_view(what.name()) else { continue }
+        let .Some(value) = memory.get_compound_view("value") else { continue }
+        let .Some(dimension) = world.Dimension.from_name(value.get_str_view("dimension") ?? "") else { continue }
+        let .Some(at) = value.get_ints_view("pos") else { continue }
+        if at.len != 3 { continue }
+        own.set(what, .Some(Site { dimension, pos: world.BlockPos { x: at[0], y: at[1], z: at[2] } }))
+    }
+    own
+}
