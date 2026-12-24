@@ -443,6 +443,8 @@ by chunk, without a look at them all. `Entity` has what all kinds share; `What` 
   the end of a tick, so places stay valid during it.
 - `physics.Body.advance` moves an entity by its velocity. `physics` reads blocks through the trait
   `Blocks`, so its tests need no world.
+- `Game.fit_body` gives a mob its size, and pushes it out of the blocks in which it sticks after it grew
+  (`physics.outgrown`).
 - `track_entities` sends moves at the pace that vanilla has for the kind. Set `needs_sync` when an
   entity changes course in a way that clients cannot guess, and `changed` when its data did.
 
@@ -533,6 +535,8 @@ are. `Me` holds both places for the length of a tick.
   boats too. An animal from a save finds its holder again after a while.
 - `cushions.blood` has cushions (`What.Cushion`): what they can lie on, who sits on them, what breaks them. Like
   knots, they hang on a block, and `Game.dislodge` ends both when something pushes them.
+- `mannequins.blood` has mannequins (`Mob.mannequin`), which are mobs without goals here, though not in vanilla:
+  nothing of what they wear falls, and they never vanish.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
 - `breezes.blood`, `allays.blood` and `porters.blood` (copper golems that carry items) each have a mind of their
   own instead of goals of the usual engine: `Game.live_as_…` in the thinking of a mob, with the state in
