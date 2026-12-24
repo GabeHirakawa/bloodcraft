@@ -1,0 +1,196 @@
+/// What commands do with predicates, item modifiers, loot tables and numbers of data packs, or with such
+/// as they spell out: `execute if predicate`, `/item modify`, `/loot`, `/compute` and `@e[predicate=]`.
+namespace bloodcraft
+
+/// What an argument holds, and where it ends. The name of a file that is not there is refused.
+priv fn pack_file(
+    library: drops.Library, stage: command.Stage, name: str, folder: str,
+) -> Option<(nbt.Tag, u64)> fails { Refusal } {
+    let .Some(value) = stage.find(name) else { return .None }
+    let .PackFile { content, end } = value else { return .None }
+    let found = content.clone()
+    if found is .String(file) && !library.has(folder, file)
+        && (folder != "loot_table" || loot.Table.from_name(file) is .None)
+    {
+        let words: Vec<protocol.Text> = [protocol.Text.literal(file), protocol.Text.literal("minecraft:$folder")]
+        fail Refusal { at: .Some(end), ..Refusal.new("argument.resource_or_id.no_such_element", words) }
+    }
+    .Some((found, end))
+}
+
+priv fn misspelled(error: predicates.Malformed, end: u64) -> Refusal {
+    Refusal { at: .Some(end), ..Refusal.new("argument.resource_or_id.failed_to_parse", [protocol.Text.literal(error.message)]) }
+}
+
+/// What is wrong with the names of files and the like in commands, if anything. Vanilla looks for this
+/// before it runs any of them.
+pub fn trouble_in(library: drops.Library, stages: [command.Stage]) -> Option<Refusal> {
+    for stage in stages {
+        match (try check_files(library, stage)) {
+            .Ok(_) => (),
+            .Err(refusal) => return .Some(refusal),
+        }
+    }
+    .None
+}
+
+priv fn check_files(library: drops.Library, stage: command.Stage) fails { Refusal } {
+    let _ = modifier_in(library, stage)?
+    let _ = predicate_in(library, stage)?
+    let _ = provider_in(library, stage)?
+    let _ = table_in(library, stage)?
+}
+
+priv fn predicate_in(library: drops.Library, stage: command.Stage) -> Option<drops.Rule> fails { Refusal } {
+    let .Some((content, end)) = pack_file(library, stage, "predicate", "predicate")? else { return .None }
+    if content is .List(_) { fail misspelled(predicates.malformed("a predicate is no list"), end) }
+    .Some(drops.read_rule(content) catch { error => fail misspelled(error, end) })
+}
+
+/// The item modifier of a command, if it has one.
+pub fn modifier_in(library: drops.Library, stage: command.Stage) -> Option<drops.Modifier> fails { Refusal } {
+    let .Some((content, end)) = pack_file(library, stage, "modifier", "item_modifier")? else { return .None }
+    .Some(drops.read_modifier(content) catch { error => fail misspelled(error, end) })
+}
+
+priv fn provider_in(library: drops.Library, stage: command.Stage) -> Option<drops.Number> fails { Refusal } {
+    let is_whole = stage.said("integer")
+    let folder = if is_whole { "context_int_provider" } else { "context_float_provider" }
+    let .Some((content, end)) = pack_file(library, stage, "provider", folder)? else { return .None }
+    .Some({ if is_whole { drops.read_whole(content)? } else { drops.read_fraction(content)? } } catch {
+        error => fail misspelled(error, end)
+    })
+}
+
+/// A loot table that is spelled out. One with a name stands for whatever has the name.
+priv fn table_in(library: drops.Library, stage: command.Stage) -> Option<drops.Table> fails { Refusal } {
+    let .Some((content, end)) = pack_file(library, stage, "loot_table", "loot_table")? else { return .None }
+    if content is .String(_) { return .None }
+    .Some(drops.read_table(content) catch { error => fail misspelled(error, end) })
+}
+
+/// What a command's scene is for predicates and the like.
+priv fn Game.event_of(mut game: Game, source: Source) -> drops.Event {
+    game.full_event(Cause { origin: .Some(source.position), this: game.caller_id(source) })
+}
+
+priv fn Game.new_run(mut game: Game) -> drops.Run { drops.Run.new(std.rand.seeded(game.random.next())) }
+
+pub fn Game.predicate_holds(mut game: Game, source: Source, stage: command.Stage) -> bool fails { Refusal } {
+    let .Some(rule) = predicate_in(game.runs.library.loot, stage)? else { return false }
+    let run = game.new_run()
+    let event = game.event_of(source)
+    rule.holds(game.runs.library.loot, game, event, mut run)
+}
+
+/// Whether the predicate called `name` holds for a target of a selector.
+pub fn Game.fits(game: Game, name: str, target: Target) -> bool {
+    let id = game.entity_id(target)
+    let event = game.drops_event(Cause { origin: .Some(game.whereabouts(target).position), this: .Some(id) })
+    let random = game.random.clone()
+    let run = drops.Run.new(std.rand.seeded(random.next() ^ id.to_u64()))
+    drops.Rule.Named(name.clone()).holds(game.runs.library.loot, game, event, mut run)
+}
+
+/// What a modifier makes of what is in a slot. Nothing comes of nothing.
+pub fn Game.modified(
+    mut game: Game, source: Source, modifier: drops.Modifier, slot: Option<items.ItemStack>,
+) -> Option<items.ItemStack> {
+    let .Some(stack) = slot else { return .None }
+    let batch = drops.Batch.of(stack)
+    let run = game.new_run()
+    let event = game.event_of(source)
+    modifier.apply(mut batch, game.runs.library.loot, game, event, mut run)
+    batch.first_stack()
+}
+
+/// Rolls the loot table that a command names or spells out.
+pub fn Game.roll_named_table(mut game: Game, stage: command.Stage, cause: Cause) -> Vec<items.ItemStack> fails { Refusal } {
+    let .Some(table) = table_in(game.runs.library.loot, stage)? else {
+        let .Some((content, _)) = pack_file(game.runs.library.loot, stage, "loot_table", "loot_table")? else { return [] }
+        let .String(name) = content else { return [] }
+        return game.roll_table(name, cause)
+    }
+    let run = game.new_run()
+    let event = game.full_event(cause)
+    table.roll(game.runs.library.loot, game, event, mut run)
+}
+
+/// Every loot table, for suggestions.
+pub fn Game.loot_table_names(game: Game) -> Vec<str> {
+    let names = [loot.Table { index }.name() for index in 0..loot.TABLE_COUNT]
+    for name in game.runs.library.loot.names("loot_table") { if loot.Table.from_name(name) is .None { names.push(name.clone()) } }
+    names
+}
+
+/// The number that a command works out, and what it is worked out for. Turns to the dimension of that.
+priv fn Game.provider(
+    mut game: Game, source: Source, stage: command.Stage,
+) -> Option<(drops.Number, drops.Event)> fails { Refusal } {
+    let event = game.event_of(source)
+    if stage.has("computeTarget") {
+        let target = game.any_targets(source, stage, "computeTarget")?[0]
+        let origin = game.whereabouts(target).position
+        game.visit(target)
+        event = game.drops_event(Cause { origin: .Some(origin), this: .Some(game.entity_id(target)) })
+    } else if stage.has("computePos") {
+        let pos = game.loaded_block(source, stage, "computePos")?
+        event = game.drops_event(Cause {
+            own: loot.Event { block: game.chunks.block(pos) }, pos: .Some(pos)
+            held: game.chunks.systems.containers.blocks.get_cloned(pos)
+        })
+    }
+    let .Some(number) = provider_in(game.runs.library.loot, stage)? else { return .None }
+    .Some((number, event))
+}
+
+/// The value for `/data modify ... compute`, which is 0 if it cannot be worked out.
+pub fn Game.computed(mut game: Game, source: Source, stage: command.Stage) -> nbt.Tag fails { Refusal } {
+    let is_whole = stage.said("integer")
+    let back = game.here
+    let .Some((number, event)) = game.provider(source, stage)? else { return .Int(0) }
+    let run = game.new_run()
+    let value: nbt.Tag = if is_whole {
+        .Int(number.whole(game.runs.library.loot, game, event, mut run))
+    } else {
+        .Float(number.fraction(game.runs.library.loot, game, event, mut run))
+    }
+    game.enter(back)
+    value
+}
+
+pub fn Game.command_compute(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let back = game.here
+    defer game.enter(back)
+    let is_whole = stage.said("integer")
+    let .Some((number, event)) = game.provider(source, stage)? else { return }
+    let run = game.new_run()
+    let words: Vec<protocol.Text> = []
+    if number is .Named(name) { words.push(protocol.Text.literal(name)) }
+    let kind = if words.is_empty() { "unnamed" } else { "named" }
+    let ending = "exact"
+    if is_whole {
+        let .Some(value) = number.try_whole(game.runs.library.loot, game, event, mut run) else {
+            words.push(protocol.Text.literal("a number is too big, or divided by 0"))
+            fail Refusal.new("commands.compute.result.$kind.invalid", words)
+        }
+        words.push(protocol.Text.literal("${value.to_f64()}"))
+        game.result = value
+    } else {
+        let value = number.try_fraction(game.runs.library.loot, game, event, mut run) ?? std.f32.NAN
+        if !value.is_finite() {
+            words.push(protocol.Text.literal(if value.is_nan() { "NaN" } else if value < 0.0 { "-Infinity" } else { "Infinity" }))
+            fail Refusal.new("commands.compute.result.$kind.invalid", words)
+        }
+        let scaled = (value.to_f64() * (fraction(stage, "scale", 1.0))).floor()
+        game.result = std.num.clamp(scaled, std.i32.MIN.to_f64(), std.i32.MAX.to_f64()).to_i32()
+        if game.result.to_f32() == value {
+            words.push(protocol.Text.literal("${game.result}"))
+        } else {
+            words.push(protocol.Text.literal("${value.to_f64()}"))
+            words.push(protocol.Text.literal("${game.result}"))
+            ending = "rounded"
+        }
+    }
+    game.report(source, protocol.Text.translated("commands.compute.result.$kind.$ending", words))
+}

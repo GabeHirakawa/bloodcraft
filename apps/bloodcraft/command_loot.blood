@@ -36,8 +36,8 @@ pub fn Game.command_loot(mut game: Game, source: Source, stage: command.Stage) f
 priv fn Game.roll_named(mut game: Game, source: Source, stage: command.Stage) -> Rolled fails { Refusal } {
     let caller: Option<loot.Entity> = if source.who is .Some(target) { game.loot_entity(target) } else { .None }
     if stage.has("target") { return game.roll_kill(source, stage, caller)? }
-    let used: Option<loot.Tool> = if stage.has("pos") { game.loot_tool(source, stage)? } else { .None }
-    let event = loot.Event { this: caller, tool: used }
+    let tool: Option<items.ItemStack> = if stage.has("pos") { game.loot_tool(source, stage)? } else { .None }
+    let cause = Cause { own: loot.Event { this: caller, tool: tool_for_loot(tool) }, tool, this: game.caller_id(source) }
     if stage.said("mine") {
         let pos = game.loaded_block(source, stage, "pos")?
         let state = game.chunks.block(pos) ?? world.AIR
@@ -47,14 +47,17 @@ priv fn Game.roll_named(mut game: Game, source: Source, stage: command.Stage) ->
                 protocol.Text.translated("block.${block.name().replace(":", ".")}"),
             ])
         }
-        event.block = .Some(state)
-        event.above = game.chunks.block(pos.neighbor(.Up))
-        event.below = game.chunks.block(pos.neighbor(.Down))
-        let held = game.chunks.systems.containers.blocks.get_cloned(pos)
-        return Rolled { stacks: game.roll_table(name, event, held), table: .Some(name) }
+        cause.own.block = .Some(state)
+        cause.own.above = game.chunks.block(pos.neighbor(.Up))
+        cause.own.below = game.chunks.block(pos.neighbor(.Down))
+        cause.held = game.chunks.systems.containers.blocks.get_cloned(pos)
+        cause.pos = .Some(pos)
+        cause.origin = .Some(center_of(pos))
+        return Rolled { stacks: game.roll_table(name, cause), table: .Some(name) }
     }
-    if stage.said("fish") { let _ = game.loaded_block(source, stage, "pos")? }
-    Rolled { stacks: game.roll_table(typed_text(stage, "loot_table"), event, .None), table: .None }
+    cause.origin = .Some(source.position)
+    if stage.said("fish") { cause.origin = .Some(center_of(game.loaded_block(source, stage, "pos")?)) }
+    Rolled { stacks: game.roll_named_table(stage, cause)?, table: .None }
 }
 
 priv fn Game.roll_kill(
@@ -75,26 +78,30 @@ priv fn Game.roll_kill(
         damage: .Some(gamedata.damage.MAGIC)
         killed_by_player: source.who is .Some(.Player(_))
     }
-    Rolled { stacks: game.roll_table(name, event, .None), table: .Some(name) }
+    let caller_id = game.caller_id(source)
+    let cause = Cause {
+        own: event, this: .Some(game.entity_id(target)), attacker: caller_id, direct_attacker: caller_id, origin: .Some(game.whereabouts(target).position)
+    }
+    // Tables of packs look for the target where it is.
+    let back = game.here
+    game.visit(target)
+    let stacks = game.roll_table(name, cause)
+    game.enter(back)
+    Rolled { stacks, table: .Some(name) }
 }
 
-/// What the loot table with this name gives.
-pub fn Game.roll_table(
-    mut game: Game, name: str, event: loot.Event, held: Option<Storage>,
-) -> Vec<items.ItemStack> {
-    let .Some(table) = loot.Table.from_name(name) else { return [] }
-    let drops = table.roll(event, mut game.entities.random).drops
-    [finished(drop, event.block, held, mut game.entities.random) for drop in drops]
+pub fn Game.caller_id(game: Game, source: Source) -> Option<u32> {
+    match source.who { .Some(target) => .Some(game.entity_id(target)), .None => .None }
 }
 
 /// What a command says to mine or fish with.
-priv fn Game.loot_tool(game: Game, source: Source, stage: command.Stage) -> Option<loot.Tool> fails { Refusal } {
-    if stage.find("tool") is .Some(value) && value is .Stack(stack) { return tool_for_loot(.Some(stack.clone())) }
+priv fn Game.loot_tool(game: Game, source: Source, stage: command.Stage) -> Option<items.ItemStack> fails { Refusal } {
+    if stage.find("tool") is .Some(value) && value is .Stack(stack) { return .Some(stack.clone()) }
     let is_main = stage.said("mainhand")
     if !is_main && !stage.said("offhand") { return .None }
     let .Some(target) = source.who else { fail Refusal.new("permissions.requires.entity") }
     match target {
-        .Player(who) => tool_for_loot(game.players[who].item_in(if is_main { .Main } else { .Off })),
+        .Player(who) => game.players[who].item_in(if is_main { .Main } else { .Off }).to_owned(),
         .Thing(id) => {
             if !game.is_mob(id) { fail Refusal.new("commands.drop.no_held_items", [game.name_text(target)]) }
             .None
@@ -184,7 +191,7 @@ priv fn Game.loot_in_slots(
     for target in targets {
         for i in 0..count.to_u64() {
             let one = command.Slots { name: slots.name.clone(), numbers: [first + i.to_u32()] }
-            for place in game.places_on(target, one) {
+            for place in game.places_of(target, one) {
                 if game.put_loot(place, stacks, i) is .Some(stack) { placed.push(stack) }
             }
         }
@@ -199,19 +206,26 @@ priv fn Game.put_loot(mut game: Game, place: ItemPlace, stacks: Vec<items.ItemSt
     .Some(stack ?? items.ItemStack.new(gamedata.item.AIR))
 }
 
-/// What loot tables ask about somebody.
+/// What loot tables ask about somebody, in whichever dimension.
 priv fn Game.loot_entity(mut game: Game, target: Target) -> Option<loot.Entity> {
+    let back = game.here
+    game.visit(target)
+    let found = game.loot_entity_here(target)
+    game.enter(back)
+    found
+}
+
+/// What loot tables ask about somebody.
+pub fn Game.loot_entity_here(game: Game, target: Target) -> Option<loot.Entity> {
     match target {
         .Player(who) => .Some(loot.Entity {
             kind: gamedata.entity.PLAYER, weapon: tool_for_loot(game.players[who].item_in(.Main))
         }),
         .Thing(id) => {
-            let back = game.here
-            game.visit(target)
-            defer game.enter(back)
-            let at = game.entities.find(id)?
-            if game.mob_at(at) is .Some(me) { return .Some(game.loot_mob(me)) }
-            .Some(loot.Entity { kind: game.entities.list[at].kind })
+            let there = game.entities_around(id)?
+            let at = there.place_of(id)?
+            if there.list[at].what is .Mob { slot } { return .Some(there.loot_mob(Me { at, slot })) }
+            .Some(loot.Entity { kind: there.list[at].kind })
         }
     }
 }
