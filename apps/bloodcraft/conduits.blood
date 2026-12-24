@@ -1,0 +1,138 @@
+/// Conduits: the power that they give to those in the water around them, and the monsters that they hunt.
+/// `pkg/blocks` counts the frame.
+namespace bloodcraft
+
+/// Ticks between looks at the frame, each of which renews the power and hits the prey.
+priv const EMPOWERS_EVERY: i64 = 40
+priv const HUMS_EVERY: i64 = 80
+/// The blocks of the frame that a conduit needs to work, and those to hunt as well.
+priv const WORKS_WITH: i32 = 16
+priv const HUNTS_WITH: i32 = 42
+priv const HUNTS_WITHIN: f64 = 8.0
+priv const CONDUIT_BITE: f32 = 4.0
+priv const POWER_TICKS: i32 = 260
+
+/// What it hunts is in the block's saved data, where clients learn of it.
+@derive(Copy)
+pub struct Conduit {
+    works: bool
+    /// When it may chirp again.
+    quiet_until: i64
+}
+
+pub fn Conduit.new() -> Conduit { Conduit { works: false, quiet_until: 0 } }
+
+/// A tick of all conduits in the dimension.
+pub fn Game.tick_conduits(mut game: Game) {
+    if game.chunks.systems.conduits.is_empty() { return }
+    let places = [pos for pos in game.chunks.systems.conduits.keys()]
+    for pos in places {
+        if game.chunks.is_ready(pos.chunk()) { game.tick_conduit(pos) }
+    }
+}
+
+priv fn Game.tick_conduit(mut game: Game, pos: world.BlockPos) {
+    let .Some(conduit) = game.chunks.systems.conduits.lookup(pos) else { return }
+    let time = game.time()
+    if time % EMPOWERS_EVERY == 0 {
+        let frame = blocks.conduit_frame(game, pos)
+        let works = frame >= WORKS_WITH
+        if works != conduit.works {
+            let sound = if works { gamedata.sound.BLOCK_CONDUIT_ACTIVATE } else { gamedata.sound.BLOCK_CONDUIT_DEACTIVATE }
+            game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+        }
+        conduit.works = works
+        if works {
+            game.empower(pos, (frame / 7 * 16).to_f64())
+            game.hunt_near(pos, frame >= HUNTS_WITH)
+        }
+    }
+    if conduit.works {
+        if time % HUMS_EVERY == 0 { game.play_block_sound(pos, gamedata.sound.BLOCK_CONDUIT_AMBIENT, 1.0, 1.0, .None) }
+        if time > conduit.quiet_until {
+            conduit.quiet_until = time + 60 + game.entities.random.below(40).to_i64()
+            game.play_block_sound(pos, gamedata.sound.BLOCK_CONDUIT_AMBIENT_SHORT, 1.0, 1.0, .None)
+        }
+    }
+    game.chunks.systems.conduits.insert(pos, conduit)
+}
+
+/// Gives conduit power to the players within `reach` who are wet.
+priv fn Game.empower(mut game: Game, pos: world.BlockPos, reach: f64) {
+    let area = game.area_above(pos, reach)
+    let kind = gamedata.entity.PLAYER
+    let dose = items.Effect { id: gamedata.effect.CONDUIT_POWER, amplifier: 0, ticks: POWER_TICKS, ambient: true }
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_present() || !physics.overlaps(player.bounds(), area) { continue }
+        if !is_closer(player.position.block(), pos, reach) { continue }
+        if !game.is_drenched(physics.Body.at(player.position, kind.width().to_f64(), kind.height().to_f64())) { continue }
+        let _ = game.add_effect(.Player(who), dose)
+    }
+}
+
+/// Whether a body is in water or rain.
+priv fn Game.is_drenched(game: Game, body: physics.Body) -> bool {
+    body.depth(game.chunks, 0.0).water > 0.0 || game.is_rained_on(body)
+}
+
+/// Whether two blocks are less than `reach` apart.
+priv fn is_closer(a: world.BlockPos, b: world.BlockPos, reach: f64) -> bool {
+    physics.distance_squared(physics.corner(a), physics.corner(b)) < reach * reach
+}
+
+/// Hits what the conduit hunts, and looks for something else to hunt if there is nothing. `may_hunt`
+/// says whether its frame is whole.
+priv fn Game.hunt_near(mut game: Game, pos: world.BlockPos, may_hunt: bool) {
+    let saved = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    let before = saved_uuid(saved, "Target")
+    let prey: Option<Me> = .None
+    if may_hunt { prey = if before is .Some(_) { game.known_prey(pos, before) } else { game.new_prey(pos) } }
+    let now: Option<std.Uuid> = .None
+    if prey is .Some(me) {
+        now = .Some(game.entities.list[me.at].uuid)
+        let at = game.entities.list[me.at].body.position
+        game.play_sound(protocol.Sound {
+            sound: gamedata.sound.BLOCK_CONDUIT_ATTACK_TARGET, source: .Blocks, at, volume: 1.0, pitch: 1.0
+        })
+        let _ = game.hurt_mob(me, Damage { kind: gamedata.damage.MAGIC, amount: CONDUIT_BITE })
+    }
+    if now == before { return }
+    if now is .Some(uuid) { saved.insert("Target", anvil.uuid_tag(uuid)) } else { let _ = saved.remove("Target") }
+    game.chunks.systems.containers.put_data(pos, gamedata.block_entity.CONDUIT, saved)
+}
+
+/// The mob that the conduit hunted before, while it lives and stays near.
+priv fn Game.known_prey(game: Game, pos: world.BlockPos, uuid: Option<std.Uuid>) -> Option<Me> {
+    let at = game.entities.find(game.with_uuid(uuid)?)?
+    let me = game.mob_at(at)?
+    let is_near = is_closer(game.entities.list[at].body.position.block(), pos, HUNTS_WITHIN)
+    if is_near && !game.entities.mobs[me.slot].life.is_dead() { .Some(me) } else { .None }
+}
+
+/// Any monster in the water or rain around the conduit.
+priv fn Game.new_prey(mut game: Game, pos: world.BlockPos) -> Option<Me> {
+    let corner = physics.corner(pos)
+    let area = gamedata.Box {
+        min: world.Vec3 { x: corner.x - HUNTS_WITHIN, y: corner.y - HUNTS_WITHIN, z: corner.z - HUNTS_WITHIN }
+        max: world.Vec3 {
+            x: corner.x + 1.0 + HUNTS_WITHIN, y: corner.y + 1.0 + HUNTS_WITHIN, z: corner.z + 1.0 + HUNTS_WITHIN
+        }
+    }
+    let found: Vec<Me> = []
+    for at in game.entities.touching(area) {
+        if game.mob_at(at) is .Some(me) && is_enemy(game.entities.list[at].kind) && game.is_drenched(game.entities.list[at].body) {
+            found.push(me)
+        }
+    }
+    if found.is_empty() { return .None }
+    .Some(found[game.entities.random.below(found.len())])
+}
+
+/// Whether vanilla calls a mob an enemy. Steeds of monsters and sulfur cubes spawn like them, but are none.
+priv fn is_enemy(kind: gamedata.EntityType) -> bool {
+    let harmless: Vec<gamedata.EntityType> = [
+        gamedata.entity.ZOMBIE_HORSE, gamedata.entity.ZOMBIE_NAUTILUS, gamedata.entity.CAMEL_HUSK, gamedata.entity.SULFUR_CUBE,
+    ]
+    kind.category() is .Monster && !harmless.contains(kind)
+}
