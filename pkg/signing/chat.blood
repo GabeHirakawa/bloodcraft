@@ -1,0 +1,233 @@
+/// Signed chat. A client signs what its player writes together with the last messages that it saw. The server checks
+/// that before it passes a message on, and other clients check it again.
+namespace signing
+
+/// How many messages a client says it saw, at most.
+pub const MOST_SEEN: u64 = 20
+/// More messages than that may not wait for a client to say that it saw them.
+pub const MOST_PENDING: u64 = 4096
+/// How many signatures clients remember, to be named by number instead of being sent again.
+priv const REMEMBERED: u64 = 128
+/// Vanilla calls a message secure for this long, in milliseconds.
+priv const FRESH: i64 = 5 * 60 * 1000
+
+/// A signature of a chat message.
+@derive(Copy, Eq)
+pub struct Signature { pub bytes: [u8; 256] }
+
+/// `.None` if it has another size.
+pub fn Signature.from_bytes(bytes: [u8]) -> Option<Signature> {
+    if bytes.len != 256 { return .None }
+    let signature = Signature { bytes: [0; 256] }
+    for i in 0u64..256 { signature.bytes[i] = bytes[i] }
+    .Some(signature)
+}
+
+/// The key that a player's client signs with, which Mojang gave it for some hours.
+@derive(Eq)
+pub struct ProfileKey {
+    /// In milliseconds since 1970.
+    pub expires: i64
+    /// In the form that `PublicKey.from_der` reads.
+    pub der: Vec<u8>
+    /// Mojang's.
+    pub signature: Vec<u8>
+}
+
+/// Whether Mojang gave this key to this player.
+pub fn ProfileKey.is_from(key: ProfileKey, player: std.Uuid, services: [PublicKey]) -> bool {
+    let signed: Vec<u8> = []
+    signed.push_u64_be(player.hi)
+    signed.push_u64_be(player.lo)
+    signed.push_u64_be(key.expires.cast_unsigned())
+    signed.push_bytes(key.der)
+    services.any { mojang => mojang.verify(.Sha1, signed, key.signature) }
+}
+
+/// What clients have to know of a player to check their messages.
+@derive(Eq)
+pub struct Session { pub id: std.Uuid, pub key: ProfileKey }
+
+/// What a signature is for.
+pub struct Body {
+    pub text: str
+    /// In milliseconds since 1970.
+    pub time: i64
+    pub salt: i64
+    /// The last messages that the sender saw.
+    pub seen: Vec<Signature> = []
+}
+
+/// Whether other players may still trust it.
+pub fn Body.is_fresh(body: Body, now: i64) -> bool { now <= body.time.saturating_add(FRESH) }
+
+@derive(Copy, Eq, Show)
+pub enum ChainError {
+    Unsigned
+    KeyExpired
+    /// An earlier message was wrong. Nothing of this session counts any more.
+    Broken
+    /// It is older than the one before.
+    OutOfOrder
+    BadSignature
+}
+
+/// The messages of one session, each of which has a number.
+pub struct Chain {
+    priv sender: std.Uuid
+    priv session: std.Uuid
+    priv key: PublicKey
+    priv expires: i64
+    /// The number of the next message.
+    priv next: Option<u32>
+    priv last_time: i64
+}
+
+pub fn Chain.new(sender: std.Uuid, session: Session) -> Chain fails { KeyError } {
+    Chain {
+        sender, session: session.id, key: PublicKey.from_der(session.key.der)?, expires: session.key.expires, next: .Some(0)
+        last_time: 0
+    }
+}
+
+/// Nothing of this session counts any more.
+pub fn Chain.break_off(mut chain: Chain) { chain.next = .None }
+
+/// Checks the next message, and answers its number.
+pub fn Chain.check(mut chain: Chain, signature: Option<Signature>, body: Body, now: i64) -> u32 fails { ChainError } {
+    let .Some(Signature { bytes }) = signature else { fail .Unsigned }
+    if chain.expires < now { fail .KeyExpired }
+    let .Some(number) = chain.next else { fail .Broken }
+    if body.time < chain.last_time {
+        chain.break_off()
+        fail .OutOfOrder
+    }
+    chain.last_time = body.time
+    if !chain.key.verify(.Sha256, chain.signed_part(number, body), bytes) {
+        chain.break_off()
+        fail .BadSignature
+    }
+    chain.next = if number == std.i32.MAX.to_u32() { .None } else { .Some(number + 1) }
+    number
+}
+
+priv fn Chain.signed_part(chain: Chain, number: u32, body: Body) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(1)
+    for id in [chain.sender, chain.session] {
+        out.push_u64_be(id.hi)
+        out.push_u64_be(id.lo)
+    }
+    out.push_u32_be(number)
+    out.push_u64_be(body.salt.cast_unsigned())
+    // Java rounds down.
+    out.push_u64_be(body.time.div_floor(1000).cast_unsigned())
+    out.push_u32_be(body.text.len().to_u32())
+    out.push_str(body.text)
+    out.push_u32_be(body.seen.len().to_u32())
+    for each in body.seen { out.push_bytes(each.bytes) }
+    out
+}
+
+/// The client says that it saw something that the server never sent, or the other way round.
+@derive(Eq, Show)
+pub enum SeenError { Disagreement }
+
+priv struct Tracked { signature: Signature, is_pending: bool }
+
+/// What the server knows of the messages that a client saw.
+pub struct SeenMessages {
+    /// The oldest first. The client names the first `MOST_SEEN` by their places.
+    priv tracked: Vec<Option<Tracked>>
+    priv last: Option<Signature>
+}
+
+pub fn SeenMessages.new() -> SeenMessages {
+    let tracked: Vec<Option<Tracked>> = []
+    for _ in 0..MOST_SEEN { tracked.push(.None) }
+    SeenMessages { tracked, last: .None }
+}
+
+/// Notes a message that was sent to the client. Answers how many it did not mention yet.
+pub fn SeenMessages.add(mut seen: SeenMessages, signature: Signature) -> u64 {
+    if seen.last != .Some(signature) {
+        seen.tracked.push(.Some(Tracked { signature, is_pending: true }))
+        seen.last = .Some(signature)
+    }
+    seen.tracked.len()
+}
+
+/// The client forgets the oldest `count` places.
+pub fn SeenMessages.skip(mut seen: SeenMessages, count: u32) fails { SeenError } {
+    if count.to_u64() > seen.tracked.len() - MOST_SEEN { fail .Disagreement }
+    let kept = seen.tracked[count.to_u64()..seen.tracked.len()].to_vec()
+    seen.tracked = kept
+}
+
+/// Which messages the client saw when it wrote one: after `count` places fewer, those whose bit in `places` is set.
+pub fn SeenMessages.update(mut seen: SeenMessages, count: u32, places: u32, sum: u8) -> Vec<Signature> fails { SeenError } {
+    seen.skip(count)?
+    if places >> MOST_SEEN.to_u32() != 0 { fail .Disagreement }
+    let found: Vec<Signature> = []
+    for i in 0..MOST_SEEN {
+        if places >> i.to_u32() & 1 == 1 {
+            let .Some(Tracked { signature, .. }) = seen.tracked[i] else { fail .Disagreement }
+            seen.tracked[i] = .Some(Tracked { signature, is_pending: false })
+            found.push(signature)
+        } else {
+            // It cannot take back that it saw one.
+            if seen.tracked[i] is .Some(Tracked { is_pending, .. }) && !is_pending { fail .Disagreement }
+            seen.tracked[i] = .None
+        }
+    }
+    // Clients that send 0 do not want this checked.
+    if sum != 0 && sum != checksum(found) { fail .Disagreement }
+    found
+}
+
+/// A short number that shows whether both sides mean the same messages. Never 0.
+pub fn checksum(seen: [Signature]) -> u8 {
+    let sum: u32 = 1
+    for each in seen { sum = sum.wrapping_mul(31).wrapping_add(java_hash(each.bytes)) }
+    let low = (sum & 0xFF).to_u8()
+    if low == 0 { 1 } else { low }
+}
+
+/// Java's `Arrays.hashCode` of a byte array.
+priv fn java_hash(bytes: [u8]) -> u32 {
+    let hash: u32 = 1
+    for byte in bytes {
+        // Java's bytes have a sign.
+        let value = byte.to_u32() | (if byte >= 0x80 { 0xFFFF_FF00 } else { 0 })
+        hash = hash.wrapping_mul(31).wrapping_add(value)
+    }
+    hash
+}
+
+/// The signatures that a client remembers. It keeps them in the same order as the server does here.
+pub struct SignatureCache { priv entries: Vec<Signature> }
+
+pub fn SignatureCache.new() -> SignatureCache { SignatureCache { entries: [] } }
+
+/// The number of a signature that the client remembers.
+pub fn SignatureCache.find(cache: SignatureCache, signature: Signature) -> Option<u32> {
+    let at = cache.entries.find_index({ each => each == signature })?
+    .Some(at.to_u32())
+}
+
+/// Notes what the client learns from a message: its signature, and those of the messages that its sender saw.
+pub fn SignatureCache.learn(mut cache: SignatureCache, seen: [Signature], signature: Signature) {
+    // The newest first. What the client knew already moves back, but for what comes again.
+    let entries: Vec<Signature> = [signature]
+    let i = seen.len
+    while i > 0 {
+        i -= 1
+        entries.push(seen[i])
+    }
+    let fresh = entries.len()
+    for old in cache.entries {
+        if entries.len() >= REMEMBERED { break }
+        if !entries[0..fresh].any({ each => each == old }) { entries.push(old) }
+    }
+    cache.entries = entries
+}

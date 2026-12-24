@@ -6,6 +6,9 @@ namespace bloodcraft
 priv const LONGEST_NAME: u64 = 16
 /// Commands that may wait at once.
 priv const MOST_WAITING: u64 = 64
+/// Seconds until the server asks for Mojang's keys again, without an answer and with one.
+priv const RETRY_KEYS: i64 = 60
+priv const RENEW_KEYS: i64 = 24 * 60 * 60
 priv const UNREACHABLE: str = "Mojang does not answer questions about players right now. Try again later."
 
 /// What Mojang says about a name.
@@ -19,9 +22,9 @@ pub enum Answer {
 pub struct Found { pub name: str, pub answer: Answer }
 
 /// What the lookup task gets to do.
-pub enum Question { Account { name: str }, Profile { question: ProfileQuestion } }
+pub enum Question { Account { name: str }, Profile { question: ProfileQuestion }, Keys }
 
-pub enum Reply { Account { found: Found }, Profile { answer: ProfileAnswer } }
+pub enum Reply { Account { found: Found }, Profile { answer: ProfileAnswer }, Keys { keys: Vec<signing.PublicKey> } }
 
 /// A command that needs the account of `name`. Nobody typed it but the console or a
 /// client of RCON if `typist` is `None`.
@@ -32,6 +35,10 @@ pub struct Lookups {
     pub asked: Vec<str>
     /// Profiles for it to ask about.
     pub wanted: Vec<ProfileQuestion>
+    /// Set for the lookup task to get Mojang's keys.
+    pub wants_keys: bool
+    /// When to ask for them again, in seconds since 1970.
+    keys_due: i64
     waiting: Vec<Waiting>
     /// The answer that waiting commands run with.
     answer: Option<Found>
@@ -40,7 +47,7 @@ pub struct Lookups {
     run: u64
 }
 
-pub fn Lookups.new() -> Lookups { Lookups { asked: [], wanted: [], waiting: [], answer: .None, line: "", run: 0 } }
+pub fn Lookups.new() -> Lookups { Lookups { asked: [], wanted: [], wants_keys: false, keys_due: 0, waiting: [], answer: .None, line: "", run: 0 } }
 
 /// Remembers which command runs, in case it has to wait.
 pub fn Lookups.begin(mut lookups: Lookups, line: str) {
@@ -50,6 +57,20 @@ pub fn Lookups.begin(mut lookups: Lookups, line: str) {
 
 /// Tells commands apart that wait for something.
 pub fn Lookups.run(lookups: Lookups) -> u64 { lookups.run }
+
+/// Asks for the keys that Mojang signs the keys of players with, when it is time.
+pub fn Game.ask_for_keys(mut game: Game) {
+    if !game.config.online_mode || game.config.profile_server.is_empty() || game.now < game.lookups.keys_due { return }
+    game.lookups.wants_keys = true
+    game.lookups.keys_due = game.now + (if game.mojang_keys.is_empty() { RETRY_KEYS } else { RENEW_KEYS })
+}
+
+/// Mojang answered, or it did not and there are no keys.
+pub fn Game.finish_keys(mut game: Game, move keys: Vec<signing.PublicKey>) {
+    if keys.is_empty() { return }
+    game.lookups.keys_due = game.now + RENEW_KEYS
+    game.learn_keys(move keys)
+}
 
 /// The account with a name that no list and no player here has. Fails for now if Mojang must be asked.
 pub fn Game.look_up(mut game: Game, source: Source, name: str) -> admin.Account fails { Refusal } {
@@ -128,6 +149,10 @@ pub fn run_lookups(
                 let profile = find_profile(question.whose, session_server, profile_server)
                 .Profile(ProfileAnswer { question, profile })
             }
+            .Keys => {
+                let keys = find_keys(profile_server)
+                .Keys(keys)
+            }
         }
         let _ = found.try_send(move reply)
     }
@@ -151,6 +176,41 @@ priv fn find_account(name: str, profile_server: str) -> Answer
     }
     let profile = read_profile(reply.bytes()) catch { std.json.Bad { .. } | std.Malformed { .. } => return .Unknown }
     .Account(admin.Account { id: profile.id, name: profile.name })
+}
+
+/// The keys that Mojang signs the keys of players with. None if it does not say.
+priv fn find_keys(profile_server: str) -> Vec<signing.PublicKey>
+    needs { http.Client, std.sys.Stdio }
+{
+    let request = http.ClientRequest.get("$profile_server/publickeys").with_max_response_bytes(MAX_PROFILE)
+    let reply = http.Client.execute(request) catch {
+        problem => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot get the keys for signed chat: $problem")
+            return []
+        }
+    }
+    let keys = read_keys(reply.bytes())
+    if keys.is_empty() {
+        std.sys.Stdio.eprintln("bloodcraft: cannot get the keys for signed chat: status ${reply.status}")
+    }
+    keys
+}
+
+@derive(std.Json)
+priv struct KeysReply { playerCertificateKeys: Vec<KeyReply> }
+
+@derive(std.Json)
+priv struct KeyReply { publicKey: str }
+
+/// The keys in Mojang's answer. Those that cannot be read are left out.
+pub fn read_keys(reply: [u8]) -> Vec<signing.PublicKey> {
+    let found: KeysReply = std.json.decode_bytes(reply) catch { std.json.Bad { .. } => return [] }
+    let keys: Vec<signing.PublicKey> = []
+    for each in found.playerCertificateKeys {
+        let der = std.enc.base64_decode_vec(std.bytes.of_str(each.publicKey), .Standard) catch { std.Malformed { .. } => continue }
+        if (try signing.PublicKey.from_der(der)) is .Ok(key) { keys.push(key) }
+    }
+    keys
 }
 
 /// Operators type names, so one may hold characters that mean something in an address.

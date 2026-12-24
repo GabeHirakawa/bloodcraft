@@ -29,6 +29,7 @@ A package may depend only on packages above it in this table.
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `pkg/admin` | What the owner of a server writes down: `server.properties`, operators, whitelist, bans, and who may join | none | Add commands and server administration |
 | `pkg/scores` | The teams, objectives and scores of a world, with their form in the save | none | Add commands and server administration |
+| `pkg/signing` | Signed chat: checks the keys and signatures of players, and keeps count of what each client saw | none | Add commands and server administration |
 | `pkg/stats` | What a player has done, counted, with its form in the save | none | Add commands and server administration |
 | `pkg/predicates` | Conditions of data packs, asked of whatever implements `Scene`: items, places, entities, damage | none | Add advancements |
 | `pkg/drops` | Loot tables, item modifiers and numbers of data packs, rolled for whatever implements `World` | none | Add commands and server administration |
@@ -127,6 +128,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
 
 - `WorldgenData.from_server_jar` finds the files in the jar's bytes. Then make one `WorldGenerator`
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
+- Files of data packs go into the same `WorldgenData`, before the generators are made. One that cannot be
+  used gives way to the game's own file, and `WorldGenerator.problems` says why. Without packs, a broken file fails.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed. A world remembers its seed and whether it is
   flat, so the server refuses to mix the two.
@@ -547,6 +550,9 @@ are. `Me` holds both places for the length of a tick.
   `Game.shape_entity` uses the same two for the `entity_data` of an item that puts an entity in the world.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
+- `withers.blood` has withers from the shape of soul sand and skulls to the roses that they leave. What a wither
+  has on its minds is `Mob.storm`. Its bar follows whoever sees it: `Game.show_wither_health` puts it up, and
+  tracking takes it away again.
 
 ## Explosions and loose blocks
 
@@ -628,6 +634,19 @@ clients check and complete commands as the player types.
   Selectors and relative coordinates stay as typed, because they mean something else for each stage.
 - A `SyntaxError` holds vanilla's own translation key and place, so players read the usual message.
 - The answers are compared with those of the official server, so keep its wording and its oddities.
+
+## Signed chat
+
+The client of a real account signs what its player writes, with a key that Mojang vouches for. Other clients check that
+again, so the server passes on every signature with exactly what was signed. `pkg/signing` does the cryptography and
+the counting; `signed_chat.blood` puts it between the packets and the players.
+
+- `Game.ask_for_keys` has the lookup task get Mojang's own keys at the start and once a day. Until they are here, and
+  in offline mode, nobody has to sign.
+- `Game.say` and `Game.let_hear` take a `Remark`. With a `Spoken`, clients show it as a player's words; without, as the
+  server's. `Game.remark` finds what the player signed for an argument of the command that runs.
+- A client names messages that it saw by their places in lists that both sides keep. So each message to a client has to
+  go through `Game.let_hear`, or the lists differ and the client disconnects.
 
 ## How the server runs
 
@@ -726,7 +745,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Lightning | `lightning.blood` | `What.Bolt` in the entities; `Game.tick_thunder` in step 2 after the blocks |
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
-| Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, structures and features once at the start, as vanilla does, for commands and jigsaw blocks only |
+| Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
