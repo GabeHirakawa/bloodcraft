@@ -596,9 +596,12 @@ shriekers. `state` is the block that it happened to, since nobody hears wool.
 - `footfalls.blood` compares where entities are with where they were a tick ago, so steps, splashes and
   landings of new kinds of entities need no calls.
 - `pkg/vibrations` has the `Ear` of a listener: `hear` offers it a vibration, and `tick` says when one
-  arrives. It knows no blocks, so a warden or an allay can have one too.
-- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` answers whether a
-  warden comes, and `Game.darken_around` brings the darkness.
+  arrives. It knows no blocks. The ears of entities are listed in `sculk.blood` as `MovingEar`s, which
+  `follow_ear` keeps where the entity is; wardens use one, and an allay can.
+- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` looks for a
+  place, answers whether a warden comes, and `Game.darken_around` brings the darkness.
+- `wrath.blood` is the mind of a warden: whom it suspects and how much, what it smells, and when it roars,
+  strikes, booms and digs itself away.
 - `catalysts.blood` gives the experience of the dead to the nearest catalyst, and `pkg/blocks/spread.blood`
   moves it over sculk as charges. `Game.kill_mob` and `Game.kill_player` ask `Game.catalyst_near` first.
 - Generated sculk has no block entity until it is saved, so `ChunkStore.start_blocks` looks for the blocks.
