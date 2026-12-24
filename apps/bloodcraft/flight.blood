@@ -15,6 +15,8 @@ priv const HOVERS_UP_TO: u64 = 3
 /// The same with nothing below them, where they come down a little.
 priv const ROAMS_IN_AIR: i32 = 4
 priv const COMES_DOWN: i32 = 2
+/// How far to the sides of its goal a mob flies that knows where it wants to go, as an angle.
+priv const NARROW: f64 = std.f64.PI / 10.0
 /// How far around it a bird sees a tree.
 priv const TREE_NEAR: i32 = 3
 priv const TREE_UP: i32 = 6
@@ -31,6 +33,11 @@ pub fn Game.fly_toward(mut game: Game, me: Me) {
     game.entities.mobs[me.slot].legs.rise = 0.0
     game.entities.mobs[me.slot].legs.hovers = is_going
     if !is_going { return }
+    if is_bee(game.entities.list[me.at].kind) && !game.entities.list[me.at].is_weightless {
+        // Once in the air, a bee stays there.
+        game.entities.list[me.at].is_weightless = true
+        game.entities.list[me.at].changed = true
+    }
     let way = physics.subtract(game.entities.mobs[me.slot].legs.wanted, body.position)
     if physics.length_squared(way) < 0.00000025 { return }
     let yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), FLYING_TURN)
@@ -62,9 +69,24 @@ pub fn Game.place_to_fly(mut game: Game, me: Me) -> Option<world.BlockPos> {
     if game.entities.random.unit_f32() >= NO_TREE && game.tree_near(me) is .Some(tree) { return .Some(tree) }
     let yaw = radians(game.entities.list[me.at].rotation.yaw)
     let ahead = world.Vec3 { x: -yaw.sin(), y: 0.0, z: yaw.cos() }
-    let over_ground = game.best_of_ten(me, ahead, true)
-    if over_ground is .Some(_) { over_ground } else { game.best_of_ten(me, ahead, false) }
+    game.place_ahead(me, ahead)
 }
+
+/// A place in this direction, over the ground if there is any.
+pub fn Game.place_ahead(mut game: Game, me: Me, ahead: world.Vec3) -> Option<world.BlockPos> {
+    let over_ground = game.best_of_ten(me, ahead, .OverGround)
+    if over_ground is .Some(_) { over_ground } else { game.best_of_ten(me, ahead, .InAir) }
+}
+
+/// A place nearer to `goal`, at most `side` blocks away and `up` blocks higher or lower, apart from `lift`.
+pub fn Game.place_toward(mut game: Game, me: Me, goal: world.Vec3, side: i32, up: i32, lift: i32) -> Option<world.BlockPos> {
+    let ahead = physics.subtract(goal, game.entities.list[me.at].body.position)
+    game.best_of_ten(me, ahead, .Toward { side, up, lift })
+}
+
+/// Which places a mob thinks of.
+@derive(Copy)
+priv enum FlightAim { OverGround, InAir, Toward { side: i32, up: i32, lift: i32 } }
 
 /// The first place on leaves or a log with room for a bird.
 priv fn Game.tree_near(game: Game, me: Me) -> Option<world.BlockPos> {
@@ -88,11 +110,17 @@ pub fn Game.is_open_air(game: Game, pos: world.BlockPos) -> bool {
 }
 
 /// The place that the mob likes best of ten that it thinks of.
-priv fn Game.best_of_ten(mut game: Game, me: Me, ahead: world.Vec3, over_ground: bool) -> Option<world.BlockPos> {
+priv fn Game.best_of_ten(mut game: Game, me: Me, ahead: world.Vec3, search: FlightAim) -> Option<world.BlockPos> {
     let best = -std.f32.INFINITY
     let found: Option<world.BlockPos> = .None
     for _ in 0..10 {
-        let pos = (if over_ground { game.place_over_ground(me, ahead) } else { game.place_in_air(me, ahead) }) ?? continue
+        let place: Option<world.BlockPos> = match search {
+            .OverGround => game.place_over_ground(me, ahead),
+            .InAir => game.place_in_air(me, ahead, FLIES_ABOUT, ROAMS_IN_AIR, -COMES_DOWN),
+            .Toward { side, up, lift } => game.place_in_air(me, ahead, side, up, lift, NARROW),
+        }
+        let pos = place ?? continue
+        if search is .Toward { .. } && physics.fluid_at(game.chunks, pos) is .Some(_) { continue }
         let value = game.liking(me, pos)
         if value > best {
             best = value
@@ -104,9 +132,15 @@ priv fn Game.best_of_ten(mut game: Game, me: Me, ahead: world.Vec3, over_ground:
 
 /// One to three blocks above a solid one.
 priv fn Game.place_over_ground(mut game: Game, me: Me, ahead: world.Vec3) -> Option<world.BlockPos> {
-    let pos = game.step_ahead(me, ahead, ROAMS_UP, 0)?
+    let pos = game.step_ahead(me, ahead, FLIES_ABOUT, ROAMS_UP, 0)?
     let ground = game.chunks.block(pos)?
-    if !gamedata.facts(ground).has(.SturdyUp) { return .None }
+    // Bees care only about what is right below the place.
+    let is_ground = if is_bee(game.entities.list[me.at].kind) {
+        !(game.chunks.block(pos.neighbor(.Down)) ?? world.AIR).is_air()
+    } else {
+        gamedata.facts(ground).has(.SturdyUp)
+    }
+    if !is_ground { return .None }
     let higher = 1 + game.entities.random.below(HOVERS_UP_TO).to_i32()
     if game.is_solid(pos) {
         pos = game.out_of_solid(pos)
@@ -117,15 +151,19 @@ priv fn Game.place_over_ground(mut game: Game, me: Me, ahead: world.Vec3) -> Opt
     if physics.fluid_at(game.chunks, pos) is .Some(_) || !game.is_pleasant(pos) { .None } else { .Some(pos) }
 }
 
-priv fn Game.place_in_air(mut game: Game, me: Me, ahead: world.Vec3) -> Option<world.BlockPos> {
-    let pos = game.out_of_solid(game.step_ahead(me, ahead, ROAMS_IN_AIR, COMES_DOWN)?)
+priv fn Game.place_in_air(
+    mut game: Game, me: Me, ahead: world.Vec3, side: i32, up: i32, lift: i32, spread: f64 = 1.5707963267948966,
+) -> Option<world.BlockPos> {
+    let pos = game.out_of_solid(game.step_ahead(me, ahead, side, up, lift, spread)?)
     if game.is_pleasant(pos) { .Some(pos) } else { .None }
 }
 
-priv fn Game.step_ahead(mut game: Game, me: Me, ahead: world.Vec3, up: i32, down: i32) -> Option<world.BlockPos> {
+priv fn Game.step_ahead(
+    mut game: Game, me: Me, ahead: world.Vec3, side: i32, up: i32, lift: i32, spread: f64 = 1.5707963267948966,
+) -> Option<world.BlockPos> {
     let feet = game.entities.list[me.at].body.position.block()
-    let (dx, dz) = game.entities.random_step(FLIES_ABOUT, ahead)?
-    let dy = game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up - down
+    let (dx, dz) = game.entities.random_step(side, ahead, spread)?
+    let dy = game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up + lift
     let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
     if game.chunks.is_loaded(pos.chunk()) { .Some(pos) } else { .None }
 }
