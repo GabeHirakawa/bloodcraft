@@ -1,0 +1,147 @@
+/// Villages under attack: what villagers do in a raid, and bells that show where raiders are.
+namespace bloodcraft
+
+/// A bell that was rung. It hums if raiders are near, and then shows them.
+@derive(Copy)
+pub struct Bell { pos: world.BlockPos, shaken: u32, hums: Option<u32> }
+
+priv const SHAKES_FOR: u32 = 50
+priv const HUMS_AFTER: u32 = 5
+priv const HUMS_FOR: u32 = 40
+priv const HUMS_WITHIN: f64 = 32.0
+priv const GLOWS_WITHIN: f64 = 48.0
+priv const GLOWS_FOR: i32 = 60
+/// How often a villager thinks about the raid.
+priv const THINKS_OF_RAID: u64 = 20
+/// How far from the bell a villager still goes there, and how near is enough.
+priv const COMES_TO_BELL: i32 = 150
+priv const RINGS_WITHIN: i64 = 9
+priv const RAID_HURRY: f64 = 0.75
+priv const TAKES_COVER: f64 = 0.7
+
+pub fn Game.shake_bell(mut game: Game, pos: world.BlockPos) {
+    let hums: Option<u32> = .None
+    // One that hums goes on with that from the start.
+    for bell in game.bells { if bell.pos == pos && bell.hums is .Some(_) { hums = .Some(0) } }
+    game.bells.retain { bell => bell.pos != pos }
+    game.bells.push(Bell { pos, shaken: 0, hums })
+}
+
+/// Lets the bells swing out.
+pub fn Game.tick_bells(mut game: Game) {
+    if game.bells.is_empty() { return }
+    let bells = std.mem.replace(mut game.bells, [])
+    for was in bells {
+        let bell = was
+        if !(game.chunks.block(bell.pos) is .Some(state) && gamedata.block_of(state) == gamedata.block.BELL) { continue }
+        bell.shaken += 1
+        if bell.hums is .Some(ticks) {
+            if ticks >= HUMS_FOR {
+                game.show_raiders(bell.pos)
+                continue
+            }
+            bell.hums = .Some(ticks + 1)
+        } else if bell.shaken >= HUMS_AFTER && !game.raiders_near(bell.pos, HUMS_WITHIN).is_empty() {
+            bell.hums = .Some(1)
+            game.play_block_sound(bell.pos, gamedata.sound.BLOCK_BELL_RESONATE, 1.0, 1.0, .None)
+        } else if bell.shaken >= SHAKES_FOR {
+            continue
+        }
+        game.bells.push(bell)
+    }
+}
+
+priv fn Game.raiders_near(game: Game, bell: world.BlockPos, reach: f64) -> Vec<Me> {
+    let found: Vec<Me> = []
+    let around = world.Vec3 { x: reach, y: reach, z: reach }
+    for at in game.entities.touching(physics.inflated(physics.box_at(middle_of(bell), 1.0, 1.0), around)) {
+        if !is_raider_kind(game.entities.list[at].kind) { continue }
+        let .Some(me) = game.mob_at(at) else { continue }
+        if !game.entities.mobs[me.slot].life.is_dead() && game.away_from(me, bell) < reach { found.push(me) }
+    }
+    found
+}
+
+priv fn Game.show_raiders(mut game: Game, bell: world.BlockPos) {
+    for raider in game.raiders_near(bell, GLOWS_WITHIN) {
+        let _ = game.add_effect(.Mob(raider), items.Effect { id: gamedata.effect.GLOWING, amplifier: 0, ticks: GLOWS_FOR })
+    }
+}
+
+/// Turns a villager to the raid around it, or back to its day after that. Answers whether the raid decides now.
+pub fn Game.follow_raid(mut game: Game, me: Me, raid: Option<u64>) -> bool {
+    let is_at_war = game.entities.mobs[me.slot].routine.duty is .Brace | .Raid
+    if raid is .None && !is_at_war || game.entities.random.below(THINKS_OF_RAID) != 0 { return is_at_war }
+    let .Some(nth) = raid else {
+        game.end_siege(me)
+        return false
+    }
+    if game.raids.list[nth].state is .Loss {
+        game.end_siege(me)
+        return false
+    }
+    game.entities.mobs[me.slot].routine.duty = if game.raids.list[nth].is_fought() { .Raid } else { .Brace }
+    true
+}
+
+/// Before a wave comes, villagers gather at the bell and ring it.
+pub fn Game.brace_for_raid(mut game: Game, me: Me) {
+    let bell = game.own_place(me, .Bell)
+    if bell is .Some(pos) && game.entities.random.unit() > 0.95 && game.chunks.block(pos) is .Some(state)
+        && gamedata.block_of(state) == gamedata.block.BELL
+        && gap_squared(pos, game.entities.list[me.at].body.position.block()) < RINGS_WITHIN
+    {
+        game.carry_out(.Ring { pos, face: .North })
+        game.emit(gamedata.game_event.BLOCK_CHANGE, middle_of(pos), .Some(game.entities.list[me.at].id))
+    }
+    if game.is_going(me) { return }
+    if bell is .Some(pos) && game.entities.random.below(8) < 6 {
+        if game.steps_to(me, pos) <= COMES_TO_BELL {
+            if game.steps_to(me, pos) > 2 { game.set_way(me, pos, RAID_HURRY, 2) }
+            return
+        }
+    }
+    game.stroll_in_village(me, RAID_HURRY)
+}
+
+/// Villagers hide while raiders are around, and come out to celebrate once those are beaten.
+pub fn Game.live_through_raid(mut game: Game, me: Me) {
+    let feet = game.entities.list[me.at].body.position.block()
+    let .Some(nth) = game.raid_at(feet) else { return }
+    if !(game.raids.list[nth].state is .Victory) {
+        if !game.is_going(me) { game.seek_cover(me, 24, TAKES_COVER, 1) }
+        return
+    }
+    let sees_sky = game.sees_sky(feet)
+    if !game.is_going(me) {
+        if game.entities.random.below(7) < 5 {
+            if !sees_sky && game.open_place(me) is .Some(pos) { game.set_way(me, pos, 0.5, 0) }
+        } else {
+            game.stroll_in_village(me, 0.55)
+        }
+    }
+    if !sees_sky { return }
+    if game.entities.random.below(100) == 0 { game.mob_sound(me, .Some(gamedata.sound.ENTITY_VILLAGER_CELEBRATE)) }
+    if game.entities.random.below(200) == 0 { game.fire_rocket(me) }
+}
+
+/// Some place near under the open sky.
+priv fn Game.open_place(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    for _ in 0..10 {
+        let pos = world.BlockPos { x: feet.x + game.stray(10), y: feet.y - 3 + game.entities.random.below(6).to_i32(), z: feet.z + game.stray(10) }
+        if game.sees_sky(pos) && game.is_empty_for_mobs(pos) { return .Some(pos) }
+    }
+    .None
+}
+
+/// Sets off a rocket of some color.
+priv fn Game.fire_rocket(mut game: Game, me: Me) {
+    let color = (items.Dye.from_name(DYES[game.entities.random.below(DYES.len)]) ?? items.Dye.White).firework_color()
+    let flight = game.entities.random.below(3).to_u8()
+    let stack = items.ItemStack.new(gamedata.item.FIREWORK_ROCKET)
+    stack.components.set(.Fireworks(items.Fireworks { flight, explosions: [items.Explosion { shape: .Burst, colors: [color] }] }))
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let eyes = world.Vec3 { y: body.position.y + game.entities.list[me.at].eye_height(), ..body.position }
+    game.light_rocket(eyes, game.new_rocket(stack, .Some(id)))
+}

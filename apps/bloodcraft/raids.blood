@@ -1,0 +1,752 @@
+/// Raids: waves of raiders that a bad omen brings upon a village, until one side is done with.
+namespace bloodcraft
+
+@derive(Copy, Eq, Show)
+pub enum RaidState { Ongoing, Victory, Loss, Stopped }
+
+/// What the bar of a raid says.
+@derive(Copy, Eq)
+priv enum RaidNews { Coming, Left { raiders: u32 }, Won, Lost }
+
+/// Someone who fights in a raid, with the health it had when anybody last looked.
+@derive(Copy)
+priv struct Member { id: u32, wave: u32, health: f32 }
+
+pub struct Raid {
+    pub id: i32
+    /// Whether the first wave came.
+    started: bool
+    /// Whether the chunk of the center is loaded. A raid stands still without it.
+    pub active: bool
+    ticks: i64
+    /// How ominous it is, up to 5.
+    pub omen: u32
+    /// How many waves came so far, out of how many without the extra one.
+    pub waves_sent: u32
+    waves: u32
+    /// Ticks until the next wave, and since the last one was beaten.
+    pub wait: u32
+    after: u32
+    /// The health of the whole wave when it came.
+    strength: f32
+    pub state: RaidState
+    pub center: world.BlockPos
+    /// Those who killed a raider.
+    pub heroes: Vec<std.Uuid>
+    pub members: Vec<Member>
+    /// The captain of each wave, by its number.
+    captains: Vec<(u32, u32)>
+    cheers: u32
+    /// Where the next wave comes from.
+    gate: Option<world.BlockPos>
+    bar: std.Uuid
+    /// The players who see the bar, by their entities.
+    viewers: Vec<u32>
+    news: RaidNews
+    filled: f32
+    shows: bool
+}
+
+pub struct Raids { pub list: Vec<Raid>, next_id: i32, ticks: i32 }
+
+/// What a raider knows about its raid.
+@derive(Copy)
+pub struct Muster {
+    /// The number of its raid. It keeps that after the end, and does not join another one.
+    pub raid: Option<i32>
+    pub wave: u32
+    pub may_join: bool
+    /// Whether its raid has heard of it since it came into the world.
+    settled: bool
+    /// The beds where it was last, so that it looks for others.
+    visited: (Option<world.BlockPos>, Option<world.BlockPos>)
+    /// It jumps for joy.
+    pub cheers: bool
+    /// The banner on the ground that it is after, and until when it does not look for one again.
+    banner: Option<u32>
+    banner_wait: u64
+    /// Ticks until a witch may care for others again.
+    heal_wait: u32
+}
+
+priv const MOST_OMEN: u32 = 5
+priv const WAVES_ON_NORMAL: u32 = 5
+priv const WAVES_ON_EASY: u32 = 3
+priv const WAVES_ON_HARD: u32 = 7
+priv const BETWEEN_WAVES: u32 = 300
+priv const AFTER_LAST_WAVE: u32 = 40
+priv const RAID_LASTS: i64 = 48000
+priv const CELEBRATES_FOR: u32 = 600
+/// Within how many blocks of its center places belong to a raid, and from where raiders are out of it.
+priv const RAID_REACH: i64 = 96
+priv const OUT_OF_RAID: i64 = 112
+priv const VILLAGE_AROUND: i32 = 64
+/// Below so many seconds to go, a wave may also come from inside the village.
+priv const COMES_INSIDE: u32 = 7
+priv const RAID_CHUNKS_AROUND: i32 = 10
+priv const FEW_RAIDERS: u32 = 2
+priv const HORN_REACH: f64 = 64.0
+priv const HORN_AWAY: f64 = 13.0
+/// Ticks for which villagers honor those who saved them.
+priv const HERO_FOR: i32 = 48000
+priv const RAID_OMEN_LASTS: i32 = 600
+/// Ticks without anything to do with players after which a raider no longer joins.
+priv const TOO_LATE: u32 = 2400
+
+/// How many of each come in the waves from the first on, before chance adds some.
+priv const WAVE_VINDICATORS: [u32; 7] = [0, 2, 0, 1, 4, 2, 5]
+priv const WAVE_EVOKERS: [u32; 7] = [0, 0, 0, 0, 1, 1, 2]
+priv const WAVE_PILLAGERS: [u32; 7] = [4, 3, 3, 4, 4, 4, 2]
+priv const WAVE_WITCHES: [u32; 7] = [0, 0, 0, 3, 0, 0, 1]
+priv const WAVE_RAVAGERS: [u32; 7] = [0, 0, 1, 0, 1, 0, 2]
+
+/// A raider that comes into the world. All but witches join raids nearby.
+pub fn Muster.new(may_join: bool = false) -> Muster {
+    Muster {
+        raid: .None, wave: 0, may_join, settled: false, visited: (.None, .None), cheers: false, banner: .None
+        banner_wait: 0, heal_wait: 0
+    }
+}
+
+pub fn Muster.from_nbt(saved: nbt.Compound) -> Muster {
+    let raid: Option<i32> = match saved_number(saved, "RaidId", 0.0, 2.0e9) { .Some(id) => .Some(id.to_i32()), .None => .None }
+    Muster {
+        raid
+        wave: (saved_number(saved, "Wave", 0.0, 1000.0) ?? 0.0).to_u32()
+        may_join: saved.get_bool("CanJoinRaid") ?? false
+        ..Muster.new()
+    }
+}
+
+pub fn Muster.add_fields(muster: Muster, mut out: nbt.Compound) {
+    out.insert("Wave", .Int(muster.wave.to_i32()))
+    out.insert("CanJoinRaid", nbt.Tag.from_bool(muster.may_join))
+    if muster.raid is .Some(id) { out.insert("RaidId", .Int(id)) }
+}
+
+pub fn Raids.new() -> Raids { Raids { list: [], next_id: 1, ticks: 0 } }
+
+priv fn waves_on(difficulty: world.Difficulty) -> u32 {
+    match difficulty {
+        .Peaceful => 0,
+        .Easy => WAVES_ON_EASY,
+        .Normal => WAVES_ON_NORMAL,
+        .Hard => WAVES_ON_HARD,
+    }
+}
+
+priv fn Raid.new(id: i32, center: world.BlockPos, waves: u32) -> Raid {
+    Raid {
+        id, started: false, active: true, ticks: 0, omen: 0, waves_sent: 0, waves, wait: BETWEEN_WAVES, after: 0, strength: 0.0
+        state: .Ongoing, center, heroes: [], members: [], captains: [], cheers: 0, gate: .None
+        bar: protocol.offline_id("raid $id"), viewers: [], news: .Coming, filled: 0.0, shows: true
+    }
+}
+
+priv fn RaidState.name(state: RaidState) -> str {
+    match state {
+        .Ongoing => "ongoing",
+        .Victory => "victory",
+        .Loss => "loss",
+        .Stopped => "stopped",
+    }
+}
+
+pub fn Raids.save(raids: Raids) -> nbt.Compound {
+    let rows: Vec<nbt.Tag> = []
+    for raid in raids.list {
+        let row = nbt.Compound.new()
+        row.insert("id", .Int(raid.id))
+        row.insert("started", nbt.Tag.from_bool(raid.started))
+        row.insert("active", nbt.Tag.from_bool(raid.active))
+        row.insert("ticks_active", .Long(raid.ticks))
+        row.insert("raid_omen_level", .Int(raid.omen.to_i32()))
+        row.insert("groups_spawned", .Int(raid.waves_sent.to_i32()))
+        row.insert("cooldown_ticks", .Int(raid.wait.to_i32()))
+        row.insert("post_raid_ticks", .Int(raid.after.to_i32()))
+        row.insert("total_health", .Float(raid.strength))
+        row.insert("group_count", .Int(raid.waves.to_i32()))
+        row.insert("status", .String(raid.state.name()))
+        row.insert("center", .IntArray([raid.center.x, raid.center.y, raid.center.z]))
+        let heroes: Vec<nbt.Tag> = [anvil.uuid_tag(hero) for hero in raid.heroes]
+        row.insert("heroes_of_the_village", .List(heroes))
+        rows.push(.Compound(row))
+    }
+    let out = nbt.Compound.new()
+    out.insert("raids", .List(rows))
+    out.insert("next_id", .Int(raids.next_id))
+    out.insert("tick", .Int(raids.ticks))
+    out
+}
+
+/// Takes over the raids that make sense.
+pub fn Raids.load(saved: nbt.Compound) -> Raids {
+    let raids = Raids.new()
+    raids.next_id = (saved_number(saved, "next_id", 1.0, 2.0e9) ?? 1.0).to_i32()
+    raids.ticks = (saved_number(saved, "tick", 0.0, 2.0e9) ?? 0.0).to_i32()
+    for tag in saved.get_list_view("raids") ?? [] {
+        let .Some(row) = tag.as_compound_view() else { continue }
+        let .Some(id) = saved_number(row, "id", 0.0, 2.0e9) else { continue }
+        let .Some(center) = block_in(row, "center") else { continue }
+        let count = whole_in(row, "group_count")
+        let raid = Raid.new(id.to_i32(), center, std.num.min(count, WAVES_ON_HARD))
+        raid.started = row.get_bool("started") ?? false
+        raid.active = row.get_bool("active") ?? true
+        raid.ticks = (saved_number(row, "ticks_active", 0.0, 1.0e6) ?? 0.0).to_i64()
+        raid.omen = std.num.min(whole_in(row, "raid_omen_level"), MOST_OMEN)
+        raid.waves_sent = whole_in(row, "groups_spawned")
+        raid.wait = whole_in(row, "cooldown_ticks")
+        raid.after = whole_in(row, "post_raid_ticks")
+        raid.strength = (saved_number(row, "total_health", 0.0, 1.0e6) ?? 0.0).to_f32()
+        raid.state = match row.get_str_view("status") ?? "" {
+            "victory" => .Victory,
+            "loss" => .Loss,
+            "stopped" => .Stopped,
+            _ => .Ongoing,
+        }
+        for hero in row.get_list_view("heroes_of_the_village") ?? [] {
+            if anvil.read_uuid(hero) is .Some(uuid) { raid.heroes.push(uuid) }
+        }
+        raids.list.push(raid)
+    }
+    raids
+}
+
+priv fn whole_in(row: nbt.Compound, field: str) -> u32 { (saved_number(row, field, 0.0, 1.0e6) ?? 0.0).to_u32() }
+
+pub fn Raid.is_over(raid: Raid) -> bool { raid.state is .Victory | .Loss }
+
+/// Whether raiders are there to be fought.
+pub fn Raid.is_fought(raid: Raid) -> bool { raid.waves_sent > 0 && !(raid.members.is_empty() && raid.wait > 0) }
+
+/// With more than one level of the omen, one wave more comes.
+priv fn Raid.has_more(raid: Raid) -> bool {
+    if raid.omen > 1 { raid.waves_sent <= raid.waves } else { raid.waves_sent != raid.waves }
+}
+
+priv fn Raid.sends_extra(raid: Raid) -> bool { raid.waves_sent == raid.waves && raid.members.is_empty() && raid.omen > 1 }
+
+priv fn Raid.sends_now(raid: Raid) -> bool {
+    raid.wait == 0 && raid.members.is_empty() && (raid.waves_sent < raid.waves || raid.sends_extra())
+}
+
+/// How often the weapons of raiders are enchanted.
+priv fn Raid.magic(raid: Raid) -> f64 {
+    match raid.omen {
+        2 => 0.1,
+        3 => 0.25,
+        4 => 0.5,
+        5 => 0.75,
+        _ => 0.0,
+    }
+}
+
+pub fn Raid.captain_of(raid: Raid, wave: u32) -> Option<u32> {
+    for (its, id) in raid.captains { if its == wave { return .Some(id) } }
+    .None
+}
+
+priv fn Raid.set_captain(mut raid: Raid, wave: u32, id: u32) {
+    raid.captains.retain { captain => captain.0 != wave }
+    raid.captains.push((wave, id))
+}
+
+priv fn Raid.drop_captain(mut raid: Raid, id: u32) { raid.captains.retain { captain => captain.1 != id } }
+
+priv fn Raid.drop_member(mut raid: Raid, id: u32) { raid.members.retain { member => member.id != id } }
+
+/// The raid that a place in the overworld belongs to, by its place in the list.
+pub fn Game.raid_at(game: Game, pos: world.BlockPos) -> Option<u64> {
+    if !(game.here is .Overworld) { return .None }
+    let nearest = RAID_REACH * RAID_REACH
+    let found: Option<u64> = .None
+    for nth in 0..game.raids.list.len() {
+        let gap = gap_squared(game.raids.list[nth].center, pos)
+        if !game.raids.list[nth].active || gap >= nearest { continue }
+        nearest = gap
+        found = .Some(nth)
+    }
+    found
+}
+
+/// The raid that a raider fights in, by its place in the list, or `.None` if that has ended.
+pub fn Game.raid_of(game: Game, me: Me) -> Option<u64> {
+    let id = game.entities.mobs[me.slot].muster.raid?
+    for nth in 0..game.raids.list.len() { if game.raids.list[nth].id == id { return .Some(nth) } }
+    .None
+}
+
+/// The same while it goes on.
+pub fn Game.war_of(game: Game, me: Me) -> Option<u64> {
+    let nth = game.raid_of(me)?
+    if game.raids.list[nth].active && !game.raids.list[nth].is_over() { .Some(nth) } else { .None }
+}
+
+/// Lets all raids go on for a tick.
+pub fn Game.tick_raids(mut game: Game) {
+    if !(game.here is .Overworld) { return }
+    game.raids.ticks = if game.raids.ticks == std.i32.MAX { 0 } else { game.raids.ticks + 1 }
+    let nth: u64 = 0
+    while nth < game.raids.list.len() {
+        if !game.rules.on(.Raids) { game.stop_raid(nth) }
+        if game.raids.list[nth].state is .Stopped {
+            let _ = game.raids.list.try_remove(nth)
+            continue
+        }
+        let (news, filled) = (game.raids.list[nth].news, game.raids.list[nth].filled)
+        game.tick_raid(nth)
+        game.tell_raid(nth, news, filled)
+        nth += 1
+    }
+}
+
+priv fn Game.stop_raid(mut game: Game, nth: u64) {
+    game.raids.list[nth].active = false
+    game.raids.list[nth].state = .Stopped
+    game.show_raid(nth, false)
+    game.raids.list[nth].viewers.clear()
+}
+
+priv fn Game.tick_raid(mut game: Game, nth: u64) {
+    if game.raids.list[nth].is_over() { return game.celebrate(nth) }
+    if game.difficulty is .Peaceful { return game.stop_raid(nth) }
+    let is_active = game.chunks.block(game.raids.list[nth].center) is .Some(_)
+    if game.raids.list[nth].active != is_active {
+        game.raids.list[nth].active = is_active
+        game.show_raid(nth, is_active)
+    }
+    if !is_active { return }
+    if !game.chunks.points.is_village(game.raids.list[nth].center) { game.move_raid(nth) }
+    if !game.chunks.points.is_village(game.raids.list[nth].center) {
+        if game.raids.list[nth].waves_sent > 0 { game.raids.list[nth].state = .Loss } else { game.stop_raid(nth) }
+    }
+    game.raids.list[nth].ticks += 1
+    if game.raids.list[nth].ticks >= RAID_LASTS { return game.stop_raid(nth) }
+    let alive = game.raids.list[nth].members.len()
+    if alive == 0 && game.raids.list[nth].has_more() {
+        let wait = game.raids.list[nth].wait
+        if wait > 0 {
+            game.await_wave(nth)
+        } else if game.raids.list[nth].waves_sent > 0 {
+            game.raids.list[nth].wait = BETWEEN_WAVES
+            game.raids.list[nth].news = .Coming
+            return
+        }
+    }
+    if game.raids.list[nth].ticks % 20 == 0 {
+        game.show_raid_around(nth)
+        game.count_raiders(nth)
+        let few = alive > 0 && alive <= FEW_RAIDERS.to_u64()
+        game.raids.list[nth].news = if few { .Left { raiders: alive.to_u32() } } else { .Coming }
+    }
+    if game.raids.list[nth].state is .Stopped { return }
+    game.send_waves(nth)
+    if !game.raids.list[nth].started || game.raids.list[nth].has_more() || alive > 0 { return }
+    if game.raids.list[nth].after < AFTER_LAST_WAVE { game.raids.list[nth].after += 1 } else { game.win_raid(nth) }
+}
+
+/// Follows the village when its people move.
+priv fn Game.move_raid(mut game: Game, nth: u64) {
+    let center = game.raids.list[nth].center
+    let best: Option<world.BlockPos> = .None
+    for x in -2i32..3 { for y in -2i32..3 { for z in -2i32..3 {
+        let pos = world.BlockPos {
+            x: ((center.x >> 4) + x << 4) + 8, y: ((center.y >> 4) + y << 4) + 8, z: ((center.z >> 4) + z << 4) + 8
+        }
+        if best is .Some(other) && gap_squared(other, center) <= gap_squared(pos, center) { continue }
+        if game.chunks.points.is_village(pos) { best = .Some(pos) }
+    } } }
+    if best is .Some(pos) { game.raids.list[nth].center = pos }
+}
+
+/// A tick closer to the next wave.
+priv fn Game.await_wave(mut game: Game, nth: u64) {
+    let wait = game.raids.list[nth].wait
+    let gate = game.raids.list[nth].gate
+    let is_lost = gate is .Some(pos) && !game.knows_land_around(pos)
+    if gate is .None && wait % 5 == 0 || is_lost { game.raids.list[nth].gate = game.find_gate(nth, 8) }
+    if wait == BETWEEN_WAVES || wait % 20 == 0 { game.show_raid_around(nth) }
+    game.raids.list[nth].wait = wait - 1
+    game.raids.list[nth].filled = (BETWEEN_WAVES - (wait - 1)).to_f32() / BETWEEN_WAVES.to_f32()
+}
+
+/// Looks for a place around the village from which a wave can come. The less time is left, the nearer.
+priv fn Game.find_gate(mut game: Game, nth: u64, tries: u32) -> Option<world.BlockPos> {
+    let seconds = game.raids.list[nth].wait / 20
+    let center = game.raids.list[nth].center
+    let far = 0.22 * seconds.to_f64() - 0.24
+    let step = far.floor().to_i32()
+    let start = game.entities.random.unit() * std.f64.TAU
+    for i in 0..tries {
+        let angle = start + std.f64.PI * i.to_f64() / 8.0
+        let x = center.x + (angle.cos() * 32.0 * far).floor().to_i32() + game.entities.random.below(3).to_i32() * step
+        let z = center.z + (angle.sin() * 32.0 * far).floor().to_i32() + game.entities.random.below(3).to_i32() * step
+        let .Some(y) = game.chunks.surface(x, z, .WorldSurface) else { continue }
+        if (y - center.y).abs() > 96 { continue }
+        let pos = world.BlockPos { x, y, z }
+        if seconds > COMES_INSIDE && game.chunks.points.is_village(pos) { continue }
+        if !game.knows_corners(pos) || !game.knows_land_around(pos) { continue }
+        let below = pos.neighbor(.Down)
+        let is_free = game.is_empty_for_mobs(pos) && game.is_empty_for_mobs(pos.neighbor(.Up))
+        let is_snowy = game.chunks.block(below) is .Some(floor) && gamedata.block_of(floor) == gamedata.block.SNOW
+        if is_free && game.is_floor_for(gamedata.entity.RAVAGER, below) || is_snowy && game.chunks.block(pos) == .Some(world.AIR) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn Game.knows_corners(game: Game, pos: world.BlockPos) -> bool {
+    for x in [-RAID_CHUNKS_AROUND, RAID_CHUNKS_AROUND] {
+        for z in [-RAID_CHUNKS_AROUND, RAID_CHUNKS_AROUND] {
+            if game.chunks.block(world.BlockPos { x: pos.x + x, z: pos.z + z, ..pos }) is .None { return false }
+        }
+    }
+    true
+}
+
+/// Sends the next wave if it is time. A raid ends if there is no place for it.
+priv fn Game.send_waves(mut game: Game, nth: u64) {
+    let failures: u32 = 0
+    let is_heard = false
+    while game.raids.list[nth].sends_now() {
+        let gate = game.raids.list[nth].gate
+        if gate is .None { gate = game.find_gate(nth, 20) }
+        if gate is .Some(pos) {
+            game.raids.list[nth].started = true
+            game.send_wave(nth, pos)
+            if !is_heard { game.blow_horn(nth, pos) }
+            is_heard = true
+            // Something keeps mobs from coming at all.
+            if game.raids.list[nth].members.is_empty() { return }
+        } else {
+            failures += 1
+        }
+        if failures > 5 { return game.stop_raid(nth) }
+    }
+}
+
+priv fn Game.send_wave(mut game: Game, nth: u64, pos: world.BlockPos) {
+    let wave = game.raids.list[nth].waves_sent + 1
+    let is_extra = game.raids.list[nth].sends_extra()
+    let row = (if is_extra { game.raids.list[nth].waves } else { wave }).to_u64() - 1
+    let has_captain = false
+    game.raids.list[nth].strength = 0.0
+    let kinds: [(gamedata.EntityType, u32); 5] = [
+        (gamedata.entity.VINDICATOR, WAVE_VINDICATORS[row]), (gamedata.entity.EVOKER, WAVE_EVOKERS[row])
+        (gamedata.entity.PILLAGER, WAVE_PILLAGERS[row]), (gamedata.entity.WITCH, WAVE_WITCHES[row])
+        (gamedata.entity.RAVAGER, WAVE_RAVAGERS[row])
+    ]
+    for (kind, usual) in kinds {
+        let count = usual + game.more_raiders(kind, wave, is_extra)
+        for i in 0..count {
+            let .Some(me) = game.send_raider(nth, kind, wave, pos, !has_captain) else { break }
+            has_captain = has_captain || is_illager(kind)
+            if kind != gamedata.entity.RAVAGER { continue }
+            let rides: Option<gamedata.EntityType> = if wave == WAVES_ON_NORMAL {
+                .Some(gamedata.entity.PILLAGER)
+            } else if wave < WAVES_ON_HARD {
+                .None
+            } else {
+                .Some(if i == 0 { gamedata.entity.EVOKER } else { gamedata.entity.VINDICATOR })
+            }
+            let beast = game.entities.list[me.at].id
+            if rides is .Some(rider) && game.send_raider(nth, rider, wave, pos, false) is .Some(on_top) {
+                game.mount(game.entities.list[on_top.at].id, beast)
+            }
+        }
+    }
+    game.raids.list[nth].gate = .None
+    game.raids.list[nth].waves_sent = wave
+    game.measure_raid(nth)
+}
+
+/// How many more than usual come by chance.
+priv fn Game.more_raiders(mut game: Game, kind: gamedata.EntityType, wave: u32, is_extra: bool) -> u32 {
+    let is_easy = game.difficulty is .Easy
+    let most: u64 = if kind == gamedata.entity.VINDICATOR || kind == gamedata.entity.PILLAGER {
+        // On easy, chance decides twice.
+        if is_easy { game.entities.random.below(2) } else if game.difficulty is .Normal { 1 } else { 2 }
+    } else if kind == gamedata.entity.WITCH {
+        if is_easy || wave <= 2 || wave == 4 { 0 } else { 1 }
+    } else if kind == gamedata.entity.RAVAGER && !is_easy && is_extra {
+        1
+    } else {
+        0
+    }
+    if most == 0 { 0 } else { game.entities.random.below(most + 1).to_u32() }
+}
+
+priv fn Game.send_raider(
+    mut game: Game, nth: u64, kind: gamedata.EntityType, wave: u32, pos: world.BlockPos, may_lead: bool,
+) -> Option<Me> {
+    let place = world.Vec3 { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 1.0, z: pos.z.to_f64() + 0.5 }
+    let me = game.mob_of(game.spawn_mob(kind, place)?)?
+    if may_lead && is_illager(kind) { game.make_captain(nth, me, wave) }
+    game.join_raid(nth, me, wave)
+    game.arm_raider(nth, me, wave)
+    .Some(me)
+}
+
+/// Makes a raider the captain of its wave.
+pub fn Game.make_captain(mut game: Game, nth: u64, me: Me, wave: u32) {
+    game.promote(me)
+    let id = game.entities.list[me.at].id
+    game.raids.list[nth].set_captain(wave, id)
+}
+
+/// Gives vindicators an axe. The worse the omen, the more weapons are enchanted.
+priv fn Game.arm_raider(mut game: Game, nth: u64, me: Me, wave: u32) {
+    let kind = game.entities.list[me.at].kind
+    if kind != gamedata.entity.VINDICATOR && kind != gamedata.entity.PILLAGER { return }
+    let odds = game.raids.list[nth].magic()
+    let is_enchanted = game.entities.random.unit() < odds
+    let is_fighter = kind == gamedata.entity.VINDICATOR
+    let weapon = items.ItemStack.new(if is_fighter { gamedata.item.IRON_AXE } else { gamedata.item.CROSSBOW })
+    let level: u8 = if wave > WAVES_ON_NORMAL { 2 } else if is_fighter || wave > WAVES_ON_EASY { 1 } else { 0 }
+    if is_enchanted && level > 0 {
+        let id = if is_fighter { gamedata.enchantment.SHARPNESS } else { gamedata.enchantment.QUICK_CHARGE }
+        weapon.set_enchantments([items.Enchantment { id, level }])
+    } else if !is_fighter {
+        return
+    }
+    game.entities.mobs[me.slot].gear.put(.Mainhand, .Some(weapon))
+}
+
+/// Takes a raider into a raid.
+pub fn Game.join_raid(mut game: Game, nth: u64, me: Me, wave: u32) {
+    let id = game.entities.list[me.at].id
+    let health = game.entities.mobs[me.slot].life.health
+    game.raids.list[nth].drop_member(id)
+    game.raids.list[nth].members.push(Member { id, wave, health })
+    game.raids.list[nth].strength += health
+    let raid = game.raids.list[nth].id
+    game.entities.mobs[me.slot].muster = Muster { raid: .Some(raid), wave, may_join: true, settled: true, ..Muster.new() }
+    game.measure_raid(nth)
+}
+
+/// Whether a raider without a raid would join one.
+pub fn Game.is_recruit(game: Game, me: Me) -> bool {
+    let Mob { life, muster, idle, .. } = game.entities.mobs[me.slot]
+    !life.is_dead() && muster.may_join && idle <= TOO_LATE
+}
+
+/// What a raider does for its raid in every tick.
+pub fn Game.tick_raider(mut game: Game, me: Me) {
+    let muster = game.entities.mobs[me.slot].muster
+    if muster.heal_wait > 0 { game.entities.mobs[me.slot].muster.heal_wait -= 1 }
+    if !muster.settled { game.come_back_to_raid(me) }
+    if muster.raid is .Some(_) || !muster.may_join || game.age % 20 != 0 { return }
+    let .Some(nth) = game.raid_at(game.entities.list[me.at].body.position.block()) else { return }
+    if game.is_recruit(me) { game.join_raid(nth, me, game.raids.list[nth].waves_sent) }
+}
+
+/// A raider that comes out of a save goes on with its raid if that still exists.
+priv fn Game.come_back_to_raid(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].muster.settled = true
+    let .Some(nth) = game.raid_of(me) else {
+        game.entities.mobs[me.slot].muster.raid = .None
+        return
+    }
+    let id = game.entities.list[me.at].id
+    let Mob { life, muster, band, .. } = game.entities.mobs[me.slot]
+    game.raids.list[nth].members.push(Member { id, wave: muster.wave, health: life.health })
+    if band.leads {
+        game.raids.list[nth].set_captain(muster.wave, id)
+    }
+}
+
+/// Fits the bar to the health of the raiders.
+pub fn Game.measure_raid(mut game: Game, nth: u64) {
+    let left: f32 = 0.0
+    for i in 0..game.raids.list[nth].members.len() {
+        if game.mob_of(game.raids.list[nth].members[i].id) is .Some(me) {
+            game.raids.list[nth].members[i].health = game.entities.mobs[me.slot].life.health
+        }
+        left += game.raids.list[nth].members[i].health
+    }
+    let whole = game.raids.list[nth].strength
+    game.raids.list[nth].filled = if whole > 0.0 { std.num.clamp(left / whole, 0.0, 1.0) } else { 0.0 }
+}
+
+/// Leaves out the raiders that are gone or went too far away.
+priv fn Game.count_raiders(mut game: Game, nth: u64) {
+    let center = game.raids.list[nth].center
+    let members = game.raids.list[nth].members.clone()
+    let has_lost = false
+    for member in members {
+        let found = game.mob_of(member.id)
+        if found is .Some(me) && gap_squared(game.entities.list[me.at].body.position.block(), center) < OUT_OF_RAID * OUT_OF_RAID {
+            continue
+        }
+        has_lost = true
+        game.raids.list[nth].strength -= member.health
+        game.raids.list[nth].drop_member(member.id)
+        game.raids.list[nth].drop_captain(member.id)
+        if found is .Some(me) { game.entities.mobs[me.slot].muster.raid = .None }
+    }
+    if has_lost { game.measure_raid(nth) }
+}
+
+/// A raider died. Any player who did that becomes a hero if the village wins.
+pub fn Game.lose_raider(mut game: Game, me: Me, damage: Damage) {
+    let .Some(nth) = game.raid_of(me) else { return }
+    let id = game.entities.list[me.at].id
+    game.raids.list[nth].drop_captain(id)
+    if damage.cause is .Some(killer) && game.find_player(killer) is .Some(who) {
+        let hero = game.players[who].profile.id
+        if !game.raids.list[nth].heroes.contains(hero) { game.raids.list[nth].heroes.push(hero) }
+    }
+    game.raids.list[nth].drop_member(id)
+    game.entities.mobs[me.slot].muster.raid = .None
+    game.measure_raid(nth)
+}
+
+priv fn Game.player_here(game: Game, uuid: std.Uuid) -> Option<u64> {
+    for who in 0..game.players.len() {
+        if game.players[who].profile.id == uuid && game.players[who].is_here { return .Some(who) }
+    }
+    .None
+}
+
+priv fn Game.win_raid(mut game: Game, nth: u64) {
+    game.raids.list[nth].state = .Victory
+    let level = std.num.max(game.raids.list[nth].omen, 1) - 1
+    for hero in game.raids.list[nth].heroes.clone() {
+        let .Some(who) = game.player_here(hero) else { continue }
+        if game.players[who].mode is .Spectator { continue }
+        let _ = game.add_effect(.Player(who), items.Effect {
+            id: gamedata.effect.HERO_OF_THE_VILLAGE, amplifier: level.to_u8(), ticks: HERO_FOR, particles: false
+        })
+        game.award_custom(who, gamedata.custom_stat.RAID_WIN)
+        game.trigger(who, .HeroOfTheVillage, [])
+    }
+}
+
+/// The time after the last blow, in which the bar tells how it went.
+priv fn Game.celebrate(mut game: Game, nth: u64) {
+    game.raids.list[nth].cheers += 1
+    let ticks = game.raids.list[nth].cheers
+    if ticks >= CELEBRATES_FOR { return game.stop_raid(nth) }
+    if ticks % 20 != 0 { return }
+    game.show_raid_around(nth)
+    if !game.raids.list[nth].shows { game.show_raid(nth, true) }
+    let is_won = game.raids.list[nth].state is .Victory
+    if is_won { game.raids.list[nth].filled = 0.0 }
+    game.raids.list[nth].news = if is_won { .Won } else { .Lost }
+}
+
+/// Everybody near hears where a wave comes from, and so does everybody in the raid.
+priv fn Game.blow_horn(mut game: Game, nth: u64, pos: world.BlockPos) {
+    let from_ = world.Vec3 { x: pos.x.to_f64() + 0.5, y: 0.0, z: pos.z.to_f64() + 0.5 }
+    let seed = game.entities.random.below(std.u32.MAX.to_u64())
+    for who in 0..game.players.len() {
+        if !game.players[who].is_here { continue }
+        let place = game.players[who].position
+        let (x, z) = (from_.x - place.x, from_.z - place.z)
+        let far = std.f64.max((x * x + z * z).sqrt(), 0.001)
+        if far > HORN_REACH && !game.raids.list[nth].viewers.contains(game.players[who].entity) { continue }
+        let packets = game.packets()
+        packets.sound(protocol.Sound {
+            sound: gamedata.sound.EVENT_RAID_HORN
+            source: .Neutral
+            at: world.Vec3 { x: place.x + HORN_AWAY / far * x, y: place.y, z: place.z + HORN_AWAY / far * z }
+            volume: 64.0
+            seed
+        })
+        game.players[who].out.append(packets)
+    }
+}
+
+priv fn Raid.look(raid: Raid) -> protocol.BarLook {
+    let title = match raid.news {
+        .Coming => protocol.Text.translated("event.minecraft.raid", []),
+        .Left { raiders } => protocol.Text.translated("event.minecraft.raid", []).then(protocol.Text.literal(" - "))
+            .then(protocol.Text.translated("event.minecraft.raid.raiders_remaining", [protocol.Text.literal("$raiders")])),
+        .Won => protocol.Text.translated("event.minecraft.raid.victory.full", []),
+        .Lost => protocol.Text.translated("event.minecraft.raid.defeat.full", []),
+    }
+    protocol.BarLook { title: title.to_nbt(), filled: raid.filled, color: .Red, style: .Notched10 }
+}
+
+/// Shows the bar to everybody who sees it, or takes it away from them.
+priv fn Game.show_raid(mut game: Game, nth: u64, shows: bool) {
+    if game.raids.list[nth].shows == shows { return }
+    game.raids.list[nth].shows = shows
+    let packets = game.packets()
+    let bar = game.raids.list[nth].bar
+    if shows { packets.add_boss_bar(bar, game.raids.list[nth].look()) } else { packets.remove_boss_bar(bar) }
+    game.tell_raid_viewers(nth, packets)
+}
+
+priv fn Game.tell_raid_viewers(mut game: Game, nth: u64, packets: protocol.Packets) {
+    for who in 0..game.players.len() {
+        if game.raids.list[nth].viewers.contains(game.players[who].entity) { game.players[who].out.append(packets) }
+    }
+}
+
+/// Tells about what changed since `news` and `filled`.
+priv fn Game.tell_raid(mut game: Game, nth: u64, news: RaidNews, filled: f32) {
+    if !game.raids.list[nth].shows || game.raids.list[nth].viewers.is_empty() { return }
+    let packets = game.packets()
+    let bar = game.raids.list[nth].bar
+    if game.raids.list[nth].news != news { packets.title_boss_bar(bar, game.raids.list[nth].look()) }
+    if game.raids.list[nth].filled != filled { packets.fill_boss_bar(bar, game.raids.list[nth].look()) }
+    game.tell_raid_viewers(nth, packets)
+}
+
+/// Finds out again who is in the raid and sees its bar.
+priv fn Game.show_raid_around(mut game: Game, nth: u64) {
+    let (bar, shows) = (game.raids.list[nth].bar, game.raids.list[nth].shows)
+    let seen: Vec<u32> = []
+    for who in 0..game.players.len() {
+        let is_in = game.players[who].is_here && !game.players[who].vitals.life.is_dead()
+            && game.raid_at(game.players[who].position.block()) == .Some(nth)
+        let id = game.players[who].entity
+        if is_in { seen.push(id) }
+        let had = game.raids.list[nth].viewers.contains(id)
+        if is_in == had || !shows { continue }
+        let packets = game.packets()
+        if is_in { packets.add_boss_bar(bar, game.raids.list[nth].look()) } else { packets.remove_boss_bar(bar) }
+        game.players[who].out.append(packets)
+    }
+    game.raids.list[nth].viewers = seen
+}
+
+/// What bad omens do to a player in a tick. In a village one becomes the omen of a raid, and that brings it.
+pub fn Game.heed_omens(mut game: Game, who: u64) {
+    if game.players[who].mode is .Spectator || !(game.here is .Overworld) { return }
+    let feet = game.players[who].position.block()
+    if game.players[who].vitals.effects.find(gamedata.effect.RAID_OMEN) is .Some(omen) && omen.ticks == 1
+        && game.players[who].feats.omen_at is .Some(pos)
+    {
+        game.players[who].feats.omen_at = .None
+        game.bring_raid(who, pos, omen.amplifier)
+        let _ = game.end_effect(.Player(who), gamedata.effect.RAID_OMEN)
+    }
+    let .Some(omen) = game.players[who].vitals.effects.find(gamedata.effect.BAD_OMEN) else { return }
+    if game.difficulty is .Peaceful || !game.chunks.points.is_village(feet) { return }
+    if game.raid_at(feet) is .Some(nth) && game.raids.list[nth].omen >= MOST_OMEN { return }
+    let _ = game.add_effect(.Player(who), items.Effect {
+        id: gamedata.effect.RAID_OMEN, amplifier: omen.amplifier, ticks: RAID_OMEN_LASTS
+    })
+    game.players[who].feats.omen_at = .Some(feet)
+    let _ = game.end_effect(.Player(who), gamedata.effect.BAD_OMEN)
+}
+
+/// Starts a raid on the village there, or makes the one that is there worse.
+pub fn Game.bring_raid(mut game: Game, who: u64, pos: world.BlockPos, amplifier: u8) {
+    if !game.rules.on(.Raids) { return }
+    let center = game.chunks.points.middle_near(pos, VILLAGE_AROUND) ?? pos
+    let found = game.raid_at(center)
+    if found is .None {
+        game.raids.next_id += 1
+        game.raids.list.push(Raid.new(game.raids.next_id, center, waves_on(game.difficulty)))
+    }
+    let nth = found ?? game.raids.list.len() - 1
+    if game.raids.list[nth].started && game.raids.list[nth].omen >= MOST_OMEN { return }
+    game.raids.list[nth].omen = std.num.min(game.raids.list[nth].omen + amplifier.to_u32() + 1, MOST_OMEN)
+    if game.raids.list[nth].waves_sent > 0 { return }
+    game.award_custom(who, gamedata.custom_stat.RAID_TRIGGER)
+    game.trigger(who, .VoluntaryExile, [])
+}

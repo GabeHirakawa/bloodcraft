@@ -1,0 +1,165 @@
+/// What raiders do in a raid besides fighting: find the village, search its houses, pick up the banner of a fallen
+/// captain and cheer when it is over.
+namespace bloodcraft
+
+/// How far raiders look for others to take along.
+priv const RECRUITS_WITHIN: f64 = 16.0
+priv const BEDS_WITHIN: i32 = 48
+priv const TOUCHES_BANNER: f64 = 2.0
+/// Ticks for which it gives up on a banner that it cannot reach.
+priv const NO_BANNER_FOR: u64 = 600
+/// Ticks between two potions for others, and the health from which one gets another potion.
+priv const HEALS_EVERY: u32 = 100
+priv const BADLY_HURT: f32 = 4.0
+
+/// Whether it has to find the village first.
+pub fn Game.misses_raid(game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].target is .Some(_) || game.driver_of(me.at) is .Some(_) || game.jockey_of(me.at) is .Some(_) {
+        return false
+    }
+    game.is_outside_raid(me)
+}
+
+pub fn Game.is_outside_raid(game: Game, me: Me) -> bool {
+    game.war_of(me) is .Some(_) && !game.chunks.points.is_village(game.entities.list[me.at].body.position.block())
+}
+
+/// Goes on toward the village, and takes along those who are near.
+pub fn Game.go_to_raid(mut game: Game, me: Me) {
+    let .Some(nth) = game.war_of(me) else { return }
+    if game.entities.list[me.at].ticks % 20 < 2 {
+        let reach = world.Vec3 { x: RECRUITS_WITHIN, y: RECRUITS_WITHIN, z: RECRUITS_WITHIN }
+        for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), reach)) {
+            if !is_raider_kind(game.entities.list[at].kind) { continue }
+            let .Some(other) = game.mob_at(at) else { continue }
+            let is_busy = game.raid_of(other) is .Some(its) && game.raids.list[its].active
+            if !is_busy && game.is_recruit(other) { game.join_raid(nth, other, game.raids.list[nth].waves_sent) }
+        }
+    }
+    if !game.has_arrived(me) { return }
+    let way = physics.subtract(middle_of(game.raids.list[nth].center), game.entities.list[me.at].body.position)
+    if game.random_place(me, 15, 4, .Some(way)) is .Some(pos) { let _ = game.go_to(me, pos, 0, 1.0) }
+}
+
+/// Picks some bed around where it was not just now.
+pub fn Game.finds_house(mut game: Game, me: Me) -> bool {
+    if game.war_of(me) is .None || game.entities.mobs[me.slot].target is .Some(_) { return false }
+    let (last, before) = game.entities.mobs[me.slot].muster.visited
+    let beds = game.chunks.points.near(game.entities.list[me.at].body.position.block(), BEDS_WITHIN, .Home)
+    beds.retain { bed => !(last is .Some(pos) && pos == bed.pos) && !(before is .Some(pos) && pos == bed.pos) }
+    if beds.is_empty() { return false }
+    game.entities.mobs[me.slot].mind.wish = beds[game.entities.random.below(beds.len())].pos
+    true
+}
+
+pub fn Game.goes_on_to_house(game: Game, me: Me) -> bool {
+    if game.has_arrived(me) || game.entities.mobs[me.slot].target is .Some(_) { return false }
+    game.away_from(me, game.entities.mobs[me.slot].mind.wish) >= game.entities.list[me.at].body.width + 1.0
+}
+
+/// Remembers the house if it got there.
+pub fn Game.leave_house(mut game: Game, me: Me) {
+    let pos = game.entities.mobs[me.slot].mind.wish
+    if game.away_from(me, pos) >= game.entities.list[me.at].body.width + 1.0 { return }
+    let (last, _) = game.entities.mobs[me.slot].muster.visited
+    game.entities.mobs[me.slot].muster.visited = (.Some(pos), last)
+}
+
+pub fn Game.has_won_raid(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].target is .None && game.raid_of(me) is .Some(nth) && game.raids.list[nth].state is .Loss
+}
+
+/// Jumps and shouts for joy.
+pub fn Game.cheer(mut game: Game, me: Me) {
+    if game.entities.random.below(50) == 0 { game.mob_sound(me, cheer_of(game.entities.list[me.at].kind)) }
+    if game.entities.list[me.at].vehicle is .None && game.entities.random.below(25) == 0 {
+        game.entities.mobs[me.slot].legs.wants_jump = true
+    }
+}
+
+priv fn cheer_of(kind: gamedata.EntityType) -> Option<u16> {
+    if kind == gamedata.entity.VINDICATOR { return .Some(gamedata.sound.ENTITY_VINDICATOR_CELEBRATE) }
+    if kind == gamedata.entity.EVOKER { return .Some(gamedata.sound.ENTITY_EVOKER_CELEBRATE) }
+    if kind == gamedata.entity.PILLAGER { return .Some(gamedata.sound.ENTITY_PILLAGER_CELEBRATE) }
+    if kind == gamedata.entity.ILLUSIONER { return .Some(gamedata.sound.ENTITY_ILLUSIONER_AMBIENT) }
+    if kind == gamedata.entity.RAVAGER { return .Some(gamedata.sound.ENTITY_RAVAGER_CELEBRATE) }
+    if kind == gamedata.entity.WITCH { .Some(gamedata.sound.ENTITY_WITCH_CELEBRATE) } else { .None }
+}
+
+/// Whether its wave needs a new captain, and it could be that.
+priv fn Game.could_lead(game: Game, me: Me) -> bool {
+    if !is_illager(game.entities.list[me.at].kind) { return false }
+    let .Some(nth) = game.war_of(me) else { return false }
+    let Mob { gear, muster, .. } = game.entities.mobs[me.slot]
+    if gear.at(.Head) is .Some(worn) && worn == ominous_banner() { return false }
+    game.raids.list[nth].captain_of(muster.wave) is .None
+}
+
+/// Looks for the banner of a captain that fell, and goes there.
+pub fn Game.finds_banner(mut game: Game, me: Me) -> bool {
+    if game.age < game.entities.mobs[me.slot].muster.banner_wait || !game.could_lead(me) { return false }
+    let reach = game.traits(me).sight
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: reach, y: 8.0, z: reach })
+    for at in game.entities.touching(around) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay > 0 || item.stack != ominous_banner() { continue }
+        game.entities.mobs[me.slot].muster.banner = .Some(game.entities.list[at].id)
+        if game.go_to(me, game.entities.list[at].body.position.block(), 1, 1.15) { return true }
+        game.entities.mobs[me.slot].muster.banner_wait = game.age + NO_BANNER_FOR
+    }
+    false
+}
+
+pub fn Game.goes_on_to_banner(game: Game, me: Me) -> bool {
+    let .Some(id) = game.entities.mobs[me.slot].muster.banner else { return false }
+    game.entities.find(id) is .Some(_) && !game.has_arrived(me) && game.could_lead(me)
+}
+
+/// Puts the banner on once it is near enough, and leads its wave from then on.
+pub fn Game.take_banner(mut game: Game, me: Me) {
+    let .Some(id) = game.entities.mobs[me.slot].muster.banner else { return }
+    let .Some(at) = game.entities.find(id) else { return }
+    let place = game.entities.list[at].body.position
+    if physics.distance_squared(place, game.entities.list[me.at].body.position) >= TOUCHES_BANNER { return }
+    let .Some(nth) = game.war_of(me) else { return }
+    if game.entities.mobs[me.slot].gear.copy_of(.Head) is .Some(worn) {
+        let velocity = game.scatter()
+        let _ = game.drop_item(game.entities.list[me.at].body.position, velocity, worn, USUAL_PICKUP_DELAY)
+    }
+    game.take_from_ground(me, at, 1)
+    game.make_captain(nth, me, game.entities.mobs[me.slot].muster.wave)
+    game.put_on_mob(me, .Head, .Some(ominous_banner()))
+}
+
+/// Whether a witch looks after others in its raid now instead of fighting. Picks whom, if anybody is there.
+pub fn Game.cares_for_others(mut game: Game, me: Me) -> bool {
+    if game.entities.list[me.at].kind != gamedata.entity.WITCH { return false }
+    if game.entities.mobs[me.slot].muster.heal_wait > 0 { return true }
+    if game.war_of(me) is .None || game.entities.random.below(2) == 0 { return false }
+    let sight = game.traits(me).sight
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: sight, y: 4.0, z: sight })
+    let nearest = sight * sight
+    let found: Option<u32> = .None
+    for at in game.entities.touching(around) {
+        let kind = game.entities.list[at].kind
+        if at == me.at || !is_raider_kind(kind) || kind == gamedata.entity.WITCH { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        let gap = physics.distance_squared(game.entities.list[at].body.position, game.entities.list[me.at].body.position)
+        if gap >= nearest || !game.sees_mob(me, other) { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    let .Some(id) = found else { return false }
+    game.entities.mobs[me.slot].muster.heal_wait = HEALS_EVERY
+    game.pick_quarrel(me, id, .Assist)
+    true
+}
+
+/// The potion that a witch throws at another raider.
+pub fn Game.pick_blessing(game: Game, target: u32) -> Option<u16> {
+    let patient = game.mob_of(target)?
+    if !is_raider_kind(game.entities.list[patient.at].kind) { return .None }
+    let is_bad = game.entities.mobs[patient.slot].life.health <= BADLY_HURT
+    .Some(if is_bad { gamedata.potion.HEALING } else { gamedata.potion.REGENERATION })
+}
