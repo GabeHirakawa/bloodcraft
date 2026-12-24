@@ -1,0 +1,413 @@
+/// Creaking hearts: at night they send a creaking after players, and suffer when it is hit.
+namespace bloodcraft
+
+/// What a heart does besides being a block.
+@derive(Copy)
+pub struct Heart {
+    /// The creaking that it sent, by its lasting id and the one that it has while the server runs.
+    guard: Option<std.Uuid>
+    guard_id: Option<u32>
+    /// Ticks for which it has not found its creaking.
+    lost: u32
+    /// Ticks until it looks around again.
+    wait: i32
+    /// Ticks for which a trail still runs between it and its creaking.
+    cries: u32
+    cries_to: world.Vec3
+    /// What comparators read.
+    signal: u8
+    /// How many looks in a row a player has been inside the creaking.
+    stuck: u32
+}
+
+/// How far away a player may be for it to send a creaking, and how far that may go.
+priv const NOTICES: f64 = 32.0
+priv const TOO_FAR_GONE: f64 = 34.0
+priv const SEND_TRIES: u32 = 5
+priv const SEND_REACH: i32 = 16
+priv const SEND_HEIGHT: i32 = 8
+/// Its creaking may come a little later than the chunk with the heart.
+priv const MISSES_FOR: u32 = 30
+priv const CRIES_FOR: u32 = 100
+priv const MOST_STUCK: u32 = 4
+/// How far resin grows from the heart, in logs, and how many blocks it looks at for that.
+priv const RESIN_REACH: u32 = 2
+priv const RESIN_LOOKS: u64 = 64
+/// By the index of the face.
+priv const SIDES_OF_RESIN: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+priv const TO_CREAKING: u32 = 16545810
+priv const TO_HEART: u32 = 6250335
+/// The field of the saved block that names the creaking.
+priv const GUARD_FIELD: str = "creaking"
+
+priv fn heart_in(state: world.BlockState, stage: str) -> world.BlockState {
+    gamedata.with_property(state, "creaking_heart_state", stage) ?? state
+}
+
+pub fn awake_heart() -> world.BlockState { heart_in(gamedata.state.CREAKING_HEART, "awake") }
+
+/// The creaking hearts of a new chunk. They only grow in pale gardens, and a look at each block takes a while.
+pub fn hearts_in_new(chunk: world.Chunk) -> Vec<world.BlockPos> {
+    let sections = chunk.sections()
+    for nth in 0..sections.len {
+        let biomes = sections[nth].biomes()
+        for i in 0..biomes.len() {
+            if biomes.at(i) == gamedata.biome.PALE_GARDEN.id { return places_in(chunk, { state => is_heart(state) }) }
+        }
+    }
+    []
+}
+
+pub fn is_heart(state: world.BlockState) -> bool { gamedata.block_of(state) == gamedata.block.CREAKING_HEART }
+
+/// Starts to follow a heart that was placed or loaded.
+pub fn ChunkSystems.add_heart(mut systems: ChunkSystems, pos: world.BlockPos) {
+    let guard: Option<std.Uuid> = .None
+    if systems.containers.data_at(pos) is .Some(saved) { guard = saved_uuid(saved, GUARD_FIELD) }
+    systems.hearts.insert(pos, Heart {
+        guard, guard_id: .None, lost: 0, wait: 0, cries: 0, cries_to: physics.ZERO, signal: 0, stuck: 0,
+    })
+}
+
+/// Call this when the heart at `pos` is gone. Its creaking falls apart, if nobody broke the heart before.
+pub fn Game.drop_heart(mut game: Game, pos: world.BlockPos) {
+    if game.guard_at(pos) is .Some(me) { game.crumble(me) }
+    let _ = game.chunks.systems.hearts.remove(pos)
+}
+
+/// Call this before someone breaks a heart, so that its creaking dies of that.
+pub fn Game.break_heart(mut game: Game, pos: world.BlockPos, damage: Damage) {
+    let .Some(me) = game.guard_at(pos) else { return }
+    game.break_creaking(me, damage)
+    game.set_guard(pos, .None)
+}
+
+/// What a natural heart gives whoever breaks it, whatever their tool.
+pub fn Game.heart_experience(mut game: Game, state: world.BlockState) -> u32 {
+    if is_heart(state) && has_flag(state, "natural") { 20 + game.entities.random.below(5).to_u32() } else { 0 }
+}
+
+/// What comparators read from the heart.
+pub fn Game.heart_signal(game: Game, pos: world.BlockPos) -> u8 {
+    match game.chunks.systems.hearts.get_cloned(pos) {
+        .Some(heart) => heart.signal,
+        .None => 0,
+    }
+}
+
+/// Whether its heart still stands and protects it. Until the heart is loaded, nobody knows better.
+pub fn Game.is_guard(game: Game, me: Me) -> bool {
+    let .Some(home) = game.entities.mobs[me.slot].creak.home else { return false }
+    if !game.chunks.is_loaded(home.chunk()) { return true }
+    game.chunks.systems.hearts.get_cloned(home) is .Some(heart) && heart.guard == .Some(game.entities.list[me.at].uuid)
+}
+
+priv fn Game.guard_of(game: Game, pos: world.BlockPos) -> Option<u32> { game.chunks.systems.hearts.get_cloned(pos)?.guard_id }
+
+/// The creaking of a heart, unless it is dead or somewhere else.
+priv fn Game.guard_at(game: Game, pos: world.BlockPos) -> Option<Me> {
+    let me = game.mob_at(game.entities.find(game.guard_of(pos)?)?)?
+    if game.entities.mobs[me.slot].life.is_dead() { .None } else { .Some(me) }
+}
+
+priv fn Game.set_guard(mut game: Game, pos: world.BlockPos, id: Option<u32>) {
+    let guard: Option<std.Uuid> = .None
+    if id is .Some(one) && game.entities.find(one) is .Some(at) { guard = .Some(game.entities.list[at].uuid) }
+    let _ = game.chunks.systems.hearts.modify(pos) { mut heart =>
+        heart.guard = guard
+        heart.guard_id = id
+        heart.lost = 0
+        heart.stuck = 0
+    }
+    let saved = nbt.Compound.new()
+    if guard is .Some(uuid) { saved.insert(GUARD_FIELD.clone(), anvil.uuid_tag(uuid)) }
+    game.chunks.systems.containers.put_data(pos, gamedata.block_entity.CREAKING_HEART, saved)
+    game.chunks.mark_unsaved(pos.chunk())
+}
+
+/// Whether hearts are awake: at night, in the overworld.
+priv fn Game.is_creaking_time(game: Game) -> bool {
+    let time = game.day_time() % DAY
+    game.here is .Overworld && time >= 12600 && time < 23401
+}
+
+/// Whether pale oak logs hold the heart from both ends, along its axis.
+priv fn Game.has_logs(game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let axis = gamedata.property(state, "axis")
+    let end = match axis {
+        .Some("x") => world.Face.East,
+        .Some("z") => world.Face.South,
+        _ => world.Face.Up,
+    }
+    for face in [end, end.opposite()] {
+        let log = game.chunks.block(pos.neighbor(face)) ?? world.AIR
+        if !gamedata.block_tag.PALE_OAK_LOGS.contains(gamedata.block_of(log).id) || gamedata.property(log, "axis") != axis {
+            return false
+        }
+    }
+    true
+}
+
+/// A tick of every heart in this dimension.
+pub fn Game.tick_hearts(mut game: Game) {
+    let places = game.chunks.systems.hearts.keys()
+    for pos in places {
+        if !game.chunks.is_ready(pos.chunk()) { continue }
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        if is_heart(state) { game.tick_heart(pos, state) }
+    }
+}
+
+priv fn Game.tick_heart(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    if gamedata.property(state, "creaking_heart_state") == .Some("uprooted") {
+        if game.has_logs(pos, state) { game.wake_heart(pos, state) }
+        return
+    }
+    let .Some(heart) = game.chunks.systems.hearts.get_cloned(pos) else { return }
+    if heart.guard is .Some(uuid) && game.guard_at(pos) is .None {
+        // It may be new under its old name, or never come back.
+        let found = game.entities.list.find { entity => entity.uuid == uuid && !entity.gone }
+        heart.guard_id = if found is .Some(entity) { .Some(entity.id) } else { .None }
+        heart.lost = if found is .Some(_) { 0 } else { heart.lost + 1 }
+        game.chunks.systems.hearts.insert(pos, heart)
+        if game.guard_at(pos) is .None && heart.lost >= MISSES_FOR {
+            game.set_guard(pos, .None)
+            heart = game.chunks.systems.hearts.get_cloned(pos) ?? heart
+        }
+    }
+    let signal = game.signal_from(pos)
+    if signal != heart.signal {
+        heart.signal = signal
+        game.chunks.systems.hearts.insert(pos, heart)
+        game.update_comparators(pos)
+    }
+    if heart.cries > 0 {
+        game.cry(pos, mut heart)
+        heart.cries -= 1
+    }
+    heart.wait -= 1
+    let looks = heart.wait < -1
+    if looks { heart.wait = 20 + game.entities.random.below(5).to_i32() }
+    game.chunks.systems.hearts.insert(pos, heart)
+    if looks { game.look_from_heart(pos, state) }
+}
+
+/// Shows whether the heart is awake now.
+priv fn Game.wake_heart(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let now = heart_in(state, if game.is_creaking_time() { "awake" } else { "dormant" })
+    if now != state { let _ = game.change_block(pos, now) }
+}
+
+/// A look around, about once a second: sends a creaking, or calls it off.
+priv fn Game.look_from_heart(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let .Some(heart) = game.chunks.systems.hearts.get_cloned(pos) else { return }
+    if !game.has_logs(pos, state) && heart.guard is .None {
+        let _ = game.change_block(pos, heart_in(state, "uprooted"))
+        return
+    }
+    game.wake_heart(pos, state)
+    if heart.guard is .None {
+        let may_send = game.is_creaking_time() && game.rules.on(.SpawnMobs) && game.rules.on(.SpawnMonsters)
+            && !(game.difficulty is .Peaceful)
+        if may_send && game.nearest_player(physics.corner(pos), NOTICES) is .Some(_) { game.send_creaking(pos) }
+        return
+    }
+    let .Some(me) = game.guard_at(pos) else { return }
+    let is_over = !game.is_creaking_time() && !game.entities.mobs[me.slot].persistent
+    if is_over || game.way_from_heart(pos, me) > TOO_FAR_GONE || game.is_player_stuck(pos, me) {
+        game.crumble(me)
+        game.set_guard(pos, .None)
+    }
+}
+
+/// Counts for how long a player's head has been inside the creaking, which nobody could get out of.
+priv fn Game.is_player_stuck(mut game: Game, pos: world.BlockPos, me: Me) -> bool {
+    let box = game.entities.list[me.at].bounds()
+    let is_inside = false
+    for player in game.players {
+        if game.being(player.entity) is .Some(being) && lies_in(box, being.eyes) { is_inside = true }
+    }
+    let stuck: u32 = 0
+    let _ = game.chunks.systems.hearts.modify(pos) { mut heart =>
+        heart.stuck = if is_inside { heart.stuck + 1 } else { 0 }
+        stuck = heart.stuck
+    }
+    stuck > MOST_STUCK
+}
+
+priv fn lies_in(box: gamedata.Box, at: world.Vec3) -> bool {
+    at.x >= box.min.x && at.x < box.max.x && at.y >= box.min.y && at.y < box.max.y && at.z >= box.min.z && at.z < box.max.z
+}
+
+priv fn Game.way_from_heart(game: Game, pos: world.BlockPos, me: Me) -> f64 {
+    let foot = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+    physics.distance_squared(foot, game.entities.list[me.at].body.position).sqrt()
+}
+
+/// 15 with the creaking next to the heart, and less the farther away it is.
+priv fn Game.signal_from(game: Game, pos: world.BlockPos) -> u8 {
+    let .Some(me) = game.guard_at(pos) else { return 0 }
+    let part = std.f64.min(game.way_from_heart(pos, me), NOTICES) / NOTICES
+    15 - (part * 15.0).floor().to_u8()
+}
+
+/// Puts a creaking on some floor around the heart, if there is room.
+priv fn Game.send_creaking(mut game: Game, pos: world.BlockPos) {
+    let kind = gamedata.entity.CREAKING
+    for _ in 0..SEND_TRIES {
+        let spread = (2 * SEND_REACH + 1).to_u64()
+        let x = pos.x - SEND_REACH + game.entities.random.below(spread).to_i32()
+        let z = pos.z - SEND_REACH + game.entities.random.below(spread).to_i32()
+        let .Some(feet) = game.floor_below(world.BlockPos { x, y: pos.y + SEND_HEIGHT, z }) else { continue }
+        let place = physics.add(physics.corner(feet), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+        let box = physics.box_at(place, kind.width().to_f64(), kind.height().to_f64())
+        if !game.border.holds(feet) || !physics.is_free(game.chunks, box) || game.has_fluid(box) { continue }
+        if !game.entities_touching(box).is_empty() { continue }
+        let .Some(id) = game.spawn_mob(kind, place) else { return }
+        let .Some(at) = game.entities.find(id) else { return }
+        let .Some(me) = game.mob_at(at) else { return }
+        game.entities.mobs[me.slot].creak.home = .Some(pos)
+        game.set_guard(pos, .Some(id))
+        for who in 0..game.players.len() { game.look_at(who, at) }
+        let packets = game.packets()
+        packets.entity_event(id, .Poof)
+        game.send_to_watchers(id, packets)
+        for sound in [gamedata.sound.ENTITY_CREAKING_AMBIENT, gamedata.sound.ENTITY_CREAKING_SPAWN] { game.mob_sound(me, .Some(sound)) }
+        game.play_block_sound(pos, gamedata.sound.BLOCK_CREAKING_HEART_SPAWN, 1.0, 1.0, .None)
+        return
+    }
+}
+
+/// The first place to stand on from `top` down, which is not on leaves.
+priv fn Game.floor_below(game: Game, top: world.BlockPos) -> Option<world.BlockPos> {
+    let above = game.chunks.block(top)?
+    for down in 1..2 * SEND_HEIGHT + 2 {
+        let pos = world.BlockPos { y: top.y - down, ..top }
+        let floor = game.chunks.block(pos)?
+        let is_open = gamedata.facts(above).collision.len() == 0
+        if is_open && blocks.is_sturdy(floor, .Up) && !gamedata.block_tag.LEAVES.contains(gamedata.block_of(floor).id) {
+            return .Some(pos.neighbor(.Up))
+        }
+        above = floor
+    }
+    .None
+}
+
+priv fn Game.has_fluid(game: Game, box: gamedata.Box) -> bool {
+    let (low, high) = (box.min.block(), box.max.block())
+    for x in low.x..high.x + 1 {
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                if physics.fluid_at(game.chunks, world.BlockPos { x, y, z }) is .Some(_) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A player hit the creaking of the heart at `pos`, which cries and sweats resin.
+pub fn Game.hurt_heart(mut game: Game, pos: world.BlockPos) {
+    let .Some(heart) = game.chunks.systems.hearts.get_cloned(pos) else { return }
+    let .Some(me) = game.guard_at(pos) else { return }
+    if heart.cries > 0 { return }
+    game.show_trail(pos, me, 20, false)
+    if game.chunks.block(pos) is .Some(state) && gamedata.property(state, "creaking_heart_state") == .Some("awake") {
+        let clumps = 2 + game.entities.random.below(2)
+        for _ in 0..clumps {
+            if game.grow_resin(pos) is .Some(spot) {
+                game.play_block_sound(spot, gamedata.sound.BLOCK_RESIN_PLACE, 1.0, 1.0, .None)
+            }
+        }
+    }
+    heart.cries = CRIES_FOR
+    heart.cries_to = game.middle_of(me)
+    game.chunks.systems.hearts.insert(pos, heart)
+}
+
+priv fn Game.middle_of(game: Game, me: Me) -> world.Vec3 {
+    let body = game.entities.list[me.at].body
+    world.Vec3 { y: body.position.y + body.height / 2.0, ..body.position }
+}
+
+/// The trails between the heart and its creaking, and a sound that wanders from one to the other.
+priv fn Game.cry(mut game: Game, pos: world.BlockPos, mut heart: Heart) {
+    let guard = game.guard_at(pos)
+    if heart.cries > CRIES_FOR / 2 && guard is .Some(me) {
+        game.show_trail(pos, me, 1, true)
+        game.show_trail(pos, me, 1, false)
+    }
+    if heart.cries % 10 != 0 { return }
+    if guard is .Some(me) { heart.cries_to = game.middle_of(me) }
+    let middle = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let progress = 0.2 + 0.8 * (CRIES_FOR - heart.cries).to_f64() / CRIES_FOR.to_f64()
+    let place = physics.add(physics.scale(physics.subtract(middle, heart.cries_to), progress), heart.cries_to)
+    let volume = heart.cries.to_f32() / 2.0 / CRIES_FOR.to_f32() + 0.5
+    game.play_block_sound(place.block(), gamedata.sound.BLOCK_CREAKING_HEART_HURT, volume, 1.0, .None)
+}
+
+priv fn Game.show_trail(mut game: Game, pos: world.BlockPos, me: Me, count: u32, to_creaking: bool) {
+    let box = game.entities.list[me.at].bounds()
+    for _ in 0..count {
+        let there = world.Vec3 {
+            x: game.entities.random.range_f64(box.min.x, box.max.x)
+            y: game.entities.random.range_f64(box.min.y, box.max.y)
+            z: game.entities.random.range_f64(box.min.z, box.max.z)
+        }
+        let here = physics.add(physics.corner(pos), world.Vec3 {
+            x: game.entities.random.unit(), y: game.entities.random.unit(), z: game.entities.random.unit(),
+        })
+        let (at, target, color) = if to_creaking { (here, there, TO_CREAKING) } else { (there, here, TO_HEART) }
+        let ticks = 10 + game.entities.random.below(40).to_u32()
+        let particle = protocol.Particle { kind: gamedata.particle.TRAIL, options: .Trail { target, color, ticks } }
+        game.show_particles(protocol.ParticleCloud { particle, at, spread: physics.ZERO, speed: 0.0, count: 1, force: true })
+    }
+}
+
+/// Grows resin on a free side of a log near the heart, the nearest first. Answers where.
+priv fn Game.grow_resin(mut game: Game, heart: world.BlockPos) -> Option<world.BlockPos> {
+    let queue: Vec<(world.BlockPos, u32)> = [(heart, 0)]
+    let seen: Set<world.BlockPos> = Set.new()
+    let next: u64 = 0
+    while next < queue.len() && seen.len() < RESIN_LOOKS {
+        let (pos, depth) = queue[next]
+        next += 1
+        if seen.contains(pos) { continue }
+        let _ = seen.insert(pos)
+        if game.is_pale_log(pos) && game.grow_resin_on(pos) is .Some(spot) { return .Some(spot) }
+        if depth >= RESIN_REACH { continue }
+        for face in game.shuffled_faces() {
+            let beside = pos.neighbor(face)
+            if game.is_pale_log(beside) { queue.push((beside, depth + 1)) }
+        }
+    }
+    .None
+}
+
+priv fn Game.is_pale_log(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos) is .Some(state) && gamedata.block_tag.PALE_OAK_LOGS.contains(gamedata.block_of(state).id)
+}
+
+priv fn Game.shuffled_faces(mut game: Game) -> Vec<world.Face> {
+    let faces: Vec<world.Face> = [.Down, .Up, .North, .South, .West, .East]
+    game.entities.random.shuffle(mut faces)
+    faces
+}
+
+priv fn Game.grow_resin_on(mut game: Game, log: world.BlockPos) -> Option<world.BlockPos> {
+    for face in game.shuffled_faces() {
+        let spot = log.neighbor(face)
+        let .Some(state) = game.chunks.block(spot) else { continue }
+        let side = SIDES_OF_RESIN[face.opposite().index()]
+        let clump = if state.is_air() {
+            gamedata.state.RESIN_CLUMP
+        } else if state == gamedata.state.WATER {
+            gamedata.with_property(gamedata.state.RESIN_CLUMP, "waterlogged", "true") ?? gamedata.state.RESIN_CLUMP
+        } else if gamedata.block_of(state) == gamedata.block.RESIN_CLUMP && !has_flag(state, side) {
+            state
+        } else {
+            continue
+        }
+        if game.change_block(spot, gamedata.with_property(clump, side, "true") ?? clump) { return .Some(spot) }
+    }
+    .None
+}
