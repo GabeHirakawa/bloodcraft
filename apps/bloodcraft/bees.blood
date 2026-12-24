@@ -1,0 +1,586 @@
+/// Bees: they fly from flower to flower, carry nectar home, make crops grow on the way, and sting once.
+/// `hives.blood` has what happens to them inside.
+namespace bloodcraft
+
+/// What only bees keep.
+@derive(Copy)
+pub struct Bee {
+    pub has_nectar: bool
+    pub has_stung: bool
+    /// It is about to sting, and rolls over for that.
+    rolls: bool
+    pub hive: Option<world.BlockPos>
+    pub flower: Option<world.BlockPos>
+    /// Ticks since it last had nectar.
+    dry: u32
+    /// Ticks for which it stays out of its hive.
+    pub shut_out: u32
+    /// Ticks until it looks for a hive or a flower again.
+    hive_wait: u32
+    flower_wait: u32
+    /// Crops that grew under it since it last came home.
+    helped: u32
+    /// It is at a flower: for how many ticks it has tried, how many of them it has been near, and when it
+    /// last hummed. It hovers there.
+    is_at_work: bool
+    tries: u32
+    success: u32
+    hummed_at: u32
+    hover: Option<world.Vec3>
+    /// Looks for which it has been on its way somewhere, and how often it found the same way home.
+    travels: u32
+    stuck: u32
+    last_way: Option<Homeway>
+    /// Hives that it cannot get to, the latest last.
+    given_up: [Option<world.BlockPos>; 3]
+    under_water: u32
+    stung_for: u32
+}
+
+/// Enough of a path to tell whether another one is the same.
+@derive(Copy, Eq)
+priv struct Homeway { from_: world.BlockPos, to: world.BlockPos, stops: u64 }
+
+/// The parts of a bee that clients see.
+@derive(Copy, Eq)
+pub struct BeeSeen { flags: u8, angry_until: i64 }
+
+/// Ticks without nectar after which it flies to a flower that it knows, and after which it gives up
+/// and goes home.
+priv const MISSES_FLOWER: u32 = 600
+priv const TIRES: u32 = 3600
+/// The farthest that it goes from its hive or flower.
+priv const BEE_RANGE: i32 = 48
+/// How near its hive has to be for it to look for the whole way there.
+priv const FINDS_HOME: i32 = 16
+/// How far it stays around its hive. One that has neither hive nor flower goes farther.
+priv const STAYS_AROUND: i32 = 24
+priv const STRAYS: i32 = 32
+/// How far away it finds a hive.
+priv const SEES_HIVE: i32 = 20
+/// Looks after which it gives up on a way, and on finding the same way again and again.
+priv const LONGEST_TRAVEL: u32 = 1200
+priv const SAME_WAY: u32 = 60
+/// Ticks until it looks for another hive, and for another flower.
+priv const LOOKS_FOR_HIVE: u32 = 200
+priv const FLOWER_REST: u32 = 200
+/// How far around it sees flowers, along each axis.
+priv const SEES_FLOWER: i32 = 5
+/// How many flowers it looks for a way to at once. Vanilla goes on until it finds one, which takes long
+/// for a bee behind glass.
+priv const MOST_WAYS: u64 = 8
+/// Ticks for which it leaves a flower alone that it cannot get to.
+priv const BARRED_FOR: i64 = 600
+/// Ticks near a flower that give nectar, and ticks after which it leaves the flower for good.
+priv const WORK: u32 = 400
+priv const LONGEST_WORK: u32 = 600
+/// How high in a flower it hovers, how fast it moves there and how far to the sides.
+priv const HOVERS_AT: f64 = 0.6
+priv const HOVER_PACE: f64 = 0.35
+priv const HOVER_WIDTH: f64 = 0.33333334
+priv const HUM_PAUSE: u32 = 60
+/// How many crops it helps along between two visits to its hive.
+priv const MOST_HELPED: u32 = 10
+/// Clients show how a crop grows by this.
+priv const BEE_GROWTH: i32 = 2011
+priv const GROWTH_SPARKS: i32 = 15
+/// Ticks in the water that it bears, and ticks after its sting that it lives at most.
+priv const BEARS_WATER: u32 = 20
+priv const LIVES_ON: u32 = 1200
+
+pub fn is_bee(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.BEE }
+
+pub fn Bee.new() -> Bee {
+    Bee {
+        has_nectar: false
+        has_stung: false
+        rolls: false
+        hive: .None
+        flower: .None
+        dry: 0
+        shut_out: 0
+        hive_wait: 0
+        flower_wait: 0
+        helped: 0
+        is_at_work: false
+        tries: 0
+        success: 0
+        hummed_at: 0
+        hover: .None
+        travels: 0
+        stuck: 0
+        last_way: .None
+        given_up: [.None, .None, .None]
+        under_water: 0
+        stung_for: 0
+    }
+}
+
+pub fn Mob.bee_seen(mob: Mob) -> BeeSeen {
+    let flags: u8 = 0
+    for (is_on, bit) in [(mob.bee.rolls, 2u8), (mob.bee.has_stung, 4), (mob.bee.has_nectar, 8)] { if is_on { flags |= bit } }
+    BeeSeen { flags, angry_until: if mob.grudge.against is .Some(_) { mob.grudge.until } else { -1 } }
+}
+
+pub fn BeeSeen.data(seen: BeeSeen) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .Byte(seen.flags) },
+        protocol.EntityData { index: 19, value: .Long(seen.angry_until) },
+    ]
+}
+
+pub fn Bee.add_fields(bee: Bee, mut out: nbt.Compound) {
+    if bee.hive is .Some(pos) { out.insert("hive_pos", position_tag(pos)) } else { let _ = out.remove("hive_pos") }
+    if bee.flower is .Some(pos) { out.insert("flower_pos", position_tag(pos)) } else { let _ = out.remove("flower_pos") }
+    out.insert("HasNectar", nbt.Tag.from_bool(bee.has_nectar))
+    out.insert("HasStung", nbt.Tag.from_bool(bee.has_stung))
+    out.insert("TicksSincePollination", .Int(bee.dry.to_i32()))
+    out.insert("CannotEnterHiveTicks", .Int(bee.shut_out.to_i32()))
+    out.insert("CropsGrownSincePollination", .Int(bee.helped.to_i32()))
+}
+
+pub fn Bee.restore(mut bee: Bee, saved: nbt.Compound) {
+    bee.hive = block_in(saved, "hive_pos")
+    bee.flower = block_in(saved, "flower_pos")
+    bee.has_nectar = saved.get_bool("HasNectar") ?? false
+    bee.has_stung = saved.get_bool("HasStung") ?? false
+    bee.dry = (saved_number(saved, "TicksSincePollination", 0.0, 1.0e6) ?? 0.0).to_u32()
+    bee.shut_out = (saved_number(saved, "CannotEnterHiveTicks", 0.0, 1.0e6) ?? 0.0).to_u32()
+    bee.helped = (saved_number(saved, "CropsGrownSincePollination", 0.0, 1.0e6) ?? 0.0).to_u32()
+}
+
+priv fn Bee.lose_hive(mut bee: Bee) {
+    bee.hive = .None
+    bee.hive_wait = LOOKS_FOR_HIVE
+}
+
+/// Remembers that there is no way to its hive.
+priv fn Bee.give_up_hive(mut bee: Bee) {
+    bee.given_up = [bee.given_up[1], bee.given_up[2], bee.hive]
+    bee.lose_hive()
+}
+
+priv fn Entities.pause_before_flower(mut entities: Entities) -> u32 { 20 + entities.random.below(41).to_u32() }
+
+priv fn Game.lose_flower(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].bee.flower = .None
+    game.entities.mobs[me.slot].bee.flower_wait = game.entities.pause_before_flower()
+}
+
+/// Settles what a bee that comes into the world is like.
+pub fn Game.dress_bee(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].bee.flower_wait = game.entities.pause_before_flower()
+}
+
+/// Whether it is after somebody.
+pub fn Game.is_mad_bee(game: Game, me: Me) -> bool { is_bee(game.entities.list[me.at].kind) && game.bears_grudge(me) }
+
+/// Whether it would still sting. A bee has only one sting.
+pub fn Game.may_sting(game: Game, me: Me) -> bool {
+    !is_bee(game.entities.list[me.at].kind) || game.bears_grudge(me) && !game.entities.mobs[me.slot].bee.has_stung
+}
+
+/// A tick of being a bee, apart from its goals.
+pub fn Game.tick_bee(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { body, ticks, .. } = game.entities.list[me.at]
+    let bee = game.entities.mobs[me.slot].bee
+    bee.shut_out = std.u32.saturating_sub(bee.shut_out, 1)
+    bee.hive_wait = std.u32.saturating_sub(bee.hive_wait, 1)
+    bee.flower_wait = std.u32.saturating_sub(bee.flower_wait, 1)
+    if !bee.has_nectar { bee.dry = std.u32.saturating_add(bee.dry, 1) }
+    bee.under_water = if depth.water > 0.0 { bee.under_water + 1 } else { 0 }
+    if bee.has_stung { bee.stung_for += 1 }
+    bee.rolls = game.may_sting(me) && game.entities.mobs[me.slot].target is .Some(target)
+        && game.gap(me, target) is .Some(gap) && gap < 4.0
+    if ticks % 20 == 0 && bee.hive is .Some(pos) && !game.has_home_at(me, pos) { bee.hive = .None }
+    game.entities.mobs[me.slot].bee = bee
+    if ticks % 30 == 0 && !game.bears_grudge(me) && bee.flower is .Some(pos)
+        && game.chunks.block(pos) is .Some(state) && !attracts_bees(state)
+    {
+        game.lose_flower(me)
+    }
+    game.smell_eyeblossom(me)
+    if bee.under_water > BEARS_WATER { let _ = game.hurt_mob(me, Damage { kind: gamedata.damage.DROWN, amount: 1.0 }) }
+    if bee.has_stung && bee.stung_for % 5 == 0 {
+        let left = std.u32.saturating_sub(LIVES_ON, bee.stung_for)
+        if game.entities.random.below(std.num.max(left, 1).to_u64()) == 0 {
+            let health = game.entities.mobs[me.slot].life.health
+            let _ = game.hurt_mob(me, Damage { kind: gamedata.damage.GENERIC, amount: health })
+        }
+    }
+}
+
+/// An open eyeblossom poisons the bees in it.
+priv fn Game.smell_eyeblossom(mut game: Game, me: Me) {
+    let pos = game.entities.list[me.at].body.position.block()
+    if game.block_at(pos) != .Some(gamedata.block.OPEN_EYEBLOSSOM) || game.difficulty is .Peaceful { return }
+    if game.entities.mobs[me.slot].effects.has(gamedata.effect.POISON) { return }
+    let _ = game.add_effect(.Mob(me), items.Effect { id: gamedata.effect.POISON, amplifier: 0, ticks: 25 })
+}
+
+/// Feeds a bee a flower that is bad for it. False if the item is none.
+pub fn Game.poison_bee(mut game: Game, who: u64, me: Me, hand: protocol.Hand, item: gamedata.Item) -> bool {
+    let is_eyeblossom = item == gamedata.item.OPEN_EYEBLOSSOM || item == gamedata.item.CLOSED_EYEBLOSSOM
+    if item != gamedata.item.WITHER_ROSE && !is_eyeblossom { return false }
+    let (illness, ticks): (u16, i32) = if is_eyeblossom { (gamedata.effect.POISON, 25) } else { (gamedata.effect.WITHER, 40) }
+    if !is_bee(game.entities.list[me.at].kind) || !gamedata.item_tag.BEE_FOOD.contains(item.id) { return false }
+    game.take_held(who, hand)
+    let _ = game.add_effect(.Mob(me), items.Effect { id: illness, amplifier: 0, ticks })
+    true
+}
+
+/// Remembers whom it is angry at, and forgives them after 20 to 39 seconds.
+pub fn Game.stay_mad(mut game: Game, me: Me) {
+    let grudge = game.entities.mobs[me.slot].grudge
+    let target = game.entities.mobs[me.slot].target
+    if target is .Some(_) {
+        let whom = game.uuid_of(target)
+        if whom is .Some(_) && whom != grudge.against {
+            grudge.against = whom
+            grudge.until = game.time() + 400 + game.entities.random.below(381).to_i64()
+            game.entities.mobs[me.slot].grudge = grudge
+        }
+    }
+    if grudge.against is .Some(_) && (grudge.until <= game.time() || game.has_settled(grudge)) { game.calm_bee(me) }
+}
+
+priv fn Game.calm_bee(mut game: Game, me: Me) {
+    game.end_quarrel(me)
+    game.entities.mobs[me.slot].hurt_by = .None
+    game.entities.mobs[me.slot].grudge.against = .None
+    game.entities.mobs[me.slot].grudge.until = -1
+}
+
+/// It stung somebody. That is the end of its anger, and soon of the bee.
+pub fn Game.lose_sting(mut game: Game, me: Me) {
+    if !is_bee(game.entities.list[me.at].kind) { return }
+    game.entities.mobs[me.slot].bee.has_stung = true
+    game.calm_bee(me)
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_BEE_STING))
+}
+
+/// Whatever hurts a bee drives it off its flower.
+pub fn Game.startle_bee(mut game: Game, me: Me) { game.entities.mobs[me.slot].bee.is_at_work = false }
+
+/// Whether a bee would visit this block. Sunflowers have the nectar in their upper half.
+pub fn attracts_bees(state: world.BlockState) -> bool {
+    let block = gamedata.block_of(state)
+    if !gamedata.block_tag.BEE_ATTRACTIVE.contains(block.id) || gamedata.property(state, "waterlogged") == .Some("true") { return false }
+    block != gamedata.block.SUNFLOWER || gamedata.property(state, "half") == .Some("upper")
+}
+
+priv fn Game.is_within_reach(game: Game, me: Me, pos: world.BlockPos, range: i32) -> bool {
+    squared_gap(game.entities.list[me.at].body.position.block(), pos) < range.to_i64() * range.to_i64()
+}
+
+priv fn squared_gap(a: world.BlockPos, b: world.BlockPos) -> i64 {
+    let x = (a.x - b.x).to_i64()
+    let y = (a.y - b.y).to_i64()
+    let z = (a.z - b.z).to_i64()
+    x * x + y * y + z * z
+}
+
+/// Whether its hive stands at `pos`, as far as it can tell.
+priv fn Game.has_home_at(game: Game, me: Me, pos: world.BlockPos) -> bool {
+    game.is_within_reach(me, pos, BEE_RANGE) && (!game.chunks.is_ready(pos.chunk()) || game.chunks.systems.hives.contains(pos))
+}
+
+/// Whether it would rather be in a hive now.
+priv fn Game.wants_home(game: Game, me: Me) -> bool {
+    let bee = game.entities.mobs[me.slot].bee
+    if bee.shut_out > 0 || bee.is_at_work || bee.has_stung || game.entities.mobs[me.slot].target is .Some(_) { return false }
+    if !bee.has_nectar && bee.dry <= TIRES && !game.keeps_bees_in() { return false }
+    !(bee.hive is .Some(pos) && game.has_home_at(me, pos) && game.is_fire_near(pos))
+}
+
+/// Whether a goal that only bees have makes sense now.
+pub fn Game.may_start_bee(mut game: Game, me: Me, kind: GoalKind) -> bool {
+    if kind is .Roam { return game.entities.mobs[me.slot].legs.has_arrived() && game.entities.random.below(10) == 0 }
+    if game.bears_grudge(me) { return false }
+    let bee = game.entities.mobs[me.slot].bee
+    match kind {
+        .EnterHive => {
+            let .Some(pos) = bee.hive else { return false }
+            let middle = in_block(pos, 0.5, 0.5, 0.5)
+            let is_there = physics.distance_squared(middle, game.entities.list[me.at].body.position) < 4.0
+            if !is_there || !game.wants_home(me) || !game.chunks.systems.hives.contains(pos) { return false }
+            if game.has_hive_room(pos) { return true }
+            game.entities.mobs[me.slot].bee.hive = .None
+            false
+        }
+        .Pollinate => {
+            if bee.flower_wait > 0 || bee.has_nectar || game.weather.is_raining() { return false }
+            let found = game.flower_near(me)
+            if found is .Some(_) { game.entities.mobs[me.slot].bee.flower = found } else {
+                game.entities.mobs[me.slot].bee.flower_wait = game.entities.pause_before_flower()
+            }
+            found is .Some(_)
+        }
+        .FindHive => bee.hive_wait == 0 && bee.hive is .None && game.wants_home(me),
+        .GoHome => {
+            let .Some(pos) = bee.hive else { return false }
+            game.is_within_reach(me, pos, BEE_RANGE) && game.wants_home(me) && !game.is_home(me, pos)
+                && game.chunks.block(pos) is .Some(state) && is_hive(state)
+        }
+        .SeekFlower => bee.flower is .Some(pos) && bee.dry > MISSES_FLOWER && !game.is_within_reach(me, pos, 2),
+        .GrowCrops => {
+            bee.helped < MOST_HELPED && game.entities.random.unit_f32() >= 0.3 && bee.has_nectar
+                && bee.hive is .Some(pos) && game.has_home_at(me, pos)
+        }
+        _ => false,
+    }
+}
+
+/// Whether it is at its hive, or as near as it gets.
+priv fn Game.is_home(game: Game, me: Me, pos: world.BlockPos) -> bool {
+    if game.is_within_reach(me, pos, 2) { return true }
+    game.entities.mobs[me.slot].legs.path is .Some(path) && path.target == pos && path.reached && path.is_done()
+}
+
+pub fn Game.goes_on_bee(mut game: Game, me: Me, kind: GoalKind) -> bool {
+    match kind {
+        .Roam => !game.entities.mobs[me.slot].legs.has_arrived(),
+        .EnterHive | .FindHive => false,
+        .Pollinate => {
+            let bee = game.entities.mobs[me.slot].bee
+            if !bee.is_at_work || bee.flower is .None || game.weather.is_raining() || game.bears_grudge(me) { return false }
+            bee.success <= WORK || game.entities.random.unit_f32() < 0.2
+        }
+        _ => game.may_start_bee(me, kind),
+    }
+}
+
+pub fn Game.start_bee(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .EnterHive => if game.entities.mobs[me.slot].bee.hive is .Some(pos) { game.enter_hive(me, pos) },
+        .Pollinate => {
+            // It flies there straight.
+            game.entities.mobs[me.slot].legs.rest()
+            game.entities.mobs[me.slot].bee.is_at_work = true
+            game.entities.mobs[me.slot].bee.tries = 0
+            game.entities.mobs[me.slot].bee.success = 0
+            game.entities.mobs[me.slot].bee.hummed_at = 0
+            game.entities.mobs[me.slot].bee.dry = 0
+        }
+        .FindHive => game.find_hive(me),
+        .GoHome | .SeekFlower => {
+            game.entities.mobs[me.slot].bee.travels = 0
+            game.entities.mobs[me.slot].bee.stuck = 0
+        }
+        .Roam => {
+            let entity = game.entities.list[me.at]
+            let yaw = radians(entity.rotation.yaw)
+            let way = world.Vec3 { x: -yaw.sin(), y: 0.0, z: yaw.cos() }
+            let bee = game.entities.mobs[me.slot].bee
+            let far = if bee.hive is .None && bee.flower is .None { STRAYS } else { STAYS_AROUND }
+            if bee.hive is .Some(home) && game.has_home_at(me, home) && !game.is_within_reach(me, home, far) {
+                way = physics.subtract(in_block(home, 0.5, 0.5, 0.5), entity.body.position)
+            }
+            if game.place_ahead(me, way) is .Some(to) { let _ = game.go_to(me, to, 1, 1.0) }
+        }
+        _ => (),
+    }
+}
+
+pub fn Game.stop_bee(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .Pollinate => {
+            let bee = game.entities.mobs[me.slot].bee
+            if bee.success > WORK {
+                bee.has_nectar = true
+                bee.dry = 0
+            }
+            bee.is_at_work = false
+            bee.flower_wait = FLOWER_REST
+            game.entities.mobs[me.slot].bee = bee
+            game.entities.mobs[me.slot].legs.rest()
+        }
+        .GoHome | .SeekFlower => game.entities.mobs[me.slot].legs.rest(),
+        _ => (),
+    }
+}
+
+/// A look at a goal that only bees have, or a tick of being at a flower.
+pub fn Game.pursue_bee(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .Pollinate => game.pollinate(me),
+        .GoHome => game.fly_home(me),
+        .SeekFlower => {
+            game.entities.mobs[me.slot].bee.travels += 1
+            let .Some(pos) = game.entities.mobs[me.slot].bee.flower else { return }
+            if game.entities.mobs[me.slot].bee.travels > LONGEST_TRAVEL || !game.is_within_reach(me, pos, BEE_RANGE) {
+                game.lose_flower(me)
+            } else if game.entities.mobs[me.slot].legs.has_arrived() {
+                game.fly_near(me, pos)
+            }
+        }
+        .GrowCrops => if game.entities.random.below(15) == 0 { game.grow_crops(me) },
+        _ => (),
+    }
+}
+
+/// Flies some way toward a place.
+priv fn Game.fly_near(mut game: Game, me: Me, pos: world.BlockPos) {
+    let feet = game.entities.list[me.at].body.position.block()
+    let rise = pos.y - feet.y
+    let lift: i32 = if rise > 2 { 4 } else if rise < -2 { -4 } else { 0 }
+    let gap = (feet.x - pos.x).abs() + rise.abs() + (feet.z - pos.z).abs()
+    let (side, up): (i32, i32) = if gap < 15 { (gap / 2, gap / 2) } else { (6, 8) }
+    if game.place_toward(me, middle_of(pos), side, up, lift) is .Some(to) { let _ = game.go_to(me, to, 1, 1.0, false, 0.5) }
+}
+
+priv fn Game.fly_home(mut game: Game, me: Me) {
+    let .Some(pos) = game.entities.mobs[me.slot].bee.hive else { return }
+    game.entities.mobs[me.slot].bee.travels += 1
+    if game.entities.mobs[me.slot].bee.travels > LONGEST_TRAVEL {
+        game.entities.mobs[me.slot].bee.give_up_hive()
+        return
+    }
+    if !game.entities.mobs[me.slot].legs.has_arrived() { return }
+    if !game.is_within_reach(me, pos, FINDS_HOME) {
+        game.fly_near(me, pos)
+        return
+    }
+    let _ = game.go_to(me, pos, if game.is_within_reach(me, pos, 3) { 1 } else { 2 }, 1.0, false, 10.0)
+    let way: Option<Homeway> = match game.entities.mobs[me.slot].legs.path {
+        .Some(path) => if path.reached {
+            let feet = game.entities.list[me.at].body.position.block()
+            let last = path.stops.len()
+            .Some(Homeway { from_: feet, to: if last > 0 { path.stops[last - 1].pos } else { feet }, stops: last })
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    if way is .None {
+        game.entities.mobs[me.slot].bee.give_up_hive()
+    } else if way != game.entities.mobs[me.slot].bee.last_way {
+        game.entities.mobs[me.slot].bee.last_way = way
+    } else {
+        game.entities.mobs[me.slot].bee.stuck += 1
+        if game.entities.mobs[me.slot].bee.stuck > SAME_WAY { game.entities.mobs[me.slot].bee.lose_hive() }
+    }
+}
+
+/// Settles for the nearest hive with room, best one that it has not given up on.
+priv fn Game.find_hive(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].bee.hive_wait = LOOKS_FOR_HIVE
+    let feet = game.entities.list[me.at].body.position.block()
+    let near: Vec<(i64, world.BlockPos)> = []
+    let hives = game.chunks.systems.hives
+    for i in 0..hives.len() {
+        let pos = hives.keys_view()[i]
+        let gap = squared_gap(feet, pos)
+        if gap <= (SEES_HIVE * SEES_HIVE).to_i64() && game.has_hive_room(pos) { near.push((gap, pos)) }
+    }
+    if near.is_empty() { return }
+    near.sort_by_key { each => each.0 }
+    let given_up = game.entities.mobs[me.slot].bee.given_up
+    for (_, pos) in near {
+        let hive: Option<world.BlockPos> = .Some(pos)
+        if given_up[0] == hive || given_up[1] == hive || given_up[2] == hive { continue }
+        game.entities.mobs[me.slot].bee.hive = hive
+        return
+    }
+    game.entities.mobs[me.slot].bee.given_up = [.None, .None, .None]
+    game.entities.mobs[me.slot].bee.hive = .Some(near[0].1)
+}
+
+/// The nearest flower that it can get to.
+priv fn Game.flower_near(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    let near: Vec<(i32, world.BlockPos)> = []
+    for y in -SEES_FLOWER..=SEES_FLOWER {
+        for z in -SEES_FLOWER..=SEES_FLOWER {
+            for x in -SEES_FLOWER..=SEES_FLOWER {
+                let pos = world.BlockPos { x: feet.x + x, y: feet.y + y, z: feet.z + z }
+                if game.chunks.block(pos) is .Some(state) && attracts_bees(state) { near.push((x.abs() + y.abs() + z.abs(), pos)) }
+            }
+        }
+    }
+    near.sort_by_key { each => each.0 }
+    let now = game.time()
+    let barred = [each for each in game.entities.mobs[me.slot].barred_flowers if each.1 > now]
+    let found: Option<world.BlockPos> = .None
+    let ways: u64 = 0
+    for (_, pos) in near {
+        if barred.any({ each => each.0 == pos }) { continue }
+        if ways == MOST_WAYS { break }
+        ways += 1
+        if game.has_way_to(me, pos, 1) {
+            found = .Some(pos)
+            break
+        }
+        barred.push((pos, now + BARRED_FOR))
+    }
+    game.entities.mobs[me.slot].barred_flowers = barred
+    found
+}
+
+/// A tick at a flower.
+priv fn Game.pollinate(mut game: Game, me: Me) {
+    let bee = game.entities.mobs[me.slot].bee
+    let .Some(pos) = bee.flower else { return }
+    bee.tries += 1
+    if bee.tries > LONGEST_WORK {
+        bee.is_at_work = false
+        game.entities.mobs[me.slot].bee = bee
+        game.lose_flower(me)
+        game.entities.mobs[me.slot].bee.flower_wait = FLOWER_REST
+        return
+    }
+    let at = game.entities.list[me.at].body.position
+    let middle = in_block(pos, 0.5, HOVERS_AT, 0.5)
+    let moves = true
+    if physics.distance_squared(middle, at) > 1.0 {
+        bee.hover = .Some(middle)
+    } else {
+        let to = bee.hover ?? middle
+        if physics.distance_squared(at, to) <= 0.01 {
+            if game.entities.random.below(25) == 0 {
+                to = world.Vec3 {
+                    x: middle.x + game.entities.random.range_f64(-HOVER_WIDTH, HOVER_WIDTH)
+                    y: middle.y
+                    z: middle.z + game.entities.random.range_f64(-HOVER_WIDTH, HOVER_WIDTH)
+                }
+            } else {
+                moves = false
+            }
+            game.entities.mobs[me.slot].legs.look_at(middle)
+        }
+        bee.hover = .Some(to)
+        bee.success += 1
+        if game.entities.random.unit_f32() < 0.05 && bee.success > bee.hummed_at + HUM_PAUSE {
+            bee.hummed_at = bee.success
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_BEE_POLLINATE))
+        }
+    }
+    game.entities.mobs[me.slot].bee = bee
+    if moves && bee.hover is .Some(to) { game.entities.mobs[me.slot].legs.go_straight(to, HOVER_PACE) }
+}
+
+/// Lets nectar fall on the two blocks below.
+pub fn Game.grow_crops(mut game: Game, me: Me) {
+    let feet = game.entities.list[me.at].body.position.block()
+    for down in 1i32..=2 {
+        let pos = world.BlockPos { y: feet.y - down, ..feet }
+        let .Some(state) = game.chunks.block(pos) else { continue }
+        let .Some(grown) = helped_along(state) else { continue }
+        game.show_level_event(BEE_GROWTH, pos, GROWTH_SPARKS)
+        let _ = game.change_block(pos, grown)
+        game.entities.mobs[me.slot].bee.helped += 1
+    }
+}
+
+/// What a crop becomes when a bee helps it. `.None` if it is ripe or no crop.
+priv fn helped_along(state: world.BlockState) -> Option<world.BlockState> {
+    let block = gamedata.block_of(state)
+    // Pitchers are on the list of crops, but vanilla leaves them alone.
+    if !gamedata.block_tag.BEE_GROWABLES.contains(block.id) || block == gamedata.block.PITCHER_CROP { return .None }
+    if gamedata.property(state, "berries") is .Some(has) {
+        return if has == "true" { .None } else { gamedata.with_property(state, "berries", "true") }
+    }
+    let age = blocks.number_of(state, .Age)
+    if block == gamedata.block.TORCHFLOWER_CROP && age == 1 { return .Some(gamedata.state.TORCHFLOWER) }
+    gamedata.with_property(state, "age", "${age + 1}")
+}
