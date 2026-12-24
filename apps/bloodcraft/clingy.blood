@@ -1,0 +1,172 @@
+/// Blocks that hold or carry whatever moves through them: cobwebs, berry bushes, powder snow, honey and
+/// columns of bubbles. The clients of players do this for themselves.
+namespace bloodcraft
+
+/// How much of each move is left inside a block. Climbing out of powder snow is
+/// even easier than out of nothing.
+priv const HELD_BY_WEB: world.Vec3 = world.Vec3 { x: 0.25, y: 0.05, z: 0.25 }
+priv const WEB_FOR_WEAVERS: world.Vec3 = world.Vec3 { x: 0.5, y: 0.25, z: 0.5 }
+priv const HELD_BY_BUSH: world.Vec3 = world.Vec3 { x: 0.8, y: 0.75, z: 0.8 }
+priv const HELD_BY_SNOW: world.Vec3 = world.Vec3 { x: 0.9, y: 1.5, z: 0.9 }
+/// Boxes that only just touch a block are not in it.
+priv const INSIDE_BY: f64 = 0.00001
+/// Whoever moves farther in a tick could jump over a block, so the way there counts too.
+priv const LONG_STEP: f64 = 0.9
+/// How high the sides of a honey block are.
+priv const HONEY_HEIGHT: f64 = 0.9375
+
+/// Does to `body`, that of the entity at `at`, what the blocks do that it is in after its move from `before`.
+pub fn Game.feel_blocks(mut game: Game, at: u64, before: world.Vec3, mut body: physics.Body) {
+    let way = physics.subtract(body.position, before)
+    let steps = std.f64.clamp((physics.length_squared(way).sqrt() / LONG_STEP).ceil(), 1.0, 16.0).to_i32()
+    let felt: Vec<world.BlockPos> = []
+    for step in 1..steps + 1 {
+        let back = physics.scale(way, step.to_f64() / steps.to_f64() - 1.0)
+        let box = physics.shifted(physics.inflated(body.bounds(), world.Vec3 { x: -INSIDE_BY, y: -INSIDE_BY, z: -INSIDE_BY }), back)
+        let low = box.min.block()
+        let high = box.max.block()
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                for x in low.x..high.x + 1 {
+                    let pos = world.BlockPos { x, y, z }
+                    let state = game.chunks.block(pos) ?? world.AIR
+                    if state == world.AIR || !is_clingy(gamedata.block_of(state)) || felt.contains(pos) { continue }
+                    felt.push(pos)
+                    game.feel_block(at, pos, state, way, mut body)
+                }
+            }
+        }
+    }
+}
+
+priv fn is_clingy(block: gamedata.Block) -> bool {
+    block == gamedata.block.BUBBLE_COLUMN || block == gamedata.block.COBWEB || block == gamedata.block.SWEET_BERRY_BUSH
+        || block == gamedata.block.POWDER_SNOW || block == gamedata.block.HONEY_BLOCK
+}
+
+priv fn Game.feel_block(mut game: Game, at: u64, pos: world.BlockPos, state: world.BlockState, way: world.Vec3, mut body: physics.Body) {
+    let block = gamedata.block_of(state)
+    let kind = game.entities.list[at].kind
+    let is_alive = game.entities.list[at].what is .Mob(_) | .Stand(_)
+    if block == gamedata.block.BUBBLE_COLUMN {
+        game.rise_or_sink(at, pos, state, mut body)
+    } else if block == gamedata.block.HONEY_BLOCK {
+        if slides_down(body, pos) { game.slide_down(at, mut body) }
+    } else if block == gamedata.block.COBWEB {
+        if kind == gamedata.entity.SPIDER || kind == gamedata.entity.CAVE_SPIDER { return }
+        let weaves = game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].effects.has(gamedata.effect.WEAVING)
+        game.hold(at, if weaves { WEB_FOR_WEAVERS } else { HELD_BY_WEB }, mut body)
+    } else if block == gamedata.block.SWEET_BERRY_BUSH {
+        if !is_alive || is_fox(kind) || is_bee(kind) { return }
+        game.hold(at, HELD_BY_BUSH, mut body)
+    } else if kind != gamedata.entity.FROSTBITE {
+        // Living beings that only brush against snow with their heads walk on.
+        let feet = game.chunks.block(body.position.block()) ?? world.AIR
+        if is_alive && gamedata.block_of(feet) != gamedata.block.POWDER_SNOW { return }
+        game.hold(at, HELD_BY_SNOW, mut body)
+        if (way.x != 0.0 || way.z != 0.0) && game.entities.random.below(2) == 0 { game.stir_snow(pos, body.position) }
+    }
+}
+
+/// Leaves a body only a share of its next move.
+priv fn Game.hold(mut game: Game, at: u64, share: world.Vec3, mut body: physics.Body) {
+    if game.entities.list[at].kind == gamedata.entity.WITHER { return }
+    body.held = .Some(share)
+    game.break_fall(at)
+}
+
+/// What an entity fell so far does not hurt it any more.
+priv fn Game.break_fall(mut game: Game, at: u64) {
+    if game.mob_at(at) is .Some(me) { game.entities.mobs[me.slot].life.fallen = 0.0 }
+    if game.entities.list[at].what is .Falling(block) {
+        game.entities.list[at].what = .Falling(FallingBlock { fallen: 0.0, ..block })
+    }
+}
+
+/// Bubbles over soul sand carry things up, and those over magma pull them down.
+priv fn Game.rise_or_sink(mut game: Game, at: u64, pos: world.BlockPos, state: world.BlockState, mut body: physics.Body) {
+    let drags = gamedata.property(state, "drag") == .Some("true")
+    let above = game.chunks.block(pos.neighbor(.Up)) ?? world.AIR
+    let facts = gamedata.facts(above)
+    let is_top = facts.fluid == 0 && facts.collision.len() == 0
+    // Boats rock on top of bubbles instead, see boats.blood.
+    if is_top && game.entities.list[at].what is .Boat(_) { return }
+    if is_top { game.show_bubbles(pos) }
+    let up: f64 = if is_top { 0.1 } else { 0.06 }
+    let is_pearl = game.entities.list[at].kind == gamedata.entity.ENDER_PEARL
+    let flies = match game.entities.list[at].what {
+        .Arrow(_) | .Thrown(_) | .Fireball(_) | .Rocket(_) | .Spit(_) | .Bobber(_) => !is_pearl,
+        _ => false,
+    }
+    let pull = if drags { -0.03 } else { up }
+    let y = body.velocity.y + pull
+    body.velocity.y = if flies {
+        y
+    } else if drags {
+        std.f64.max(y, if is_top { -0.9 } else { -0.3 })
+    } else {
+        std.f64.min(y, if is_top { 1.8 } else { 0.7 })
+    }
+    if !is_top { game.break_fall(at) }
+}
+
+priv fn Game.show_bubbles(mut game: Game, pos: world.BlockPos) {
+    for _ in 0..2 {
+        for (kind, rise, speed) in [(gamedata.particle.SPLASH, 0.0f64, 1.0f32), (gamedata.particle.BUBBLE, 0.01f64, 0.2f32)] {
+            game.show_particles(protocol.ParticleCloud {
+                particle: protocol.Particle { kind, options: .Plain }
+                at: world.Vec3 {
+                    x: pos.x.to_f64() + game.entities.random.unit()
+                    y: (pos.y + 1).to_f64()
+                    z: pos.z.to_f64() + game.entities.random.unit()
+                }
+                spread: world.Vec3 { x: 0.0, y: rise, z: 0.0 }
+                speed
+                count: 1
+                force: false
+            })
+        }
+    }
+}
+
+priv fn Game.stir_snow(mut game: Game, pos: world.BlockPos, feet: world.Vec3) {
+    let way = world.Vec3 {
+        x: game.entities.random.range_f64(-1.0, 1.0) / 12.0
+        y: 0.05
+        z: game.entities.random.range_f64(-1.0, 1.0) / 12.0
+    }
+    game.show_particles(protocol.ParticleCloud {
+        particle: protocol.Particle { kind: gamedata.particle.SNOWFLAKE, options: .Plain }
+        at: world.Vec3 { y: (pos.y + 1).to_f64(), ..feet }
+        spread: way
+        speed: 1.0
+        count: 0
+        force: false
+    })
+}
+
+/// Whether a body falls along the side of a honey block. The usual pull of the next tick is already in its
+/// velocity.
+priv fn slides_down(body: physics.Body, pos: world.BlockPos) -> bool {
+    if body.on_ground || body.position.y > pos.y.to_f64() + HONEY_HEIGHT - physics.EPSILON { return false }
+    if without_pull(body.velocity.y) >= -0.08 { return false }
+    let reach = 0.4375 + body.width / 2.0
+    let x = (pos.x.to_f64() + 0.5 - body.position.x).abs()
+    let z = (pos.z.to_f64() + 0.5 - body.position.z).abs()
+    x + physics.EPSILON > reach || z + physics.EPSILON > reach
+}
+
+priv fn without_pull(y: f64) -> f64 { y / 0.98 + 0.08 }
+
+priv fn Game.slide_down(mut game: Game, at: u64, mut body: physics.Body) {
+    let falls = without_pull(body.velocity.y)
+    let share = if falls < -0.13 { -0.05 / falls } else { 1.0 }
+    body.velocity = world.Vec3 { x: body.velocity.x * share, y: (-0.05 - 0.08) * 0.98, z: body.velocity.z * share }
+    game.break_fall(at)
+    if !(game.entities.list[at].what is .Mob(_) | .Stand(_) | .Cart(_) | .Tnt(_) | .Boat(_)) { return }
+    if game.entities.random.below(5) != 0 { return }
+    let id = game.entities.list[at].id
+    game.play_sound_from(id, protocol.Sound {
+        sound: gamedata.sound.BLOCK_HONEY_BLOCK_SLIDE, source: .Neutral, at: body.position, volume: 1.0, pitch: 1.0
+    })
+}
