@@ -1,0 +1,144 @@
+/// Players who fly on an elytra. Their clients do the flying. The server says who may, wears the wings
+/// down, and works out how fast they are, which it needs to know when they hit a wall.
+namespace bloodcraft
+
+/// A flight on wings.
+@derive(Copy)
+pub struct Glide {
+    ticks: u32 = 0
+    /// As far as the server can tell, since clients only say where they are.
+    pub velocity: world.Vec3
+}
+
+/// Ticks between two points of damage to the wings.
+priv const WINGS_WEAR_EVERY: u32 = 20
+/// Those who sink slower than this land softly.
+priv const SOFT_SINK: f64 = -0.5
+priv const FALL_GRAVITY: f64 = 0.08
+/// Of those who fall slowly.
+priv const SLOW_GRAVITY: f64 = 0.01
+/// How hard a wall hits: points of damage for the speed that it takes, and how many of them are free.
+priv const CRASH_HARM: f64 = 10.0
+priv const CRASH_FREE: f64 = 3.0
+/// Crashes with more damage than this are loud.
+priv const LOUD_CRASH: f32 = 5.0
+priv const WATER_DRAG: f64 = 0.8
+priv const LAVA_DRAG: f64 = 0.5
+
+/// The client says that the player spread their wings. If they may not, it hears so.
+pub fn Game.start_gliding(mut game: Game, who: u64) {
+    if !game.players[who].is_present() { return }
+    let depth = game.players[who].body().depth(game.chunks, 0.0)
+    let is_wet = depth.water > 0.0 || depth.lava > 0.0
+    let already = game.players[who].vitals.glide is .Some(_)
+    if already || is_wet || !game.players[who].can_glide() {
+        game.players[who].vitals.stop_gliding()
+        // The client already flies, so it has to hear even that nothing changed.
+        game.players[who].vitals.told.gliding = true
+        return
+    }
+    let velocity = game.players[who].vitals.motion()
+    game.players[who].vitals.glide = .Some(Glide { velocity })
+    // A refusal in the same tick may say otherwise.
+    game.players[who].vitals.told.gliding = false
+}
+
+priv fn Vitals.stop_gliding(mut vitals: Vitals) {
+    if vitals.glide.take() is .Some(glide) { vitals.rise = glide.velocity.y }
+}
+
+/// Something else sets how fast the player flies.
+pub fn Vitals.steer_glide(mut vitals: Vitals, velocity: world.Vec3) {
+    if vitals.glide is .Some(glide) { vitals.glide = .Some(Glide { velocity, ..glide }) }
+}
+
+/// Something pushes the player, who already knows. If they are about to hear how fast they move, that has
+/// to include it.
+pub fn Vitals.drift_by(mut vitals: Vitals, push: world.Vec3) {
+    if vitals.push is .Some(told) { vitals.push = .Some(physics.add(told, push)) }
+    if vitals.glide is .Some(glide) { vitals.steer_glide(physics.add(glide.velocity, push)) }
+}
+
+priv fn Player.can_glide(player: Player) -> bool {
+    !player.on_ground && !player.flying && player.vehicle is .None
+        && !player.vitals.effects.has(gamedata.effect.LEVITATION) && !player.wings().is_empty()
+}
+
+/// Where the player wears something that flies. Wings never break in the air: their last point of
+/// durability only keeps them together.
+priv fn Player.wings(player: Player) -> Vec<gamedata.EquipmentSlot> {
+    [slot for slot in ARMOR if player.worn(slot) is .Some(stack) && is_glider(stack)
+        && stack.item.equipment_slot() == .Some(slot) && !is_worn_out(stack)]
+}
+
+priv fn is_glider(stack: items.ItemStack) -> bool {
+    if stack.item == gamedata.item.ELYTRA { return !stack.components.is_removed(gamedata.component.GLIDER) }
+    stack.components.get_view(gamedata.component.GLIDER) is .Some(_)
+}
+
+/// A tick of flying on wings.
+pub fn Game.keep_gliding(mut game: Game, who: u64) {
+    let .Some(glide) = game.players[who].vitals.glide else { return }
+    if glide.velocity.y > SOFT_SINK && game.players[who].vitals.life.fallen > 1.0 {
+        game.players[who].vitals.life.fallen = 1.0
+    }
+    if !game.players[who].can_glide() || game.holds_on(who) {
+        game.players[who].vitals.stop_gliding()
+        return
+    }
+    glide.ticks += 1
+    if glide.ticks % WINGS_WEAR_EVERY == 0 {
+        let wings = game.players[who].wings()
+        let worn = wings[game.entities.random.below(wings.len())]
+        game.wear_item(who, worn, 1)
+    }
+    let body = game.players[who].body()
+    let depth = body.depth(game.chunks, 0.0)
+    let before = physics.flat_speed(glide.velocity)
+    let is_wet = depth.water > 0.0 || depth.lava > 0.0
+    let gravity = game.players[who].gravity(glide.velocity.y)
+    body.velocity = if is_wet { glide.velocity } else { physics.glided(glide.velocity, game.players[who].rotation, gravity) }
+    let wanted = body.velocity
+    let moved = physics.reach(game.chunks, body.bounds(), wanted, 0.0, false)
+    let hit_x = (wanted.x - moved.x).abs() > CRASH_SLACK
+    let hit_z = (wanted.z - moved.z).abs() > CRASH_SLACK
+    glide.velocity = world.Vec3 {
+        x: if hit_x { 0.0 } else { wanted.x }
+        y: if wanted.y == moved.y { wanted.y } else { 0.0 }
+        z: if hit_z { 0.0 } else { wanted.z }
+    }
+    if is_wet {
+        glide.velocity = physics.scale(glide.velocity, if depth.water > 0.0 { WATER_DRAG } else { LAVA_DRAG })
+        glide.velocity.y -= gravity / (if depth.water > 0.0 { 16.0 } else { 4.0 })
+    }
+    game.players[who].vitals.glide = .Some(glide)
+    if !is_wet && (hit_x || hit_z) { game.crash(who, before - physics.flat_speed(glide.velocity)) }
+}
+
+/// A step may be off by this much without having hit anything.
+priv const CRASH_SLACK: f64 = 0.00001
+
+/// Whether the player is on a ladder or the like, where wings fold. Some plants are too thin for that.
+priv fn Game.holds_on(game: Game, who: u64) -> bool {
+    let inside = gamedata.block_of(game.chunks.block(game.players[who].position.block()) ?? world.AIR).id
+    gamedata.block_tag.CLIMBABLE.contains(inside) && !gamedata.block_tag.CAN_GLIDE_THROUGH.contains(inside)
+}
+
+/// What pulls the player down who moves up or down so fast.
+priv fn Player.gravity(player: Player, rise: f64) -> f64 {
+    let usual = player.attribute(gamedata.attribute.GRAVITY, FALL_GRAVITY)
+    let is_slow = rise <= 0.0 && player.vitals.effects.has(gamedata.effect.SLOW_FALLING)
+    if is_slow { std.f64.min(usual, SLOW_GRAVITY) } else { usual }
+}
+
+/// The player flies into a wall, which takes `lost` of their speed.
+priv fn Game.crash(mut game: Game, who: u64, lost: f64) {
+    let amount = (lost * CRASH_HARM - CRASH_FREE).to_f32()
+    if amount <= 0.0 { return }
+    game.play_sound(protocol.Sound {
+        sound: if amount >= LOUD_CRASH { gamedata.sound.ENTITY_PLAYER_BIG_FALL } else { gamedata.sound.ENTITY_PLAYER_SMALL_FALL }
+        source: .Players
+        at: game.players[who].position
+    })
+    let _ = game.hurt_player(who, Damage { kind: gamedata.damage.FLY_INTO_WALL, amount })
+}
