@@ -135,7 +135,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
-  Where two chunks want the same place, the first one stays, but trunks grow through leaves.
+  Where two chunks want the same place, a structure goes before ores and plants. Otherwise the first
+  one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
   and `ChunkSource.find_spawn` in the app looks from there on. `start_places.blood` then gives each player who
   starts there a place of their own around it, once the chunks to look at are loaded.
