@@ -474,6 +474,11 @@ are. `Me` holds both places for the length of a tick.
 - `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
   `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
   `villagers.blood` has their looks, profession and level (`Mob.trade`).
+- `routines.blood` has the days of villagers (`Mob.routine`): they follow the time of the day instead of a list
+  of goals, and set out for one place at a time. `belongings.blood` has what each calls its own: a bed, a
+  workplace and a bell. `game.chunks.points` (`points.blood`) knows those of every chunk that was loaded, and
+  who holds them. Workers find them while they load a chunk, and `ChunkStore.set_block` follows changes. The
+  holders are not saved: villagers save what is theirs and claim it again when they wake.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
