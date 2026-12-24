@@ -1,0 +1,455 @@
+/// Pandas: their genes settle how they look and behave. They sit down to eat bamboo, roll about, lie on their
+/// backs and sneeze.
+namespace bloodcraft
+
+/// What only pandas keep.
+@derive(Copy)
+pub struct Panda {
+    pub main: Gene
+    pub hidden: Gene
+    is_sneezing: bool
+    is_rolling: bool
+    pub sits: bool
+    pub lies: bool
+    /// Ticks for which it still shakes its head, has been sneezing and has been eating.
+    unhappy: u32
+    sneezed: u32
+    eaten: u32
+    rolled: u32
+    roll: world.Vec3
+    /// It got bamboo from whoever it was angry at, or bit them, and leaves it at that.
+    is_settled: bool
+    /// The ticks before which it does not sit down, lie down or shake its head again.
+    sits_after: u64
+    lies_after: u64
+    shakes_after: u64
+}
+
+/// As clients have them, in this order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Gene { Normal, Lazy, Worried, Playful, Brown, Weak, Aggressive }
+
+/// The parts of a panda that clients see.
+@derive(Copy, Eq)
+pub struct PandaLook { unhappy: u32, sneezed: u32, eaten: u32, main: Gene, hidden: Gene, flags: u8 }
+
+/// Ticks for which it shakes its head, and those left at which it groans.
+priv const REFUSES_LOVE_FOR: u32 = 32
+priv const GROANS_AT: [u32; 2] = [29, 14]
+priv const REFUSES_LOVE_EVERY: u64 = 600
+priv const SNEEZES_FOR: u32 = 20
+/// How far around others jump when one sneezes.
+priv const STARTLES: f64 = 10.0
+/// Ticks of a roll, those in which it bounces, and how high.
+priv const ROLLS_ON_FOR: u32 = 32
+priv const BOUNCES_AT: [u32; 3] = [7, 15, 23]
+priv const BOUNCE: f64 = 0.27
+/// How fast it rolls, grown and as a cub.
+priv const ROLL_SPEED: f64 = 0.2
+priv const CUB_ROLL_SPEED: f64 = 0.1
+/// Ticks between two bites, before which it does not stop, and after which bamboo is gone.
+priv const MUNCHES_EVERY: u32 = 5
+priv const EATS_FOR: u32 = 80
+priv const FINISHES_AFTER: u32 = 100
+/// How far away it notices bamboo that lies there, and looks for it.
+priv const SPOTS_BAMBOO: f64 = 6.0
+priv const FETCHES_BAMBOO: f64 = 8.0
+priv const HEADS_FOR_BAMBOO_AT: f64 = 1.2
+/// How far around, and how far up, bamboo has to grow for it to want young.
+priv const GROVE: i32 = 8
+priv const GROVE_HEIGHT: i32 = 3
+priv const RESTS_FROM_LYING: u64 = 200
+priv const WEAK_HEALTH: f64 = 10.0
+/// As exact as vanilla has it.
+priv const LAZY_SPEED: f64 = 0.07000000029802322
+
+pub fn Panda.new() -> Panda {
+    Panda {
+        main: .Normal, hidden: .Normal, is_sneezing: false, is_rolling: false, sits: false, lies: false, unhappy: 0
+        sneezed: 0, eaten: 0, rolled: 0, roll: physics.ZERO, is_settled: false, sits_after: 0, lies_after: 0
+        shakes_after: 0
+    }
+}
+
+pub fn is_panda(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.PANDA }
+
+/// Brown fur and weakness only show in those who have them from both parents.
+pub fn Panda.nature(panda: Panda) -> Gene {
+    if panda.main is .Brown | .Weak && panda.main != panda.hidden { .Normal } else { panda.main }
+}
+
+/// Whether it does nothing that keeps it from walking and playing.
+pub fn Panda.is_free(panda: Panda) -> bool { !panda.lies && !panda.is_rolling && !panda.sits && panda.eaten == 0 }
+
+pub fn Panda.look(panda: Panda) -> PandaLook {
+    let flags: u8 = 0
+    for (is_on, bit) in [(panda.is_sneezing, 2u8), (panda.is_rolling, 4), (panda.sits, 8), (panda.lies, 16)] {
+        if is_on { flags |= bit }
+    }
+    let Panda { unhappy, sneezed, eaten, main, hidden, .. } = panda
+    PandaLook { unhappy, sneezed, eaten, main, hidden, flags }
+}
+
+pub fn PandaLook.data(look: PandaLook) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .Int(look.unhappy) },
+        protocol.EntityData { index: 19, value: .Int(look.sneezed) },
+        protocol.EntityData { index: 20, value: .Int(look.eaten) },
+        protocol.EntityData { index: 21, value: .Byte(look.main.index().to_u8()) },
+        protocol.EntityData { index: 22, value: .Byte(look.hidden.index().to_u8()) },
+        protocol.EntityData { index: 23, value: .Byte(look.flags) },
+    ]
+}
+
+priv fn Gene.name(gene: Gene) -> str {
+    match gene {
+        .Normal => "normal",
+        .Lazy => "lazy",
+        .Worried => "worried",
+        .Playful => "playful",
+        .Brown => "brown",
+        .Weak => "weak",
+        .Aggressive => "aggressive",
+    }
+}
+
+priv const GENES: [Gene; 7] = [.Normal, .Lazy, .Worried, .Playful, .Brown, .Weak, .Aggressive]
+
+priv fn gene_in(saved: nbt.Compound, field: str) -> Gene {
+    let name = saved.get_str_view(field) ?? ""
+    for gene in GENES { if gene.name() == name { return gene } }
+    .Normal
+}
+
+pub fn Panda.add_fields(panda: Panda, mut out: nbt.Compound) {
+    out.insert("MainGene", .String(panda.main.name()))
+    out.insert("HiddenGene", .String(panda.hidden.name()))
+}
+
+pub fn Panda.from_nbt(saved: nbt.Compound) -> Panda {
+    Panda { main: gene_in(saved, "MainGene"), hidden: gene_in(saved, "HiddenGene"), ..Panda.new() }
+}
+
+/// Gives one that just came into the world the health and speed of its nature.
+pub fn Mob.shape_panda(mut mob: Mob) {
+    let nature = mob.panda.nature()
+    let health = if nature is .Weak { WEAK_HEALTH } else { mob.traits.most_health }
+    mob.attributes.set_base(gamedata.attribute.MAX_HEALTH, if nature is .Weak { .Some(health) } else { .None })
+    mob.attributes.set_base(gamedata.attribute.MOVEMENT_SPEED, if nature is .Lazy { .Some(LAZY_SPEED) } else { .None })
+    mob.life.most_health = health.to_f32()
+    mob.life.health = mob.life.most_health
+}
+
+priv fn Game.random_gene(mut game: Game) -> Gene {
+    match game.entities.random.below(16) {
+        0 => .Lazy,
+        1 => .Worried,
+        2 => .Playful,
+        4 => .Aggressive,
+        3 | 5 | 6 | 7 | 8 => .Weak,
+        9 | 10 => .Brown,
+        _ => .Normal,
+    }
+}
+
+/// Settles the genes of a panda that comes into the world.
+pub fn Game.dress_panda(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].panda.main = game.random_gene()
+    game.entities.mobs[me.slot].panda.hidden = game.random_gene()
+    game.entities.mobs[me.slot].shape_panda()
+    game.entities.mobs[me.slot].gear.takes = true
+}
+
+/// One of the genes of each parent, in any order. Now and then one changes.
+pub fn Game.raise_panda(mut game: Game, child: Me, me: Me, partner: Me) {
+    let mine = game.either_gene(me)
+    let theirs = game.either_gene(partner)
+    let (main, hidden) = if game.entities.random.below(2) == 0 { (mine, theirs) } else { (theirs, mine) }
+    if game.entities.random.below(32) == 0 { main = game.random_gene() }
+    if game.entities.random.below(32) == 0 { hidden = game.random_gene() }
+    game.entities.mobs[child.slot].panda.main = main
+    game.entities.mobs[child.slot].panda.hidden = hidden
+    game.entities.mobs[child.slot].shape_panda()
+}
+
+priv fn Game.either_gene(mut game: Game, me: Me) -> Gene {
+    let Panda { main, hidden, .. } = game.entities.mobs[me.slot].panda
+    if game.entities.random.below(2) == 0 { main } else { hidden }
+}
+
+/// Whether thunder makes it hide its face.
+pub fn Game.is_cowering(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].panda.nature() is .Worried && game.weather.is_thundering()
+}
+
+/// Whether it may get up to something new.
+pub fn Game.is_panda_free(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].panda.is_free() && !game.is_cowering(me)
+}
+
+/// A tick of being a panda, apart from its goals.
+pub fn Game.tick_panda(mut game: Game, me: Me, depth: physics.Depth) {
+    let is_wet = depth.water > 0.0
+    if game.entities.mobs[me.slot].panda.nature() is .Worried {
+        if game.weather.is_thundering() && !is_wet {
+            game.entities.mobs[me.slot].panda.sits = true
+            game.entities.mobs[me.slot].panda.eaten = 0
+        } else if game.entities.mobs[me.slot].panda.eaten == 0 {
+            game.entities.mobs[me.slot].panda.sits = false
+        }
+    }
+    if game.entities.mobs[me.slot].target is .None {
+        game.entities.mobs[me.slot].panda.is_settled = false
+    } else if game.entities.mobs[me.slot].panda.is_settled {
+        game.end_quarrel(me)
+    }
+    let unhappy = game.entities.mobs[me.slot].panda.unhappy
+    if unhappy > 0 {
+        if GROANS_AT.any({ left => left == unhappy }) { game.mob_sound(me, .Some(gamedata.sound.ENTITY_PANDA_CANT_BREED)) }
+        game.entities.mobs[me.slot].panda.unhappy = unhappy - 1
+    }
+    if game.entities.mobs[me.slot].panda.is_sneezing { game.sneeze(me) }
+    if game.entities.mobs[me.slot].panda.is_rolling { game.roll_on(me) } else { game.entities.mobs[me.slot].panda.rolled = 0 }
+    game.munch_bamboo(me)
+}
+
+priv fn Game.sneeze(mut game: Game, me: Me) {
+    let sneezed = game.entities.mobs[me.slot].panda.sneezed + 1
+    game.entities.mobs[me.slot].panda.sneezed = sneezed
+    if sneezed == 1 { game.mob_sound(me, .Some(gamedata.sound.ENTITY_PANDA_PRE_SNEEZE)) }
+    if sneezed <= SNEEZES_FOR { return }
+    game.entities.mobs[me.slot].panda.is_sneezing = false
+    game.entities.mobs[me.slot].panda.sneezed = 0
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_PANDA_SNEEZE))
+    let around = world.Vec3 { x: STARTLES, y: STARTLES, z: STARTLES }
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        if !is_panda(game.entities.list[at].kind) { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        let body = game.entities.list[at].body
+        if !game.is_grown(other) || !body.on_ground || game.is_in_water(other) || !game.is_panda_free(other) { continue }
+        game.entities.mobs[other.slot].legs.wants_jump = true
+    }
+    if !game.rules.on(.MobDrops) { return }
+    for stack in move game.gifts(me, "minecraft:gameplay/panda_sneeze") { game.let_fall(me, stack) }
+}
+
+priv fn Game.roll_on(mut game: Game, me: Me) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let rolled = game.entities.mobs[me.slot].panda.rolled + 1
+    game.entities.mobs[me.slot].panda.rolled = rolled
+    if rolled > ROLLS_ON_FOR {
+        game.entities.mobs[me.slot].panda.is_rolling = false
+        return
+    }
+    let velocity = body.velocity
+    if rolled == 1 {
+        let yaw = radians(rotation.yaw)
+        let speed = if game.is_grown(me) { ROLL_SPEED } else { CUB_ROLL_SPEED }
+        let roll = world.Vec3 { x: velocity.x - yaw.sin() * speed, y: 0.0, z: velocity.z + yaw.cos() * speed }
+        game.entities.mobs[me.slot].panda.roll = roll
+        velocity = world.Vec3 { y: BOUNCE, ..roll }
+    } else if BOUNCES_AT.any({ tick => tick == rolled }) {
+        velocity = world.Vec3 { x: 0.0, y: if body.on_ground { BOUNCE } else { velocity.y }, z: 0.0 }
+    } else {
+        velocity = world.Vec3 { y: velocity.y, ..game.entities.mobs[me.slot].panda.roll }
+    }
+    game.entities.list[me.at].body.velocity = velocity
+}
+
+/// Begins, goes on or stops to eat.
+priv fn Game.munch_bamboo(mut game: Game, me: Me) {
+    let Panda { sits, eaten, .. } = game.entities.mobs[me.slot].panda
+    let held = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    let .Some(food) = held else {
+        game.entities.mobs[me.slot].panda.eaten = 0
+        return
+    }
+    if !sits {
+        game.entities.mobs[me.slot].panda.eaten = 0
+        return
+    }
+    if eaten == 0 {
+        if game.is_cowering(me) || game.entities.random.below(80) != 0 { return }
+        eaten = 1
+    }
+    if eaten % MUNCHES_EVERY == 0 {
+        let Entity { body, .. } = game.entities.list[me.at]
+        let volume: f32 = if game.entities.random.below(2) == 0 { 0.5 } else { 1.0 }
+        let pitch = (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2 + 1.0
+        game.play_sound(protocol.Sound {
+            sound: gamedata.sound.ENTITY_PANDA_EAT, source: .Neutral, at: body.position, volume, pitch
+        })
+    }
+    if eaten > EATS_FOR && game.entities.random.below(20) == 0 {
+        if eaten > FINISHES_AFTER && gamedata.item_tag.PANDA_EATS_FROM_GROUND.contains(food.item.id) {
+            game.put_on_mob(me, .Mainhand, .None)
+            game.emit_at(gamedata.game_event.EAT, me.at, .Some(game.entities.list[me.at].id))
+            game.entities.mobs[me.slot].panda.sits = false
+        }
+        game.entities.mobs[me.slot].panda.eaten = 0
+        return
+    }
+    game.entities.mobs[me.slot].panda.eaten = eaten + 1
+}
+
+/// A blow makes it get up.
+pub fn Game.startle_panda(mut game: Game, me: Me) { game.entities.mobs[me.slot].panda.sits = false }
+
+/// One bite is enough for all but the aggressive.
+pub fn Game.settle_panda(mut game: Game, me: Me) {
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_PANDA_BITE))
+    if !(game.entities.mobs[me.slot].panda.nature() is .Aggressive) { game.entities.mobs[me.slot].panda.is_settled = true }
+}
+
+pub fn Game.voice_of_panda(game: Game, me: Me) -> u16 {
+    match game.entities.mobs[me.slot].panda.nature() {
+        .Aggressive => gamedata.sound.ENTITY_PANDA_AGGRESSIVE_AMBIENT,
+        .Worried => gamedata.sound.ENTITY_PANDA_WORRIED_AMBIENT,
+        .Normal | .Lazy | .Playful | .Brown | .Weak => gamedata.sound.ENTITY_PANDA_AMBIENT,
+    }
+}
+
+/// Takes bamboo off the ground if its paws are empty. Answers how much.
+pub fn Game.take_bamboo(mut game: Game, me: Me, stack: items.ItemStack) -> u8 {
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) { return 0 }
+    if !gamedata.item_tag.PANDA_EATS_FROM_GROUND.contains(stack.item.id) { return 0 }
+    game.entities.mobs[me.slot].gear.keep(.Mainhand)
+    game.put_on_mob(me, .Mainhand, .Some(stack.clone()))
+    stack.count
+}
+
+/// A click on a panda. `.None` if it is up to the food or whatever else is in the hand.
+pub fn Game.use_on_panda(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> Option<bool> {
+    if game.is_cowering(me) { return .Some(false) }
+    if game.entities.mobs[me.slot].panda.lies {
+        game.entities.mobs[me.slot].panda.lies = false
+        game.swing_hand(who, hand)
+        return .Some(true)
+    }
+    let .Some(held) = game.players[who].item_in(hand) else { return .None }
+    let food = held.item
+    if !gamedata.item_tag.PANDA_FOOD.contains(food.id) { return .None }
+    if game.entities.mobs[me.slot].target is .Some(_) { game.entities.mobs[me.slot].panda.is_settled = true }
+    let Mob { parent_rest, love, .. } = game.entities.mobs[me.slot]
+    if !game.is_grown(me) || parent_rest == 0 && love == 0 { return .None }
+    if game.entities.mobs[me.slot].panda.sits || game.is_in_water(me) { return .Some(false) }
+    game.sit_down(me)
+    game.entities.mobs[me.slot].panda.eaten = 1
+    let old = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    if move old is .Some(stack) && !(game.players[who].mode is .Creative) { game.let_fall(me, stack) }
+    game.put_on_mob(me, .Mainhand, .Some(items.ItemStack.new(food)))
+    game.take_held(who, hand)
+    game.swing_hand(who, hand)
+    .Some(true)
+}
+
+priv fn Game.sit_down(mut game: Game, me: Me) {
+    if game.is_in_water(me) { return }
+    game.stop_walking(me)
+    game.entities.mobs[me.slot].panda.sits = true
+}
+
+/// Whether bamboo grows around here. If not, it shakes its head now and then.
+pub fn Game.is_in_grove(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].panda.unhappy > 0 { return false }
+    let feet = game.entities.list[me.at].body.position.block()
+    for up in 0i32..GROVE_HEIGHT {
+        for dx in 1 - GROVE..GROVE {
+            for dz in 1 - GROVE..GROVE {
+                let pos = world.BlockPos { x: feet.x + dx, y: feet.y + up, z: feet.z + dz }
+                if gamedata.block_of(game.chunks.block(pos) ?? world.AIR) == gamedata.block.BAMBOO { return true }
+            }
+        }
+    }
+    if game.entities.mobs[me.slot].panda.shakes_after <= game.age {
+        game.entities.mobs[me.slot].panda.unhappy = REFUSES_LOVE_FOR
+        game.entities.mobs[me.slot].panda.shakes_after = game.age + REFUSES_LOVE_EVERY
+    }
+    false
+}
+
+/// The nearest bamboo or cake on the ground, within `range` in all directions.
+priv fn Game.bamboo_near(game: Game, me: Me, range: f64) -> Option<world.Vec3> {
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: range, y: range, z: range })
+    for at in game.entities.touching(around) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay == 0 && gamedata.item_tag.PANDA_EATS_FROM_GROUND.contains(item.stack.item.id) {
+            return .Some(game.entities.list[at].body.position)
+        }
+    }
+    .None
+}
+
+pub fn Game.may_start_panda(mut game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
+    if !game.is_panda_free(me) { return false }
+    let Panda { unhappy, sits_after, lies_after, .. } = game.entities.mobs[me.slot].panda
+    let nature = game.entities.mobs[me.slot].panda.nature()
+    let is_cub = !game.is_grown(me)
+    match kind {
+        .SitAndEat => {
+            if sits_after > game.age || is_cub || depth.water > 0.0 || unhappy > 0 { return false }
+            game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) || game.bamboo_near(me, SPOTS_BAMBOO) is .Some(_)
+        }
+        .LieDown => lies_after < game.age && nature is .Lazy && game.entities.random.below(200) == 0,
+        .Sneeze => is_cub && (nature is .Weak && game.entities.random.below(250) == 0 || game.entities.random.below(3000) == 0),
+        .RollAbout => {
+            if !is_cub && !(nature is .Playful) || !game.entities.list[me.at].body.on_ground { return false }
+            game.is_at_edge(me) || nature is .Playful && game.entities.random.below(30) == 0 || game.entities.random.below(250) == 0
+        }
+        _ => false,
+    }
+}
+
+/// Whether there is nothing to stand on right in front of it.
+priv fn Game.is_at_edge(game: Game, me: Me) -> bool {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let yaw = radians(rotation.yaw)
+    let feet = body.position.block()
+    let ahead = world.BlockPos { x: feet.x + step_along(-yaw.sin()), y: feet.y - 1, z: feet.z + step_along(yaw.cos()) }
+    (game.chunks.block(ahead) ?? world.AIR).is_air()
+}
+
+priv fn step_along(part: f64) -> i32 { if part > 0.5 { 1 } else if part < -0.5 { -1 } else { 0 } }
+
+pub fn Game.goes_on_panda(mut game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
+    if !(kind is .SitAndEat | .LieDown) || depth.water > 0.0 { return false }
+    // A player had it get up.
+    if kind is .LieDown && !game.entities.mobs[me.slot].panda.lies { return false }
+    let is_lazy = game.entities.mobs[me.slot].panda.nature() is .Lazy
+    (is_lazy || game.entities.random.below(300) != 0) && game.entities.random.below(1000) != 0
+}
+
+pub fn Game.start_panda(mut game: Game, me: Me, kind: GoalKind) {
+    if kind is .LieDown {
+        game.entities.mobs[me.slot].panda.lies = true
+    } else if kind is .Sneeze {
+        game.entities.mobs[me.slot].panda.is_sneezing = true
+    } else if kind is .RollAbout {
+        game.entities.mobs[me.slot].panda.is_rolling = true
+    } else if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) {
+        game.sit_down(me)
+    } else if game.bamboo_near(me, FETCHES_BAMBOO) is .Some(place) {
+        let _ = game.go_to(me, place.block(), 0, HEADS_FOR_BAMBOO_AT)
+    }
+}
+
+pub fn Game.pursue_panda(mut game: Game, me: Me, kind: GoalKind) {
+    if !(kind is .SitAndEat) || game.entities.mobs[me.slot].panda.sits { return }
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) { game.sit_down(me) }
+}
+
+pub fn Game.stop_panda(mut game: Game, me: Me, kind: GoalKind) {
+    if kind is .LieDown {
+        game.entities.mobs[me.slot].panda.lies = false
+        game.entities.mobs[me.slot].panda.lies_after = game.age + RESTS_FROM_LYING
+    }
+    if !(kind is .SitAndEat) { return }
+    if move game.entities.mobs[me.slot].gear.copy_of(.Mainhand) is .Some(stack) {
+        game.let_fall(me, stack)
+        game.put_on_mob(me, .Mainhand, .None)
+        let vary: u64 = if game.entities.mobs[me.slot].panda.nature() is .Lazy { 50 } else { 150 }
+        game.entities.mobs[me.slot].panda.sits_after = game.age + (10 + game.entities.random.below(vary)) * 20
+    }
+    game.entities.mobs[me.slot].panda.sits = false
+}
