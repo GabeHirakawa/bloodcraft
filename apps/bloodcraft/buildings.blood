@@ -4,7 +4,7 @@ namespace bloodcraft
 
 /// All structure files, by their full names. They are all in memory, since redstone may ask for one at any time.
 pub struct Buildings {
-    /// Those of vanilla, and what its structures consist of.
+    /// Those of vanilla, and what structures and features consist of, with what packs say about that.
     pub data: terrain.WorldgenData
     /// What builds whole structures, by the index of the dimension, from the first time that something asks for it.
     priv generators: Vec<Option<terrain.WorldGenerator>>
@@ -12,6 +12,8 @@ pub struct Buildings {
     priv on_disk: std.BTreeMap<str, Vec<u8>>
     /// Those that were saved since the last reload, which go first. The disk need not have them.
     priv held: std.BTreeMap<str, Held>
+    /// Those of data packs.
+    priv from_packs: std.BTreeMap<str, PackBuilding>
 }
 
 /// A building in the form of its file.
@@ -45,43 +47,99 @@ pub struct Layout {
 }
 
 pub fn Buildings.new() -> Buildings {
-    Buildings { data: terrain.WorldgenData.new(), generators: [.None for _ in world.DIMENSIONS], on_disk: std.BTreeMap.new(), held: std.BTreeMap.new() }
+    Buildings { data: terrain.WorldgenData.new(), generators: [.None for _ in world.DIMENSIONS], on_disk: std.BTreeMap.new(), held: std.BTreeMap.new(), from_packs: std.BTreeMap.new() }
 }
 
 pub fn Buildings.find(all: Buildings, name: str) -> Option<Held> {
     if all.held.get_view(name) is .Some(held) { return .Some(held.to_owned()) }
-    let packed: Option<Vec<u8>> = if all.on_disk.get_view(name) is .Some(file) {
-        .Some(file.to_owned())
-    } else if name.starts_with("minecraft:") {
-        all.data.packed_template(name)
-    } else {
-        .None
+    // Damaged files of the world do not count, but those of packs take the ones below them along.
+    let saved: Option<nbt.Compound> = if all.on_disk.get_view(name) is .Some(file) { terrain.unpack_template(file.view_of()) } else { .None }
+    let root = saved ?? terrain.unpack_template(all.packed(name)?.view_of())?
+    .Some(Held { root, author: UNKNOWN.clone() })
+}
+
+/// The structure file in the last of the packs that have one, of which vanilla itself is one.
+priv fn Buildings.packed(all: Buildings, name: str) -> Option<Vec<u8>> {
+    let .Some(found) = all.from_packs.get_view(name) else { return all.data.packed_template(name) }
+    if found.is_under && all.data.packed_template(name) is .Some(own) { return .Some(own) }
+    .Some(found.packed.clone())
+}
+
+/// Forgets what builds from the structure file called `name`, because that changed.
+priv fn Buildings.renew(mut all: Buildings, name: str) {
+    for i in 0..all.generators.len() {
+        if all.generators[i] is .Some(generator) && generator.uses_template(name) { all.generators[i] = .None }
     }
-    .Some(Held { root: terrain.unpack_template(packed?.view_of())?, author: UNKNOWN.clone() })
+}
+
+/// What structures consist of now, with the structure files that go before vanilla's.
+priv fn Buildings.current_data(all: Buildings) -> terrain.WorldgenData {
+    let data = all.data.clone()
+    for (name, found) in all.from_packs.entries_cloned() {
+        if !found.is_under || !data.has_template(name) { data.cover_template(name, found.packed.clone()) }
+    }
+    for (name, packed) in all.on_disk.entries_cloned() {
+        // As in `find`, a damaged one does not count.
+        if !data.has_template(name) || terrain.unpack_template(packed.view_of()) is .Some(_) { data.cover_template(name, packed.clone()) }
+    }
+    for (name, held) in all.held.entries_cloned() {
+        if terrain.pack_template(held.root) is .Some(packed) { data.cover_template(name, packed) }
+    }
+    data
 }
 
 /// The full names of all buildings, for the ends of command lines.
 pub fn Buildings.names(all: Buildings) -> Vec<str> {
     let names = ["minecraft:$name" for name in all.data.template_names()]
+    for name in all.from_packs.keys_cloned() { names.push(name.clone()) }
     for name in all.on_disk.keys_cloned() { names.push(name.clone()) }
-    for name in all.held.keys_cloned() { if !all.on_disk.contains(name) { names.push(name.clone()) } }
+    for name in all.held.keys_cloned() { names.push(name.clone()) }
+    names.sort()
+    names.dedup()
     names
 }
 
-pub fn Buildings.hold(mut all: Buildings, name: str, move held: Held) { all.held.insert(name.clone(), held) }
-
-/// Goes back to what the file has.
-pub fn Buildings.release(mut all: Buildings, name: str) { let _ = all.held.remove(name) }
-
-/// Call it before the disk task reads the files again.
-pub fn Buildings.forget(mut all: Buildings) { all.held = std.BTreeMap.new() }
-
-pub fn Buildings.install(mut all: Buildings, files: Vec<(str, Vec<u8>)>) {
-    all.on_disk = std.BTreeMap.new()
-    for (name, packed) in files { all.on_disk.insert(name.clone(), packed.clone()) }
+pub fn Buildings.hold(mut all: Buildings, name: str, move held: Held) {
+    all.held.insert(name.clone(), held)
+    all.renew(name)
 }
 
-pub fn Buildings.note_saved(mut all: Buildings, name: str, packed: Vec<u8>) { all.on_disk.insert(name.clone(), packed.clone()) }
+/// Goes back to what the file has.
+pub fn Buildings.release(mut all: Buildings, name: str) { if all.held.remove(name) is .Some(_) { all.renew(name) } }
+
+/// Call it before the disk task reads the files again.
+pub fn Buildings.forget(mut all: Buildings) {
+    for name in all.held.keys_cloned() { all.renew(name) }
+    all.held = std.BTreeMap.new()
+}
+
+pub fn Buildings.install(mut all: Buildings, files: Vec<(str, Vec<u8>)>) {
+    let old = std.mem.replace(mut all.on_disk, std.BTreeMap.new())
+    for (name, packed) in files {
+        all.on_disk.insert(name.clone(), packed.clone())
+        let is_same = if old.get_view(name) is .Some(before) { before.view_of() == packed.view_of() } else { false }
+        if !is_same { all.renew(name) }
+    }
+    for name in old.keys_cloned() { if !all.on_disk.contains(name) { all.renew(name) } }
+}
+
+/// Those that the packs have now, instead of those that they had.
+pub fn Buildings.install_packs(mut all: Buildings, move found: std.BTreeMap<str, PackBuilding>) {
+    let old = std.mem.replace(mut all.from_packs, found)
+    for (name, now) in all.from_packs.entries_cloned() {
+        let is_same = if old.get_view(name) is .Some(before) {
+            before.is_under == now.is_under && before.packed.view_of() == now.packed.view_of()
+        } else { false }
+        if !is_same { all.renew(name) }
+    }
+    for name in old.keys_cloned() { if !all.from_packs.contains(name) { all.renew(name) } }
+}
+
+/// What was saved is still held, so nothing looks different.
+pub fn Buildings.note_saved(mut all: Buildings, name: str, packed: Vec<u8>) {
+    all.on_disk.insert(name.clone(), packed.clone())
+    if !all.held.contains(name) { all.renew(name) }
+}
 
 /// The part of the world from `low` on as a building. Structure voids stay out of it, and so do players.
 pub fn Game.copy_building(game: Game, low: world.BlockPos, size: world.BlockPos, with_entities: bool) -> nbt.Compound {
@@ -181,7 +239,7 @@ priv fn Game.lay_building(
             let kind = gamedata.block_of(state)
             if kind.block_entity() is .Some(entity) {
                 data.insert("id", .String(gamedata.registry.BLOCK_ENTITY_TYPE.entry_name(entity)))
-                game.chunks.systems.containers.put_saved(pos, kind, data)
+                game.chunks.systems.put_saved(pos, state, data)
                 filled.push(pos)
             }
         }
@@ -273,10 +331,17 @@ priv fn Game.prepare_generator(mut game: Game) -> bool {
     if game.buildings.generators[nth] is .Some(_) { return true }
     let flat_top: Option<i32> = if game.config.flat && game.here is .Overworld { .Some(FLAT_TOP) } else { .None }
     let made = try terrain.WorldGenerator.load_for_commands(
-        game.buildings.data, "minecraft:normal", game.here.name(), game.config.world_seed, game.here.height(), flat_top,
+        game.buildings.current_data(), "minecraft:normal", game.here.name(), game.config.world_seed, game.here.height(), flat_top,
     )
     match made {
         .Ok(generator) => {
+            for problem in generator.problems() {
+                let what = match problem {
+                    .Missing { file } => "there is no $file"
+                    .Invalid { file, reason } => "$file cannot be used: $reason"
+                }
+                game.log(protocol.Text.literal(what))
+            }
             game.buildings.generators[nth] = .Some(generator)
             true
         }

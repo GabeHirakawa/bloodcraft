@@ -9,8 +9,12 @@ pub enum Processor {
     Rules { rules: Vec<ProcessorRule> }
     /// Never replaces these in the land.
     Protect { blocks: StateSet }
-    /// Changes only some blocks of each building, chosen at random once all others are done.
-    Capped { rules: Vec<ProcessorRule>, limit: IntProvider }
+    /// Has the one inside change only some blocks of each building, chosen at random once all others are done.
+    Capped { change: Vec<Processor>, limit: IntProvider }
+    /// Leaves out all of these.
+    Omit { blocks: StateSet }
+    /// Lets each column of the building start at the ground, or this far above it.
+    Fall { ground: HeightKind, offset: i32 }
     /// Leaves out air, so that what was there stays.
     SkipAir
     /// Breaks stone and obsidian, and lets moss grow on some of it.
@@ -19,6 +23,8 @@ pub enum Processor {
     KeepLava
     /// Builds with blackstone what was built with stone.
     Blackstone
+    /// Puts in what jigsaw blocks stand for. Buildings from pools have none left.
+    Joints
 }
 
 pub struct ProcessorRule {
@@ -29,13 +35,22 @@ pub struct ProcessorRule {
     /// A chance that changes with the distance from the middle of the structure.
     distance: Option<DistanceChance>
     output: u16
-    /// The loot table that says what a brush finds in it.
-    loot: Option<str>
+    contents: ContentsChange = .Keep
+}
+
+/// What becomes of what a block holds.
+pub enum ContentsChange {
+    Keep
+    Clear
+    Add { data: nbt.Compound }
+    /// The loot table says what is in it, or what a brush finds.
+    Loot { table: str }
 }
 
 @derive(Copy)
 pub struct DistanceChance {
-    axis: world.Axis
+    /// Without one, it is the sum of the distances along all three.
+    axis: Option<world.Axis>
     nearest: i32
     farthest: i32
     chance_near: f32
@@ -43,21 +58,24 @@ pub struct DistanceChance {
 }
 
 priv fn DistanceChance.passes(d: DistanceChance, at: world.BlockPos, middle: world.BlockPos, mut r: Random) -> bool {
+    let (x, y, z) = ((at.x - middle.x).abs(), (at.y - middle.y).abs(), (at.z - middle.z).abs())
     let distance = match d.axis {
-        .X => at.x - middle.x
-        .Y => at.y - middle.y
-        .Z => at.z - middle.z
+        .Some(.X) => x
+        .Some(.Y) => y
+        .Some(.Z) => z
+        .None => x + y + z
     }
-    if distance < 0 { distance = -distance }
     let share = (distance - d.nearest).to_f32() / (d.farthest - d.nearest).to_f32()
     let chance = if share < 0.0 { d.chance_near } else if share > 1.0 { d.chance_far } else { d.chance_near + share * (d.chance_far - d.chance_near) }
     r.next_f32() <= chance
 }
 
 /// What becomes of one block, or nothing if it is left out. Structures draw anew for every place, so
-/// that it does not matter which chunk comes first; `middle` is the middle of the structure.
+/// that it does not matter which chunk comes first; `middle` is the middle of the structure. `level` is the height of
+/// the block in the building.
 priv fn process_block(
-    all: Vec<Processor>, land: Region, mut r: Random, middle: Option<world.BlockPos>, block: TemplateBlock, mut finds: Vec<Find>,
+    all: Vec<Processor>, land: Region, mut r: Random, middle: Option<world.BlockPos>, block: TemplateBlock, level: i32,
+    mut finds: Vec<Find>,
 ) -> Option<TemplateBlock> {
     let result = block
     for processor in all {
@@ -78,15 +96,32 @@ priv fn process_block(
                 if there == gamedata.block.LAVA && !fills_place(result.state) { result.state = gamedata.state.LAVA.id }
             }
             .Blackstone => result.state = to_blackstone(result.state)
+            .Omit { blocks } => if blocks.contains(result.state) { return .None }
+            .Fall { ground, offset } => result.at.y = fallen(land.height_of(ground, result.at.x, result.at.z), offset, level)
             // For a whole building only.
             .Capped { .. } => {}
+            .Joints => {
+                if !is_jigsaw(result.state) || result.stands_for is .None { continue }
+                result = TemplateBlock { at: result.at, state: result.stands_for ?? AIR, holds: .Nothing }
+                if result.state == gamedata.state.STRUCTURE_VOID.id { return .None }
+            }
         }
     }
     .Some(result)
 }
 
-/// What a brush finds in a block that a rule put there.
-pub struct Find { table: str, seed: i64 }
+/// An offset from a data pack can be anything, and wraps around like Java's.
+@overflow(wrap)
+priv fn fallen(ground: i32, offset: i32, level: i32) -> i32 { ground + offset + level }
+
+/// What a rule did to what a block holds.
+pub struct Find {
+    /// What was in it before.
+    old: Holds
+    change: ContentsChange
+    /// For what is drawn from a loot table.
+    seed: i64
+}
 
 priv fn change_block(
     rules: Vec<ProcessorRule>, land: Region, middle: Option<world.BlockPos>, block: TemplateBlock, mut finds: Vec<Find>,
@@ -96,16 +131,23 @@ priv fn change_block(
     for rule in rules {
         if !rule.input.passes(block.state, block.at.y, mut r) || !rule.location.passes(there, block.at.y, mut r) { continue }
         if rule.distance is .Some(chance) && !chance.passes(block.at, middle ?? block.at, mut r) { continue }
-        let .Some(table) = rule.loot else { return TemplateBlock { state: rule.output, ..block } }
-        finds.push(Find { table: table.clone(), seed: r.next_i64() })
-        return TemplateBlock { at: block.at, state: rule.output, holds: .Found { index: (finds.len() - 1).to_u32() } }
+        if rule.contents is .Keep { return TemplateBlock { state: rule.output, ..block } }
+        let seed = if rule.contents is .Loot { .. } { r.next_i64() } else { 0 }
+        finds.push(Find { old: block.holds, change: rule.contents.clone(), seed })
+        // A jigsaw block without a final state stands for air.
+        let stands_for = match rule.contents {
+            .Clear => AIR
+            .Add { data } => if data.get_str_view("final_state") is .Some(_) { read_final_state(data) } else { block.stands_for ?? AIR }
+            _ => block.stands_for ?? AIR
+        }
+        return TemplateBlock { at: block.at, state: rule.output, holds: .Found { index: (finds.len() - 1).to_u32() }, stands_for: .Some(stands_for) }
     }
     block
 }
 
 /// Changes some of a building's blocks, chosen with `r`.
 priv fn process_capped(
-    rules: Vec<ProcessorRule>, limit: IntProvider, land: Region, mut r: Random, middle: Option<world.BlockPos>,
+    change: Vec<Processor>, limit: IntProvider, land: Region, mut r: Random, middle: Option<world.BlockPos>,
     mut kept: Vec<TemplateBlock>, mut finds: Vec<Find>,
 ) {
     if kept.is_empty() { return }
@@ -115,7 +157,8 @@ priv fn process_capped(
     for i in 0..kept.len() { order.push(i.to_u32()) }
     for index in shuffled(order, mut r) {
         let old = kept[index.to_u64()]
-        let changed = change_block(rules, land, middle, old, mut finds)
+        // As in vanilla, a block that the change would leave out stays, and doesn't count.
+        let changed = process_block(change, land, mut r, middle, old, 0, mut finds) ?? continue
         if changed.state == old.state && changed.holds == old.holds { continue }
         kept[index.to_u64()] = changed
         left -= 1
@@ -230,7 +273,10 @@ priv fn read_processors(data: WorldgenData, json: std.json.Cursor) -> Option<Vec
     let items = if json.kind()? == .Array { json } else { json.field("processors")? }
     let all: Vec<Processor> = []
     while items.next_elem()? is .Some(item) {
+        if local_name(item.field("processor_type")?.as_str()?) == "nop" { continue }
         let .Some(processor) = read_processor(item)? else { return .None }
+        // Moving blocks one by one is of no use to anybody.
+        if processor is .Capped { change, .. } && change.any({ p => p is .Fall { .. } }) { return .None }
         all.push(processor)
     }
     .Some(all)
@@ -248,14 +294,29 @@ priv fn read_processor(json: std.json.Cursor) -> Option<Processor> fails { std.j
             .Some(.Rules { rules })
         }
         "capped" => {
+            let limit = read_int_provider(json.field("limit")?)?
             let delegate = json.field("delegate")?
-            if local_name(delegate.field("processor_type")?.as_str()?) != "rule" { return .None }
-            let .Some(rules) = read_rules(delegate)? else { return .None }
-            .Some(.Capped { rules, limit: read_int_provider(json.field("limit")?)? })
+            if local_name(delegate.field("processor_type")?.as_str()?) == "nop" { return .Some(.Capped { change: [], limit }) }
+            let .Some(change) = read_processor(delegate)? else { return .None }
+            // One inside another does nothing in vanilla either: it works on whole buildings, not on blocks.
+            if change is .Capped { .. } { return .Some(.Capped { change: [], limit }) }
+            .Some(.Capped { change: [change], limit })
         }
         "block_age" => .Some(.Age { mossiness: json_f32(json.field("mossiness")?)? })
         "lava_submerged_block" => .Some(.KeepLava)
         "blackstone_replace" => .Some(.Blackstone)
+        "jigsaw_replacement" => .Some(.Joints)
+        "block_ignore" => {
+            let blocks = StateSet {}
+            let list = json.field("blocks")?
+            while list.next_elem()? is .Some(item) { blocks.add_block(gamedata.block_of(world.BlockState { id: read_state(item)? })) }
+            .Some(.Omit { blocks })
+        }
+        "gravity" => {
+            let offset = if json.opt_field("offset")? is .Some(x) { json_i32(x)? } else { 0 }
+            let ground: HeightKind = if json.opt_field("heightmap")? is .Some(x) { read_height_kind(x)? } else { .Before { map: .WorldSurface } }
+            .Some(.Fall { ground, offset })
+        }
         _ => .None
     }
 }
@@ -269,28 +330,46 @@ priv fn read_rules(json: std.json.Cursor) -> Option<Vec<ProcessorRule>> fails { 
         if item.opt_field("position_predicate")? is .Some(chance) {
             match local_name(chance.field("predicate_type")?.as_str()?) {
                 "always_true" => {}
-                "axis_aligned_linear_pos" => distance = read_distance_chance(chance)?
+                "axis_aligned_linear_pos" => distance = read_distance_chance(chance, false)?
+                "linear_pos" => distance = read_distance_chance(chance, true)?
                 _ => return .None
             }
         }
         let input = read_block_test(item.field("input_predicate")?)?
         let location = read_block_test(item.field("location_predicate")?)?
-        let loot: Option<str> = if item.opt_field("block_entity_modifier")? is .Some(change) {
-            if local_name(change.field("type")?.as_str()?) != "append_loot" { return .None }
-            let table = change.field("loot_table")?.as_str()?
-            .Some(if table.contains(":") { table.clone() } else { "minecraft:$table" })
-        } else { .None }
-        rules.push(ProcessorRule { input, location, distance, output: read_state(item.field("output_state")?)?, loot })
+        let contents: ContentsChange = .Keep
+        if item.opt_field("block_entity_modifier")? is .Some(change) { contents = read_contents_change(change)? ?? { return .None } }
+        rules.push(ProcessorRule { input, location, distance, output: read_state(item.field("output_state")?)?, contents })
     }
     .Some(rules)
 }
 
-priv fn read_distance_chance(json: std.json.Cursor) -> Option<DistanceChance> fails { std.json.Bad, DataError } {
-    let axis: world.Axis = match json.str_or("axis", "y")? {
-        "x" => .X
-        "y" => .Y
-        "z" => .Z
-        _ => fail unsupported("unknown axis")
+priv fn read_contents_change(json: std.json.Cursor) -> Option<ContentsChange> fails { std.json.Bad, DataError } {
+    match local_name(json.field("type")?.as_str()?) {
+        "passthrough" => .Some(.Keep)
+        "clear" => .Some(.Clear)
+        "append_static" => {
+            let .Compound(data) = nbt.Tag.from_json(std.json.Value.parse_bytes(json.field("data")?.raw()?)?) else {
+                fail unsupported("the data for a block is not an object")
+            }
+            .Some(.Add { data })
+        }
+        "append_loot" => {
+            let table = json.field("loot_table")?.as_str()?
+            .Some(.Loot { table: if table.contains(":") { table.clone() } else { "minecraft:$table" } })
+        }
+        _ => .None
+    }
+}
+
+priv fn read_distance_chance(json: std.json.Cursor, all_axes: bool) -> Option<DistanceChance> fails { std.json.Bad, DataError } {
+    let axis: Option<world.Axis> = if all_axes { .None } else {
+        match json.str_or("axis", "y")? {
+            "x" => .Some(.X)
+            "y" => .Some(.Y)
+            "z" => .Some(.Z)
+            _ => fail unsupported("unknown axis")
+        }
     }
     let nearest = if json.opt_field("min_dist")? is .Some(x) { json_i32(x)? } else { 0 }
     let farthest = if json.opt_field("max_dist")? is .Some(x) { json_i32(x)? } else { 0 }

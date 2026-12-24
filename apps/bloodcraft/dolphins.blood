@@ -1,0 +1,649 @@
+/// Dolphins: how they swim, breathe and leap, play with what floats around, race boats, speed up swimmers, and lead
+/// whoever fed them to a wreck or a ruin.
+namespace bloodcraft
+
+/// What a dolphin keeps between ticks.
+@derive(Copy)
+pub struct Fins {
+    /// Somebody gave it a fish, and it has not led them anywhere yet.
+    pub fed: bool
+    /// Ticks until its skin is dry. Then it is hurt.
+    pub moisture: i32
+    /// What it is about.
+    errand: Pastime
+    /// Where it leads people.
+    treasure: Option<world.BlockPos>
+    /// The player whom it swims with, races or watches.
+    friend: Option<u32>
+    /// It swims ahead of the boat that it follows, rather than up to it.
+    leads: bool
+    /// Clients heard it leap. In vanilla they hear that once.
+    has_leapt: bool
+    /// It leaves things alone until then.
+    bored_until: u64
+    /// Looks until it bites again, and for which it still watches someone.
+    bite_wait: u32
+    watch_left: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum Pastime { Nothing, Breathes, Guides, Escorts, Roams, Leaps, Fights, Fetches, Races, Flees }
+
+/// The errands by how urgent they are. Lower numbers come first, as in vanilla.
+priv const ERRANDS: [(Pastime, u32); 9] = [
+    (.Breathes, 0), (.Guides, 1), (.Escorts, 2), (.Roams, 4), (.Leaps, 5), (.Fights, 6), (.Fetches, 7), (.Races, 8), (.Flees, 9),
+]
+priv const NO_HURRY: u32 = 100
+
+/// Ticks for which it holds its breath and its skin stays moist.
+priv const DOLPHIN_AIR: i32 = 4800
+priv const MOIST_FOR: i32 = 2400
+/// With less air than this it goes up, and does not set out to lead anyone.
+priv const RISES_AT: i32 = 140
+priv const GUIDES_WITH: i32 = 100
+/// How far above it looks for air.
+priv const AIR_WITHIN: i32 = 8
+/// How much of its speed it has under water, and how fast it turns to the side and up or down.
+priv const FIN_POWER: f64 = 0.02
+priv const VEERS_BY: f32 = 10.0
+priv const TILTS_BY: f32 = 5.0
+priv const STEEPEST: f32 = 85.0
+/// The leap out of the water: where the water has to be free, in steps ahead, and the push.
+priv const RUNWAY: [i32; 6] = [0, 1, 4, 5, 6, 7]
+priv const LEAPS_AHEAD: f64 = 0.6
+priv const LEAPS_UP: f64 = 0.7
+/// How far vanilla looks for treasure, in distances between structures of a kind.
+priv const TREASURE_REACH: i32 = 50
+/// It is there within so many blocks, and picks its next stop when the last one is this near.
+priv const IS_THERE: f64 = 4.0
+priv const PLANS_AHEAD: f64 = 12.0
+/// From how far away it joins a swimmer, how near it stays, and how far away it loses them.
+priv const ESCORTS_WITHIN: f64 = 10.0
+priv const SWIMS_WITHIN: f64 = 2.5
+priv const LOSES_SWIMMER: f64 = 16.0
+priv const GRACE_LASTS: i32 = 100
+priv const PLAYS_WITHIN: f64 = 8.0
+priv const RACES_WITHIN: f64 = 5.0
+priv const SHUNS_GUARDIANS: f64 = 8.0
+priv const WATCHES_WITHIN: f64 = 6.0
+priv const BITES_EVERY: u32 = 10
+
+pub fn Fins.new() -> Fins {
+    Fins {
+        fed: false
+        moisture: MOIST_FOR
+        errand: .Nothing
+        treasure: .None
+        friend: .None
+        leads: false
+        has_leapt: false
+        bored_until: 0
+        bite_wait: 0
+        watch_left: 0
+    }
+}
+
+pub fn Fins.data(fins: Fins) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .Bool(fins.fed) },
+        protocol.EntityData { index: 19, value: .Int(std.num.max(fins.moisture, 0).to_u32()) },
+    ]
+}
+
+pub fn Fins.add_fields(fins: Fins, mut out: nbt.Compound) {
+    out.insert("GotFish", nbt.Tag.from_bool(fins.fed))
+    out.insert("Moistness", .Int(fins.moisture))
+}
+
+/// Reads what `Fins.add_fields` wrote, and the breath, which lasts longer than that of other animals.
+pub fn Mob.restore_dolphin(mut mob: Mob, saved: nbt.Compound) {
+    let moisture = saved_number(saved, "Moistness", -1.0e6, MOIST_FOR.to_f64()) ?? MOIST_FOR.to_f64()
+    mob.fins = Fins { fed: saved.get_bool("GotFish") ?? false, moisture: moisture.to_i32(), ..Fins.new() }
+    mob.life.air = (saved_number(saved, "Air", -20.0, DOLPHIN_AIR.to_f64()) ?? DOLPHIN_AIR.to_f64()).to_i32()
+}
+
+pub fn is_dolphin(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.DOLPHIN }
+
+/// Prepares a new one.
+pub fn Mob.raise_dolphin(mut mob: Mob) {
+    mob.gear.takes = true
+    mob.life.air = DOLPHIN_AIR
+}
+
+/// Holds its breath, or catches it all at once. Answers whether it is drowning.
+pub fn Game.hold_breath(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let breath = game.entities.mobs[me.slot].effects.breath()
+    if depth.eyes_in_water && breath is .Rests { return false }
+    if !depth.eyes_in_water || breath is .Returns || game.entities.mobs[me.slot].is_still {
+        game.entities.mobs[me.slot].life.air = DOLPHIN_AIR
+        return false
+    }
+    game.entities.mobs[me.slot].life.breathe(true)
+}
+
+/// Its skin dries on land, unless it rains.
+pub fn Game.tick_dolphin(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.entities.mobs[me.slot].is_still { return }
+    if depth.water > 0.0 || game.is_rained_on(game.entities.list[me.at].body) {
+        game.entities.mobs[me.slot].fins.moisture = MOIST_FOR
+        return
+    }
+    let moisture = game.entities.mobs[me.slot].fins.moisture - 1
+    game.entities.mobs[me.slot].fins.moisture = moisture
+    if moisture <= 0 { let _ = game.hurt_mob(me, Damage { kind: gamedata.damage.DRY_OUT, amount: 1.0 }) }
+}
+
+/// A click with a fish. Young ones grow, and others show the way. Answers whether it ate.
+pub fn Game.feed_dolphin(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    if !gamedata.item_tag.FISHES.contains(held.item.id) { return false }
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_DOLPHIN_EAT))
+    if game.entities.mobs[me.slot].youth > 0 { return game.feed(who, me, hand) }
+    game.entities.mobs[me.slot].fins.fed = true
+    game.take_held(who, hand)
+    true
+}
+
+/// Takes something that floats by into its mouth.
+pub fn Game.snap_up(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].gear.takes || !game.rules.on(.MobGriefing) { return }
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) { return }
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: 1.0, y: 0.0, z: 1.0 })
+    for at in game.entities.touching(around) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay > 0 { continue }
+        let stack = item.stack.clone()
+        let count = stack.count
+        game.entities.mobs[me.slot].gear.keep(.Mainhand)
+        game.put_on_mob(me, .Mainhand, .Some(stack))
+        game.take_from_ground(me, at, count)
+        return
+    }
+}
+
+/// Lets go of what it has in its mouth, ahead of it. Answers whether there was anything.
+priv fn Game.let_go(mut game: Game, me: Me) -> bool {
+    let held = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    let .Some(stack) = move held else { return false }
+    game.put_on_mob(me, .Mainhand, .None)
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let ahead = physics.scale(look_along(rotation), 0.3)
+    let aside = game.entities.random.range_f64(0.0, std.f64.TAU)
+    let spread = game.entities.random.range_f64(0.0, 0.02)
+    let velocity = world.Vec3 { x: ahead.x + aside.cos() * spread, y: ahead.y * 1.5, z: ahead.z + aside.sin() * spread }
+    let mouth = world.Vec3 { y: body.position.y + game.entities.list[me.at].eye_height() - 0.3, ..body.position }
+    let _ = game.drop_item(mouth, velocity, stack, 40)
+    true
+}
+
+/// A tick of getting about.
+pub fn Game.cruise(mut game: Game, me: Me, depth: physics.Depth) {
+    let boost: f64 = if game.looks_now(me) {
+        game.choose_foe(me)
+        game.choose_errand(me, depth)
+        game.go_about(me, depth)
+    } else {
+        0.0
+    }
+    if depth.water > 0.0 { game.swim_on(me, boost) } else { game.beach(me, depth) }
+}
+
+/// Swims to where it wants to be, or lets itself drift. `boost` is what it adds for this tick.
+priv fn Game.swim_on(mut game: Game, me: Me, boost: f64) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let pace = game.entities.mobs[me.slot].gait.speed_of_wish()
+    if game.entities.mobs[me.slot].gait.next_stop(body) is .Some(place) {
+        let way = physics.subtract(place, body.position)
+        let climb = -(way.y.atan2((way.x * way.x + way.z * way.z).sqrt()) * 180.0 / std.f64.PI).to_f32()
+        rotation = world.Rotation {
+            yaw: turned_towards(rotation.yaw, yaw_of(way), VEERS_BY)
+            pitch: turned_towards(rotation.pitch, std.f32.clamp(climb, -STEEPEST, STEEPEST), TILTS_BY)
+        }
+        let speed = pace * game.mob_attribute(me, gamedata.attribute.MOVEMENT_SPEED, game.traits(me).speed)
+        body.velocity = physics.add(body.velocity, physics.scale(look_along(rotation), speed * FIN_POWER))
+    } else if !(game.entities.mobs[me.slot].fins.errand is .Leaps) {
+        rotation.pitch = turned_towards(rotation.pitch, 0.0, TILTS_BY)
+    }
+    if boost > 0.0 && game.entities.mobs[me.slot].gait.is_under_way() {
+        // Vanilla moves it twice.
+        body.velocity = physics.add(body.velocity, physics.scale(look_along(rotation), boost))
+        game.move_body(me.at, mut body)
+    }
+    body.velocity.y += 0.005
+    game.move_body(me.at, mut body)
+    body.velocity = physics.scale(body.velocity, 0.9)
+    if game.entities.mobs[me.slot].target is .None { body.velocity.y -= 0.005 }
+    game.entities.list[me.at].body = body
+    game.entities.list[me.at].rotation = rotation
+    game.entities.list[me.at].head_yaw = rotation.yaw
+}
+
+/// Flies through the air, or throws itself about on land.
+priv fn Game.beach(mut game: Game, me: Me, depth: physics.Depth) {
+    game.entities.mobs[me.slot].legs.rest()
+    let body = game.entities.list[me.at].body
+    if body.on_ground && !game.is_rained_on(body) {
+        let throw = world.Vec3 {
+            x: game.entities.random.range_f64(-0.2, 0.2), y: 0.5, z: game.entities.random.range_f64(-0.2, 0.2)
+        }
+        game.entities.list[me.at].body.velocity = physics.add(body.velocity, throw)
+        game.entities.list[me.at].body.on_ground = false
+        game.entities.list[me.at].rotation.yaw = wrapped(game.entities.random.unit_f32() * 360.0)
+        game.entities.list[me.at].needs_sync = true
+    }
+    game.walk(me, depth)
+    game.entities.list[me.at].head_yaw = game.entities.list[me.at].rotation.yaw
+}
+
+/// Turns grown ones against whoever hurt them or one of their school, except guardians.
+priv fn Game.choose_foe(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].target is .Some(_) && !game.stays_angry(me) { game.end_quarrel(me) }
+    if game.entities.mobs[me.slot].youth > 0 {
+        game.end_quarrel(me)
+        return
+    }
+    let .Some((id, _)) = game.entities.mobs[me.slot].hurt_by else { return }
+    if game.kind_of(id) is .Some(kind) && is_guardian(kind) { return }
+    if game.takes_offense(me) { game.call_for_help(me, id) }
+}
+
+priv fn urgency_of(errand: Pastime) -> u32 {
+    for (each, rank) in ERRANDS { if each == errand { return rank } }
+    NO_HURRY
+}
+
+/// Ends what it is about if that is done, and takes up something more urgent if there is any.
+priv fn Game.choose_errand(mut game: Game, me: Me, depth: physics.Depth) {
+    let now = game.entities.mobs[me.slot].fins.errand
+    if !(now is .Nothing) && !game.goes_on_with(me, now, depth) {
+        game.finish_errand(me, now)
+        now = .Nothing
+    }
+    if !(now is .Breathes | .Guides | .Leaps) {
+        for (next, rank) in ERRANDS {
+            if rank >= urgency_of(now) { break }
+            if !game.may_take_up(me, next, depth) { continue }
+            game.finish_errand(me, now)
+            game.take_up(me, next)
+            break
+        }
+    }
+    // Whatever it is about, it soon lets go of what it picked up.
+    let _ = game.let_go(me)
+}
+
+priv fn Game.may_take_up(mut game: Game, me: Me, errand: Pastime, depth: physics.Depth) -> bool {
+    let air = game.entities.mobs[me.slot].life.air
+    let position = game.entities.list[me.at].body.position
+    match errand {
+        .Nothing => false,
+        .Breathes => air < RISES_AT,
+        .Guides => game.entities.mobs[me.slot].fins.fed && air >= GUIDES_WITH && game.knows_the_way(me),
+        .Escorts => {
+            let .Some(who) = game.nearest_player(position, ESCORTS_WITHIN) else { return false }
+            let id = game.players[who].entity
+            if !game.is_swimming(who) || game.entities.mobs[me.slot].target == .Some(id) { return false }
+            game.entities.mobs[me.slot].fins.friend = .Some(id)
+            true
+        }
+        .Roams => {
+            if game.entities.mobs[me.slot].idle >= TOO_IDLE || game.entities.random.below(5) != 0 { return false }
+            let place = game.water_place(me, .None)
+            game.swim_to(me, place, .Whim, 1.0)
+            place is .Some(_)
+        }
+        .Leaps => depth.water > 0.0 && game.entities.random.below(5) == 0 && game.has_runway(me),
+        .Fights => game.entities.mobs[me.slot].target is .Some(_),
+        .Fetches => {
+            if game.entities.mobs[me.slot].fins.bored_until > game.age { return false }
+            let toy = game.toy_near(me)
+            game.swim_to(me, toy, .Whim, 1.2)
+            toy is .Some(_)
+        }
+        .Races => {
+            let racer = game.racer_near(me)
+            if racer is .Some(_) { game.entities.mobs[me.slot].fins.friend = racer }
+            racer is .Some(_)
+        }
+        .Flees => {
+            let danger = game.guardian_near(me)
+            if danger is .None { return false }
+            let place = game.water_place(me, danger)
+            game.swim_to(me, place, .Fear, 1.0)
+            place is .Some(_)
+        }
+    }
+}
+
+priv fn Game.take_up(mut game: Game, me: Me, errand: Pastime) {
+    game.entities.mobs[me.slot].fins.errand = errand
+    match errand {
+        .Breathes | .Guides => game.entities.mobs[me.slot].gait.rest(),
+        .Escorts => game.lend_grace(me),
+        .Leaps => {
+            let ahead = world.Face.from_yaw(game.entities.list[me.at].rotation.yaw)
+            let push = world.Vec3 { x: ahead.dx().to_f64() * LEAPS_AHEAD, y: LEAPS_UP, z: ahead.dz().to_f64() * LEAPS_AHEAD }
+            game.entities.mobs[me.slot].gait.rest()
+            game.entities.list[me.at].body.velocity = physics.add(game.entities.list[me.at].body.velocity, push)
+        }
+        .Fights => game.entities.mobs[me.slot].fins.bite_wait = 0,
+        .Fetches => game.mob_sound(me, .Some(gamedata.sound.ENTITY_DOLPHIN_PLAY)),
+        .Races => game.entities.mobs[me.slot].fins.leads = false,
+        .Nothing | .Roams | .Flees => (),
+    }
+    if errand is .Guides { game.show_joy(me) }
+}
+
+priv fn Game.goes_on_with(mut game: Game, me: Me, errand: Pastime, depth: physics.Depth) -> bool {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let friend = game.entities.mobs[me.slot].fins.friend
+    match errand {
+        .Nothing => false,
+        .Breathes => game.entities.mobs[me.slot].life.air < RISES_AT,
+        .Guides => {
+            let .Some(there) = game.entities.mobs[me.slot].fins.treasure else { return false }
+            !is_above(there, body.position) && game.entities.mobs[me.slot].life.air >= GUIDES_WITH
+        }
+        .Escorts => {
+            let .Some(id) = friend else { return false }
+            let .Some(who) = game.find_player(id) else { return false }
+            game.is_swimming(who) && game.gap(me, id) is .Some(gap) && gap < LOSES_SWIMMER * LOSES_SWIMMER
+        }
+        .Roams | .Flees => game.entities.mobs[me.slot].gait.is_under_way(),
+        .Leaps => {
+            let is_level = body.velocity.y * body.velocity.y < 0.03 && rotation.pitch != 0.0 && rotation.pitch.abs() < 10.0
+            !body.on_ground && !(is_level && depth.water > 0.0)
+        }
+        .Fights => game.entities.mobs[me.slot].target is .Some(_),
+        .Fetches => game.toy_near(me) is .Some(_),
+        .Races => friend is .Some(id) && game.is_racing(id),
+    }
+}
+
+priv fn Game.finish_errand(mut game: Game, me: Me, errand: Pastime) {
+    game.entities.mobs[me.slot].fins.errand = .Nothing
+    match errand {
+        .Guides => {
+            let there = game.entities.mobs[me.slot].fins.treasure
+            let is_done = match there {
+                .Some(place) => is_above(place, game.entities.list[me.at].body.position),
+                .None => true,
+            }
+            // It goes on after a breath.
+            if is_done { game.forget_fish(me) }
+        }
+        .Escorts => game.entities.mobs[me.slot].gait.rest(),
+        .Leaps => game.entities.list[me.at].rotation.pitch = 0.0,
+        .Fetches => {
+            if game.let_go(me) { game.entities.mobs[me.slot].fins.bored_until = game.age + game.entities.random.below(100) }
+        }
+        .Nothing | .Breathes | .Roams | .Fights | .Races | .Flees => (),
+    }
+}
+
+/// Goes on with its errand. Answers how much faster than usual it swims in this tick.
+priv fn Game.go_about(mut game: Game, me: Me, depth: physics.Depth) -> f64 {
+    let Entity { body, .. } = game.entities.list[me.at]
+    match game.entities.mobs[me.slot].fins.errand {
+        .Breathes => {
+            game.swim_to(me, .Some(game.air_above(me)), .Whim, 1.0)
+            return 0.02
+        }
+        .Guides => game.show_the_way(me),
+        .Escorts => {
+            let being = game.friend_of(me) ?? return 0.0
+            if physics.distance_squared(being.position, body.position) < SWIMS_WITHIN * SWIMS_WITHIN {
+                game.entities.mobs[me.slot].gait.rest()
+            } else {
+                game.swim_to(me, .Some(being.position), .Whim, 4.0)
+            }
+            if game.entities.random.below(6) == 0 { game.lend_grace(me) }
+        }
+        .Leaps => {
+            if depth.water > 0.0 && !game.entities.mobs[me.slot].fins.has_leapt {
+                game.entities.mobs[me.slot].fins.has_leapt = true
+                game.mob_sound(me, .Some(gamedata.sound.ENTITY_DOLPHIN_JUMP))
+            }
+            let way = body.velocity
+            let pitch = game.entities.list[me.at].rotation.pitch
+            if way.y * way.y < 0.03 && pitch != 0.0 {
+                game.entities.list[me.at].rotation.pitch = pitch * 0.8
+            } else if physics.length_squared(way) > physics.EPSILON {
+                let dive = (-way.y).atan2((way.x * way.x + way.z * way.z).sqrt()) * 180.0 / std.f64.PI
+                game.entities.list[me.at].rotation.pitch = dive.to_f32()
+            }
+        }
+        .Fights => game.snap_at(me),
+        .Fetches => game.swim_to(me, game.toy_near(me), .Whim, 1.2),
+        .Races => return game.race(me),
+        .Nothing => game.watch_players(me),
+        .Roams | .Flees => (),
+    }
+    0.0
+}
+
+/// Now and then turns to a player who is near.
+priv fn Game.watch_players(mut game: Game, me: Me) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let left = game.entities.mobs[me.slot].fins.watch_left
+    if left == 0 {
+        if game.entities.random.below(50) != 0 { return }
+        let .Some(who) = game.nearest_player(body.position, WATCHES_WITHIN) else { return }
+        game.entities.mobs[me.slot].fins.friend = .Some(game.players[who].entity)
+        game.entities.mobs[me.slot].fins.watch_left = 20 + game.entities.random.below(20).to_u32()
+        return
+    }
+    game.entities.mobs[me.slot].fins.watch_left = left - 1
+    let .Some(being) = game.friend_of(me) else { return }
+    let way = physics.subtract(being.eyes, body.position)
+    game.entities.list[me.at].rotation.yaw = turned_towards(rotation.yaw, yaw_of(way), VEERS_BY)
+}
+
+priv fn Game.friend_of(game: Game, me: Me) -> Option<Being> {
+    game.being(game.entities.mobs[me.slot].fins.friend?)
+}
+
+/// Whether a player swims, rather than stands or treads water.
+priv fn Game.is_swimming(game: Game, who: u64) -> bool {
+    let player = game.players[who]
+    player.is_present() && player.posture.sprinting && player.vehicle is .None
+        && player.body().depth(game.chunks, player.eye_height()).eyes_in_water
+}
+
+/// Lets the player whom it swims with swim faster.
+priv fn Game.lend_grace(mut game: Game, me: Me) {
+    let .Some(id) = game.entities.mobs[me.slot].fins.friend else { return }
+    let .Some(who) = game.find_player(id) else { return }
+    let grace = items.Effect { id: gamedata.effect.DOLPHINS_GRACE, amplifier: 0, ticks: GRACE_LASTS }
+    let _ = game.add_effect(.Player(who), grace)
+}
+
+/// The nearest place above with air in it, or one as far up as it looks.
+priv fn Game.air_above(game: Game, me: Me) -> world.Vec3 {
+    let position = game.entities.list[me.at].body.position
+    let feet = position.block()
+    for up in 0..AIR_WITHIN + 1 {
+        for (x, z) in AROUND_IT {
+            let pos = world.BlockPos { x: feet.x + x, y: feet.y + up, z: feet.z + z }
+            let state = game.chunks.block(pos) ?? continue
+            if state.is_air() || gamedata.block_of(state) == gamedata.block.BUBBLE_COLUMN {
+                return in_block(pos, 0.5, 1.0, 0.5)
+            }
+        }
+    }
+    world.Vec3 { y: position.y + AIR_WITHIN.to_f64(), ..position }
+}
+
+priv const AROUND_IT: [(i32, i32); 9] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+
+/// Whether it swims at the surface, with room ahead to leap and to dive again.
+priv fn Game.has_runway(game: Game, me: Me) -> bool {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let feet = body.position.block()
+    let ahead = world.Face.from_yaw(rotation.yaw)
+    for step in RUNWAY {
+        let pos = world.BlockPos { x: feet.x + ahead.dx() * step, y: feet.y, z: feet.z + ahead.dz() * step }
+        if !(physics.fluid_at(game.chunks, pos) is .Some(fluid) && !fluid.is_lava) { return false }
+        let state = game.chunks.block(pos) ?? return false
+        if gamedata.block_tag.BLOCKS_DOLPHIN_JUMP.contains(gamedata.block_of(state).id) { return false }
+        for up in 1..3i32 {
+            if !(game.chunks.block(world.BlockPos { y: pos.y + up, ..pos }) is .Some(above) && above.is_air()) { return false }
+        }
+    }
+    true
+}
+
+/// Swims up to its target and bites.
+priv fn Game.snap_at(mut game: Game, me: Me) {
+    let target = game.entities.mobs[me.slot].target ?? return
+    let being = game.being(target) ?? return
+    game.swim_to(me, .Some(being.position), .Whim, 1.2)
+    let wait = std.u32.saturating_sub(game.entities.mobs[me.slot].fins.bite_wait, 1)
+    game.entities.mobs[me.slot].fins.bite_wait = wait
+    if wait > 0 || !game.sees_being(me, being) || !game.can_strike(me, being) { return }
+    game.entities.mobs[me.slot].fins.bite_wait = BITES_EVERY
+    game.strike(me, target)
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_DOLPHIN_ATTACK))
+}
+
+/// Where something floats that it can play with.
+priv fn Game.toy_near(game: Game, me: Me) -> Option<world.Vec3> {
+    let around = world.Vec3 { x: PLAYS_WITHIN, y: PLAYS_WITHIN, z: PLAYS_WITHIN }
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        let Entity { gone, body, .. } = game.entities.list[at]
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if gone || item.pickup_delay > 0 || body.depth(game.chunks, 0.0).water == 0.0 { continue }
+        return .Some(body.position)
+    }
+    .None
+}
+
+priv fn Game.guardian_near(game: Game, me: Me) -> Option<world.Vec3> {
+    let around = world.Vec3 { x: SHUNS_GUARDIANS, y: 3.0, z: SHUNS_GUARDIANS }
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        let Entity { id, kind, body, .. } = game.entities.list[at]
+        if is_guardian(kind) && game.being(id) is .Some(being) && game.sees_being(me, being) { return .Some(body.position) }
+    }
+    .None
+}
+
+/// Whoever steers a boat that moves, close by.
+priv fn Game.racer_near(game: Game, me: Me) -> Option<u32> {
+    let around = world.Vec3 { x: RACES_WITHIN, y: RACES_WITHIN, z: RACES_WITHIN }
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        if !(game.entities.list[at].what is .Boat(_)) { continue }
+        let who = game.driver_of(at) ?? continue
+        let id = game.players[who].entity
+        if game.is_racing(id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn Game.is_racing(game: Game, id: u32) -> bool {
+    let .Some(who) = game.find_player(id) else { return false }
+    let moved = game.stride_of(who)
+    game.players[who].vehicle is .Some(_) && moved.x * moved.x + moved.z * moved.z > 0.00001
+}
+
+/// Swims up behind a boat, then ahead of it until it is too far away.
+priv fn Game.race(mut game: Game, me: Me) -> f64 {
+    let .Some(being) = game.friend_of(me) else { return 0.0 }
+    let .Some(who) = game.find_player(game.entities.mobs[me.slot].fins.friend ?? 0) else { return 0.0 }
+    let far = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    let leads = if game.entities.mobs[me.slot].fins.leads { far <= 144.0 } else { far < 16.0 }
+    game.entities.mobs[me.slot].fins.leads = leads
+    let ahead = if leads {
+        physics.scale(physics.normalize(world.Vec3 { y: 0.0, ..game.stride_of(who) }), 10.0)
+    } else {
+        physics.scale(look_along(world.Rotation { yaw: game.players[who].rotation.yaw, pitch: 0.0 }), -1.0)
+    }
+    let place = physics.add(being.position, ahead)
+    game.swim_to(me, .Some(world.Vec3 { y: place.y - 1.0, ..place }), .Whim, 1.0)
+    if leads { 0.01 } else { 0.015 }
+}
+
+/// Whether it is over a place, or below it.
+priv fn is_above(place: world.BlockPos, position: world.Vec3) -> bool {
+    let way = physics.subtract(in_block(world.BlockPos { y: position.block().y, ..place }, 0.5, 0.5, 0.5), position)
+    physics.length_squared(way) < IS_THERE * IS_THERE
+}
+
+/// Whether it knows where a wreck or a ruin is. Otherwise a worker looks for one, for one dolphin at a time.
+priv fn Game.knows_the_way(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].fins.treasure is .Some(_) { return true }
+    if game.searches.dolphin is .Some(_) { return false }
+    let names = game.structures.under("minecraft:dolphin_located")
+    if names.is_empty() {
+        game.forget_fish(me)
+        return false
+    }
+    let id = game.entities.list[me.at].id
+    game.searches.dolphin = .Some(id)
+    let search = Search {
+        seeker: .Dolphin { id, dimension: game.here }
+        wanted: .Structures { names, steps: TREASURE_REACH }
+        origin: game.entities.list[me.at].body.position.block()
+    }
+    game.work.push(ChunkOrder { dimension: game.here, job: .Search { search } })
+    false
+}
+
+/// Tells a dolphin what a worker found for it.
+pub fn Game.finish_dolphin_search(mut game: Game, id: u32, dimension: world.Dimension, found: Option<world.BlockPos>) {
+    game.searches.dolphin = .None
+    let back = game.here
+    game.enter(dimension)
+    if game.mob_of(id) is .Some(me) {
+        if found is .Some(_) { game.entities.mobs[me.slot].fins.treasure = found } else { game.forget_fish(me) }
+    }
+    game.enter(back)
+}
+
+priv fn Game.forget_fish(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].fins.fed = false
+    game.entities.mobs[me.slot].fins.treasure = .None
+}
+
+/// Swims towards the treasure in stretches.
+priv fn Game.show_the_way(mut game: Game, me: Me) {
+    let treasure = game.entities.mobs[me.slot].fins.treasure ?? return
+    let position = game.entities.list[me.at].body.position
+    if game.entities.mobs[me.slot].gait.heads_for() is .Some(stop)
+        && physics.distance_squared(stop, position) >= PLANS_AHEAD * PLANS_AHEAD { return }
+    let there = in_block(treasure, 0.5, 0.5, 0.5)
+    let next = game.water_towards(me, there, 16.0, 1.0, std.f64.PI / 8.0)
+    if next is .None { next = game.water_towards(me, there, 8.0, 5.0, std.f64.PI / 2.0) }
+    if next is .None {
+        // It is stuck, and gives up.
+        game.forget_fish(me)
+        return
+    }
+    game.swim_to(me, next, .Whim, 1.3)
+    if game.entities.random.below(40) == 0 { game.show_joy(me) }
+}
+
+/// A place in the water in about the direction of another, which it can reach in a straight line.
+priv fn Game.water_towards(mut game: Game, me: Me, there: world.Vec3, reach: f64, climb: f64, spread: f64) -> Option<world.Vec3> {
+    let position = game.entities.list[me.at].body.position
+    let way = physics.subtract(there, position)
+    let course = way.z.atan2(way.x)
+    for _ in 0..10 {
+        let angle = course + game.entities.random.range_f64(-spread, spread)
+        let far = (game.entities.random.unit() * 2.0).sqrt() * reach
+        let (x, z) = (angle.cos() * far, angle.sin() * far)
+        if x.abs() > reach || z.abs() > reach { continue }
+        let pos = physics.add(position, world.Vec3 { x, y: game.entities.random.range_f64(-climb, climb), z }).block()
+        if !(physics.fluid_at(game.chunks, pos) is .Some(fluid) && !fluid.is_lava) { continue }
+        let place = in_block(pos, 0.5, 0.0, 0.5)
+        if physics.is_clear(game.chunks, position, place) { return .Some(place) }
+    }
+    .None
+}
+
+priv fn Game.show_joy(mut game: Game, me: Me) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .DolphinPleased)
+    game.send_to_watchers(id, packets)
+}
