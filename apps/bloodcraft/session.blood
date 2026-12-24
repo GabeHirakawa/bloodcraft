@@ -31,6 +31,8 @@ priv enum Phase {
     /// The client may enter and has yet to acknowledge that.
     Admitted
     Configuration
+    /// The client has yet to say what became of the resource pack. The player decides, so it can take long.
+    ChoosingPack
     /// The client has everything it needs and has yet to say so.
     Configured
     Play
@@ -58,6 +60,8 @@ pub struct Session {
     priv profile: Option<protocol.Profile>
     priv settings: Option<protocol.ClientSettings>
     priv joined: bool
+    /// What the client has yet to answer to show that it is there.
+    priv beat: Option<u64>
     /// How the client broke the protocol, for whoever debugs it.
     pub fault: Option<protocol.Error>
 }
@@ -95,6 +99,7 @@ pub fn Session.new(move secrets: Secrets, address: str = "") -> Session {
         profile: .None
         settings: .None
         joined: false
+        beat: .None
         fault: .None
     }
 }
@@ -143,7 +148,7 @@ pub fn Session.seal(mut session: Session, wire: [u8], mut outbox: std.bytes.Byte
 pub fn Session.refuse(mut session: Session, reason: protocol.Text) {
     match session.phase {
         .Login | .Exchanging | .Verifying | .Encrypting | .Admitted => session.out.login_disconnect(reason),
-        .Configuration | .Configured => session.out.configuration_disconnect(reason),
+        .Configuration | .ChoosingPack | .Configured => session.out.configuration_disconnect(reason),
         .Play => session.out.disconnect(reason),
         .Handshake | .Status | .Closed => (),
     }
@@ -162,7 +167,7 @@ priv fn Session.read_packets(
             .Login | .Exchanging | .Verifying | .Encrypting | .Admitted => {
                 session.on_login(protocol.decode_login(session.packet)?, lobby, mut events)?
             }
-            .Configuration | .Configured => {
+            .Configuration | .ChoosingPack | .Configured => {
                 session.on_configuration(protocol.decode_configuration(session.packet)?, lobby, mut events)?
             }
             .Play => events.push(.Packet(protocol.decode_play(session.packet)?)),
@@ -225,6 +230,7 @@ priv fn Session.on_login(
             session.out.enable_compression(lobby.config.compression_threshold)
             session.phase = .Configuration
             session.out.brand("bloodcraft")
+            if !lobby.config.bug_report_link.is_empty() { session.out.link_bug_reports(lobby.config.bug_report_link) }
             session.out.enable_vanilla_features()
             session.out.offer_core_pack()
         }
@@ -296,8 +302,20 @@ priv fn Session.on_configuration(
             } else {
                 session.out.append(lobby.full_data)
             }
-            session.out.finish_configuration()
-            session.phase = .Configured
+            if lobby.config.pack is .Some(pack) {
+                session.out.offer_pack(pack)
+                session.phase = .ChoosingPack
+            } else {
+                session.finish_configuration()
+            }
+        }
+        .ResourcePack(answer) => {
+            if !(session.phase is .ChoosingPack) { fail .BadValue }
+            if answer is .Declined && lobby.config.pack is .Some(pack) && pack.required {
+                session.refuse(protocol.Text.translated("multiplayer.requiredTexturePrompt.disconnect"))
+            } else if answer.is_final() {
+                session.finish_configuration()
+            }
         }
         .Finished => {
             if !(session.phase is .Configured) { fail .BadValue }
@@ -308,8 +326,26 @@ priv fn Session.on_configuration(
             session.frames.set_max_frame(protocol.MAX_FRAME)
             events.push(.Joined { profile, settings })
         }
-        .KeepAlive(_) | .Ignored(_) => (),
+        .KeepAlive(token) => if session.beat == .Some(token) { session.beat = .None }
+        .Ignored(_) => (),
     }
+}
+
+priv fn Session.finish_configuration(mut session: Session) {
+    session.out.finish_configuration()
+    session.phase = .Configured
+}
+
+/// Whether the client waits for its player to decide.
+pub fn Session.is_choosing(session: Session) -> bool { session.phase is .ChoosingPack }
+
+/// Asks a client that takes long whether it is still there. Clients leave too if they hear nothing for half
+/// a minute. False if it did not answer the last time.
+pub fn Session.ask_alive(mut session: Session, token: u64) -> bool {
+    if session.beat is .Some(_) { return false }
+    session.beat = .Some(token)
+    session.out.configuration_keep_alive(token)
+    true
 }
 
 /// Tells a player why they may not join.
