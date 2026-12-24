@@ -1,0 +1,68 @@
+/// The bytes were made with Mojang's own packet classes, and signatures that repeat one byte.
+namespace protocol
+
+priv const TIME: i64 = 1_799_999_000_456
+priv const SEEN: SeenUpdate = SeenUpdate { skipped: 3, places: 1 << 19 | 1, sum: 0x5A }
+/// The time, and -2 as the random number.
+priv const WHEN: str = "000001a3184d0f88fffffffffffffffe"
+
+priv fn plain(byte: u8) -> Vec<u8> { Vec.filled(256, byte) }
+
+priv fn packet(kind: id.PlayServerbound, body: str) -> Vec<u8> {
+    let out: Vec<u8> = [kind.index().to_u8()]
+    out.push_bytes(hex(body))
+    out
+}
+
+test "what a player writes comes with a signature and the messages they saw" {
+    let sevens = "07".repeat(256)
+    let .Chat(signed) = decode_play(packet(.Chat, "026869${WHEN}01${sevens}030100085a"))? else { assert false }
+    assert signed == ChatLine { text: "hi", time: TIME, salt: -2, signature: .Some(plain(7)), seen: SEEN }
+    let .Chat(unsigned) = decode_play(packet(.Chat, "026869${WHEN}00030100085a"))? else { assert false }
+    assert unsigned == ChatLine { signature: .None, ..signed }
+    let .SawChat { count } = decode_play(packet(.ChatAck, "c801"))? else { assert false }
+    assert count == 200
+    // A 21st place, and half a signature.
+    assert play_error(packet(.Chat, "026869${WHEN}00030100105a")) is .Some(.BadValue)
+    assert play_error(packet(.Chat, "026869${WHEN}010707")) is .Some(.Truncated)
+}
+
+test "each message of a command has its own signature" {
+    let eights = "08".repeat(256)
+    let start = "056d65206869000001a3184d0f880000000000000005"
+    let arguments: Vec<SignedArgument> = [SignedArgument { name: "action", signature: plain(8) }]
+    let body = "${start}0106616374696f6e${eights}030100085a"
+    let .SignedCommand(said) = decode_play(packet(.ChatCommandSigned, body))? else { assert false }
+    assert said == SignedCommand { line: "me hi", time: TIME, salt: 5, arguments, seen: SEEN }
+    assert play_error(packet(.ChatCommandSigned, "${start}09")) is .Some(.TooLong { .. })
+}
+
+test "a client shows its key, and others hear of it" {
+    let session = ChatSession { id: std.Uuid { hi: 3, lo: 4 }, expires: TIME, key: [0xAB, 0xCD], signature: [1, 2, 3] }
+    let bytes = "00000000000000030000000000000004000001a3184d0f8802abcd03010203"
+    let .SetChatSession(shown) = decode_play(packet(.ChatSessionUpdate, bytes))? else { assert false }
+    assert shown == session
+    assert play_error(packet(.ChatSessionUpdate, "00000000000000030000000000000004000001a3184d0f888104")) is .Some(.TooLong { .. })
+    let out = Packets.new()
+    out.list_session(std.Uuid { hi: 1, lo: 2 }, session)
+    let kind: Vec<u8> = []
+    kind.push_hex(id.PlayClientbound.PlayerInfoUpdate.index(), 2, .Lower)
+    assert bodies(out)? == ["${kind.to_str()?}02010000000000000001000000000000000201$bytes"]
+}
+
+test "what a player says names messages that the client knows by number" {
+    let said = SignedChat {
+        index: 300, sender: std.Uuid { hi: 1, lo: 2 }, number: 4, signature: .Some(plain(7)), text: "hi", time: TIME, salt: -2
+        seen: [.Known(0), .Unknown(plain(8))], shown: .None
+    }
+    let (signed, disguised) = (Packets.new(), Packets.new())
+    signed.player_chat(said, .Whisper, Text.literal("Bob"), .None)
+    // Who says it, and how, comes in the same form after the message itself.
+    disguised.chat(.Whisper, Text.literal("Bob"), Text.literal("hi"), .None)
+    let (sevens, eights) = ("07".repeat(256), "08".repeat(256))
+    let start = "ac02000000000000000100000000000000020401${sevens}026869${WHEN}020100${eights}0000"
+    let body = bodies(signed)?[0].clone()
+    assert body[2..2 + start.len()] == start
+    let end = body[2 + start.len()..body.len()].clone()
+    assert !end.is_empty() && bodies(disguised)?[0].ends_with(end)
+}

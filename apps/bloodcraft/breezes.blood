@@ -1,0 +1,515 @@
+/// Breezes: they leap around whoever they fight, slide out of reach and shoot wind. Like piglins, they follow what
+/// they have on their minds instead of a fixed list of goals.
+namespace bloodcraft
+
+/// What only breezes keep. The numbers without another unit are ticks that count down to 0.
+@derive(Copy)
+pub struct Breeze {
+    pub act: BreezeAct
+    /// It had somebody to fight and nowhere to go at the end of the last tick.
+    fights: bool
+    /// The nearest whom it may attack, and who hurt it, from its last look around.
+    prey: Option<u32>
+    hurt_by: Option<u32>
+    was_hurt: bool
+    /// Ticks out of reach or sight that it still forgives its target.
+    patience: u32
+    /// Ticks since it found no way to where it wants to go, or 0.
+    lost: u32
+    /// Where it wants to go, and how many blocks from there is near enough.
+    goal: Option<world.BlockPos>
+    near: i32
+    slides_for: Option<u32>
+    lounge: u32
+    wants_shot: u32
+    /// Ticks for which it has been shooting, and until it does the next part of it.
+    shooting: Option<u32>
+    charge: u32
+    shot_wait: u32
+    /// Ticks for which it has been leaping, where to, and whether it came out of water.
+    leaping: Option<u32>
+    leaps_to: world.BlockPos
+    inhale: u32
+    is_wet: bool
+    leap_wait: u32
+}
+
+/// What clients see a breeze do.
+@derive(Copy, Eq)
+pub enum BreezeAct { Stand, Slide, Shoot, Inhale, Leap }
+
+/// Memories of so many ticks are gone one tick later.
+priv const CHARGE_TIME: u32 = 16
+priv const RECOVER_TIME: u32 = 5
+priv const SHOT_PAUSE: u32 = 11
+priv const INHALE_TIME: u32 = 11
+priv const LEAP_PAUSE_AFTER: u32 = 11
+priv const LEAP_PAUSE_WHEN_HURT: u32 = 3
+/// For how long it means to shoot after a slide, and after a leap.
+priv const WANTS_SHOT_SOON: u32 = 61
+priv const WANTS_SHOT: u32 = 101
+/// Ticks after which it stops shooting or leaping, however far it is.
+priv const SHOOTS_FOR: u32 = 20
+priv const BREEZE_LEAPS_FOR: u32 = 200
+priv const BREEZE_PATIENCE: u32 = 100
+priv const TIRED_AFTER: u32 = 200
+priv const SENSES_EVERY: u32 = 20
+/// For how long it remembers a blow.
+priv const FEELS_FOR: u64 = 40
+priv const SLIDING_PACE: f64 = 0.6
+/// The square of how far it shoots.
+priv const BREEZE_SHOOTS: f64 = 256.0
+priv const BREEZE_POWER: f64 = 0.7
+/// The rings around its target: it does not leap from the first, and goes to places between them.
+priv const INNER_REACH: f64 = 4.0
+priv const OUTER_REACH: f64 = 8.0
+/// Its strongest leap, per block that it notices players from.
+priv const LEAP_PER_SIGHT: f64 = 0.058333334
+/// Blocks above it that have to be free.
+priv const LEAP_ROOM: i32 = 4
+/// How far above or below a place it looks for ground.
+priv const LANDS_WITHIN: f64 = 10.0
+priv const FALLS_LOUDLY: f64 = 3.0
+
+pub fn Breeze.new() -> Breeze {
+    let nowhere = world.BlockPos { x: 0, y: 0, z: 0 }
+    Breeze {
+        act: .Stand, fights: false, prey: .None, hurt_by: .None, was_hurt: false, patience: 0, lost: 0
+        goal: .None, near: 0, slides_for: .None, lounge: 0
+        wants_shot: 0, shooting: .None, charge: 0, shot_wait: 0
+        leaping: .None, leaps_to: nowhere, inhale: 0, is_wet: false, leap_wait: 0
+    }
+}
+
+pub fn is_breeze(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.BREEZE }
+
+pub fn BreezeAct.data(act: BreezeAct) -> protocol.EntityData {
+    let pose: protocol.Pose = match act {
+        .Stand => .Standing,
+        .Slide => .Sliding,
+        .Shoot => .Shooting,
+        .Inhale => .Inhaling,
+        .Leap => .LongJumping,
+    }
+    protocol.EntityData { index: protocol.POSE, value: .Pose(pose) }
+}
+
+priv fn Breeze.pass_time(mut breeze: Breeze) {
+    breeze.lounge = std.u32.saturating_sub(breeze.lounge, 1)
+    breeze.wants_shot = std.u32.saturating_sub(breeze.wants_shot, 1)
+    breeze.charge = std.u32.saturating_sub(breeze.charge, 1)
+    breeze.shot_wait = std.u32.saturating_sub(breeze.shot_wait, 1)
+    breeze.inhale = std.u32.saturating_sub(breeze.inhale, 1)
+    breeze.leap_wait = std.u32.saturating_sub(breeze.leap_wait, 1)
+    if breeze.lost > 0 { breeze.lost += 1 }
+}
+
+/// A tick of making up its mind. First it begins things, the most urgent first, and then it goes on with all that
+/// it has begun.
+pub fn Game.live_as_breeze(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    game.entities.mobs[me.slot].breeze.pass_time()
+    if (ticks + id) % SENSES_EVERY == 0 { game.sense_like_breeze(me) }
+    if (depth.water > game.entities.list[me.at].wading_depth() || depth.lava > 0.0) && game.entities.random.unit_f32() < 0.8 {
+        game.entities.mobs[me.slot].legs.wants_jump = true
+    }
+    if game.entities.mobs[me.slot].breeze.fights {
+        if !game.stays_on_target(me) { game.entities.mobs[me.slot].target = .None }
+        game.begin_shot(me)
+        game.begin_leap(me, depth)
+        game.shoot_when_stuck(me, depth)
+        game.pick_slide(me, depth)
+    } else {
+        game.find_opponent(me)
+        game.begin_slide(me)
+        game.lounge_about(me)
+    }
+    game.go_on_shooting(me)
+    game.go_on_leaping(me, depth)
+    game.go_on_sliding(me)
+    let Mob { target, breeze, .. } = game.entities.mobs[me.slot]
+    game.entities.mobs[me.slot].breeze.fights = target is .Some(_) && breeze.goal is .None
+}
+
+/// Notes whom it could attack, and who hurt it.
+priv fn Game.sense_like_breeze(mut game: Game, me: Me) {
+    let Mob { hurt_by, harm, .. } = game.entities.mobs[me.slot]
+    game.entities.mobs[me.slot].breeze.prey = game.breeze_prey(me)
+    game.entities.mobs[me.slot].breeze.was_hurt = harm is .Some((_, at)) && game.age - at <= FEELS_FOR
+    game.entities.mobs[me.slot].breeze.hurt_by = match hurt_by {
+        .Some((who, at)) => if game.age - at <= FEELS_FOR { .Some(who) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The nearest player or iron golem in sight.
+priv fn Game.breeze_prey(game: Game, me: Me) -> Option<u32> {
+    let sight = game.traits(me).sight
+    let found = game.find_prey(me)
+    let nearest = if found is .Some(id) { game.gap(me, id) ?? std.f64.INFINITY } else { sight * sight }
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: sight, y: sight, z: sight })
+    for at in game.entities.touching(around) {
+        let Entity { id, kind, .. } = game.entities.list[at]
+        if kind != gamedata.entity.IRON_GOLEM { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+        if gap >= nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+/// Breezes only fight players and iron golems.
+priv fn Game.breeze_may_attack(game: Game, id: u32) -> bool {
+    let is_opponent = game.find_player(id) is .Some(_) || game.kind_of(id) == .Some(gamedata.entity.IRON_GOLEM)
+    is_opponent && game.is_fair_game(id)
+}
+
+priv fn Game.find_opponent(mut game: Game, me: Me) {
+    let Mob { target, breeze, .. } = game.entities.mobs[me.slot]
+    if target is .Some(_) { return }
+    for who in [breeze.prey, breeze.hurt_by] {
+        if !(who is .Some(id) && game.breeze_may_attack(id)) { continue }
+        game.entities.mobs[me.slot].target = who
+        game.entities.mobs[me.slot].breeze.lost = 0
+        return
+    }
+}
+
+/// Whether it goes on with its target, which it forgives a while out of sight.
+priv fn Game.stays_on_target(mut game: Game, me: Me) -> bool {
+    let Mob { target, breeze, .. } = game.entities.mobs[me.slot]
+    let .Some(id) = target else { return false }
+    if !game.breeze_may_attack(id) || breeze.lost > TIRED_AFTER { return false }
+    let .Some(being) = game.being(id) else { return false }
+    let sight = game.traits(me).sight
+    if (game.gap(me, id) ?? std.f64.INFINITY) <= sight * sight && game.sees_being(me, being) {
+        game.entities.mobs[me.slot].breeze.patience = BREEZE_PATIENCE
+        return true
+    }
+    game.entities.mobs[me.slot].breeze.patience = std.u32.saturating_sub(breeze.patience, 1)
+    breeze.patience > 0
+}
+
+/// Whom it fights, if they are still there.
+priv fn Game.breeze_target(game: Game, me: Me) -> Option<Being> { game.being(game.entities.mobs[me.slot].target?) }
+
+/// Turns all of it to a point at once.
+priv fn Game.face(mut game: Game, me: Me, point: world.Vec3) {
+    let entity = game.entities.list[me.at]
+    let eyes = world.Vec3 { y: entity.body.position.y + entity.eye_height(), ..entity.body.position }
+    let way = physics.subtract(point, eyes)
+    let flat = (way.x * way.x + way.z * way.z).sqrt()
+    let yaw = wrapped(yaw_of(way))
+    let pitch = (-std.f64.atan2(way.y, flat) * 180.0 / std.f64.PI).to_f32()
+    game.entities.list[me.at].rotation = world.Rotation { yaw, pitch }
+    game.entities.list[me.at].head_yaw = yaw
+}
+
+priv fn Game.breeze_sound(mut game: Game, me: Me, sound: u16, volume: f32 = 1.0) {
+    let at = game.entities.list[me.at].body.position
+    game.play_sound(protocol.Sound { sound, source: .Hostile, at, volume })
+}
+
+/// Some sounds stay with it as it moves.
+priv fn Game.breeze_hums(mut game: Game, me: Me, sound: u16) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    game.play_sound_from(id, protocol.Sound { sound, source: .Hostile, at: body.position })
+}
+
+priv fn Game.begin_shot(mut game: Game, me: Me) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    if breeze.wants_shot == 0 || breeze.shot_wait > 0 || breeze.charge > 0 || breeze.goal is .Some(_) { return }
+    if breeze.shooting is .Some(_) || breeze.leaping is .Some(_) || breeze.act != .Stand { return }
+    let .Some(being) = game.breeze_target(me) else { return }
+    if physics.distance_squared(being.position, game.entities.list[me.at].body.position) >= BREEZE_SHOOTS {
+        game.entities.mobs[me.slot].breeze.wants_shot = 0
+        return
+    }
+    game.entities.mobs[me.slot].breeze.act = .Shoot
+    game.entities.mobs[me.slot].breeze.shooting = .Some(0)
+    game.entities.mobs[me.slot].breeze.charge = CHARGE_TIME
+    game.breeze_sound(me, gamedata.sound.ENTITY_BREEZE_INHALE)
+}
+
+priv fn Game.go_on_shooting(mut game: Game, me: Me) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    let .Some(ticks) = breeze.shooting else { return }
+    let target = game.breeze_target(me)
+    if ticks > SHOOTS_FOR || breeze.wants_shot == 0 || target is .None {
+        if breeze.act == .Shoot { game.entities.mobs[me.slot].breeze.act = .Stand }
+        game.entities.mobs[me.slot].breeze.shooting = .None
+        game.entities.mobs[me.slot].breeze.wants_shot = 0
+        game.entities.mobs[me.slot].breeze.shot_wait = SHOT_PAUSE
+        return
+    }
+    game.entities.mobs[me.slot].breeze.shooting = .Some(ticks + 1)
+    let .Some(being) = target else { return }
+    game.face(me, being.position)
+    if breeze.charge > 0 { return }
+    game.entities.mobs[me.slot].breeze.charge = RECOVER_TIME
+    game.blow_at(me, being)
+}
+
+/// Sends a wind charge to the feet of its target. It aims best on easy: vanilla takes the difficulty times 4 from 5,
+/// and does not stop at 0.
+priv fn Game.blow_at(mut game: Game, me: Me, being: Being) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let mouth = world.Vec3 { y: body.position.y + body.height / 2.0 + 0.3, ..body.position }
+    let is_riding = game.entities.mobs[me.slot].target is .Some(target) && game.vehicle_of(target) is .Some(_)
+    let height = being.box.min.y + (being.box.max.y - being.box.min.y) * (if is_riding { 0.8 } else { 0.3 })
+    let way = physics.subtract(world.Vec3 { y: height, ..being.position }, mouth)
+    let velocity = game.shot_velocity(way, BREEZE_POWER, 5.0 - game.difficulty.id().to_f64() * 4.0)
+    let _ = game.launch(gamedata.entity.BREEZE_WIND_CHARGE, mouth, velocity, .Thrown(Thrown {
+        shooter: Shooter { id: .Some(id), is_past: false }
+        stack: items.ItemStack.new(gamedata.item.WIND_CHARGE)
+    }))
+    game.breeze_sound(me, gamedata.sound.ENTITY_BREEZE_SHOOT, 1.5)
+}
+
+/// Where it cannot leap or slide, it shoots.
+priv fn Game.shoot_when_stuck(mut game: Game, me: Me, depth: physics.Depth) {
+    let Mob { breeze, effects, target, .. } = game.entities.mobs[me.slot]
+    if target is .None || breeze.leaping is .Some(_) || breeze.goal is .Some(_) || breeze.wants_shot > 0 { return }
+    let is_stuck = game.entities.list[me.at].vehicle is .Some(_) || depth.water > 0.0 || effects.has(gamedata.effect.LEVITATION)
+    if is_stuck { game.entities.mobs[me.slot].breeze.wants_shot = WANTS_SHOT_SOON }
+}
+
+priv fn Game.begin_leap(mut game: Game, me: Me, depth: physics.Depth) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    if breeze.leaping is .Some(_) || breeze.leap_wait > 0 || breeze.wants_shot > 0 || breeze.goal is .Some(_) { return }
+    let Entity { body, vehicle, .. } = game.entities.list[me.at]
+    // Whoever rides stands on no ground, even if it did when it got on.
+    if (!body.on_ground || vehicle is .Some(_)) && depth.water == 0.0 { return }
+    if depth.water > game.entities.list[me.at].wading_depth() || depth.lava > 0.0 { return }
+    let .Some(being) = game.breeze_target(me) else { return }
+    let gap = physics.distance_squared(being.position, body.position)
+    let sight = game.traits(me).sight
+    if gap >= sight * sight {
+        game.entities.mobs[me.slot].target = .None
+        return
+    }
+    if gap <= INNER_REACH * INNER_REACH || !game.has_room_to_leap(body.position.block()) { return }
+    let .Some(to) = game.ground_near(game.point_behind(me, being)) else { return }
+    if is_dangerous(game.chunks.block(world.BlockPos { y: to.y - 1, ..to }) ?? world.AIR) { return }
+    let above = world.BlockPos { y: to.y + LEAP_ROOM, ..to }
+    if !game.has_view_of(me, in_block(to, 0.5, 0.5, 0.5)) && !game.has_view_of(me, in_block(above, 0.5, 0.5, 0.5)) { return }
+    game.entities.mobs[me.slot].breeze.leaps_to = to
+    game.entities.mobs[me.slot].breeze.leaping = .Some(0)
+    if breeze.inhale == 0 { game.entities.mobs[me.slot].breeze.inhale = INHALE_TIME }
+    game.entities.mobs[me.slot].breeze.act = .Inhale
+    game.breeze_hums(me, gamedata.sound.ENTITY_BREEZE_CHARGE)
+    game.face(me, in_block(to, 0.5, 0.5, 0.5))
+}
+
+priv fn Game.has_room_to_leap(game: Game, feet: world.BlockPos) -> bool {
+    if game.block_at(feet) == .Some(gamedata.block.HONEY_BLOCK) { return false }
+    for up in 1i32..LEAP_ROOM + 1 {
+        let pos = world.BlockPos { y: feet.y + up, ..feet }
+        let is_water = physics.fluid_at(game.chunks, pos) is .Some(here) && !here.is_lava
+        if !is_water && !(game.chunks.block(pos) ?? world.AIR).is_air() { return false }
+    }
+    true
+}
+
+/// A point at the back of its target, between the rings.
+priv fn Game.point_behind(mut game: Game, me: Me, being: Being) -> world.Vec3 {
+    let looks = 0.0f32
+    if game.entities.mobs[me.slot].target is .Some(id) {
+        if game.find_player(id) is .Some(who) {
+            looks = game.players[who].rotation.yaw
+        } else if game.entities.find(id) is .Some(at) {
+            looks = game.entities.list[at].head_yaw
+        }
+    }
+    // Most points are within 45 degrees of straight behind.
+    let deviation = (-2.0 * (1.0 - game.entities.random.unit()).ln()).sqrt() * (std.f64.TAU * game.entities.random.unit()).cos()
+    let yaw = looks + 180.0 + deviation.to_f32() * 45.0
+    let far = INNER_REACH + (OUTER_REACH - INNER_REACH) * game.entities.random.unit()
+    physics.add(being.position, physics.scale(look_along(world.Rotation { yaw, pitch: 0.0 }), far))
+}
+
+/// The place on the ground below or above a point. Vanilla takes the block above the one that it lands in.
+priv fn Game.ground_near(game: Game, point: world.Vec3) -> Option<world.BlockPos> {
+    for away in [-LANDS_WITHIN, LANDS_WITHIN] {
+        if physics.cast(game.chunks, point, world.Vec3 { y: point.y + away, ..point }) is .Some(hit) {
+            return .Some(hit.at.block().neighbor(.Up))
+        }
+    }
+    .None
+}
+
+priv fn Game.has_view_of(game: Game, me: Me, point: world.Vec3) -> bool {
+    physics.is_clear(game.chunks, game.entities.list[me.at].body.position, point)
+}
+
+priv fn Game.go_on_leaping(mut game: Game, me: Me, depth: physics.Depth) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    let .Some(ticks) = breeze.leaping else { return }
+    if ticks > BREEZE_LEAPS_FOR || breeze.act == .Stand || breeze.leap_wait > 0 {
+        if breeze.act is .Leap | .Inhale { game.entities.mobs[me.slot].breeze.act = .Stand }
+        game.entities.mobs[me.slot].breeze.leaping = .None
+        game.entities.mobs[me.slot].breeze.inhale = 0
+        game.entities.mobs[me.slot].breeze.is_wet = false
+        return
+    }
+    game.entities.mobs[me.slot].breeze.leaping = .Some(ticks + 1)
+    let in_water = depth.water > 0.0
+    if !in_water { game.entities.mobs[me.slot].breeze.is_wet = false }
+    if breeze.act == .Inhale {
+        if breeze.inhale > 0 { return }
+        let .Some(push) = game.breeze_push(me, breeze.leaps_to) else {
+            game.entities.mobs[me.slot].breeze.act = .Stand
+            return
+        }
+        if in_water { game.entities.mobs[me.slot].breeze.is_wet = true }
+        game.breeze_sound(me, gamedata.sound.ENTITY_BREEZE_JUMP)
+        game.entities.mobs[me.slot].breeze.act = .Leap
+        game.entities.list[me.at].rotation.yaw = game.entities.mobs[me.slot].legs.chest
+        game.entities.list[me.at].body.velocity = push
+        game.entities.list[me.at].needs_sync = true
+        return
+    }
+    let has_landed = game.entities.list[me.at].body.on_ground || in_water && !game.entities.mobs[me.slot].breeze.is_wet
+    if breeze.act != .Leap || !has_landed { return }
+    game.breeze_sound(me, gamedata.sound.ENTITY_BREEZE_LAND)
+    game.entities.mobs[me.slot].breeze.act = .Stand
+    game.entities.mobs[me.slot].breeze.leap_wait = if breeze.was_hurt { LEAP_PAUSE_WHEN_HURT } else { LEAP_PAUSE_AFTER }
+    game.entities.mobs[me.slot].breeze.wants_shot = WANTS_SHOT
+}
+
+/// How it has to take off to come down at a place, or `.None` if that is too far.
+priv fn Game.breeze_push(mut game: Game, me: Me, to: world.BlockPos) -> Option<world.Vec3> {
+    let traits = game.traits(me)
+    let strongest = traits.sight * LEAP_PER_SIGHT
+    let gravity = game.entities.list[me.at].weight(traits.gravity)
+    let way = physics.subtract(in_block(to, 0.5, 0.0, 0.5), game.entities.list[me.at].body.position)
+    let angles: Vec<f64> = [40.0, 55.0, 60.0, 75.0, 80.0]
+    game.entities.random.shuffle(mut angles)
+    for angle in angles {
+        let .Some(push) = push_off(way, angle, gravity, strongest) else { continue }
+        let boost = game.entities.mobs[me.slot].effects.level(gamedata.effect.JUMP_BOOST).to_f64() * 0.1
+        return .Some(world.Vec3 { y: push.y + physics.normalize(push).y * boost, ..push })
+    }
+    .None
+}
+
+/// Decides where to slide: away from a target that is too near, else behind it or nearer to it.
+priv fn Game.pick_slide(mut game: Game, me: Me, depth: physics.Depth) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    if breeze.goal is .Some(_) || breeze.leap_wait > 0 || breeze.wants_shot > 0 || breeze.act != .Stand { return }
+    let Entity { body, vehicle, .. } = game.entities.list[me.at]
+    if !body.on_ground || vehicle is .Some(_) || depth.water > 0.0 { return }
+    let .Some(being) = game.breeze_target(me) else { return }
+    let way = physics.subtract(being.position, body.position)
+    let point: Option<world.Vec3> = .None
+    let middle = in_block(body.position.block(), 0.5, 0.5, 0.5)
+    let (x, z) = (being.position.x - middle.x, being.position.z - middle.z)
+    if x * x + z * z < INNER_REACH * INNER_REACH && (being.position.y - middle.y).abs() < 10.0 {
+        if game.random_place(me, 5, 5, .Some(physics.scale(way, -1.0))) is .Some(pos) {
+            let place = in_block(pos, 0.5, 0.0, 0.5)
+            let is_farther = physics.distance_squared(being.position, place) > physics.length_squared(way)
+            if is_farther && game.has_view_of(me, place) { point = .Some(place) }
+        }
+    }
+    if point is .None {
+        point = .Some(if game.entities.random.below(2) == 0 {
+            game.point_behind(me, being)
+        } else {
+            let ring = OUTER_REACH - (OUTER_REACH - INNER_REACH) * game.entities.random.unit()
+            let far = physics.length_squared(way).sqrt() - ring
+            physics.add(body.position, physics.scale(physics.normalize(way), far))
+        })
+    }
+    if point is .Some(place) {
+        game.entities.mobs[me.slot].breeze.goal = .Some(place.block())
+        game.entities.mobs[me.slot].breeze.near = 1
+    }
+}
+
+/// Strolls or does nothing for a while when there is nobody to fight.
+priv fn Game.lounge_about(mut game: Game, me: Me) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    if breeze.lounge > 0 { return }
+    if breeze.goal is .None && game.entities.random.below(3) != 0 {
+        game.entities.mobs[me.slot].breeze.goal = game.random_place(me, 10, 7)
+        game.entities.mobs[me.slot].breeze.near = 0
+        return
+    }
+    game.entities.mobs[me.slot].breeze.lounge = 21 + game.entities.random.below(81).to_u32()
+}
+
+/// Whether it is as near to where it wants to go as it needs to be.
+priv fn Game.is_at_goal(game: Game, me: Me, goal: world.BlockPos) -> bool {
+    let feet = game.entities.list[me.at].body.position.block()
+    (goal.x - feet.x).abs() + (goal.y - feet.y).abs() + (goal.z - feet.z).abs() <= game.entities.mobs[me.slot].breeze.near
+}
+
+priv fn Game.begin_slide(mut game: Game, me: Me) {
+    let breeze = game.entities.mobs[me.slot].breeze
+    if breeze.slides_for is .Some(_) { return }
+    let .Some(goal) = breeze.goal else { return }
+    if game.is_at_goal(me, goal) {
+        game.entities.mobs[me.slot].breeze.goal = .None
+        game.entities.mobs[me.slot].breeze.lost = 0
+        return
+    }
+    let sets_out = game.go_to(me, goal, 0, SLIDING_PACE)
+    if sets_out && game.entities.mobs[me.slot].legs.reaches() {
+        game.entities.mobs[me.slot].breeze.lost = 0
+    } else if breeze.lost == 0 {
+        game.entities.mobs[me.slot].breeze.lost = 1
+    }
+    if !sets_out {
+        // At least a step in that direction.
+        let way = physics.subtract(in_block(goal, 0.5, 0.0, 0.5), game.entities.list[me.at].body.position)
+        sets_out = game.random_place(me, 10, 7, .Some(way)) is .Some(step) && game.go_to(me, step, 0, SLIDING_PACE)
+    }
+    if !sets_out {
+        game.entities.mobs[me.slot].breeze.goal = .None
+        return
+    }
+    game.entities.mobs[me.slot].breeze.slides_for = .Some(20 + game.entities.random.below(21).to_u32())
+    game.entities.mobs[me.slot].breeze.act = .Slide
+    game.breeze_sound(me, gamedata.sound.ENTITY_BREEZE_SLIDE)
+}
+
+priv fn Game.go_on_sliding(mut game: Game, me: Me) {
+    let Mob { breeze, legs, target, .. } = game.entities.mobs[me.slot]
+    let .Some(left) = breeze.slides_for else { return }
+    let is_there = legs.has_arrived() || !(breeze.goal is .Some(goal) && !game.is_at_goal(me, goal))
+    if left > 0 && !is_there {
+        game.entities.mobs[me.slot].breeze.slides_for = .Some(left - 1)
+        return
+    }
+    game.entities.mobs[me.slot].legs.rest()
+    game.entities.mobs[me.slot].breeze.slides_for = .None
+    game.entities.mobs[me.slot].breeze.goal = .None
+    game.entities.mobs[me.slot].breeze.act = .Stand
+    if target is .Some(_) { game.entities.mobs[me.slot].breeze.wants_shot = WANTS_SHOT_SOON }
+}
+
+/// It never hurts itself, but one hears it land.
+pub fn Game.breeze_lands(mut game: Game, me: Me, fallen: f64) {
+    if fallen > FALLS_LOUDLY { game.breeze_sound(me, gamedata.sound.ENTITY_BREEZE_LAND) }
+}
+
+/// Whether something that flies bounces off `victim`, as all but wind does off a breeze. `at` is its place in the
+/// list. It turns around only once for each breeze in a row.
+pub fn Game.bounces_off(mut game: Game, at: u64, victim: u32, mut shooter: Shooter) -> bool {
+    let .Some(kind) = game.kind_of(victim) else { return false }
+    if !gamedata.entity_tag.DEFLECTS_PROJECTILES.contains(kind.id) || is_wind(game.entities.list[at].kind) { return false }
+    if shooter.turned_by == .Some(victim) { return true }
+    shooter.turned_by = .Some(victim)
+    if game.being(victim) is .Some(being) {
+        let sound = protocol.Sound { sound: gamedata.sound.ENTITY_BREEZE_DEFLECT, source: .Hostile, at: being.position }
+        game.play_sound_from(victim, sound)
+    }
+    let turn = 170.0 + game.entities.random.unit_f32() * 20.0
+    let Entity { body, rotation, .. } = game.entities.list[at]
+    game.entities.list[at].body.velocity = physics.scale(body.velocity, -0.5)
+    game.entities.list[at].rotation = world.Rotation { yaw: wrapped(rotation.yaw + turn), ..rotation }
+    game.entities.list[at].needs_sync = true
+    true
+}

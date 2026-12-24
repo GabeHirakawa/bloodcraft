@@ -1,0 +1,274 @@
+/// What players say, with the signatures that let other clients check it. Clients of real accounts sign
+/// with a key that Mojang gave them. Everything else is passed on unsigned.
+namespace bloodcraft
+
+/// What the server knows of a player's signatures, and of the messages that their client got.
+pub struct Voice {
+    /// The key that they sign with.
+    pub session: Option<protocol.ChatSession> = .None
+    /// The same before Mojang's keys are here to check it.
+    pub unchecked: Option<protocol.ChatSession> = .None
+    chain: Option<signing.Chain> = .None
+    seen: signing.SeenMessages = signing.SeenMessages.new()
+    cache: signing.SignatureCache = signing.SignatureCache.new()
+    /// How many messages of players the client got.
+    heard: u32 = 0
+}
+
+/// What a player wrote, checked if they sign.
+pub struct Spoken {
+    sender: std.Uuid
+    number: u32 = 0
+    signature: Option<signing.Signature> = .None
+    body: signing.Body
+}
+
+/// Something that somebody says.
+pub struct Remark {
+    pub text: protocol.Text
+    /// Whether `text` is something else than what was written, because it names players.
+    pub is_changed: bool = false
+    /// `.None` for what no player wrote.
+    pub spoken: Option<Spoken> = .None
+}
+
+/// A message that is an argument of the command that runs, by the argument's name.
+pub struct SpokenArgument { pub name: str, pub spoken: Spoken }
+
+/// Whether clients may trust that a player wrote it.
+pub fn Remark.is_secure(remark: Remark, now_ms: i64) -> bool {
+    let .Some(Spoken { signature, body, .. }) = remark.spoken else { return false }
+    signature is .Some(_) && body.is_fresh(now_ms)
+}
+
+/// Whether players must sign what they say. Nobody can while Mojang's keys are missing.
+pub fn Game.wants_signatures(game: Game) -> bool {
+    game.config.enforce_secure_profile && game.config.online_mode && !game.mojang_keys.is_empty()
+}
+
+/// The time in milliseconds since 1970, only as exact as signatures need.
+priv fn Game.now_ms(game: Game) -> i64 { game.now * 1000 }
+
+/// A player's client says which key it signs with from now on.
+pub fn Game.set_chat_session(mut game: Game, who: u64, move session: protocol.ChatSession) {
+    if game.mojang_keys.is_empty() {
+        if game.config.online_mode { game.players[who].voice.unchecked = .Some(session) }
+        return
+    }
+    if game.players[who].voice.session is .Some(old) {
+        if old.expires == session.expires && old.key == session.key && old.signature == session.signature { return }
+        if session.expires < old.expires {
+            game.kick(who, protocol.Text.translated("multiplayer.disconnect.expired_public_key"))
+            return
+        }
+    }
+    let player = game.players[who].profile.id
+    let key = signing.ProfileKey { expires: session.expires, der: session.key.clone(), signature: session.signature.clone() }
+    let is_from_mojang = key.is_from(player, game.mojang_keys)
+    let chain = try signing.Chain.new(player, signing.Session { id: session.id, key })
+    if is_from_mojang && chain is .Ok(fresh) {
+        let packets = game.packets()
+        packets.list_session(player, session)
+        game.players[who].voice.chain = .Some(fresh)
+        game.players[who].voice.session = .Some(session)
+        for other in mut game.players { other.out.append(packets) }
+    } else {
+        game.kick(who, protocol.Text.translated("multiplayer.disconnect.invalid_public_key_signature"))
+    }
+}
+
+/// Mojang's keys are here, or new ones. Players may have come before them.
+pub fn Game.learn_keys(mut game: Game, move keys: Vec<signing.PublicKey>) {
+    game.mojang_keys = move keys
+    for i in 0..game.players.len() {
+        if game.players[i].leaving { continue }
+        if game.players[i].voice.unchecked.take() is .Some(session) { game.set_chat_session(i, session) }
+    }
+}
+
+/// The client saw messages, but its player says nothing.
+pub fn Game.saw_chat(mut game: Game, who: u64, count: u32) {
+    game.players[who].voice.seen.skip(count) catch { signing.SeenError.Disagreement => game.kick(who, distrust()) }
+}
+
+priv fn distrust() -> protocol.Text { protocol.Text.translated("multiplayer.disconnect.chat_validation_failed") }
+
+/// The messages that the client saw before its player wrote one. `.None` if it is wrong about them; then
+/// the player has to leave.
+priv fn Game.seen_by(mut game: Game, who: u64, update: protocol.SeenUpdate) -> Option<Vec<signing.Signature>> {
+    let seen = game.players[who].voice.seen.update(update.skipped, update.places, update.sum) catch {
+        signing.SeenError.Disagreement => {
+            game.kick(who, distrust())
+            return .None
+        }
+    }
+    .Some(seen)
+}
+
+/// Checks what a player wrote. Fails with the name of the text that tells them why nobody hears it.
+priv fn Game.verify(
+    mut game: Game, who: u64, signature: Option<Vec<u8>>, move body: signing.Body,
+) -> Spoken fails { Refusal } {
+    let now = game.now_ms()
+    let must_sign = game.wants_signatures()
+    let sender = game.players[who].profile.id
+    if game.players[who].voice.chain is .None {
+        if must_sign { fail Refusal.new("chat.disabled.missingProfileKey") }
+        return Spoken { sender, body: signing.Body { text: body.text.clone(), time: now, salt: 0 } }
+    }
+    let given: Option<signing.Signature> = if signature is .Some(bytes) { signing.Signature.from_bytes(bytes) } else { .None }
+    let number = game.players[who].voice.check(given, body, now) catch {
+        signing.ChainError.Unsigned => fail Refusal.new("chat.disabled.missingProfileKey"),
+        signing.ChainError.KeyExpired => fail Refusal.new("chat.disabled.expiredProfileKey"),
+        signing.ChainError.Broken => fail Refusal.new("chat.disabled.chain_broken"),
+        signing.ChainError.OutOfOrder => fail Refusal.new("chat.disabled.out_of_order_chat"),
+        signing.ChainError.BadSignature => fail Refusal.new("chat.disabled.invalid_signature"),
+    }
+    Spoken { sender, number, signature: given, body }
+}
+
+priv fn Voice.check(
+    mut voice: Voice, signature: Option<signing.Signature>, body: signing.Body, now: i64,
+) -> u32 fails { signing.ChainError } {
+    let chain = voice.chain.take() ?? { fail .Unsigned }
+    let number = try chain.check(signature, body, now)
+    voice.chain = .Some(chain)
+    number?
+}
+
+/// After a wrong command, nothing that they sign counts any more.
+priv fn Voice.break_off(mut voice: Voice) {
+    if voice.chain.take() is .Some(chain) {
+        let broken = chain
+        broken.break_off()
+        voice.chain = .Some(broken)
+    }
+}
+
+/// Lets everybody hear what a player wrote in the chat.
+pub fn Game.chat(mut game: Game, who: u64, move line: protocol.ChatLine) {
+    let .Some(seen) = game.seen_by(who, line.seen) else { return }
+    if !is_allowed_text(line.text) {
+        game.kick(who, protocol.Text.translated("multiplayer.disconnect.illegal_characters"))
+        return
+    }
+    if game.players[who].settings.chat == .Hidden {
+        game.keep_silent(who, protocol.Text.translated("chat.disabled.options"))
+        return
+    }
+    let body = signing.Body { text: line.text.clone(), time: line.time, salt: line.salt, seen }
+    let spoken = game.verify(who, line.signature, body) catch {
+        refusal => {
+            game.keep_silent(who, refusal.reason)
+            return
+        }
+    }
+    if line.text.trim().is_empty() { return }
+    let remark = Remark { text: protocol.Text.literal(line.text), spoken: .Some(spoken) }
+    game.say(.Chat, game.name_text(.Player(who)), remark)
+}
+
+priv fn Game.keep_silent(mut game: Game, who: u64, why: protocol.Text) {
+    game.players[who].out.message(why.clone().with_color(.Red))
+}
+
+/// Runs a command that a player typed and did not sign.
+pub fn Game.run_unsigned(mut game: Game, who: u64, line: str) {
+    if game.wants_signatures() && !game.messages_in(who, line).is_empty() {
+        game.keep_silent(who, protocol.Text.translated("chat.disabled.invalid_command_signature"))
+        return
+    }
+    game.run_command(who, line)
+}
+
+/// Runs a command whose messages the player signed.
+pub fn Game.run_signed(mut game: Game, who: u64, command_: protocol.SignedCommand) {
+    let .Some(seen) = game.seen_by(who, command_.seen) else { return }
+    if is_allowed_text(command_.line) {
+        game.spoken = game.verify_arguments(who, command_, seen) catch {
+            refusal => {
+                game.keep_silent(who, refusal.reason)
+                return
+            }
+        }
+    }
+    game.run_command(who, command_.line)
+    game.spoken = []
+}
+
+priv fn Game.messages_in(game: Game, who: u64, line: str) -> Vec<command.Message> {
+    let stages = game.commands.tree.parse(line, game.players[who].level) catch { command.SyntaxError { .. } => return [] }
+    let found: Vec<command.Message> = []
+    for stage in stages {
+        for message in move stage.messages() { found.push(message) }
+    }
+    found
+}
+
+priv fn Game.verify_arguments(
+    mut game: Game, who: u64, command_: protocol.SignedCommand, seen: Vec<signing.Signature>,
+) -> Vec<SpokenArgument> fails { Refusal } {
+    let messages = game.messages_in(who, command_.line)
+    let spoken: Vec<SpokenArgument> = []
+    if command_.arguments.is_empty() {
+        for message in messages {
+            let body = signing.Body { text: message.text.clone(), time: 0, salt: 0 }
+            spoken.push(SpokenArgument { name: message.name.clone(), spoken: game.verify(who, .None, body)? })
+        }
+        return spoken
+    }
+    for argument in command_.arguments {
+        let .Some(at) = messages.find_index({ message => message.name == argument.name }) else {
+            game.players[who].voice.break_off()
+            fail Refusal.new("chat.disabled.invalid_command_signature")
+        }
+        let body = signing.Body { text: messages[at].text.clone(), time: command_.time, salt: command_.salt, seen: seen.clone() }
+        let checked = game.verify(who, .Some(argument.signature.clone()), body)?
+        spoken.push(SpokenArgument { name: argument.name.clone(), spoken: checked })
+    }
+    for message in messages {
+        if !spoken.any({ each => each.name == message.name }) {
+            fail Refusal.new("chat.disabled.invalid_command_signature")
+        }
+    }
+    spoken
+}
+
+/// Shows a player what somebody says, unless they hide chat.
+pub fn Game.let_hear(
+    mut game: Game, who: u64, kind: protocol.ChatKind, name: protocol.Text, remark: Remark, target: Option<protocol.Text>,
+) {
+    if game.players[who].settings.chat != .Full { return }
+    let .Some(spoken) = remark.spoken else {
+        game.players[who].out.chat(kind, name, remark.text, target)
+        return
+    }
+    let shown: Option<protocol.Text> = if remark.is_changed { .Some(remark.text.clone()) } else { .None }
+    let waiting = game.players[who].hear(spoken, move shown, kind, name, target)
+    if waiting > signing.MOST_PENDING {
+        game.kick(who, protocol.Text.translated("multiplayer.disconnect.too_many_pending_chats"))
+    }
+}
+
+/// Answers how many messages the client did not say yet that it saw.
+priv fn Player.hear(
+    mut player: Player, spoken: Spoken, move shown: Option<protocol.Text>, kind: protocol.ChatKind, name: protocol.Text,
+    target: Option<protocol.Text>,
+) -> u64 {
+    let seen: Vec<protocol.SeenMessage> = []
+    for each in spoken.body.seen {
+        seen.push(if player.voice.cache.find(each) is .Some(number) { .Known(number) } else { .Unknown(each.bytes.to_vec()) })
+    }
+    let signature: Option<Vec<u8>> = if spoken.signature is .Some(given) { .Some(given.bytes.to_vec()) } else { .None }
+    player.out.player_chat(
+        protocol.SignedChat {
+            index: player.voice.heard, sender: spoken.sender, number: spoken.number, signature, text: spoken.body.text.clone()
+            time: spoken.body.time, salt: spoken.body.salt, seen, shown
+        },
+        kind, name, target,
+    )
+    player.voice.heard = player.voice.heard.wrapping_add(1)
+    let .Some(given) = spoken.signature else { return 0 }
+    player.voice.cache.learn(spoken.body.seen, given)
+    player.voice.seen.add(given)
+}
