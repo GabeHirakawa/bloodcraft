@@ -499,6 +499,8 @@ are. `Me` holds both places for the length of a tick.
   rearing. `llamas.blood`, `camels.blood` and `dead_horses.blood` have what sets those apart, the last one with the
   skeleton trap. `bags.blood` has their chests and windows, `caravans.blood` llamas that walk in a row.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
+  `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
+  Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
   players take them off with shears. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot`
   says what fits whom.
@@ -516,10 +518,13 @@ are. `Me` holds both places for the length of a tick.
 - `company.blood` has what villagers do with others (`Mob.company`): they gossip, share food, have children, call
   golems, hide when a bell rings, and show players what they would sell or give. `farming.blood` has the work of
   farmers, and what villagers eat. `pouches.blood` has the slots that villagers and piglins carry goods in.
+- `cures.blood` turns villagers that a zombie kills into zombies (`Game.turn_undead`), and heals them again
+  (`Mob.cure`). `golems.blood` says who hunts villagers and golems (`Game.find_quarry`).
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
   animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
+- `strays.blood` sends cats to villages and swamp huts, which vanilla does apart from other animals.
 - `spawners.blood` has monster spawners work. All that one knows stays in the saved data of its block, and
   `Containers.spawners` says where they are.
 - `riding.blood` says who rides what: `Game.mount`, `Game.dismount` for getting off onto the ground, and
@@ -596,9 +601,12 @@ shriekers. `state` is the block that it happened to, since nobody hears wool.
 - `footfalls.blood` compares where entities are with where they were a tick ago, so steps, splashes and
   landings of new kinds of entities need no calls.
 - `pkg/vibrations` has the `Ear` of a listener: `hear` offers it a vibration, and `tick` says when one
-  arrives. It knows no blocks, so a warden or an allay can have one too.
-- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` answers whether a
-  warden comes, and `Game.darken_around` brings the darkness.
+  arrives. It knows no blocks. The ears of entities are listed in `sculk.blood` as `MovingEar`s, which
+  `follow_ear` keeps where the entity is; wardens use one, and an allay can.
+- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` looks for a
+  place, answers whether a warden comes, and `Game.darken_around` brings the darkness.
+- `wrath.blood` is the mind of a warden: whom it suspects and how much, what it smells, and when it roars,
+  strikes, booms and digs itself away.
 - `catalysts.blood` gives the experience of the dead to the nearest catalyst, and `pkg/blocks/spread.blood`
   moves it over sculk as charges. `Game.kill_mob` and `Game.kill_player` ask `Game.catalyst_near` first.
 - Generated sculk has no block entity until it is saved, so `ChunkStore.start_blocks` looks for the blocks.
@@ -677,8 +685,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Statistics | `statistics.blood`, `pkg/stats` | Count what a player does with `Game.award_custom`, `Game.award_item` or `Game.award`, right where it succeeds. That also moves the objectives that watch it. Counts from before the file was read are added to it |
 | Data by path | `command_data.blood`, `tag_text.blood`, `pkg/nbt/path.blood`, `pkg/command/path.blood` | `/data`, `execute if data`, `execute store` and `function ... with` read and change saves of blocks and entities through `Game.data_in` and `Game.change_data`; `game.storage` holds what belongs to commands alone. Of the fields that this server has no use for, such as `Silent`, it only keeps the value |
 | Loot tables | `loot_tables.blood`, `command_loot.blood`, `command_predicates.blood`, `pkg/drops`, `pkg/loot` | Roll with `Game.rolled`: it asks the data packs first and then the generated tables of `pkg/loot`. `/loot`, `/item modify`, `/compute` and `execute if predicate` take names from packs and values spelled out |
-| Searches | `searches.blood` | `/locate`. A worker searches for structures and biomes, and the command runs again with the answer; functions cannot wait, so they cannot search. Others who need a place add a `Seeker` |
-| Profiles | `profiles.blood`, `lookup.blood` | `/fetchprofile`, and names and ids of players who are not here. A task asks Mojang; the command waits as for a search |
+| Searches | `searches.blood`, `pausing.blood` | `/locate`. A worker searches for structures and biomes. Meanwhile the line, the functions and the command block that it is part of stop: a command that needs a worker calls `Game.pause`, fails with `Refusal.waiting()` and runs again after `Game.resume`, with everything around it as it was. Only functions that a condition runs cannot wait |
+| Profiles | `profiles.blood`, `lookup.blood` | `/fetchprofile`, and names and ids of players who are not here. A task asks Mojang; the command waits, and then its whole line runs again |
 | Stopwatches | `stopwatches.blood` | `/stopwatch` and `execute if stopwatch`. They run in real time by `game.clock_ms`, and stand still while the server is off |
 | Locator bar | `waypoints.blood`, `pkg/protocol/waypoints.blood` | `Game.show_waypoints` compares what each client was told (`Player.marks`) with where everybody is, so nothing has to report moves. `Vitals.icon` and `Mob.icon` hold the looks that `/waypoint` sets |
 | Relations | `relations.blood` | `Game.related` answers who hurt, hunts, owns, rides, shot or lit whom, for `/execute on`. Leads belong here once they exist |

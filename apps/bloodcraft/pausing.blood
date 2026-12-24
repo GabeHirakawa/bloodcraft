@@ -1,0 +1,133 @@
+/// Commands that need something only a worker can find out. Everything that they are part of stops with them: the rest
+/// of their line, the functions that they are in, and the command block that ran them. It goes on where it stopped
+/// once the answer is there, so `execute store`, `/return` and the lines behind them work as if nobody had waited.
+/// The world goes on meanwhile, unlike in vanilla, where everybody waits.
+namespace bloodcraft
+
+/// How many may wait at once. Each keeps a worker busy.
+priv const MOST_PAUSED: u64 = 16
+/// Stands for players in places to store something. Nothing can be stored in them anyway.
+priv const NOBODY: Target = .Thing { id: std.u32.MAX }
+
+/// The end of a line that did not run yet, for each of `sources`. The first of them waits.
+pub struct Rest {
+    pub last: command.Stage
+    pub sources: Vec<Source>
+    pub forked: bool
+}
+
+/// Everything about commands that stopped.
+pub struct Paused {
+    ticket: u64
+    rest: Rest
+    calls: Vec<Call>
+    waiting: Vec<Batch>
+    stores: Vec<Store>
+    ran: u64
+    pub block_run: BlockRun
+    pub chain: Chain
+    /// Whom the places in `game.players` meant when it stopped.
+    players: Vec<ConnectionId>
+}
+
+/// Announces that the command which runs now has to wait. It has to fail with `Refusal.waiting()` next, and runs again
+/// after `resume` with the same ticket.
+pub fn Game.pause(mut game: Game) -> u64 fails { Refusal } {
+    if game.runs.is_asked() {
+        fail Refusal { reason: protocol.Text.literal("Bloodcraft cannot search in functions that a condition runs") }
+    }
+    if game.runs.paused.len() >= MOST_PAUSED {
+        fail Refusal { reason: protocol.Text.literal("Too many searches are going on. Try again later.") }
+    }
+    game.runs.tickets += 1
+    game.runs.pausing = .Some(game.runs.tickets)
+    game.runs.tickets
+}
+
+/// Puts away what runs, if a command in it has to wait. True if so.
+pub fn Game.set_aside(mut game: Game) -> bool {
+    let .Some(rest) = game.runs.rest.take() else { return false }
+    let ticket = game.runs.pausing.take() ?? 0
+    if rest.sources[0].hearer is .Remote { call, .. } { game.remote.hold(call) }
+    game.runs.paused.push(Paused {
+        ticket
+        rest
+        calls: std.mem.replace(mut game.runs.calls, [])
+        waiting: std.mem.replace(mut game.runs.waiting, [])
+        stores: std.mem.replace(mut game.stores, [])
+        ran: game.runs.ran
+        block_run: std.mem.replace(mut game.block_run, BlockRun.new())
+        chain: std.mem.replace(mut game.chain, Chain.new(.None))
+        players: [player.connection for player in game.players]
+    })
+    true
+}
+
+/// Goes on with commands that waited. What they asked for has to be where they look for it.
+pub fn Game.resume(mut game: Game, ticket: u64) {
+    let .Some(at) = game.runs.paused.find_index({ each => each.ticket == ticket }) else { return }
+    let .Ok(paused) = (try game.runs.paused.remove(at)) else { return }
+    let Paused { rest, calls, waiting, stores, ran, block_run, chain, players, .. } = move paused
+    // Others may have come and gone.
+    let now = [game.find(connection) for connection in players]
+    let back = game.here
+    game.start_running()
+    game.runs.ran = ran
+    for call in mut calls { call.follow(now) }
+    for batch in mut waiting { batch.follow(now) }
+    for store in mut stores { store.leave_players() }
+    game.runs.calls = calls
+    game.runs.waiting = waiting
+    game.stores = stores
+    game.block_run = block_run
+    game.chain = Chain { has_waited: true, ..chain }
+    if rest.sources[0].hearer is .Remote { call, .. } { game.remote.release(call) }
+    let sources = [source.moved(now) for source in rest.sources]
+    game.run_last(rest.last, sources, rest.forked)
+    game.go_on(0)
+    game.finish_block_run()
+    game.enter(back)
+    game.answer_remotes()
+}
+
+/// Gives the paused functions lines of their own, before the library that they are in goes away.
+pub fn Game.keep_lines(mut game: Game) {
+    for paused in mut game.runs.paused {
+        for call in mut paused.calls { call.keep_lines(game.runs.library) }
+        for batch in mut paused.waiting {
+            for call in mut batch.calls { call.keep_lines(game.runs.library) }
+        }
+    }
+}
+
+/// The same source with the places that its players have `now`.
+priv fn Source.moved(source: Source, now: [Option<u64>]) -> Source {
+    let typist: Option<u64> = if source.typist is .Some(i) { now[i] } else { .None }
+    let who: Option<Target> = match source.who {
+        .Some(.Player(i)) => if now[i] is .Some(place) { .Some(.Player(place)) } else { .None },
+        other => other,
+    }
+    // What was meant for somebody who left is not for the console.
+    let is_gone = source.typist is .Some(_) && typist is .None
+    Source { typist, who, silent: source.silent || is_gone, ..source }
+}
+
+priv fn Call.follow(mut call: Call, now: [Option<u64>]) {
+    call.source = call.source.moved(now)
+    call.caller = call.caller.moved(now)
+}
+
+priv fn Batch.follow(mut batch: Batch, now: [Option<u64>]) {
+    if batch.sum.take() is .Some(sum) {
+        sum.follow(now)
+        batch.sum = .Some(sum)
+    }
+    for call in mut batch.calls { call.follow(now) }
+}
+
+/// A player's data cannot change, so nothing is lost here.
+priv fn Store.leave_players(mut store: Store) {
+    if store.place is .Data { dimension, place, path, kind, scale } && place is .Thing(target) && target is .Player(_) {
+        store.place = .Data { dimension, place: .Thing(NOBODY), path: path.clone(), kind: kind.clone(), scale }
+    }
+}
