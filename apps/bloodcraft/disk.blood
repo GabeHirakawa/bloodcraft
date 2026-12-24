@@ -11,6 +11,8 @@ pub enum DiskJob {
     /// Only for players whose advancements changed.
     SaveAdvancements { id: std.Uuid, json: str }
     SaveLevel { state: WorldState }
+    LoadStatistics { who: ConnectionId, id: std.Uuid }
+    SaveStatistics { id: std.Uuid, counts: stats.Counts }
     LoadMap { number: u32 }
     /// Reads the functions of the world's data packs that are enabled, and of new ones.
     LoadPacks { enabled: Vec<str>, disabled: Vec<str> }
@@ -32,6 +34,8 @@ pub enum DiskResult {
     PlayerLoaded { who: ConnectionId, player: Option<anvil.SavedPlayer>, advancements: Option<std.json.Value> }
     /// There is a save, but it cannot be read. Letting the player in would replace it.
     PlayerDamaged { who: ConnectionId }
+    /// Empty if there are none, or none that can be read.
+    StatisticsLoaded { who: ConnectionId, counts: stats.Counts }
     /// `.None` if there is no such map, or none that can be read.
     MapLoaded { number: u32, saved: Option<nbt.Compound> }
     /// By their full names.
@@ -220,12 +224,13 @@ pub struct Disk {
     /// The newest saves that the disk refused, perhaps because it was full.
     players: Map<std.Uuid, anvil.SavedPlayer>
     advancements: Map<std.Uuid, str>
+    statistics: Map<std.Uuid, stats.Counts>
     maps: Map<u32, nbt.Compound>
     level: Option<WorldState>
 }
 
 pub fn Disk.new(dir: str, regions: Vec<Folders>) -> Disk {
-    Disk { dir: dir.clone(), regions: regions.clone(), players: [], advancements: [], maps: [], level: .None }
+    Disk { dir: dir.clone(), regions: regions.clone(), players: [], advancements: [], statistics: [], maps: [], level: .None }
 }
 
 /// Does jobs until the game closes `jobs`, and what was asked before that.
@@ -294,6 +299,12 @@ pub fn Disk.do_job(mut disk: Disk, move job: DiskJob) -> Option<DiskResult>
         .SaveAdvancements { id, json } => {
             disk.advancements.insert(id, json)
             disk.write_advancements(id)
+            .None
+        }
+        .LoadStatistics { who, id } => .Some(.StatisticsLoaded { who, counts: disk.read_statistics(id) })
+        .SaveStatistics { id, counts } => {
+            disk.statistics.insert(id, counts)
+            disk.write_statistics(id)
             .None
         }
         .LoadMap { number } => {
@@ -372,10 +383,13 @@ priv fn Disk.write_rest(mut disk: Disk) -> u64 needs { std.sys.Fs, std.sys.Clock
     for id in ids { disk.write_player(id) }
     let others = [id for id in disk.advancements.keys()]
     for id in others { disk.write_advancements(id) }
+    let counted = [id for id in disk.statistics.keys()]
+    for id in counted { disk.write_statistics(id) }
     disk.write_level()
     let maps = [number for number in disk.maps.keys()]
     for number in maps { disk.write_map(number) }
-    disk.players.len() + disk.advancements.len() + disk.maps.len() + (if disk.level is .Some(_) { 1 } else { 0 })
+    let players = disk.players.len() + disk.advancements.len() + disk.statistics.len()
+    players + disk.maps.len() + (if disk.level is .Some(_) { 1 } else { 0 })
 }
 
 /// Writes a player who waits in `players`. They stay there if the disk refuses.
@@ -412,6 +426,36 @@ priv fn Disk.write_advancements(mut disk: Disk, id: std.Uuid) needs { std.sys.Fs
     try {
         anvil.write_advancements(disk.dir, id, json)?
         let _ = disk.advancements.remove(id)
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind")
+    }
+}
+
+/// The newest statistics of a player. Those that cannot be read start from 0, as in vanilla.
+priv fn Disk.read_statistics(mut disk: Disk, id: std.Uuid) -> stats.Counts needs { std.sys.Fs, std.sys.Stdio } {
+    if (try disk.statistics.get(id)) is .Ok(counts) { return counts }
+    let text = try { anvil.read_statistics(disk.dir, id)? ?? "{}" } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
+            return stats.Counts.new()
+        }
+        e => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot read the statistics of ${id.text()}: $e")
+            return stats.Counts.new()
+        }
+    }
+    let .Ok(counts) = (try stats.Counts.from_json(text)) else {
+        std.sys.Stdio.eprintln("bloodcraft: the statistics of ${id.text()} are damaged, and start again")
+        return stats.Counts.new()
+    }
+    counts
+}
+
+priv fn Disk.write_statistics(mut disk: Disk, id: std.Uuid) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(counts) = (try disk.statistics.get(id)) else { return }
+    try {
+        anvil.write_statistics(disk.dir, id, counts.to_json(anvil.DATA_VERSION))?
+        let _ = disk.statistics.remove(id)
     } catch {
         std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bloodcraft: cannot write $path: $kind")
     }

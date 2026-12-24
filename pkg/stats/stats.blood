@@ -1,0 +1,143 @@
+/// Statistics: what players see on their statistics screen, and what objectives can count.
+namespace stats
+
+/// A kind of statistic, which counts something for each entry of a registry. In the order of
+/// `minecraft:stat_type`, whose ids clients know them by.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Kind { Mined, Crafted, Used, Broken, PickedUp, Dropped, Killed, KilledBy, Custom }
+
+priv const KINDS: [(Kind, str); 9] = [
+    (.Mined, "minecraft:mined")
+    (.Crafted, "minecraft:crafted")
+    (.Used, "minecraft:used")
+    (.Broken, "minecraft:broken")
+    (.PickedUp, "minecraft:picked_up")
+    (.Dropped, "minecraft:dropped")
+    (.Killed, "minecraft:killed")
+    (.KilledBy, "minecraft:killed_by")
+    (.Custom, "minecraft:custom")
+]
+
+/// One statistic, such as how many blocks of stone somebody mined.
+@derive(Copy, Eq, Show)
+pub struct Stat {
+    pub kind: Kind
+    /// The block, item, kind of entity or, for `Custom`, an entry of `gamedata.custom_stat`.
+    pub what: u16
+}
+
+/// Everything that one player did.
+pub struct Counts { priv by_key: std.Map<u32, Count> }
+
+@derive(Copy)
+priv struct Count {
+    value: i32
+    /// Whether the client has not heard of this value.
+    is_new: bool
+}
+
+pub fn Kind.registry(kind: Kind) -> gamedata.Registry {
+    match kind {
+        .Mined => gamedata.registry.BLOCK,
+        .Crafted | .Used | .Broken | .PickedUp | .Dropped => gamedata.registry.ITEM,
+        .Killed | .KilledBy => gamedata.registry.ENTITY_TYPE,
+        .Custom => gamedata.registry.CUSTOM_STAT,
+    }
+}
+
+pub fn Stat.custom(what: u16) -> Stat { Stat { kind: .Custom, what } }
+
+/// The statistic that an objective with this criterion counts, such as `minecraft.mined:minecraft.stone`.
+pub fn Stat.from_criterion(criterion: str) -> Option<Stat> {
+    let parts = criterion.split(":")
+    if parts.len() != 2 { return .None }
+    let kind = Kind.from_name(with_colon(parts[0]))?
+    let what = kind.registry().id_of(with_colon(parts[1]))?
+    .Some(Stat { kind, what })
+}
+
+priv fn Kind.from_name(name: str) -> Option<Kind> {
+    for (kind, theirs) in KINDS { if theirs == name { return .Some(kind) } }
+    .None
+}
+
+/// Criteria use dots where names have a colon.
+priv fn with_colon(name: str) -> str { name.replace(".", ":") }
+
+pub fn Counts.new() -> Counts { Counts { by_key: std.Map.new() } }
+
+pub fn Counts.get(counts: Counts, stat: Stat) -> i32 {
+    if counts.by_key.get_view(stat.key()) is .Some(count) { count.value } else { 0 }
+}
+
+/// Counts `amount` more, up to the greatest number that clients can show.
+pub fn Counts.add(mut counts: Counts, stat: Stat, amount: i32) {
+    let sum = counts.get(stat).to_i64() + amount.to_i64()
+    counts.set(stat, std.num.min(sum, std.i32.MAX.to_i64()).to_i32())
+}
+
+pub fn Counts.set(mut counts: Counts, stat: Stat, value: i32) {
+    counts.by_key.insert(stat.key(), Count { value, is_new: true })
+}
+
+/// Joins what was counted since a player came with what they had before.
+pub fn Counts.add_all(mut counts: Counts, older: Counts) {
+    for (key, count) in older.by_key.entries() { counts.add(Stat.from_key(key), count.value) }
+}
+
+/// What changed since the last call.
+pub fn Counts.take_news(mut counts: Counts) -> Vec<(Stat, i32)> {
+    let news: Vec<(Stat, i32)> = []
+    for (key, count) in counts.by_key.entries() {
+        if !count.is_new { continue }
+        news.push((Stat.from_key(key), count.value))
+        counts.by_key.insert(key, Count { is_new: false, ..count })
+    }
+    news
+}
+
+/// The text of the file in `players/stats`.
+pub fn Counts.to_json(counts: Counts, data_version: i32) -> str {
+    let text = "{\"stats\":{"
+    let is_first_kind = true
+    for (kind, name) in KINDS {
+        let rows: Vec<str> = []
+        for (key, count) in counts.by_key.entries() {
+            let stat = Stat.from_key(key)
+            if stat.kind == kind { rows.push("\"${kind.registry().entry_name(stat.what)}\":${count.value}") }
+        }
+        if rows.is_empty() { continue }
+        if !is_first_kind { text.push(",") }
+        is_first_kind = false
+        text.push("\"$name\":{")
+        for i in 0..rows.len() { text.push(if i == 0 { rows[i].clone() } else { ",${rows[i]}" }) }
+        text.push("}")
+    }
+    text.push("},\"DataVersion\":$data_version}")
+    text
+}
+
+/// Reads such a text. What the game no longer counts is left out.
+pub fn Counts.from_json(text: str) -> Counts fails { std.json.Bad } {
+    let counts = Counts.new()
+    let root = std.json.Value.parse(text)?
+    let .Some(all) = root.get_view("stats") else { return counts }
+    for (kind, name) in KINDS {
+        let .Some(rows) = all.get_view(name) else { continue }
+        let .Object { keys, values } = rows else { continue }
+        for i in 0..keys.len() {
+            let .Some(id) = kind.registry().id_of(keys[i]) else { continue }
+            let .Some(count) = values[i].as_i64() else { continue }
+            if count < std.i32.MIN.to_i64() || count > std.i32.MAX.to_i64() { continue }
+            counts.set(Stat { kind, what: id }, count.to_i32())
+        }
+    }
+    counts
+}
+
+priv fn Stat.key(stat: Stat) -> u32 { stat.kind.index().to_u32() << 16 | stat.what.to_u32() }
+
+priv fn Stat.from_key(key: u32) -> Stat {
+    let (kind, _) = KINDS[(key >> 16).to_u64()]
+    Stat { kind, what: (key & 0xFFFF).to_u16() }
+}
