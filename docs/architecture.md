@@ -508,6 +508,8 @@ are. `Me` holds both places for the length of a tick.
 - `fish.blood` has the looks of fish, and how they and tadpoles get into buckets and out again
 - `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
   (`Mob.fins`). A worker looks for the wreck or ruin that a fed one leads to, for one dolphin at a time.
+- `frogs.blood` has frogs (`Mob.frog`), which follow their most urgent concern: tongue, spawn, leaps, swimming.
+  It also has tadpoles growing up (`Mob.tadpole`). `pathing.Walker.leaps_onto` keeps frogs from walking over pads.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
   players take them off with shears. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot`
   says what fits whom.
