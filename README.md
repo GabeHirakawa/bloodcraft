@@ -6,6 +6,20 @@ Target: Minecraft 26.4.1 (protocol 779, data version 5141). Work in progress.
 
 Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.
 
+## Download
+
+Each change that passes the tests is published as a program for Linux on x86-64 and arm64:
+
+```sh
+curl -fsSL -o bloodcraft https://github.com/GabeHirakawa/bloodcraft/releases/latest/download/bloodcraft-linux-$(uname -m)
+chmod +x bloodcraft
+./bloodcraft 0.0.0.0:25565
+```
+
+It needs glibc 2.36 or later, such as in Debian 12 or Ubuntu 24.04, the package `ca-certificates`, and a
+processor with AVX2 (x86-64-v3) or ARMv8.2. `SHA256SUMS` in each
+[release](https://github.com/GabeHirakawa/bloodcraft/releases) has the checksums.
+
 ## Build and run
 
 You need Linux x86-64 or arm64, or macOS 15+ on Apple Silicon, with Clang 16 or later.

@@ -1,0 +1,99 @@
+name: Release
+
+# Builds the server that people download. CI calls this for each commit on `main` that passed everything, and
+# the newest build is always at github.com/GabeHirakawa/bloodcraft/releases/latest/download/. A pull request
+# that changes this file builds too, but publishes nothing.
+
+on:
+  workflow_call:
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.19
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - machine: x86_64
+            runner: ubuntu-24.04
+          - machine: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # A program needs at least the glibc that it was linked with, so an older system than the runner's lets
+    # it start on more of them. Clang 16 cannot build it: see docs/blood-notes.md.
+    container: debian:12
+    timeout-minutes: 20
+    env:
+      BLOOD_CC: clang-19
+      PROGRAM: bloodcraft-linux-${{ matrix.machine }}
+    steps:
+      - name: Install Clang
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates clang-19 curl git lld-19
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: mkdir dist && blood build --release bloodcraft.main -o "dist/$PROGRAM"
+      - run: blood build players.main -o "$RUNNER_TEMP/players"
+      # CI plays on a build without optimizations, and this is the one that people get.
+      - run: apps/players/run.sh --short "$RUNNER_TEMP/players" "dist/$PROGRAM" "$RUNNER_TEMP/play"
+      # The program contains Blood's standard library, whose licenses ask to be passed on with it.
+      - if: matrix.machine == 'x86_64'
+        run: |
+          cd "$HOME/.blood/toolchains/v$BLOOD_VERSION"
+          cat "$GITHUB_WORKSPACE/LICENSE" LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt > "$GITHUB_WORKSPACE/dist/LICENSES.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PROGRAM }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that may write, and it runs nothing from the repository.
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: build-${{ github.run_number }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum bloodcraft-linux-* | tee SHA256SUMS
+      - name: Publish
+        run: |
+          # Someone can run an old build's job again: it must not publish twice, or take over as the latest.
+          releases=$(gh release list --exclude-drafts --limit 1000 --json tagName,isLatest)
+          if jq -e --arg tag "$TAG" 'any(.tagName == $tag)' <<< "$releases"; then exit 0; fi
+          latest=$(jq -r 'map(select(.isLatest))[0].tagName // "build-0"' <<< "$releases")
+          is_latest=true
+          if [ "${latest#build-}" -gt "$GITHUB_RUN_NUMBER" ]; then is_latest=false; fi
+
+          cat > notes.md <<EOF
+          Bloodcraft for Minecraft 26.4.1, built from $GITHUB_SHA after its tests passed.
+
+          \`bloodcraft-linux-x86_64\` needs a processor with AVX2 (x86-64-v3), and \`bloodcraft-linux-aarch64\` one
+          with ARMv8.2. Both need Linux with glibc 2.36 or later, such as Debian 12 or Ubuntu 24.04, and its root
+          certificates (\`ca-certificates\`), with which the server checks players' accounts.
+
+          Nothing here comes from Mojang. For vanilla's terrain, get \`server.jar\` from minecraft.net.
+          EOF
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Build $GITHUB_RUN_NUMBER" --notes-file notes.md "--latest=$is_latest"
