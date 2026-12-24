@@ -1,0 +1,450 @@
+/// Command blocks and the minecarts that carry one: when they run, and what they keep of it.
+namespace bloodcraft
+
+/// Whom vanilla names as the speaker for a block without a name.
+pub const NAMELESS: str = "@"
+/// The level of the commands in them, whoever wrote them.
+priv const BLOCK_LEVEL: u8 = 2
+/// Ticks that a minecart waits on an activator rail before it runs its command again.
+priv const CART_PAUSE: u32 = 4
+/// A joke of vanilla's: this instead of a command, and what comes of it.
+priv const JOKE: str = "searge"
+priv const JOKE_ANSWER: str = "#itzlipofutzli"
+/// What `CommandUnit` has a say about in a save.
+priv const UNIT_FIELDS: [str; 6] = [
+    "Command", "SuccessCount", "TrackOutput", "LastOutput", "UpdateLastExecution", "LastExecution"
+]
+
+/// A command and what came of it. Blocks and minecarts share this part.
+@derive(Eq)
+pub struct CommandUnit {
+    pub line: str = ""
+    /// How many of the ways that the command split into worked out, the last time.
+    pub successes: i32 = 0
+    /// Whether it keeps the last answer. Without that, nobody hears of it at all.
+    pub tracks: bool = true
+    pub output: Option<nbt.Tag> = .None
+    /// Whether it runs once a tick at most, for which it keeps the time of the last run.
+    pub once_a_tick: bool = true
+    pub last: Option<i64> = .None
+}
+
+/// What a command block keeps besides its name.
+@derive(Eq)
+pub struct CommandBlock {
+    pub unit: CommandUnit = CommandUnit {}
+    pub is_powered: bool = false
+    /// Whether it needs no redstone.
+    pub is_automatic: bool = false
+    /// Whether the block behind had success when this one was last asked to run.
+    pub condition_met: bool = false
+}
+
+/// What a running command block has heard so far.
+pub struct BlockRun {
+    /// How chat names it.
+    pub name: protocol.Text
+    pub tracks: bool
+    pub output: Option<nbt.Tag> = .None
+    pub successes: i32 = 0
+}
+
+pub fn BlockRun.new() -> BlockRun { BlockRun { name: protocol.Text.literal(NAMELESS), tracks: false } }
+
+/// What there is to do after `CommandUnit.begin`.
+priv enum Start {
+    /// It ran in this tick already.
+    Refused
+    Done
+    Runs { line: str }
+}
+
+pub fn CommandUnit.from_nbt(saved: nbt.Compound) -> CommandUnit {
+    let tracks = saved.get_bool("TrackOutput") ?? true
+    let once_a_tick = saved.get_bool("UpdateLastExecution") ?? true
+    let last = (saved.get_i64("LastExecution") ?? -1)
+    CommandUnit {
+        line: if saved.get_str_view("Command") is .Some(line) { line.to_owned() } else { "" }
+        successes: std.num.clamp(saved.get_i64("SuccessCount") ?? 0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+        tracks
+        output: if tracks && saved.get_view("LastOutput") is .Some(output) { .Some(output.to_owned()) } else { .None }
+        once_a_tick
+        last: if once_a_tick && last != -1 { .Some(last) } else { .None }
+    }
+}
+
+/// Puts its fields in place of those that `out` has.
+pub fn CommandUnit.add_fields(unit: CommandUnit, mut out: nbt.Compound) {
+    for name in UNIT_FIELDS { let _ = out.remove(name) }
+    out.insert("Command", .String(unit.line.clone()))
+    out.insert("SuccessCount", .Int(unit.successes))
+    out.insert("TrackOutput", nbt.Tag.from_bool(unit.tracks))
+    if unit.output is .Some(output) { out.insert("LastOutput", output.clone()) }
+    out.insert("UpdateLastExecution", nbt.Tag.from_bool(unit.once_a_tick))
+    if unit.last is .Some(time) { out.insert("LastExecution", .Long(time)) }
+}
+
+/// Gives it another command, as a player does in its screen.
+priv fn CommandUnit.rewrite(mut unit: CommandUnit, line: str, tracks: bool) {
+    unit.line = line.clone()
+    unit.successes = 0
+    unit.tracks = tracks
+    if !tracks { unit.output = .None }
+}
+
+priv fn CommandUnit.begin(mut unit: CommandUnit, now: i64, may_run: bool) -> Start {
+    if unit.last == .Some(now) { return .Refused }
+    if std.text.ascii_lower_str(unit.line) == JOKE {
+        unit.output = .Some(protocol.Text.literal(JOKE_ANSWER).to_nbt())
+        unit.successes = 1
+        return .Done
+    }
+    unit.successes = 0
+    unit.last = if unit.once_a_tick { .Some(now) } else { .None }
+    if !may_run || unit.line.is_empty() { return .Done }
+    unit.output = .None
+    .Runs(unit.line.clone())
+}
+
+priv fn CommandUnit.finish(mut unit: CommandUnit, move run: BlockRun) {
+    unit.successes += run.successes
+    if unit.tracks && run.output is .Some(output) { unit.output = .Some(output.clone()) }
+}
+
+pub fn CommandBlock.from_nbt(saved: nbt.Compound) -> CommandBlock {
+    CommandBlock {
+        unit: CommandUnit.from_nbt(saved)
+        is_powered: saved.get_bool("powered") ?? false
+        is_automatic: saved.get_bool("auto") ?? false
+        condition_met: saved.get_bool("conditionMet") ?? false
+    }
+}
+
+pub fn CommandBlock.add_fields(block: CommandBlock, mut out: nbt.Compound) {
+    block.unit.add_fields(mut out)
+    out.insert("powered", nbt.Tag.from_bool(block.is_powered))
+    out.insert("conditionMet", nbt.Tag.from_bool(block.condition_met))
+    out.insert("auto", nbt.Tag.from_bool(block.is_automatic))
+}
+
+pub fn is_command_block(block: gamedata.Block) -> bool {
+    block.block_entity() == .Some(gamedata.block_entity.COMMAND_BLOCK)
+}
+
+priv fn command_kind(state: world.BlockState) -> protocol.CommandKind {
+    let block = gamedata.block_of(state)
+    if block == gamedata.block.CHAIN_COMMAND_BLOCK { return .Chain }
+    if block == gamedata.block.REPEATING_COMMAND_BLOCK { .Repeating } else { .Impulse }
+}
+
+/// Whether only operators in creative mode may place, break and open these blocks.
+pub fn is_game_master_block(block: gamedata.Block) -> bool {
+    is_command_block(block) || block == gamedata.block.STRUCTURE_BLOCK || block == gamedata.block.JIGSAW
+        || block == gamedata.block.TEST_BLOCK || block == gamedata.block.TEST_INSTANCE_BLOCK
+}
+
+/// Whether they may use those blocks.
+pub fn Player.is_game_master(player: Player) -> bool { player.mode is .Creative && player.level >= OPERATOR }
+
+/// Takes out what the command block at `pos` keeps. Give it back with `put_command`.
+priv fn Game.take_command(mut game: Game, pos: world.BlockPos) -> Option<CommandBlock> {
+    let kind = storage_kind(gamedata.block_of(game.chunks.block(pos)?))?
+    if !(kind.works_as is .Command(_)) { return .None }
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    let machine: Machine = .None
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        std.mem.swap(mut machine, mut storage.machine)
+    }
+    if move machine is .Command(block) { .Some(block) } else { .None }
+}
+
+priv fn Game.put_command(mut game: Game, pos: world.BlockPos, move block: CommandBlock) {
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage => storage.machine = .Command(block.clone()) }
+    game.chunks.mark_unsaved(pos.chunk())
+}
+
+/// What a command block keeps. `.None` if there is none at `pos`.
+pub fn Game.command_at(game: Game, pos: world.BlockPos) -> Option<CommandBlock> {
+    let storage = game.chunks.systems.containers.blocks.get_view(pos)?
+    if storage.machine is .Command(block) { .Some(block.clone()) } else { .None }
+}
+
+/// Whether the block behind lets a command block run. Only conditional ones ask.
+priv fn Game.is_condition_met(game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    if !has_flag(state, "conditional") { return true }
+    let behind = pos.neighbor(blocks.facing_of(state).opposite())
+    game.command_at(behind) is .Some(block) && block.unit.successes > 0
+}
+
+/// Tells a command block whether it has power. True if it has to run in the next tick.
+pub fn Game.power_command_block(mut game: Game, pos: world.BlockPos, on: bool) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    let .Some(block) = game.take_command(pos) else { return false }
+    let runs = on && !block.is_powered && !block.is_automatic && !(command_kind(state) is .Chain)
+    block.is_powered = on
+    if runs { block.condition_met = game.is_condition_met(pos, state) }
+    game.put_command(pos, block)
+    runs
+}
+
+/// Has a command block run in the next tick, whatever its power.
+priv fn Game.wake_command(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let .Some(block) = game.take_command(pos) else { return }
+    block.condition_met = game.is_condition_met(pos, state)
+    game.put_command(pos, block)
+    let rules = game.chunks.lend_rules()
+    rules.schedule(pos, state, 1)
+    game.finish_rules(rules)
+}
+
+/// A command block that got new data starts if that made it automatic. `was_automatic` is from before.
+pub fn Game.start_command(mut game: Game, pos: world.BlockPos, was_automatic: bool) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let .Some(block) = game.command_at(pos) else { return }
+    if was_automatic || !block.is_automatic || block.is_powered || command_kind(state) is .Chain { return }
+    game.wake_command(pos, state)
+}
+
+/// Settles a command block that a player just placed.
+pub fn Game.place_command_block(mut game: Game, pos: world.BlockPos, stack: items.ItemStack) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if !is_command_block(gamedata.block_of(state)) { return }
+    if stack.components.get_view(gamedata.component.BLOCK_ENTITY_DATA) is .None && game.take_command(pos) is .Some(block) {
+        block.unit.tracks = game.rules.on(.SendCommandFeedback)
+        block.is_automatic = command_kind(state) is .Chain
+        game.put_command(pos, block)
+    }
+    if stack.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(.CustomName(name)) {
+        let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage => storage.name = .Some(name.clone()) }
+    }
+    let rules = game.chunks.lend_rules()
+    rules.check_command(mut game, pos)
+    game.finish_rules(rules)
+}
+
+/// Shows a player the screen of a command block. False if it is none, or not for them.
+pub fn Game.open_command_block(mut game: Game, who: u64, pos: world.BlockPos) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    if !is_command_block(gamedata.block_of(state)) || !game.players[who].is_game_master() { return false }
+    // Their client opens the screen by itself, but only knows what the block keeps from here.
+    let .Some(data) = game.data_of_block(pos) else { return false }
+    for name in ["id", "x", "y", "z"] { let _ = data.remove(name) }
+    game.players[who].out.block_data(pos, gamedata.block_entity.COMMAND_BLOCK, data)
+    true
+}
+
+/// A player is done with the screen of a command block.
+pub fn Game.set_command_block(mut game: Game, who: u64, pos: world.BlockPos, settings: protocol.CommandSettings) {
+    if !game.may_set_commands(who) { return }
+    let .Some(old) = game.chunks.block(pos) else { return }
+    if !is_command_block(gamedata.block_of(old)) || !game.chunks.can_change(pos) { return }
+    let block = match settings.kind {
+        .Chain => gamedata.block.CHAIN_COMMAND_BLOCK,
+        .Repeating => gamedata.block.REPEATING_COMMAND_BLOCK,
+        .Impulse => gamedata.block.COMMAND_BLOCK,
+    }
+    let turned = blocks.with_facing(block.default_state(), blocks.facing_of(old))
+    let state = with_flag(turned, "conditional", settings.conditional)
+    if state != old {
+        let saved = game.data_of_block(pos) ?? return
+        let rules = game.chunks.lend_rules()
+        let _ = rules.set_block(mut game, pos, state, blocks.QUIET)
+        game.finish_rules(rules)
+        game.chunks.systems.containers.put_saved(pos, block, saved)
+    }
+    let .Some(commands) = game.take_command(pos) else { return }
+    let was_automatic = commands.is_automatic
+    commands.unit.rewrite(settings.line, settings.tracks)
+    commands.is_automatic = settings.automatic
+    let is_new_kind = settings.kind is .Repeating && !(command_kind(old) is .Repeating)
+    let starts_over = is_new_kind && (commands.is_powered || commands.is_automatic)
+    game.put_command(pos, commands)
+    game.start_command(pos, was_automatic)
+    if starts_over { game.wake_command(pos, state) }
+    game.confirm_command(who, settings.line)
+}
+
+/// A player is done with the screen of a minecart with a command block.
+pub fn Game.set_command_cart(mut game: Game, who: u64, entity: u32, line: str, tracks: bool) {
+    if !game.may_set_commands(who) { return }
+    let .Some(at) = game.entities.find(entity) else { return }
+    if game.entities.list[at].kind != gamedata.entity.COMMAND_BLOCK_MINECART { return }
+    let unit = CommandUnit.from_nbt(game.entities.list[at].rest)
+    unit.rewrite(line, tracks)
+    game.keep_unit(at, unit)
+    game.confirm_command(who, line)
+}
+
+priv fn Game.may_set_commands(mut game: Game, who: u64) -> bool {
+    if game.players[who].is_game_master() { return true }
+    game.players[who].out.message(protocol.Text.translated("advMode.notAllowed"))
+    false
+}
+
+priv fn Game.confirm_command(mut game: Game, who: u64, line: str) {
+    if line.is_empty() { return }
+    let answer = if game.rules.on(.CommandBlocksWork) { "success" } else { "disabled" }
+    game.players[who].out.message(protocol.Text.translated("advMode.setCommand.$answer", [protocol.Text.literal(line)]))
+}
+
+/// The turn of a command block that has waited for it.
+pub fn Game.tick_command_block(mut game: Game, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    let kind = command_kind(state)
+    if kind is .Chain { return }
+    let .Some(block) = game.take_command(pos) else { return }
+    let runs = block.condition_met
+    if kind is .Repeating { block.condition_met = game.is_condition_met(pos, state) }
+    if !runs && has_flag(state, "conditional") { block.unit.successes = 0 }
+    game.put_command(pos, block)
+    if runs {
+        let _ = game.run_command_block(pos, state)
+        game.run_chain(pos, blocks.facing_of(state))
+    }
+    // Its command may have put something else here.
+    if kind is .Repeating && game.command_at(pos) is .Some(now) && (now.is_powered || now.is_automatic) {
+        let rules = game.chunks.lend_rules()
+        rules.schedule(pos, state, 1)
+        game.finish_rules(rules)
+    }
+    game.update_comparators(pos)
+}
+
+/// Runs the chain command blocks that follow the one at `start`, which looks towards `face`.
+priv fn Game.run_chain(mut game: Game, start: world.BlockPos, face: world.Face) {
+    let most = std.num.max(game.rules.number(.MaxCommandSequenceLength), 0)
+    let left = most
+    let pos = start
+    let way = face
+    while left > 0 {
+        left -= 1
+        pos = pos.neighbor(way)
+        let .Some(state) = game.chunks.block(pos) else { break }
+        if gamedata.block_of(state) != gamedata.block.CHAIN_COMMAND_BLOCK { break }
+        let .Some(block) = game.take_command(pos) else { break }
+        let has_turn = block.is_powered || block.is_automatic
+        if has_turn {
+            block.condition_met = game.is_condition_met(pos, state)
+            if !block.condition_met { block.unit.successes = 0 }
+        }
+        let runs = has_turn && block.condition_met
+        game.put_command(pos, block)
+        if runs {
+            // One that ran in this tick already ends the chain, or a ring would never stop.
+            if !game.run_command_block(pos, state) { break }
+            game.update_comparators(pos)
+        }
+        way = blocks.facing_of(state)
+    }
+    if left == 0 {
+        game.log(protocol.Text.literal("Command Block chain tried to execute more than $most steps!"))
+    }
+}
+
+/// Runs the command of the block at `pos`. False if it ran in this tick already.
+priv fn Game.run_command_block(mut game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let .Some(block) = game.take_command(pos) else { return false }
+    let start = block.unit.begin(game.time(), game.rules.on(.CommandBlocksWork))
+    let tracks = block.unit.tracks
+    game.put_command(pos, block)
+    let line = match move start {
+        .Refused => return false,
+        .Done => return true,
+        .Runs(line) => line,
+    }
+    let name = game.custom_name(pos) ?? protocol.Text.literal(NAMELESS).to_nbt()
+    let source = Source {
+        typist: .None, who: .None, level: BLOCK_LEVEL, dimension: game.here, position: center_of(pos)
+        rotation: world.Rotation { yaw: turn_to(blocks.facing_of(state)), pitch: 0.0 }, from_eyes: false
+        eye_height: 0.0, hearer: .Block
+    }
+    let run = game.run_for_block(line, source, BlockRun { name: protocol.Text.saved(name), tracks })
+    // The command may have changed the block that it is in. Then what came of it is nobody's.
+    if game.take_command(pos) is .Some(after) {
+        if after.unit.line == line { after.unit.finish(run) }
+        game.put_command(pos, after)
+    }
+    true
+}
+
+/// Which way players look who face this side.
+priv fn turn_to(face: world.Face) -> f32 {
+    match face {
+        .South => 0.0,
+        .West => 90.0,
+        .North => 180.0,
+        .East => 270.0,
+        // What vanilla makes of up and down, which it numbers -1.
+        .Up | .Down => 270.0,
+    }
+}
+
+priv fn Game.run_for_block(mut game: Game, line: str, source: Source, move run: BlockRun) -> BlockRun {
+    game.block_run = run
+    game.run_line(if line.starts_with("/") { line[1..line.len()].clone() } else { line.clone() }, source)
+    std.mem.replace(mut game.block_run, BlockRun.new())
+}
+
+/// The running command block hears an answer, and keeps it if it is the last.
+pub fn Game.note_output(mut game: Game, text: protocol.Text) {
+    if !game.block_run.tracks { return }
+    game.block_run.output = .Some(protocol.Text.literal("[${clock_text(game.now)}] ").then(text.clone()).to_nbt())
+}
+
+/// The time of day in UTC, since Blood does not know the server's time zone.
+priv fn clock_text(now: i64) -> str {
+    let date = std.time.utc(std.time.Timestamp { ns: now * 1_000_000_000 })
+    std.time.format_civil(date, "%T")
+}
+
+/// What clients show of a minecart with a command block, in whose screen they fill in the rest.
+pub fn CommandUnit.data(unit: CommandUnit) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: protocol.CART_COMMAND, value: .String(unit.line.clone()) }
+        protocol.EntityData {
+            index: protocol.CART_OUTPUT, value: .Component(unit.output.clone() ?? protocol.Text.literal("").to_nbt())
+        }
+    ]
+}
+
+/// A minecart keeps its command with the fields that its kind of entity does not use for anything else.
+priv fn Game.keep_unit(mut game: Game, at: u64, unit: CommandUnit) {
+    unit.add_fields(mut game.entities.list[at].rest)
+    game.entities.list[at].changed = true
+}
+
+/// A minecart with a command block is on an activator rail with power. Its command waits for the end of the
+/// entities' tick, because it may move, add and remove any of them.
+pub fn Game.activate_command_cart(mut game: Game, at: u64) {
+    let .Cart(cart) = game.entities.list[at].what else { return }
+    let ticks = game.entities.list[at].ticks
+    if ticks < cart.activated + CART_PAUSE { return }
+    game.entities.list[at].what = .Cart(Cart { activated: ticks, ..cart })
+    game.command_carts.push(game.entities.list[at].id)
+}
+
+/// Runs the commands of the minecarts that `activate_command_cart` noted.
+pub fn Game.run_command_carts(mut game: Game) {
+    for id in std.mem.replace(mut game.command_carts, []) {
+        let .Some(at) = game.entities.find(id) else { continue }
+        if game.entities.list[at].gone { continue }
+        let unit = CommandUnit.from_nbt(game.entities.list[at].rest)
+        let start = unit.begin(game.time(), game.rules.on(.CommandBlocksWork))
+        let tracks = unit.tracks
+        game.keep_unit(at, unit)
+        let .Runs(line) = move start else { continue }
+        let Entity { body, rotation, .. } = game.entities.list[at]
+        let who: Target = .Thing(id)
+        let source = Source {
+            typist: .None, who: .Some(who), level: BLOCK_LEVEL, dimension: game.here, position: body.position
+            rotation, from_eyes: false, eye_height: game.whereabouts(who).eye_height, hearer: .Block
+        }
+        let run = game.run_for_block(line, source, BlockRun { name: game.name_text(who), tracks })
+        let .Some(now) = game.entities.find(id) else { continue }
+        let after = CommandUnit.from_nbt(game.entities.list[now].rest)
+        if after.line == line {
+            after.finish(run)
+            game.keep_unit(now, after)
+        }
+    }
+}
