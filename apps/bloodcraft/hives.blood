@@ -1,0 +1,349 @@
+/// Bee nests and hives: the bees inside, when they come out and what makes them come out at once.
+/// `bees.blood` has what bees do outside.
+namespace bloodcraft
+
+/// What a nest or hive keeps. How much honey it has is part of the block itself.
+pub struct Hive {
+    bees: Vec<items.Lodger>
+    /// Where one of its bees found nectar. It tells the others.
+    flower: Option<world.BlockPos>
+    /// What else a save had of it, in the form of saves.
+    rest: nbt.Compound
+}
+
+/// How bees leave.
+@derive(Copy, Eq)
+pub enum Exit {
+    Rested
+    /// With nectar that became honey.
+    Unloaded
+    /// Whatever the time and the weather, because something is wrong.
+    Disturbed
+}
+
+pub const HIVE_ROOM: u64 = 3
+priv const FULL_OF_HONEY: i32 = 5
+/// Ticks that a bee stays inside at least, without nectar and with.
+priv const NAPS_FOR: i32 = 600
+priv const WORKS_FOR: i32 = 2400
+/// How often the bees inside can be heard.
+priv const HUMS: f64 = 0.005
+/// How far a bee comes out in front of the middle of the hive, besides half of its width.
+priv const COMES_OUT: f64 = 0.55
+/// How often a bee takes over the flower of its hive.
+priv const LEARNS_FLOWER: f32 = 0.9
+/// The square of how near someone has to be for the bees to know who disturbed them.
+priv const KNOWS_CULPRIT: f64 = 16.0
+/// How far from a hive bees are angry about what happens to it.
+priv const NOTICES_HARM: world.Vec3 = world.Vec3 { x: 8.0, y: 6.0, z: 8.0 }
+/// Ticks for which bees stay away from a hive that smoke drove them out of.
+priv const SHUNS_SMOKE: u32 = 400
+
+/// What a bee does not take along into its hive and out again: whatever has to do with where it is.
+priv const STAYS_OUTSIDE: [str; 26] = [
+    "id", "Air", "drop_chances", "equipment", "Brain", "CanPickUpLoot", "DeathTime", "fall_distance", "FallFlying", "Fire",
+    "HurtTime", "LeftHanded", "Motion", "NoGravity", "OnGround", "PortalCooldown", "Pos", "Rotation", "sleeping_pos",
+    "CannotEnterHiveTicks", "TicksSincePollination", "CropsGrownSincePollination", "hive_pos", "Passengers", "leash",
+    "UUID",
+]
+
+pub fn is_hive(state: world.BlockState) -> bool { gamedata.block_tag.BEEHIVES.contains(gamedata.block_of(state).id) }
+
+/// Whether a saved block entity is that of a nest or hive.
+pub fn is_hive_data(saved: nbt.Compound) -> bool { saved.get_str_view("id") == .Some("minecraft:beehive") }
+
+pub fn Hive.new() -> Hive { Hive { bees: [], flower: .None, rest: nbt.Compound.new() } }
+
+pub fn Hive.from_saved(saved: nbt.Compound) -> Hive {
+    let rest = saved.clone()
+    for name in ["id", "x", "y", "z", "bees", "flower_pos"] { let _ = rest.remove(name) }
+    let bees: Vec<items.Lodger> = match saved.get_view("bees") {
+        .Some(tag) => items.lodgers_from_nbt(tag) ?? [],
+        .None => [],
+    }
+    Hive { bees, flower: block_in(saved, "flower_pos"), rest }
+}
+
+pub fn Hive.to_saved(hive: Hive, pos: world.BlockPos) -> nbt.Compound {
+    let saved = new_block_entity("minecraft:beehive", pos)
+    saved.merge(hive.rest)
+    saved.insert("bees", items.lodgers_to_nbt(hive.bees))
+    if hive.flower is .Some(flower) { saved.insert("flower_pos", position_tag(flower)) }
+    saved
+}
+
+pub fn position_tag(pos: world.BlockPos) -> nbt.Tag { .IntArray([pos.x, pos.y, pos.z]) }
+
+/// The block entities of a chunk that are hives.
+pub fn ChunkSystems.save_hives(systems: ChunkSystems, chunk: world.ChunkPos) -> Vec<nbt.Tag> {
+    let list: Vec<nbt.Tag> = []
+    for i in 0..systems.hives.len() {
+        let pos = systems.hives.keys_view()[i]
+        if pos.chunk() == chunk { list.push(.Compound(systems.hives.values_view()[i].to_saved(pos))) }
+    }
+    list
+}
+
+/// Follows a change of the block at `pos` from one kind to another. What a hive held goes to the other
+/// contents of blocks, where whoever makes an item of it looks.
+pub fn Game.settle_hive(mut game: Game, pos: world.BlockPos, old: world.BlockState, new: world.BlockState) {
+    if is_hive(old) && game.chunks.systems.hives.remove(pos) is .Some(hive) {
+        game.chunks.systems.containers.keep_data(pos, gamedata.block_entity.BEEHIVE, hive.to_saved(pos))
+    }
+    if is_hive(new) { game.chunks.systems.hives.insert(pos, Hive.new()) }
+    if gamedata.block_of(new) != gamedata.block.FIRE { return }
+    // The blocks are in the middle of changing, so the bees have to wait for the next tick.
+    for face in world.FACES {
+        let beside = pos.neighbor(face)
+        if game.chunks.systems.hives.contains(beside) { game.chunks.systems.on_fire.push(beside) }
+    }
+}
+
+/// A tick of all hives in the dimension.
+pub fn Game.tick_hives(mut game: Game) {
+    for pos in move std.mem.replace(mut game.chunks.systems.on_fire, []) { game.disturb_hive(pos) }
+    let places: Vec<world.BlockPos> = []
+    let hives = game.chunks.systems.hives
+    for i in 0..hives.len() { if !hives.values_view()[i].bees.is_empty() { places.push(hives.keys_view()[i]) } }
+    for pos in places { if game.chunks.is_ready(pos.chunk()) { game.tick_hive(pos) } }
+}
+
+priv fn Game.tick_hive(mut game: Game, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if !is_hive(state) { return }
+    let .Some(hive) = game.chunks.systems.hives.remove(pos) else { return }
+    let staying: Vec<items.Lodger> = []
+    let count = hive.bees.len()
+    for bee in move std.mem.replace(mut hive.bees, []) {
+        let is_done = bee.ticks > bee.least
+        bee.ticks = std.i32.saturating_add(bee.ticks, 1)
+        let how: Exit = if bee.data.get_bool("HasNectar") ?? false { .Unloaded } else { .Rested }
+        if !is_done || game.let_bee_out(pos, state, bee, hive.flower, how) is .None { staying.push(bee) }
+    }
+    let has_changed = staying.len() < count
+    hive.bees = staying
+    let is_empty = hive.bees.is_empty()
+    game.chunks.systems.hives.insert(pos, hive)
+    if has_changed {
+        game.chunks.mark_unsaved(pos.chunk())
+        if game.is_fire_near(pos) { game.disturb_hive(pos) }
+    }
+    if !is_empty && game.entities.random.unit() < HUMS {
+        game.play_block_sound(pos, gamedata.sound.BLOCK_BEEHIVE_WORK, 1.0, 1.0, .None)
+    }
+}
+
+/// Whether bees do not leave their hives: at night in the overworld, and while it rains.
+pub fn Game.keeps_bees_in(game: Game) -> bool { game.here is .Overworld && (!game.is_day() || game.weather.is_raining()) }
+
+/// Whether something burns right beside a hive, corners included.
+pub fn Game.is_fire_near(game: Game, pos: world.BlockPos) -> bool {
+    for x in pos.x - 1..=pos.x + 1 {
+        for y in pos.y - 1..=pos.y + 1 {
+            for z in pos.z - 1..=pos.z + 1 {
+                if game.block_at(world.BlockPos { x, y, z }) == .Some(gamedata.block.FIRE) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Lets a bee out in front of its hive. `.None` if it stays.
+priv fn Game.let_bee_out(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState, bee: items.Lodger, flower: Option<world.BlockPos>, how: Exit,
+) -> Option<u32> {
+    if !(how is .Disturbed) && game.keeps_bees_in() { return .None }
+    let face = blocks.facing_of(state)
+    let front = game.chunks.block(pos.neighbor(face)) ?? world.AIR
+    let is_blocked = gamedata.facts(front).collision.len() > 0
+    if !(how is .Disturbed) && is_blocked { return .None }
+    let kind = gamedata.EntityType { id: bee.kind }
+    if !gamedata.entity_tag.BEEHIVE_INHABITORS.contains(kind.id) { return .None }
+
+    let saved = outside_form(bee)
+    saved.insert("id", .String(kind.name()))
+    saved.insert("hive_pos", position_tag(pos))
+    if how is .Unloaded { saved.insert("HasNectar", nbt.Tag.from_bool(false)) }
+    if flower is .Some(found) && !saved.contains("flower_pos") && game.entities.random.unit_f32() < LEARNS_FLOWER {
+        saved.insert("flower_pos", position_tag(found))
+    }
+    let is_young = (saved.get_i64("Age") ?? 0) < 0
+    let half = if is_young { 0.5 } else { 1.0 }
+    let away = if is_blocked { 0.0 } else { COMES_OUT + kind.width().to_f64() * half / 2.0 }
+    let at = in_block(pos, 0.5 + away * face.dx().to_f64(), 0.5 - kind.height().to_f64() * half / 2.0, 0.5 + away * face.dz().to_f64())
+    saved.insert("Pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)]))
+    let id = game.wake_entity(saved)?
+    if how is .Unloaded { game.add_honey(pos, state) }
+    game.play_block_sound(pos, gamedata.sound.BLOCK_BEEHIVE_EXIT, 1.0, 1.0, .None)
+    game.emit(gamedata.game_event.BLOCK_CHANGE, vibrations.middle(pos), .Some(id), .Some(state))
+    .Some(id)
+}
+
+/// What a save would have of a bee once it is out, apart from where it is. It got older inside.
+priv fn outside_form(bee: items.Lodger) -> nbt.Compound {
+    let saved = bee.data.clone()
+    for name in STAYS_OUTSIDE { let _ = saved.remove(name) }
+    saved.insert("NoGravity", nbt.Tag.from_bool(true))
+    let ticks = bee.ticks.to_i64()
+    let age = std.num.clamp(saved.get_i64("Age") ?? 0, -1_000_000, 1_000_000)
+    if !(saved.get_bool("AgeLocked") ?? false) && age != 0 {
+        age = if age < 0 { std.num.min(0, age + ticks) } else { std.num.max(0, age - ticks) }
+        saved.insert("Age", .Int(age.to_i32()))
+    }
+    if saved.get_i64("InLove") is .Some(love) && love > 0 {
+        saved.insert("InLove", .Int(std.num.clamp(love - ticks, 0, 1_000_000).to_i32()))
+    }
+    saved
+}
+
+/// One more level of honey, or now and then two.
+priv fn Game.add_honey(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let honey = blocks.number_of(state, .HoneyLevel)
+    if honey >= FULL_OF_HONEY { return }
+    let more: i32 = if game.entities.random.below(100) == 0 { 2 } else { 1 }
+    let _ = game.change_block(pos, blocks.with_number(state, .HoneyLevel, std.num.min(honey + more, FULL_OF_HONEY)))
+}
+
+/// Has all bees leave a hive that burns.
+priv fn Game.disturb_hive(mut game: Game, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if is_hive(state) { game.empty_hive(pos, state, .Disturbed, .None) }
+}
+
+/// Has all bees leave the hive at `pos`.
+priv fn Game.empty_hive(mut game: Game, pos: world.BlockPos, state: world.BlockState, how: Exit, culprit: Option<u64>) {
+    let .Some(hive) = game.chunks.systems.hives.remove(pos) else { return }
+    let count = hive.bees.len()
+    game.pour_out(mut hive, pos, state, how, culprit)
+    if hive.bees.len() < count { game.chunks.mark_unsaved(pos.chunk()) }
+    game.chunks.systems.hives.insert(pos, hive)
+}
+
+/// Has the bees come out of a hive that may be gone already. They go for the culprit if that is near,
+/// unless smoke calms them.
+priv fn Game.pour_out(
+    mut game: Game, mut hive: Hive, pos: world.BlockPos, state: world.BlockState, how: Exit, culprit: Option<u64>,
+) {
+    let staying: Vec<items.Lodger> = []
+    let is_calm = blocks.is_smoked(game, pos)
+    for bee in move std.mem.replace(mut hive.bees, []) {
+        let .Some(id) = game.let_bee_out(pos, state, bee, hive.flower, how) else {
+            staying.push(bee)
+            continue
+        }
+        let .Some(who) = culprit else { continue }
+        let .Some(at) = game.entities.find(id) else { continue }
+        let .Some(me) = game.mob_at(at) else { continue }
+        let gap = physics.distance_squared(game.entities.list[at].body.position, game.players[who].position)
+        if gap > KNOWS_CULPRIT { continue }
+        if is_calm {
+            game.entities.mobs[me.slot].bee.shut_out = SHUNS_SMOKE
+        } else {
+            game.pick_quarrel(me, game.players[who].entity, .Hunt)
+        }
+    }
+    hive.bees = staying
+}
+
+/// Someone took the honey out of a hive: a player, or else a dispenser, which bees do not mind.
+pub fn Game.raid_hive(mut game: Game, pos: world.BlockPos, state: world.BlockState, by: Option<u64>) {
+    if by is .None {
+        game.empty_hive(pos, state, .Rested, .None)
+        return
+    }
+    if blocks.is_smoked(game, pos) { return }
+    let has_bees = game.chunks.systems.hives.get_view(pos) is .Some(hive) && !hive.bees.is_empty()
+    if has_bees { game.anger_bees(pos) }
+    game.empty_hive(pos, state, .Disturbed, by)
+}
+
+/// Turns the bees around a hive against the players around it.
+pub fn Game.anger_bees(mut game: Game, pos: world.BlockPos) {
+    let corner = physics.corner(pos)
+    let block = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    let around = physics.inflated(block, NOTICES_HARM)
+    let players = [player.entity for player in game.players if player.is_present() && physics.overlaps(player.bounds(), around)]
+    if players.is_empty() { return }
+    for at in game.entities.touching(around) {
+        if !is_bee(game.entities.list[at].kind) || game.entities.list[at].gone { continue }
+        let .Some(me) = game.mob_at(at) else { continue }
+        if game.entities.mobs[me.slot].target is .Some(_) { continue }
+        let whom = players[game.entities.random.below(players.len())]
+        if game.is_fair_game(whom) { game.pick_quarrel(me, whom, .Hunt) }
+    }
+}
+
+/// A player broke a nest or hive with a tool, and `held` is what was in it. Its bees come out, unless
+/// Silk Touch keeps them in the item.
+pub fn Game.break_hive(
+    mut game: Game, who: u64, pos: world.BlockPos, state: world.BlockState, tool: Option<items.ItemStack>, held: Option<Storage>,
+) {
+    if !is_hive(state) { return }
+    let hive = Hive.new()
+    if held is .Some(storage) { hive = Hive.from_saved(storage.rest) }
+    let is_gentle = tool is .Some(used) && used.enchantments().any { each =>
+        gamedata.enchantment_tag.PREVENTS_BEE_SPAWNS_WHEN_MINING.contains(each.id)
+    }
+    if !is_gentle {
+        game.pour_out(mut hive, pos, state, .Disturbed, .Some(who))
+        game.anger_bees(pos)
+    }
+    if !game.awaits(who, .BeeNestDestroyed) { return }
+    let facts: Vec<advancements.Fact> = [.Block(state), .Number(.Bees, hive.bees.len().to_f64())]
+    if tool is .Some(used) { facts.push(.Item(.Item, used.clone())) }
+    game.trigger(who, .BeeNestDestroyed, facts)
+}
+
+/// The item of a hive that a creative player broke: it would be a pity about the bees and the honey.
+/// `.None` if there are none.
+pub fn hive_item(state: world.BlockState, held: Option<Storage>) -> Option<items.ItemStack> {
+    if !is_hive(state) { return .None }
+    let honey = blocks.number_of(state, .HoneyLevel)
+    let has_bees = held is .Some(storage) && !Hive.from_saved(storage.rest).bees.is_empty()
+    if !has_bees && honey == 0 { return .None }
+    let stack = items.ItemStack.new(gamedata.block_of(state).item())
+    if held is .Some(storage) { storage.write_all_to(mut stack) }
+    stack.components.set(.BlockState([("honey_level", "$honey")]))
+    .Some(stack)
+}
+
+/// An explosion broke a hive. Bees get out of the way of TNT, creepers and withers, but not of fireballs,
+/// crystals and beds: those they stay inside the item for.
+pub fn Game.blast_hive(mut game: Game, pos: world.BlockPos, state: world.BlockState, blast: Blast, mut held: Option<Storage>) {
+    if !is_hive(state) { return }
+    let is_fireball = blast.source is .Some(id) && game.entities.find(id) is .Some(at)
+        && game.entities.list[at].kind == gamedata.entity.FIREBALL
+    let frees = blast.kind is .Tnt | .Mob && !is_fireball
+    if frees && held is .Some(storage) {
+        let hive = Hive.from_saved(storage.rest)
+        game.pour_out(mut hive, pos, state, .Disturbed, .None)
+        held = .Some(Storage.of_data(hive.to_saved(pos)))
+    }
+    game.anger_bees(pos)
+}
+
+/// A bee goes into its hive, if there is room.
+pub fn Game.enter_hive(mut game: Game, me: Me, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if !game.has_hive_room(pos) { return }
+    let id = game.entities.list[me.at].id
+    game.empty_seats(me.at)
+    if game.entities.list[me.at].vehicle is .Some(_) { game.dismount(id) }
+    let saved = game.entities.saved(me.at)
+    for name in STAYS_OUTSIDE { let _ = saved.remove(name) }
+    let bee = game.entities.mobs[me.slot].bee
+    let .Some(hive) = game.chunks.systems.hives.remove(pos) else { return }
+    if bee.flower is .Some(_) && (hive.flower is .None || game.entities.random.below(2) == 0) { hive.flower = bee.flower }
+    let least = if bee.has_nectar { WORKS_FOR } else { NAPS_FOR }
+    hive.bees.push(items.Lodger { kind: game.entities.list[me.at].kind.id, data: saved, ticks: 0, least })
+    game.chunks.systems.hives.insert(pos, hive)
+    game.chunks.mark_unsaved(pos.chunk())
+    game.play_block_sound(pos, gamedata.sound.BLOCK_BEEHIVE_ENTER, 1.0, 1.0, .None)
+    game.emit(gamedata.game_event.BLOCK_CHANGE, vibrations.middle(pos), .Some(id), .Some(state))
+    game.entities.list[me.at].gone = true
+}
+
+/// Whether there is a hive with room for another bee.
+pub fn Game.has_hive_room(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.systems.hives.get_view(pos) is .Some(hive) && hive.bees.len() < HIVE_ROOM
+}

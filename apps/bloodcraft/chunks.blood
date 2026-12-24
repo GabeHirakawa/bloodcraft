@@ -54,6 +54,9 @@ pub struct ChunkSystems {
     pub containers: Containers
     pub hearts: Map<world.BlockPos, Heart>
     pub sculk: Sculk
+    pub hives: Map<world.BlockPos, Hive>
+    /// Hives that something set on fire in this tick.
+    pub on_fire: Vec<world.BlockPos>
     pub beacons: Map<world.BlockPos, BeaconState>
     pub conduits: Map<world.BlockPos, Conduit>
 }
@@ -67,6 +70,7 @@ impl chunks.LiveData for ChunkSystems {
             for entity in save_redstone(rules, pos) { entities.push(entity.clone()) }
         }
         for entity in data.sculk.save_chunk(pos) { entities.push(entity.clone()) }
+        for entity in data.save_hives(pos) { entities.push(entity.clone()) }
         if !entities.is_empty() { fields.insert("block_entities", .List(entities)) }
     }
 
@@ -74,6 +78,8 @@ impl chunks.LiveData for ChunkSystems {
         data.containers.forget_chunk(pos)
         data.hearts.retain { heart, _ => heart.chunk() != pos }
         data.sculk.forget_chunk(pos)
+        data.hives.retain { at, _ => at.chunk() != pos }
+        data.on_fire.retain { at => at.chunk() != pos }
         data.beacons.retain { at, _ => at.chunk() != pos }
         data.conduits.retain { at, _ => at.chunk() != pos }
         let _ = data.growing.remove(pos)
@@ -99,7 +105,8 @@ pub fn ChunkStore.new(
         arrived: 0
         pace: 0
         systems: ChunkSystems {
-            rules: .Some(rules), growing: [], containers: Containers.new(), sculk: Sculk.new(), hearts: [], beacons: [], conduits: []
+            rules: .Some(rules), growing: [], containers: Containers.new(), sculk: Sculk.new(), hearts: []
+            hives: [], on_fire: [], beacons: [], conduits: []
         }
         portals: PortalIndex.new()
         points: PointIndex.new()
@@ -238,34 +245,38 @@ pub fn ChunkStore.start_blocks(mut store: ChunkStore) -> Vec<world.BlockPos> {
         if store.map.get_view(pos) is .Some(chunk) {
             surveys = [surveyed(section.blocks()) for section in chunk.chunk.sections()]
         }
-        store.start_sculk(pos, surveys)
+        store.start_homes(pos, surveys)
         store.systems.growing.insert(pos, [survey.growing for survey in surveys])
     }
     restless
 }
 
-/// Finds the blocks of a chunk that hear. Those that terrain generation placed have no save of their own.
-priv fn ChunkStore.start_sculk(mut store: ChunkStore, pos: world.ChunkPos, surveys: Vec<Survey>) {
-    let saved = store.systems.containers.take_others(pos, is_sculk)
+/// Finds the blocks of a chunk that hear, and the hives. Those that terrain generation placed have no save of their own.
+priv fn ChunkStore.start_homes(mut store: ChunkStore, pos: world.ChunkPos, surveys: Vec<Survey>) {
+    let saved = store.systems.containers.take_others(pos) { each => is_sculk(each) || is_hive_data(each) }
     let .Some(chunk) = store.map.get_view(pos) else { return }
     let bottom = store.map.height().min_y()
     let sections = chunk.chunk.sections()
     for i in 0..sections.len() {
-        if !surveys[i].hears { continue }
+        if !surveys[i].lives { continue }
         let cells = sections[i].blocks()
         for at in 0..cells.len() {
             let state = world.BlockState { id: cells.at(at) }
-            if listener_kind(state) is .None { continue }
+            if !is_alive(state) { continue }
             let place = world.BlockPos {
                 x: pos.x * 16 + (at & 15).to_i32()
                 y: bottom + i.to_i32() * 16 + (at >> 8).to_i32()
                 z: pos.z * 16 + (at >> 4 & 15).to_i32()
             }
             // Someone may have changed the chunk since it became ready.
-            if store.systems.sculk.at(place) is .Some(_) { continue }
+            if store.systems.sculk.at(place) is .Some(_) || store.systems.hives.contains(place) { continue }
             let data: Option<nbt.Compound> = .None
             for each in saved { if saved_pos(each) == .Some(place) { data = .Some(each.clone()) } }
-            store.systems.sculk.restore(place, state, data)
+            if is_hive(state) {
+                store.systems.hives.insert(place, if data is .Some(held) && is_hive_data(held) { Hive.from_saved(held) } else { Hive.new() })
+            } else {
+                store.systems.sculk.restore(place, state, data)
+            }
         }
     }
 }
@@ -296,15 +307,18 @@ priv struct Survey {
     /// The layers with a block that wants random ticks.
     growing: u16 = 0
     /// Whether any block listens.
-    hears: bool = false
+    lives: bool = false
 }
+
+/// Whether a block hears or has bees.
+priv fn is_alive(state: world.BlockState) -> bool { listener_kind(state) is .Some(_) || is_hive(state) }
 
 priv fn surveyed(cells: world.Cells) -> Survey {
     if cells.uniform_id() is .Some(id) {
         let state = world.BlockState { id }
         return Survey {
             growing: if gamedata.facts(state).has(.RandomTicks) { 0xFFFF } else { 0 }
-            hears: listener_kind(state) is .Some(_)
+            lives: is_alive(state)
         }
     }
     let survey = Survey {}
@@ -317,7 +331,7 @@ priv fn surveyed(cells: world.Cells) -> Survey {
             last = id
             let state = world.BlockState { id }
             grows = gamedata.facts(state).has(.RandomTicks)
-            if listener_kind(state) is .Some(_) { survey.hears = true }
+            if is_alive(state) { survey.lives = true }
         }
         if grows { survey.growing = survey.growing | 1u16 << (i >> 8).to_u16() }
     }

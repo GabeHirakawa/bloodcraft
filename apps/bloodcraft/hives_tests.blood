@@ -1,0 +1,130 @@
+/// Nests and hives in a flat world.
+namespace bloodcraft
+
+/// Looks south, where bees come out.
+priv const NEST: world.BlockPos = world.BlockPos { x: 8, y: LEVEL + 2, z: 8 }
+
+priv fn nest(honey: str = "0") -> world.BlockState { turned(gamedata.block.BEE_NEST, [("facing", "south"), ("honey_level", honey.clone())]) }
+
+/// Alice next to a nest at noon, and no other animals.
+priv fn garden(bees: u64, honey: str = "0") -> Game {
+    let game = farmer(gamedata.item.AIR)
+    game.rules.set_flag(.AdvanceTime, false)
+    game.rules.set_flag(.SpawnMobs, false)
+    game.clocks[0].ticks = 6000
+    move_to(mut game, 0, spot(8.5, -60.0, 11.5))
+    assert game.change_block(NEST, nest(honey))
+    for _ in 0..bees { lodge(mut game, false, 1000) }
+    game
+}
+
+/// Puts a bee into the nest, which stays for `least` ticks.
+priv fn lodge(mut game: Game, has_nectar: bool, least: i32) {
+    let data = nbt.Compound.new()
+    data.insert("HasNectar", nbt.Tag.from_bool(has_nectar))
+    let hive = game.chunks.systems.hives.remove(NEST) ?? Hive.new()
+    hive.bees.push(items.Lodger { kind: gamedata.entity.BEE.id, data, ticks: 0, least })
+    game.chunks.systems.hives.insert(NEST, hive)
+}
+
+priv fn lodgers(game: Game) -> u64 {
+    if game.chunks.systems.hives.get_view(NEST) is .Some(hive) { hive.bees.len() } else { 0 }
+}
+
+priv fn honey_in(game: Game) -> i32 { blocks.number_of(game.chunks.block(NEST) ?? world.AIR, .HoneyLevel) }
+
+priv fn first_bee(game: Game) -> Option<Me> {
+    let at = game.entities.list.find_index({ entity => is_bee(entity.kind) && !entity.gone })?
+    game.mob_at(at)
+}
+
+test "a bee comes out when it has made honey, and knows its way back" {
+    let game = garden(0)
+    lodge(mut game, true, 5)
+    for _ in 0..5 { step(mut game, []) }
+    assert lodgers(game) == 1 && honey_in(game) == 0
+    for _ in 0..3 { step(mut game, []) }
+    let .Some(me) = first_bee(game) else { assert false }
+    assert lodgers(game) == 0 && honey_in(game) >= 1
+    let bee = game.entities.mobs[me.slot].bee
+    assert bee.hive == .Some(NEST) && !bee.has_nectar
+    assert game.entities.list[me.at].body.position.z > 9.0
+}
+
+test "bees stay inside at night, in the rain and behind a wall" {
+    let game = garden(0)
+    lodge(mut game, false, 5)
+    game.clocks[0].ticks = 18000
+    for _ in 0..20 { step(mut game, []) }
+    assert lodgers(game) == 1
+    game.clocks[0].ticks = 6000
+    let _ = game.change_block(NEST.neighbor(.South), gamedata.state.STONE)
+    for _ in 0..20 { step(mut game, []) }
+    assert lodgers(game) == 1
+    let _ = game.change_block(NEST.neighbor(.South), world.AIR)
+    for _ in 0..3 { step(mut game, []) }
+    assert lodgers(game) == 0
+}
+
+test "whoever takes the honey has the bees after them, unless there is smoke" {
+    for has_smoke in [false, true] {
+        let game = garden(2, "5")
+        if has_smoke {
+            let _ = game.change_block(NEST.neighbor(.Down), gamedata.block.CAMPFIRE.default_state())
+        }
+        game.raid_hive(NEST, nest("5"), .Some(0))
+        if has_smoke {
+            assert lodgers(game) == 2 && first_bee(game) is .None
+            continue
+        }
+        assert lodgers(game) == 0 && count_of_kind(game, gamedata.entity.BEE) == 2
+        let .Some(me) = first_bee(game) else { assert false }
+        assert game.entities.mobs[me.slot].target == .Some(game.players[0].entity)
+        step(mut game, [])
+        assert game.is_mad_bee(me) && game.entities.mobs[me.slot].bee_seen() != BeeSeen { flags: 0, angry_until: -1 }
+    }
+}
+
+test "fire drives bees out" {
+    let game = garden(3)
+    let _ = game.change_block(NEST.neighbor(.Up), gamedata.state.FIRE)
+    step(mut game, [])
+    step(mut game, [])
+    assert lodgers(game) == 0 && count_of_kind(game, gamedata.entity.BEE) == 3
+}
+
+test "a hive goes on from its save" {
+    let game = garden(2)
+    let .Some(saved) = game.chunks.systems.saved_at(NEST) else { assert false }
+    assert is_hive_data(saved) && game.chunks.systems.save_hives(NEST.chunk()).len() == 1
+    let _ = game.change_block(NEST, world.AIR)
+    assert !game.chunks.systems.hives.contains(NEST)
+    let _ = game.change_block(NEST, nest())
+    assert lodgers(game) == 0
+    game.chunks.systems.put_saved(NEST, nest(), saved.clone())
+    assert lodgers(game) == 2 && game.chunks.systems.saved_at(NEST) == .Some(saved)
+}
+
+test "an item takes a hive's bees and honey along" {
+    let game = garden(2, "3")
+    let .Some(saved) = game.chunks.systems.saved_at(NEST) else { assert false }
+    let .Some(stack) = hive_item(nest("3"), .Some(Storage.of_data(saved))) else { assert false }
+    assert stack.item == gamedata.item.BEE_NEST
+    assert stack.components.get_view(gamedata.component.BEES) is .Some(.Bees(bees)) && bees.len() == 2
+    assert stack.components.get_view(gamedata.component.BLOCK_STATE) == .Some(items.Component.BlockState([("honey_level", "3")]))
+    let _ = game.change_block(NEST, world.AIR)
+    let _ = game.change_block(NEST, nest())
+    game.keep_from_item(NEST, stack)
+    assert lodgers(game) == 2
+    assert hive_item(nest(), .None) is .None
+}
+
+test "TNT frees the bees of a hive, and a crystal leaves them in its item" {
+    for kind in [BlastKind.Tnt, .Crystal] {
+        let game = garden(2)
+        game.explode(Blast { at: spot(8.5, -58.0, 9.8), power: 4.0, kind })
+        let is_free = kind is .Tnt
+        assert !game.chunks.systems.hives.contains(NEST)
+        assert (count_of_kind(game, gamedata.entity.BEE) == 0) != is_free
+    }
+}
