@@ -103,18 +103,72 @@ priv fn chosen_chunks(sets: Vec<StructureSet>, index: u32, seed: i64, middle: wo
             let at = s.chosen(seed, cell_x, cell_z)
             if at.x < middle.x - reach || at.x > middle.x + reach || at.z < middle.z - reach || at.z > middle.z + reach { continue }
             if !s.is_used(seed, at) { continue }
-            if s.apart_from is .Some((other, distance)) && !chosen_chunks(sets, other, seed, at, distance).is_empty() { continue }
+            // Where rings are takes a while to find out, so `is_far_from_rings` looks at those later.
+            if s.apart_from is .Some((other, distance)) && !leads_to_rings(sets, other) && !chosen_chunks(sets, other, seed, at, distance).is_empty() { continue }
             found.push(at)
         }
     }
     found
 }
 
-priv fn read_structure_set(json: std.json.Cursor, name: str, seed: i64, mut ids: Names, mut sets: Names) -> Option<StructureSet> fails { std.json.Bad, DataError } {
+/// Whether a set is in rings, or wants to be far from one that is, and so on.
+priv fn leads_to_rings(sets: Vec<StructureSet>, index: u32) -> bool {
+    match sets[index.to_u64()].places {
+        .Rings { .. } => true
+        .Spread { spread } => if spread.apart_from is .Some((other, _)) { leads_to_rings(sets, other) } else { false }
+    }
+}
+
+/// Whether a chosen chunk is as far from another set as its own set wants, if that depends on places in rings.
+priv fn is_far_from_rings(t: WorldGenerator, mut s: Scratch, set: StructureSet, at: world.ChunkPos) -> bool {
+    let .Spread { spread } = set.places else { return true }
+    let .Some((other, distance)) = spread.apart_from else { return true }
+    let sets = t.structures.sets
+    if !leads_to_rings(sets, other) { return true }
+    let .Rings { near, .. } = sets[other.to_u64()].places else {
+        for from in chosen_chunks(sets, other, t.seed, at, distance) {
+            if is_far_from_rings(t, mut s, sets[other.to_u64()], from) { return false }
+        }
+        return true
+    }
+    for place in t.structures.sets[other.to_u64()].ring_places(at, distance) {
+        let settled = settle_ring(t, mut s, place, near)
+        if distance_1d(settled.x, at.x) <= distance && distance_1d(settled.z, at.z) <= distance { return false }
+    }
+    true
+}
+
+/// The places in rings that may turn out to be within `reach` of `middle`.
+priv fn StructureSet.ring_places(set: StructureSet, middle: world.ChunkPos, reach: i32) -> Vec<RingPlace> {
+    let .Rings { chunks, .. } = set.places else { return [] }
+    let far = reach + RING_SEARCH_CHUNKS
+    [place for place in chunks if distance_1d(place.chunk.x, middle.x) <= far && distance_1d(place.chunk.z, middle.z) <= far]
+}
+
+/// Lets go of what sets want to be far from where that goes around in circles, and answers which ones did.
+priv fn untie_sets(mut sets: Vec<StructureSet>) -> Vec<u64> {
+    let untied: Vec<u64> = []
+    for i in 0..sets.len() {
+        let at = i
+        for _ in 0..sets.len() {
+            let .Spread { spread } = sets[at].places else { break }
+            let .Some((other, _)) = spread.apart_from else { break }
+            at = other.to_u64()
+            if at != i { continue }
+            let .Spread { spread: own } = sets[i].places else { break }
+            sets[i].places = .Spread { spread: Spread { apart_from: .None, ..own } }
+            untied.push(i)
+            break
+        }
+    }
+    untied
+}
+
+priv fn read_structure_set(data: WorldgenData, json: std.json.Cursor, name: str, seed: i64, mut ids: Names, mut sets: Names) -> Option<StructureSet> fails { std.json.Bad, DataError } {
     let placement = json.field("placement")?
     let places: SetPlaces = match local_name(placement.field("type")?.as_str()?) {
         "random_spread" => .Spread { spread: read_spread(placement, mut sets)? }
-        "concentric_rings" => read_rings(placement, seed)?
+        "concentric_rings" => read_rings(data, placement, seed)?
         _ => return .None
     }
     let shown_at: (i32, i32, i32) = (0, 0, 0)
@@ -133,11 +187,11 @@ priv fn read_structure_set(json: std.json.Cursor, name: str, seed: i64, mut ids:
 }
 
 /// Draws the rings, each with more places than the one before.
-priv fn read_rings(placement: std.json.Cursor, seed: i64) -> SetPlaces fails { std.json.Bad, DataError } {
+priv fn read_rings(data: WorldgenData, placement: std.json.Cursor, seed: i64) -> SetPlaces fails { std.json.Bad, DataError } {
     let distance = read_ranged(placement.field("distance")?, 0, 1023)?
     let in_ring = read_ranged(placement.field("spread")?, 1, 1023)?
     let count = read_ranged(placement.field("count")?, 1, 4095)?
-    let near = read_biome_set(placement.field("preferred_biomes")?)?
+    let near = read_biome_set(data, placement.field("preferred_biomes")?)?
     let chunks: Vec<RingPlace> = []
     let r = Random.legacy(seed)
     let whole_turn = std.f64.PI * 2.0
