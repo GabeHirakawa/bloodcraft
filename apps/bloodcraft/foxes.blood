@@ -1,0 +1,755 @@
+/// Foxes: they sleep by day, steal, pick berries, pounce on their prey and stand up for whoever raised them.
+namespace bloodcraft
+
+/// What only foxes keep.
+@derive(Copy)
+pub struct Fox {
+    /// White, as they are where it snows.
+    pub is_snowy: bool
+    sits: bool
+    crouches: bool
+    /// Tilts its head before it pounces.
+    is_curious: bool
+    pounces: bool
+    sleeps: bool
+    /// Its head is stuck in the snow.
+    is_stuck: bool
+    /// It fights for someone whom it trusts.
+    defends: bool
+    /// It does not run from these, and defends them.
+    trusted: [Option<std.Uuid>; 2]
+    /// Who fed it last, whom its young will trust.
+    fed_by: Option<std.Uuid>
+    /// Ticks for which it has been crouching.
+    crouched: u32
+    /// Ticks since it last ate or picked something up.
+    unfed: u32
+    /// The tick of the last attack on a friend that it answered.
+    defended_at: u64
+    /// Looks until it frees its head, falls asleep, or looks for shelter.
+    stuck_left: u32
+    sleep_wait: u32
+    shelter_wait: u32
+    /// How often it still looks around while it sits, and looks until it turns to the next side.
+    looks_left: u32
+    look_wait: u32
+    aside: world.Vec3
+    /// Looks until it searches for berries, where it found some, how long it is on its way there, less how
+    /// long it has been there, how long it stays, and how long it has been picking.
+    berry_wait: u32
+    bush: world.BlockPos
+    berry_tries: i32
+    patience: i32
+    picking: u32
+}
+
+/// The parts of a fox that clients see.
+@derive(Copy, Eq)
+pub struct FoxSeen { is_snowy: bool, flags: u8, trusted: [Option<std.Uuid>; 2] }
+
+/// Ticks until it is low enough to pounce.
+priv const LOW_AFTER: u32 = 25
+/// The square of how near it creeps up before it crouches.
+priv const CREEPS_UP_TO: f64 = 36.0
+/// Ticks after which it eats what it holds, and after which it starts to chew.
+priv const EATS_AFTER: u32 = 600
+priv const CHEWS_AFTER: u32 = 560
+/// How far around, and up and down, it is on its guard before it lies down.
+priv const GUARD_RANGE: f64 = 12.0
+priv const GUARD_HEIGHT: f64 = 6.0
+priv const NAP_WAIT: u64 = 70
+/// How far away it finds things on the ground, and berries.
+priv const FINDS_THINGS: f64 = 8.0
+priv const BERRY_RANGE: i32 = 12
+priv const BERRY_TRIES: i32 = 1200
+/// The pitch of a fox whose head is stuck.
+priv const HEAD_DOWN: f32 = 60.0
+
+pub fn Fox.new() -> Fox {
+    Fox {
+        is_snowy: false
+        sits: false
+        crouches: false
+        is_curious: false
+        pounces: false
+        sleeps: false
+        is_stuck: false
+        defends: false
+        trusted: [.None, .None]
+        fed_by: .None
+        crouched: 0
+        unfed: 0
+        defended_at: 0
+        stuck_left: 0
+        sleep_wait: 0
+        shelter_wait: 50
+        looks_left: 0
+        look_wait: 0
+        aside: physics.ZERO
+        berry_wait: 0
+        bush: world.BlockPos { x: 0, y: 0, z: 0 }
+        berry_tries: 0
+        patience: 0
+        picking: 0
+    }
+}
+
+pub fn is_fox(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.FOX }
+
+priv fn Fox.flags(fox: Fox) -> u8 {
+    let flags: u8 = 0
+    for (is_on, bit) in [
+        (fox.sits, 1u8), (fox.crouches, 4), (fox.is_curious, 8), (fox.pounces, 16), (fox.sleeps, 32),
+        (fox.is_stuck, 64), (fox.defends, 128),
+    ] {
+        if is_on { flags |= bit }
+    }
+    flags
+}
+
+pub fn Fox.seen(fox: Fox) -> FoxSeen { FoxSeen { is_snowy: fox.is_snowy, flags: fox.flags(), trusted: fox.trusted } }
+
+pub fn Fox.data(fox: Fox) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .Int(if fox.is_snowy { 1 } else { 0 }) },
+        protocol.EntityData { index: 19, value: .Byte(fox.flags()) },
+        protocol.EntityData { index: 20, value: .Owner(fox.trusted[0]) },
+        protocol.EntityData { index: 21, value: .Owner(fox.trusted[1]) },
+    ]
+}
+
+/// Forgets whatever it was up to.
+priv fn Fox.get_up(mut fox: Fox) {
+    fox.is_curious = false
+    fox.crouches = false
+    fox.sits = false
+    fox.sleeps = false
+    fox.defends = false
+    fox.is_stuck = false
+}
+
+priv fn Fox.can_move(fox: Fox) -> bool { !fox.sleeps && !fox.sits && !fox.is_stuck }
+
+/// Makes it trust one more. The second friend gives way to the next.
+priv fn Fox.trust(mut fox: Fox, friend: std.Uuid) {
+    if fox.trusted[0] is .Some(_) { fox.trusted[1] = .Some(friend) } else { fox.trusted[0] = .Some(friend) }
+}
+
+pub fn Fox.add_fields(fox: Fox, mut out: nbt.Compound) {
+    let friends: Vec<nbt.Tag> = []
+    for friend in fox.trusted { if friend is .Some(id) { friends.push(anvil.uuid_tag(id)) } }
+    out.insert("Trusted", .List(friends))
+    out.insert("Type", .String(if fox.is_snowy { "snow" } else { "red" }))
+    out.insert("Sleeping", nbt.Tag.from_bool(fox.sleeps))
+    out.insert("Sitting", nbt.Tag.from_bool(fox.sits))
+    out.insert("Crouching", nbt.Tag.from_bool(fox.crouches))
+}
+
+pub fn Fox.restore(mut fox: Fox, saved: nbt.Compound) {
+    fox.trusted = [.None, .None]
+    if saved.get_list_view("Trusted") is .Some(friends) {
+        for i in 0..std.num.min(friends.len, 2) {
+            if uuid_in(friends[i]) is .Some(id) { fox.trust(id) }
+        }
+    }
+    fox.is_snowy = saved.get_str_view("Type") is .Some("snow")
+    fox.sleeps = saved.get_bool("Sleeping") ?? false
+    fox.sits = saved.get_bool("Sitting") ?? false
+    fox.crouches = saved.get_bool("Crouching") ?? false
+}
+
+/// Settles what a fox that comes into the world looks like, and what it carries. One in five has something.
+pub fn Game.dress_fox(mut game: Game, me: Me) {
+    let biome = game.chunks.biome(game.entities.list[me.at].body.position.block())
+    game.entities.mobs[me.slot].fox.is_snowy = gamedata.biome_tag.SPAWNS_SNOW_FOXES.contains(biome)
+    game.entities.mobs[me.slot].fox.sleep_wait = game.entities.random.below(NAP_WAIT).to_u32()
+    game.entities.mobs[me.slot].gear.takes = true
+    if game.entities.random.unit() >= 0.2 { return }
+    let odds = game.entities.random.unit()
+    let item = if odds < 0.05 {
+        gamedata.item.EMERALD
+    } else if odds < 0.2 {
+        gamedata.item.EGG
+    } else if odds < 0.4 {
+        if game.entities.random.below(2) == 0 { gamedata.item.RABBIT_FOOT } else { gamedata.item.RABBIT_HIDE }
+    } else if odds < 0.6 {
+        gamedata.item.WHEAT
+    } else if odds < 0.8 {
+        gamedata.item.LEATHER
+    } else {
+        gamedata.item.FEATHER
+    }
+    game.entities.mobs[me.slot].gear.put(.Mainhand, .Some(items.ItemStack.new(item)))
+}
+
+/// Gives a cub the fur of either parent, and makes it trust whoever fed them. `me` is both parents of one
+/// that hatches from an egg.
+pub fn Game.raise_fox(mut game: Game, child: Me, me: Me, partner: Me) {
+    if !is_fox(game.entities.list[me.at].kind) { return }
+    let mine = game.entities.mobs[me.slot].fox
+    let theirs = game.entities.mobs[partner.slot].fox
+    game.entities.mobs[child.slot].fox.is_snowy = if game.entities.random.below(2) == 0 { mine.is_snowy } else { theirs.is_snowy }
+    game.entities.mobs[child.slot].gear.put(.Mainhand, .None)
+    if me.slot == partner.slot { return }
+    if mine.fed_by is .Some(friend) { game.entities.mobs[child.slot].fox.trust(friend) }
+    if theirs.fed_by is .Some(friend) && theirs.fed_by != mine.fed_by { game.entities.mobs[child.slot].fox.trust(friend) }
+}
+
+/// Makes a fox trust a player, if it is one.
+pub fn Game.befriend_fox(mut game: Game, id: u32, who: u64) {
+    if game.entities.find(id) is .Some(at) && is_fox(game.entities.list[at].kind) && game.mob_at(at) is .Some(me) {
+        game.entities.mobs[me.slot].fox.trust(game.players[who].profile.id)
+    }
+}
+
+/// A tick of being a fox, apart from its goals.
+pub fn Game.tick_fox(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    if !is_fox(kind) || game.entities.mobs[me.slot].is_still { return }
+    let has_target = game.entities.mobs[me.slot].target is .Some(_)
+    let fox = game.entities.mobs[me.slot].fox
+    if depth.water > 0.0 || has_target || game.weather.is_thundering() { fox.sleeps = false }
+    if depth.water > 0.0 || fox.sleeps { fox.sits = false }
+    if !has_target {
+        fox.crouches = false
+        fox.is_curious = false
+        fox.defends = false
+    }
+    fox.crouched = if fox.crouches { fox.crouched + 1 } else { 0 }
+    fox.unfed += 1
+    game.entities.mobs[me.slot].fox = fox
+    if fox.defends && game.entities.random.unit_f32() < 0.05 { game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_AGGRO)) }
+    if !has_target && body.on_ground && !fox.sleeps { game.chew(me) }
+    if fox.is_stuck && game.entities.random.unit_f32() < 0.2 {
+        let pos = body.position.block()
+        let packets = game.packets()
+        packets.block_break_effect(pos, game.chunks.block(pos) ?? world.AIR)
+        game.send_to_viewers(pos.chunk(), packets)
+    }
+}
+
+priv fn is_eaten(item: gamedata.Item) -> bool { item.food() is .Some(_) && item.consume_ticks() is .Some(_) }
+
+/// Eats the food in its mouth after a while.
+priv fn Game.chew(mut game: Game, me: Me) {
+    let unfed = game.entities.mobs[me.slot].fox.unfed
+    if unfed <= CHEWS_AFTER { return }
+    let .Some(held) = game.entities.mobs[me.slot].gear.at(.Mainhand) else { return }
+    let item = held.item
+    if !is_eaten(item) { return }
+    if unfed > EATS_AFTER {
+        let left: Option<items.ItemStack> = match item.remainder() {
+            .Some(rest) => .Some(items.ItemStack.new(rest)),
+            .None => .None,
+        }
+        game.put_on_mob(me, .Mainhand, left)
+        game.entities.mobs[me.slot].fox.unfed = 0
+    } else if game.entities.random.unit_f32() < 0.1 {
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_EAT))
+        let id = game.entities.list[me.at].id
+        let packets = game.packets()
+        packets.entity_event(id, .Chews)
+        game.send_to_watchers(id, packets)
+    }
+}
+
+/// Takes one of whatever lies there. Food is worth spitting out what it has.
+pub fn Game.snatch(mut game: Game, me: Me, stack: items.ItemStack) -> bool {
+    let held = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    if held is .Some(old) {
+        if game.entities.mobs[me.slot].fox.unfed == 0 || !is_eaten(stack.item) || is_eaten(old.item) { return false }
+    }
+    if move held is .Some(old) { game.spit_out(me, old) }
+    game.entities.mobs[me.slot].gear.keep(.Mainhand)
+    game.put_on_mob(me, .Mainhand, .Some(items.ItemStack { count: 1, ..stack.clone() }))
+    game.entities.mobs[me.slot].fox.unfed = 0
+    true
+}
+
+priv fn Game.spit_out(mut game: Game, me: Me, move stack: items.ItemStack) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let ahead = look_along(rotation)
+    let velocity = game.scatter()
+    let place = world.Vec3 { x: body.position.x + ahead.x, y: body.position.y + 1.0, z: body.position.z + ahead.z }
+    let _ = game.drop_item(place, velocity, stack, 40)
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_SPIT))
+}
+
+/// What a dead fox had in its mouth always falls.
+pub fn Game.empty_mouth(mut game: Game, me: Me) {
+    if !is_fox(game.entities.list[me.at].kind) { return }
+    let held = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    game.entities.mobs[me.slot].gear.put(.Mainhand, .None)
+    if move held is .Some(stack) { game.let_fall(me, stack) }
+}
+
+pub fn Game.voice_of_fox(mut game: Game, me: Me) -> u16 {
+    if game.entities.mobs[me.slot].fox.sleeps { return gamedata.sound.ENTITY_FOX_SLEEP }
+    let is_alone = game.nearest_player(game.entities.list[me.at].body.position, 16.0) is .None
+    if !game.is_bright_outside() && game.entities.random.unit_f32() < 0.1 && is_alone { return gamedata.sound.ENTITY_FOX_SCREECH }
+    gamedata.sound.ENTITY_FOX_AMBIENT
+}
+
+/// Whether it trusts this player.
+priv fn Game.trusts(game: Game, me: Me, id: u32) -> bool {
+    let .Some(who) = game.find_player(id) else { return false }
+    let friend: Option<std.Uuid> = .Some(game.players[who].profile.id)
+    let fox = game.entities.mobs[me.slot].fox
+    fox.trusted[0] == friend || fox.trusted[1] == friend
+}
+
+/// Whether a player that is near does not scare it: a friend, or one who sneaks.
+pub fn Game.is_at_ease_with(game: Game, me: Me, who: u64) -> bool {
+    is_fox(game.entities.list[me.at].kind)
+        && (game.players[who].posture.sneaking || game.trusts(me, game.players[who].entity))
+}
+
+/// Whether it fights for a friend, for which it forgets its fears.
+pub fn Game.is_defending(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].fox.defends }
+
+/// Whether it lies, sits or sticks somewhere, and so goes nowhere.
+pub fn Game.is_down(game: Game, me: Me) -> bool {
+    is_fox(game.entities.list[me.at].kind) && !game.entities.mobs[me.slot].fox.can_move()
+}
+
+/// Whether it leaves its head as it is when it looks at nothing in particular.
+pub fn Game.holds_head(game: Game, me: Me) -> bool {
+    let fox = game.entities.mobs[me.slot].fox
+    fox.pounces || fox.crouches || fox.is_curious || fox.is_stuck || fox.sleeps
+}
+
+/// Whether it is in the mood to bite.
+pub fn Game.is_up_to_fight(game: Game, me: Me) -> bool {
+    let fox = game.entities.mobs[me.slot].fox
+    !fox.sits && !fox.sleeps && !fox.crouches && !fox.is_stuck
+}
+
+pub fn Game.get_fox_up(mut game: Game, me: Me) { game.entities.mobs[me.slot].fox.get_up() }
+
+/// It stops tilting its head when it goes to bite.
+pub fn Game.calm_fox(mut game: Game, me: Me) { game.entities.mobs[me.slot].fox.is_curious = false }
+
+pub fn Game.is_absorbed(game: Game, me: Me) -> bool {
+    let fox = game.entities.mobs[me.slot].fox
+    fox.is_stuck || fox.is_curious
+}
+
+/// Settles whom a fox hunts. Red ones prefer what lives on land, and white ones fish.
+pub fn Game.choose_fox_target(mut game: Game, me: Me) {
+    if !(game.entities.mobs[me.slot].mind.quarrel is .None) && !game.stays_angry(me) { game.end_quarrel(me) }
+    let quarrel = game.entities.mobs[me.slot].mind.quarrel
+    if !(quarrel is .Defend) && game.entities.random.below(5) == 0 && game.fight_of_friend(me) is .Some((id, at)) {
+        game.pick_quarrel(me, id, .Defend)
+        game.entities.mobs[me.slot].fox.defended_at = at
+        game.entities.mobs[me.slot].fox.defends = true
+        game.entities.mobs[me.slot].fox.sleeps = false
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_AGGRO))
+        return
+    }
+    let likes_fish = game.entities.mobs[me.slot].fox.is_snowy
+    for (why, is_fish) in [(Quarrel.Catch, likes_fish), (.Foe, !likes_fish)] {
+        if why.rank() >= quarrel.rank() || game.entities.random.below(if is_fish { 10 } else { 5 }) != 0 { continue }
+        if game.nearest_catch(me, is_fish) is .Some(id) {
+            game.pick_quarrel(me, id, why)
+            return
+        }
+    }
+}
+
+/// Who attacked a friend, and when, if it has not dealt with that yet.
+priv fn Game.fight_of_friend(game: Game, me: Me) -> Option<(u32, u64)> {
+    let fox = game.entities.mobs[me.slot].fox
+    for friend in fox.trusted {
+        let .Some(entity) = game.with_uuid(friend) else { continue }
+        let .Some(who) = game.find_player(entity) else { continue }
+        // The first friend who is around counts, whether they need help or not.
+        let (id, at) = game.players[who].vitals.provoked?
+        let sight = game.traits(me).sight
+        let is_near = game.gap(me, id) is .Some(gap) && gap <= sight * sight
+        if at == fox.defended_at || !is_near || !game.is_fair_game(id) || game.trusts(me, id) { return .None }
+        return .Some((id, at))
+    }
+    .None
+}
+
+/// The nearest animal that it eats. It smells them through walls.
+priv fn Game.nearest_catch(game: Game, me: Me, is_fish: bool) -> Option<u32> {
+    let body = game.entities.list[me.at].body
+    let sight = game.traits(me).sight
+    let nearest = sight * sight
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: sight, y: HUNTING_HEIGHT, z: sight })) {
+        let .Some(other) = game.mob_at(at) else { continue }
+        let kind = game.entities.list[at].kind
+        let is_catch = if is_fish {
+            swims_in_schools(kind)
+        } else if kind == gamedata.entity.TURTLE {
+            game.entities.mobs[other.slot].youth > 0 && !game.is_in_water(other)
+        } else {
+            is_stalked(kind)
+        }
+        if !is_catch || game.entities.mobs[other.slot].life.is_dead() { continue }
+        let gap = physics.distance_squared(game.entities.list[at].body.position, body.position)
+        if gap >= nearest { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    found
+}
+
+priv fn is_stalked(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.CHICKEN || kind == gamedata.entity.RABBIT
+}
+
+/// Whether nothing stands in the way of a jump to there.
+priv fn Game.has_clear_jump(game: Game, me: Me, to: world.Vec3) -> bool {
+    let from_ = game.entities.list[me.at].body.position
+    for step in 0..6 {
+        let part = step.to_f64() / 6.0
+        for up in 1..4 {
+            let pos = world.Vec3 {
+                x: from_.x + (to.x - from_.x) * part, y: from_.y + up.to_f64(), z: from_.z + (to.z - from_.z) * part
+            }.block()
+            if !gamedata.facts(game.chunks.block(pos) ?? world.AIR).has(.Replaceable) { return false }
+        }
+    }
+    true
+}
+
+/// Its target, while it lives.
+priv fn Game.quarry_of(game: Game, me: Me) -> Option<Being> {
+    let id = game.entities.mobs[me.slot].target?
+    game.being(id)
+}
+
+/// Whether a goal that only foxes have makes sense now.
+pub fn Game.may_start_fox(mut game: Game, me: Me, kind: GoalKind) -> bool {
+    let fox = game.entities.mobs[me.slot].fox
+    let body = game.entities.list[me.at].body
+    match kind {
+        .GetStuck => fox.is_stuck,
+        .CreepUp => {
+            let .Some(id) = game.entities.mobs[me.slot].target else { return false }
+            !fox.sleeps && !fox.crouches && !fox.is_curious && game.kind_of(id) is .Some(theirs) && is_stalked(theirs)
+                && game.gap(me, id) is .Some(gap) && gap > CREEPS_UP_TO
+        }
+        .Pounce => {
+            if fox.crouched < LOW_AFTER { return false }
+            let .Some(being) = game.quarry_of(me) else { return false }
+            if game.has_clear_jump(me, being.position) { return true }
+            game.entities.mobs[me.slot].fox.crouches = false
+            game.entities.mobs[me.slot].fox.is_curious = false
+            false
+        }
+        .SeekShelter { .. } => {
+            if fox.sleeps || game.entities.mobs[me.slot].target is .Some(_) { return false }
+            let feet = body.position.block()
+            if game.weather.is_thundering() && game.sees_sky(feet) { return game.wants_shade(me) }
+            if fox.shelter_wait > 0 {
+                game.entities.mobs[me.slot].fox.shelter_wait -= 1
+                return false
+            }
+            game.entities.mobs[me.slot].fox.shelter_wait = 100
+            game.is_bright_outside() && game.sees_sky(feet) && game.wants_shade(me)
+        }
+        .Sleep => game.entities.mobs[me.slot].legs.has_arrived() && (game.can_sleep(me) || fox.sleeps),
+        .PickBerries { .. } => {
+            if fox.sleeps { return false }
+            if fox.berry_wait > 0 {
+                game.entities.mobs[me.slot].fox.berry_wait -= 1
+                return false
+            }
+            game.entities.mobs[me.slot].fox.berry_wait = 100 + game.entities.random.below(100).to_u32()
+            let .Some(bush) = game.nearest_berries(me) else { return false }
+            game.entities.mobs[me.slot].fox.bush = bush
+            true
+        }
+        .Fetch { .. } => {
+            let is_idle = game.entities.mobs[me.slot].target is .None && !game.is_hurt(me) && fox.can_move()
+                && game.entities.mobs[me.slot].gear.at(.Mainhand) is .None
+            is_idle && game.entities.random.below(5) == 0 && game.thing_near(me) is .Some(_)
+        }
+        .Survey => {
+            !game.is_hurt(me) && game.entities.random.unit_f32() < 0.02 && !fox.sleeps
+                && game.entities.mobs[me.slot].target is .None && game.entities.mobs[me.slot].legs.has_arrived()
+                && !fox.pounces && !fox.crouches && !game.is_alert(me)
+        }
+        _ => false,
+    }
+}
+
+pub fn Game.goes_on_fox(mut game: Game, me: Me, kind: GoalKind) -> bool {
+    let fox = game.entities.mobs[me.slot].fox
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    match kind {
+        .GetStuck => fox.is_stuck && fox.stuck_left > 0,
+        .Pounce => {
+            let rise = body.velocity.y
+            let has_landed = rise * rise < 0.05 && rotation.pitch.abs() < 15.0 && body.on_ground
+            game.quarry_of(me) is .Some(_) && !has_landed && !fox.is_stuck
+        }
+        .SeekShelter { .. } => !game.entities.mobs[me.slot].legs.has_arrived(),
+        .Sleep => game.can_sleep(me),
+        .PickBerries { .. } => {
+            fox.berry_tries >= -fox.patience && fox.berry_tries <= BERRY_TRIES && game.has_berries(fox.bush)
+        }
+        .Survey => fox.looks_left > 0,
+        _ => game.may_start_fox(me, kind),
+    }
+}
+
+pub fn Game.start_fox(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .GetStuck => game.entities.mobs[me.slot].fox.stuck_left = 20,
+        .CreepUp => {
+            game.entities.mobs[me.slot].fox.sits = false
+            game.entities.mobs[me.slot].fox.is_stuck = false
+        }
+        .Pounce => {
+            game.entities.mobs[me.slot].fox.pounces = true
+            game.entities.mobs[me.slot].fox.is_curious = false
+            game.entities.mobs[me.slot].legs.rest()
+            let .Some(being) = game.quarry_of(me) else { return }
+            game.entities.mobs[me.slot].legs.look_at(being.eyes, 60.0)
+            let body = game.entities.list[me.at].body
+            let way = physics.normalize(physics.subtract(being.position, body.position))
+            game.entities.list[me.at].body.velocity = physics.add(body.velocity, world.Vec3 { x: way.x * 0.8, y: 0.9, z: way.z * 0.8 })
+            game.entities.list[me.at].needs_sync = true
+        }
+        .SeekShelter { pace } => {
+            game.entities.mobs[me.slot].fox.get_up()
+            let _ = game.go_to(me, game.entities.mobs[me.slot].mind.wish, 0, pace)
+        }
+        .Sleep => {
+            game.entities.mobs[me.slot].fox.get_up()
+            game.entities.mobs[me.slot].fox.sleeps = true
+            game.entities.mobs[me.slot].legs.rest()
+        }
+        .PickBerries { pace } => {
+            let longer = game.entities.random.below(BERRY_TRIES.to_u64()) + BERRY_TRIES.to_u64()
+            game.entities.mobs[me.slot].fox.patience = game.entities.random.below(longer).to_i32() + BERRY_TRIES
+            game.entities.mobs[me.slot].fox.berry_tries = 0
+            game.entities.mobs[me.slot].fox.picking = 0
+            game.entities.mobs[me.slot].fox.sits = false
+            let _ = game.go_to(me, game.entities.mobs[me.slot].fox.bush.neighbor(.Up), 1, pace)
+        }
+        .Fetch { pace } => game.go_to_thing(me, pace),
+        .Survey => {
+            game.look_elsewhere(me)
+            game.entities.mobs[me.slot].fox.looks_left = 2 + game.entities.random.below(3).to_u32()
+            game.entities.mobs[me.slot].fox.sits = true
+            game.entities.mobs[me.slot].legs.rest()
+        }
+        _ => (),
+    }
+}
+
+pub fn Game.stop_fox(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .GetStuck => game.entities.mobs[me.slot].fox.is_stuck = false,
+        .CreepUp => {
+            let is_ready = game.quarry_of(me) is .Some(being) && game.has_clear_jump(me, being.position)
+            game.entities.mobs[me.slot].fox.is_curious = is_ready
+            game.entities.mobs[me.slot].fox.crouches = is_ready
+            if is_ready { game.entities.mobs[me.slot].legs.rest() }
+        }
+        .Pounce => {
+            game.entities.mobs[me.slot].fox.crouches = false
+            game.entities.mobs[me.slot].fox.crouched = 0
+            game.entities.mobs[me.slot].fox.is_curious = false
+            game.entities.mobs[me.slot].fox.pounces = false
+        }
+        .Sleep => {
+            game.entities.mobs[me.slot].fox.sleep_wait = game.entities.random.below(NAP_WAIT).to_u32()
+            game.entities.mobs[me.slot].fox.get_up()
+        }
+        .Survey => game.entities.mobs[me.slot].fox.sits = false,
+        _ => (),
+    }
+}
+
+/// A look at a goal that only foxes have.
+pub fn Game.pursue_fox(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .GetStuck => game.entities.mobs[me.slot].fox.stuck_left -= 1,
+        .CreepUp => {
+            let .Some(being) = game.quarry_of(me) else { return }
+            game.entities.mobs[me.slot].legs.look_at(being.eyes)
+            if physics.distance_squared(being.position, game.entities.list[me.at].body.position) <= CREEPS_UP_TO {
+                game.entities.mobs[me.slot].fox.is_curious = true
+                game.entities.mobs[me.slot].fox.crouches = true
+                game.entities.mobs[me.slot].legs.rest()
+            } else {
+                let _ = game.go_to(me, being.position.block(), 1, 1.5)
+            }
+        }
+        .Pounce => game.fly_at_prey(me),
+        .PickBerries { pace } => game.pick_berries(me, pace),
+        .Fetch { pace } => game.go_to_thing(me, pace),
+        .Survey => {
+            let fox = game.entities.mobs[me.slot].fox
+            if fox.look_wait <= 1 {
+                game.entities.mobs[me.slot].fox.looks_left -= 1
+                game.look_elsewhere(me)
+            } else {
+                game.entities.mobs[me.slot].fox.look_wait = fox.look_wait - 1
+            }
+            let entity = game.entities.list[me.at]
+            let position = entity.body.position
+            let eyes = world.Vec3 { y: position.y + entity.eye_height(), ..position }
+            game.entities.mobs[me.slot].legs.look_at(physics.add(eyes, game.entities.mobs[me.slot].fox.aside))
+        }
+        _ => (),
+    }
+}
+
+/// In the air after a jump. It bites when it is near, and if it comes down on snow, its head gets stuck.
+priv fn Game.fly_at_prey(mut game: Game, me: Me) {
+    let being = game.quarry_of(me)
+    if being is .Some(prey) { game.entities.mobs[me.slot].legs.look_at(prey.eyes, 60.0) }
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let rise = body.velocity.y
+    let pitch = rotation.pitch
+    if rise * rise < 0.03 && pitch != 0.0 {
+        pitch *= 0.8
+    } else {
+        let flat = (body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z).sqrt()
+        // It looks up more than it flies.
+        let steep = if rise > 0.0 { rise * 6.5 } else { rise }
+        if flat > 0.00001 || steep.abs() > 0.00001 { pitch = (-std.f64.atan2(steep, flat) * 180.0 / std.f64.PI).to_f32() }
+    }
+    game.entities.list[me.at].rotation.pitch = pitch
+    if being is .Some(prey) && physics.distance_squared(prey.position, body.position) <= 4.0 {
+        if game.entities.mobs[me.slot].target is .Some(id) { game.strike(me, id) }
+        return
+    }
+    let is_in_snow = gamedata.block_of(game.chunks.block(body.position.block()) ?? world.AIR) == gamedata.block.SNOW
+    if pitch > 0.0 && body.on_ground && is_in_snow {
+        game.entities.list[me.at].rotation.pitch = HEAD_DOWN
+        game.end_quarrel(me)
+        game.entities.mobs[me.slot].fox.is_stuck = true
+    }
+}
+
+priv fn Game.look_elsewhere(mut game: Game, me: Me) {
+    let angle = game.entities.random.range_f64(0.0, std.f64.TAU)
+    game.entities.mobs[me.slot].fox.aside = world.Vec3 { x: angle.cos(), y: 0.0, z: angle.sin() }
+    game.entities.mobs[me.slot].fox.look_wait = 40 + game.entities.random.below(10).to_u32()
+}
+
+priv fn Game.is_hurt(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].hurt_by is .Some((_, at)) && game.age - at <= GRUDGE_LASTS
+}
+
+/// Whether it may fall asleep or sleep on: by day, under a roof, with nobody around.
+priv fn Game.can_sleep(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].fox.sleep_wait > 0 {
+        game.entities.mobs[me.slot].fox.sleep_wait -= 1
+        return false
+    }
+    if !game.is_bright_outside() { return false }
+    let body = game.entities.list[me.at].body
+    let head = world.Vec3 { y: body.position.y + body.height, ..body.position }.block()
+    !game.sees_sky(head) && game.liking(me, head) >= 0.0 && !game.is_alert(me)
+}
+
+/// Whether someone around keeps it awake.
+priv fn Game.is_alert(game: Game, me: Me) -> bool {
+    let body = game.entities.list[me.at].body
+    let around = physics.inflated(body.bounds(), world.Vec3 { x: GUARD_RANGE, y: GUARD_HEIGHT, z: GUARD_RANGE })
+    let limit = GUARD_RANGE * GUARD_RANGE
+    for at in game.entities.touching(around) {
+        let .Some(other) = game.mob_at(at) else { continue }
+        let Entity { kind, body: theirs, .. } = game.entities.list[at]
+        // Foxes and pets do not bother it.
+        if at == me.at || is_fox(kind) || game.entities.mobs[other.slot].pet.owner is .Some(_) { continue }
+        if physics.distance_squared(theirs.position, body.position) <= limit && !game.entities.mobs[other.slot].life.is_dead() { return true }
+    }
+    for player in game.players {
+        if !player.is_here || !game.is_fair_game(player.entity) || !physics.overlaps(player.bounds(), around) { continue }
+        if player.posture.sneaking || player.posture.bed is .Some(_) || game.trusts(me, player.entity) { continue }
+        if physics.distance_squared(player.position, body.position) <= limit { return true }
+    }
+    false
+}
+
+/// The nearest thing on the ground that it could take.
+priv fn Game.thing_near(game: Game, me: Me) -> Option<world.Vec3> {
+    let body = game.entities.list[me.at].body
+    let around = physics.inflated(body.bounds(), world.Vec3 { x: FINDS_THINGS, y: FINDS_THINGS, z: FINDS_THINGS })
+    let nearest = std.f64.INFINITY
+    let found: Option<world.Vec3> = .None
+    for at in game.entities.touching(around) {
+        if !(game.entities.list[at].what is .Item(item) && item.pickup_delay == 0) { continue }
+        let place = game.entities.list[at].body.position
+        let gap = physics.distance_squared(place, body.position)
+        if gap >= nearest { continue }
+        nearest = gap
+        found = .Some(place)
+    }
+    found
+}
+
+priv fn Game.go_to_thing(mut game: Game, me: Me, pace: f64) {
+    if !(game.entities.mobs[me.slot].gear.at(.Mainhand) is .None) { return }
+    if game.thing_near(me) is .Some(place) { let _ = game.go_to(me, place.block(), 1, pace) }
+}
+
+priv fn Game.has_berries(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    let block = gamedata.block_of(state)
+    if block == gamedata.block.SWEET_BERRY_BUSH { return blocks.number_of(state, .Age) >= 2 }
+    let is_vine = block == gamedata.block.CAVE_VINES || block == gamedata.block.CAVE_VINES_PLANT
+    is_vine && gamedata.property(state, "berries") == .Some("true")
+}
+
+/// The nearest berries: on its own level first, in growing squares, and then one above and one below.
+priv fn Game.nearest_berries(game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    for dy in [0i32, 1, -1] {
+        for ring in 0i32..BERRY_RANGE {
+            for step in 0i32..2 * ring + 1 {
+                let dx = alternating(step)
+                let is_edge = dx.abs() == ring
+                for other in 0i32..2 * ring + 1 {
+                    let dz = alternating(other)
+                    if !is_edge && dz.abs() != ring { continue }
+                    let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+                    if game.has_berries(pos) { return .Some(pos) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Goes to the bush that it found, and picks its berries after a moment.
+priv fn Game.pick_berries(mut game: Game, me: Me, pace: f64) {
+    let bush = game.entities.mobs[me.slot].fox.bush
+    let above = bush.neighbor(.Up)
+    let is_there = physics.distance_squared(in_block(above, 0.5, 0.5, 0.5), game.entities.list[me.at].body.position) < 4.0
+    if !is_there {
+        game.entities.mobs[me.slot].fox.berry_tries += 1
+        if game.entities.mobs[me.slot].fox.berry_tries % 100 == 0 { let _ = game.go_to(me, above, 1, pace) }
+        if game.entities.random.unit_f32() < 0.05 { game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_SNIFF)) }
+        return
+    }
+    game.entities.mobs[me.slot].fox.berry_tries -= 1
+    game.entities.mobs[me.slot].fox.picking += 1
+    if game.entities.mobs[me.slot].fox.picking <= 40 || !game.rules.on(.MobGriefing) { return }
+    let .Some(state) = game.chunks.block(bush) else { return }
+    if gamedata.block_of(state) != gamedata.block.SWEET_BERRY_BUSH {
+        game.drop_harvest(bush, state, .None)
+        game.play_block_sound(bush, gamedata.sound.BLOCK_CAVE_VINES_PICK_BERRIES, 1.0, 0.8 + game.entities.random.unit_f32() * 0.4, .None)
+        let _ = game.change_block(bush, blocks.with_on(state, .Berries, false))
+        return
+    }
+    let count: u8 = 1 + game.entities.random.below(2).to_u8() + (if blocks.number_of(state, .Age) == 3 { 1 } else { 0 })
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .None {
+        game.put_on_mob(me, .Mainhand, .Some(items.ItemStack.new(gamedata.item.SWEET_BERRIES)))
+        count -= 1
+    }
+    if count > 0 { game.drop_from_block(bush, items.ItemStack.new(gamedata.item.SWEET_BERRIES, count)) }
+    game.mob_sound(me, .Some(gamedata.sound.BLOCK_SWEET_BERRY_BUSH_PICK_BERRIES))
+    let _ = game.change_block(bush, blocks.with_number(state, .Age, 1))
+}
