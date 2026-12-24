@@ -84,6 +84,9 @@ do not allocate.
   crafting, cooking, stonecutting and smithing recipes, and `brew` answers for brewing stands.
   Matching a crafting grid is a game rule, so it is not here.
 - `synced_registry(i)` lists the registries to send during configuration, in order.
+- `Additions` names what data packs add to the registries, so far only biomes, whose ids follow the game's. `Tags`
+  says what tags hold with the packs of the world. Whatever reads names from commands or packs takes a `Tags`.
+  The server's built-in rules use `Tag`, the game's own, even where a pack changes it.
 
 `tools/extract/run.sh` rebuilds the tables: it downloads the official server, runs it only to read
 its data, and hands the JSON to `apps/datagen`. For a new Minecraft version, change `version` there
@@ -130,6 +133,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   for each dimension with `WorldGenerator.load`. It never changes, so workers can share it.
 - Files of data packs go into the same `WorldgenData`, before the generators are made. One that cannot be
   used gives way to the game's own file, and `WorldGenerator.problems` says why. Without packs, a broken file fails.
+- `biome_book.blood` reads the biomes that packs change or add, and `dimension_load.blood` the files that say how a
+  dimension is made and where its biomes grow. Saves name biomes, and one whose pack is gone becomes plains.
 - In the app, `ChunkSource.make` in `worldgen.blood` is the one call that makes a new chunk, and
   `main.blood` is the one place that decides the seed. A world remembers its seed and whether it is
   flat, so the server refuses to mix the two.
@@ -524,6 +529,8 @@ are. `Me` holds both places for the length of a tick.
   says what fits whom.
 - `leads.blood` has leads (`Entity.leash`): who holds them, how they pull, and knots on fences. It works for
   boats too. An animal from a save finds its holder again after a while.
+- `cushions.blood` has cushions (`What.Cushion`): what they can lie on, who sits on them, what breaks them. Like
+  knots, they hang on a block, and `Game.dislodge` ends both when something pushes them.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
 - `breezes.blood`, `allays.blood` and `porters.blood` (copper golems that carry items) each have a mind of their
   own instead of goals of the usual engine: `Game.live_as_…` in the thinking of a mob, with the state in
@@ -723,7 +730,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Statistics | `statistics.blood`, `pkg/stats` | Count what a player does with `Game.award_custom`, `Game.award_item` or `Game.award`, right where it succeeds. That also moves the objectives that watch it. Counts from before the file was read are added to it |
 | Data by path | `command_data.blood`, `tag_text.blood`, `pkg/nbt/path.blood`, `pkg/command/path.blood` | `/data`, `execute if data`, `execute store` and `function ... with` read and change saves of blocks and entities through `Game.data_in` and `Game.change_data`; `game.storage` holds what belongs to commands alone. Of the fields that this server has no use for, such as `Silent`, it only keeps the value |
 | Loot tables | `loot_tables.blood`, `command_loot.blood`, `command_predicates.blood`, `pkg/drops`, `pkg/loot` | Roll with `Game.rolled`: it asks the data packs first and then the generated tables of `pkg/loot`. `/loot`, `/item modify`, `/compute` and `execute if predicate` take names from packs and values spelled out |
-| Searches | `searches.blood`, `pausing.blood` | `/locate`. A worker searches for structures and biomes. Meanwhile the line, the functions and the command block that it is part of stop: a command that needs a worker calls `Game.pause`, fails with `Refusal.waiting()` and runs again after `Game.resume`, with everything around it as it was. Only functions that a condition runs cannot wait |
+| Searches | `searches.blood`, `pausing.blood` | `/locate`. A worker searches for structures and biomes. Meanwhile the line, the functions and the command block that it is part of stop: a command that needs a worker calls `Game.pause`, fails with `Refusal.waiting()` and runs again after `Game.resume`, with everything around it as it was |
 | Profiles | `profiles.blood`, `lookup.blood` | `/fetchprofile`, and names and ids of players who are not here. A task asks Mojang; the command waits, and then its whole line runs again |
 | Stopwatches | `stopwatches.blood` | `/stopwatch` and `execute if stopwatch`. They run in real time by `game.clock_ms`, and stand still while the server is off |
 | Locator bar | `waypoints.blood`, `pkg/protocol/waypoints.blood` | `Game.show_waypoints` compares what each client was told (`Player.marks`) with where everybody is, so nothing has to report moves. `Vitals.icon` and `Mob.icon` hold the looks that `/waypoint` sets |
@@ -760,7 +767,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Lightning | `lightning.blood` | `What.Bolt` in the entities; `Game.tick_thunder` in step 2 after the blocks |
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` also changes the body's size, and is the only attribute of a player that others hear of |
-| Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
+| Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers, structure files and the tags of blocks, items, entities and the like count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets, biomes, dimensions, noises and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `breezes.blood`, `allays.blood`, `porters.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
