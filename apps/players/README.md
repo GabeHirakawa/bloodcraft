@@ -24,8 +24,8 @@ bloodcraft 127.0.0.1:25565 --offline --world DIRECTORY_OF_THE_SERVER/world
 
 [`run.sh`](run.sh) does all of it: it starts a server for each part and one for survival mode, plays
 every scenario at once, and leaves the logs in the directory that you name. CI runs all of it on `main`
-after each merge, and with `--short` on pull requests, where it plays a few basic ones and restarts the
-server in between.
+after each merge, half (`1/2` and `2/2` as the last argument) on each of two machines, and with `--short` on
+pull requests, where it plays a few basic ones and restarts the server in between.
 
 ```sh
 apps/players/run.sh /tmp/players bloodcraft /tmp/play
