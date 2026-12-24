@@ -18,6 +18,11 @@ pub enum Answer {
 
 pub struct Found { pub name: str, pub answer: Answer }
 
+/// What the lookup task gets to do.
+pub enum Question { Account { name: str }, Profile { question: ProfileQuestion } }
+
+pub enum Reply { Account { found: Found }, Profile { answer: ProfileAnswer } }
+
 /// A command that needs the account of `name`. Nobody typed it but the console or a
 /// client of RCON if `typist` is `None`.
 priv struct Waiting { run: u64, name: str, line: str, typist: Option<ConnectionId>, hearer: Hearer }
@@ -25,6 +30,8 @@ priv struct Waiting { run: u64, name: str, line: str, typist: Option<ConnectionI
 pub struct Lookups {
     /// Names for the lookup task.
     pub asked: Vec<str>
+    /// Profiles for it to ask about.
+    pub wanted: Vec<ProfileQuestion>
     waiting: Vec<Waiting>
     /// The answer that waiting commands run with.
     answer: Option<Found>
@@ -33,13 +40,16 @@ pub struct Lookups {
     run: u64
 }
 
-pub fn Lookups.new() -> Lookups { Lookups { asked: [], waiting: [], answer: .None, line: "", run: 0 } }
+pub fn Lookups.new() -> Lookups { Lookups { asked: [], wanted: [], waiting: [], answer: .None, line: "", run: 0 } }
 
 /// Remembers which command runs, in case it has to wait.
 pub fn Lookups.begin(mut lookups: Lookups, line: str) {
     lookups.line = line.clone()
     lookups.run += 1
 }
+
+/// Tells commands apart that wait for something.
+pub fn Lookups.run(lookups: Lookups) -> u64 { lookups.run }
 
 /// The account with a name that no list and no player here has. Fails for now if Mojang must be asked.
 pub fn Game.look_up(mut game: Game, source: Source, name: str) -> admin.Account fails { Refusal } {
@@ -51,9 +61,8 @@ pub fn Game.look_up(mut game: Game, source: Source, name: str) -> admin.Account 
             .Unknown => fail Refusal { reason: protocol.Text.literal(UNREACHABLE) },
         }
     }
-    let is_name = !name.is_empty() && name.len() <= LONGEST_NAME
     // A block cannot wait: until the answer comes it may be gone, or run something else.
-    if !is_name || source.hearer is .Block || game.config.profile_server.is_empty() || game.lookups.waiting.len() >= MOST_WAITING {
+    if !may_be_a_name(name) || source.hearer is .Block || game.config.profile_server.is_empty() || game.lookups.waiting.len() >= MOST_WAITING {
         fail Refusal.new("argument.player.unknown")
     }
     let typist: Option<ConnectionId> = if source.typist is .Some(i) { .Some(game.players[i].connection) } else { .None }
@@ -66,6 +75,9 @@ pub fn Game.look_up(mut game: Game, source: Source, name: str) -> admin.Account 
     fail Refusal { reason: protocol.Text.literal(""), is_waiting: true }
 }
 
+/// Whether it is worth asking who has this name.
+priv fn may_be_a_name(name: str) -> bool { !name.is_empty() && name.len() <= LONGEST_NAME }
+
 /// Runs the commands that waited for this answer.
 pub fn Game.finish_lookup(mut game: Game, found: Found) {
     let ready: Vec<Waiting> = []
@@ -77,33 +89,47 @@ pub fn Game.finish_lookup(mut game: Game, found: Found) {
     }
     game.lookups.waiting = move others
     game.lookups.answer = .Some(found.clone())
-    for command in ready {
-        match (command.hearer, command.typist) {
-            (.Remote { client, call }, _) => {
-                // After too long a wait, the client was told that nothing came of it.
-                if game.remote.awaits(call) { game.run_remote(client, command.line) }
-            }
-            // They may have left, or be no operator any more; then the command fails like any other.
-            (.Typist, .Some(who)) => {
-                if game.find(who) is .Some(i) && !game.players[i].leaving { game.run_command(i, command.line) }
-            }
-            (.Typist, .None) => game.run_console(command.line),
-            // `look_up` refuses them.
-            (.Block, _) => (),
-        }
-    }
+    for command in ready { game.run_again(command.typist, command.hearer, command.line) }
     game.lookups.answer = .None
 }
 
-/// Asks about names until the channel closes.
-pub fn run_lookups(names: std.sync.Channel<str>, move found: std.sync.Sink<Found>, profile_server: str)
+/// Runs a command that waited for something. The console typed it if there is neither a typist nor a client of RCON.
+pub fn Game.run_again(mut game: Game, typist: Option<ConnectionId>, hearer: Hearer, line: str) {
+    match (hearer, typist) {
+        (.Remote { client, call }, _) => {
+            // After too long a wait, the client was told that nothing came of it.
+            if game.remote.awaits(call) { game.run_remote(client, line) }
+        }
+        // They may have left, or be no operator any more; then the command fails like any other.
+        (.Typist, .Some(who)) => {
+            if game.find(who) is .Some(i) && !game.players[i].leaving { game.run_command(i, line) }
+        }
+        (.Typist, .None) => game.run_console(line),
+        // Whatever has to wait refuses them.
+        (.Block, _) => (),
+    }
+}
+
+/// Asks Mojang until the channel closes.
+pub fn run_lookups(
+    questions: std.sync.Channel<Question>, move found: std.sync.Sink<Reply>, session_server: str, profile_server: str,
+)
     needs { http.Client, std.sys.Stdio }
 {
     defer std.sync.Sink.release(move found)
     loop {
-        let name = names.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let answer = find_account(name, profile_server)
-        let _ = found.try_send(Found { name, answer })
+        let asked = questions.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let reply: Reply = match move asked {
+            .Account(name) => {
+                let answer = find_account(name, profile_server)
+                .Account(Found { name, answer })
+            }
+            .Profile(question) => {
+                let profile = find_profile(question.whose, session_server, profile_server)
+                .Profile(ProfileAnswer { question, profile })
+            }
+        }
+        let _ = found.try_send(move reply)
     }
 }
 

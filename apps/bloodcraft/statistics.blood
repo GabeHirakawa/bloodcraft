@@ -1,0 +1,227 @@
+/// Statistics: counting what players do, for their statistics screen, their file and for objectives.
+namespace bloodcraft
+
+/// A player's statistics.
+pub struct Statistics {
+    pub counts: stats.Counts
+    /// Whether the file was read. Until then nothing is saved, because that would replace it.
+    pub is_loaded: bool
+    /// Whether the player swims, which starts with a sprint under water and ends with it.
+    priv swims: bool
+}
+
+/// Damage counts in tenths of a heart, and ways in hundredths of a block.
+priv const DAMAGE_UNIT: f32 = 10.0
+priv const WAY_UNIT: f64 = 100.0
+/// Shorter leaps than this, in the air and in a tick, do not count as flying.
+priv const LEAST_FLOWN: i32 = 25
+/// Shorter falls do not count.
+priv const LEAST_FALL: f64 = 2.0
+/// No number of the game is larger, so such damage was meant to kill at any rate.
+priv const ENDLESS: f32 = 3.4028235e37
+
+pub fn Statistics.new() -> Statistics { Statistics { counts: stats.Counts.new(), is_loaded: false, swims: false } }
+
+/// Counts something for a player, and for the objectives that watch it.
+pub fn Game.award(mut game: Game, who: u64, stat: stats.Stat, amount: i32) {
+    game.players[who].statistics.counts.add(stat, amount)
+    for at in 0..game.scores.objectives.len() {
+        if game.scores.objectives[at].counts != .Some(stat) { continue }
+        let name = game.players[who].profile.name.clone()
+        let before = game.scores.objectives[at].score(name) ?? 0
+        game.set_score(at, name, before.wrapping_add(amount))
+    }
+}
+
+/// Counts one of the statistics that are about no block, item or entity.
+pub fn Game.award_custom(mut game: Game, who: u64, what: u16, amount: i32 = 1) {
+    game.award(who, .custom(what), amount)
+}
+
+pub fn Game.award_item(mut game: Game, who: u64, kind: stats.Kind, item: gamedata.Item, amount: i32 = 1) {
+    game.award(who, stats.Stat { kind, what: item.id }, amount)
+}
+
+/// Starts to count something from 0 again.
+pub fn Game.restart_count(mut game: Game, who: u64, what: u16) {
+    let stat = stats.Stat.custom(what)
+    game.players[who].statistics.counts.set(stat, 0)
+    for at in 0..game.scores.objectives.len() {
+        if game.scores.objectives[at].counts != .Some(stat) { continue }
+        game.set_score(at, game.players[who].profile.name.clone(), 0)
+    }
+}
+
+/// The statistics from the file of a player who came. They may have done something since.
+pub fn Game.install_statistics(mut game: Game, connection: ConnectionId, older: stats.Counts) {
+    let .Some(who) = game.find(connection) else { return }
+    if game.players[who].statistics.is_loaded { return }
+    game.players[who].statistics.counts.add_all(older)
+    game.players[who].statistics.is_loaded = true
+}
+
+/// Sends a player who opens the statistics screen what changed since they last did.
+pub fn Game.show_statistics(mut game: Game, who: u64) {
+    let news = [
+        (stat.kind.index().to_u32(), stat.what.to_u32(), count)
+        for (stat, count) in game.players[who].statistics.counts.take_news()
+    ]
+    game.players[who].out.statistics(news)
+}
+
+/// The times that count in every tick, also while the world is frozen.
+pub fn Game.count_time(mut game: Game) {
+    for who in 0..game.players.len() {
+        if game.players[who].leaving || !game.players[who].is_here { continue }
+        game.award_custom(who, gamedata.custom_stat.PLAY_TIME)
+        game.award_custom(who, gamedata.custom_stat.TOTAL_WORLD_TIME)
+        if !game.players[who].vitals.life.is_dead() { game.award_custom(who, gamedata.custom_stat.TIME_SINCE_DEATH) }
+        if game.players[who].posture.sneaking { game.award_custom(who, gamedata.custom_stat.SNEAK_TIME) }
+        if game.players[who].posture.bed is .None { game.award_custom(who, gamedata.custom_stat.TIME_SINCE_REST) }
+    }
+}
+
+/// Counts the last move of a player, by how they got about.
+pub fn Game.count_way(mut game: Game, who: u64, depth: physics.Depth) {
+    let may_swim = game.players[who].posture.sprinting && !game.players[who].flying && depth.water > 0.0
+    let swims = may_swim && (depth.eyes_in_water || game.players[who].statistics.swims)
+    game.players[who].statistics.swims = swims
+    let player = game.players[who]
+    let way = player.moved
+    if way == physics.ZERO { return }
+    let whole = hundredths(physics.length_squared(way).sqrt())
+    let flat = hundredths(std.f64.sqrt(way.x * way.x + way.z * way.z))
+    let in_water = depth.water > 0.0
+    let is_climbing = gamedata.block_tag.CLIMBABLE.contains(
+        gamedata.block_of(game.chunks.block(player.position.block()) ?? world.AIR).id
+    )
+    let (what, amount): (u16, i32) = if swims {
+        (gamedata.custom_stat.SWIM_ONE_CM, whole)
+    } else if depth.eyes_in_water {
+        (gamedata.custom_stat.WALK_UNDER_WATER_ONE_CM, whole)
+    } else if in_water {
+        (gamedata.custom_stat.WALK_ON_WATER_ONE_CM, flat)
+    } else if is_climbing {
+        (gamedata.custom_stat.CLIMB_ONE_CM, hundredths(way.y))
+    } else if player.on_ground {
+        if player.posture.sprinting {
+            (gamedata.custom_stat.SPRINT_ONE_CM, flat)
+        } else if player.posture.sneaking {
+            (gamedata.custom_stat.CROUCH_ONE_CM, flat)
+        } else {
+            (gamedata.custom_stat.WALK_ONE_CM, flat)
+        }
+    } else {
+        (gamedata.custom_stat.FLY_ONE_CM, if flat > LEAST_FLOWN { flat } else { 0 })
+    }
+    if amount > 0 { game.award_custom(who, what, amount) }
+}
+
+/// Counts how far something carried a player who sits in it.
+pub fn Game.count_ride(mut game: Game, who: u64, vehicle: gamedata.EntityType, from_: world.Vec3, to: world.Vec3) {
+    let amount = hundredths(physics.length_squared(physics.subtract(to, from_)).sqrt())
+    if amount <= 0 { return }
+    if is_boat(vehicle) {
+        game.award_custom(who, gamedata.custom_stat.BOAT_ONE_CM, amount)
+    } else if is_cart(vehicle) {
+        game.award_custom(who, gamedata.custom_stat.MINECART_ONE_CM, amount)
+    }
+}
+
+priv fn hundredths(distance: f64) -> i32 { (distance * WAY_UNIT).round().to_i32() }
+
+pub fn Game.count_fall(mut game: Game, who: u64, fallen: f64) {
+    if fallen >= LEAST_FALL { game.award_custom(who, gamedata.custom_stat.FALL_ONE_CM, hundredths(fallen)) }
+}
+
+/// Counts damage in one of the ways that it can go. Does nothing if there was none.
+pub fn Game.count_damage(mut game: Game, who: u64, what: u16, amount: f32) {
+    if amount > 0.0 && amount < ENDLESS { game.award_custom(who, what, (amount * DAMAGE_UNIT).round().to_i32()) }
+}
+
+/// What resistance and golden hearts kept from hurting a body: counted for a player who has them, and
+/// for one who hits somebody with them.
+pub fn Game.count_absorbed(mut game: Game, victim: Option<u64>, cause: Option<u32>, resisted: f32, absorbed: f32) {
+    let by: Option<u64> = if cause is .Some(id) { game.find_player(id) } else { .None }
+    if victim is .Some(who) {
+        game.count_damage(who, gamedata.custom_stat.DAMAGE_RESISTED, resisted)
+        game.count_damage(who, gamedata.custom_stat.DAMAGE_ABSORBED, absorbed)
+    } else if by is .Some(who) {
+        game.count_damage(who, gamedata.custom_stat.DAMAGE_DEALT_RESISTED, resisted)
+    }
+    if by is .Some(who) { game.count_damage(who, gamedata.custom_stat.DAMAGE_DEALT_ABSORBED, absorbed) }
+}
+
+/// Counts what a player throws away on purpose.
+pub fn Game.count_throw(mut game: Game, who: u64, stack: items.ItemStack) {
+    game.award_item(who, .Dropped, stack.item, stack.count.to_i32())
+    game.award_custom(who, gamedata.custom_stat.DROP)
+}
+
+/// Counts a click on a block that did something. `clicked` is the block before it, and `held` was in the
+/// hand.
+pub fn Game.count_block_use(
+    mut game: Game, who: u64, clicked: world.BlockState, held: Option<gamedata.Item>, outcome: blocks.Outcome,
+) {
+    let block = gamedata.block_of(clicked)
+    match outcome {
+        .Eats => game.award_custom(who, gamedata.custom_stat.EAT_CAKE_SLICE),
+        .Done => {
+            if block == gamedata.block.NOTE_BLOCK { game.award_custom(who, gamedata.custom_stat.TUNE_NOTEBLOCK) }
+            if block == gamedata.block.BELL { game.award_custom(who, gamedata.custom_stat.BELL_RING) }
+        }
+        .Spent | .Worn | .Becomes { .. } | .FillsBottle => {
+            if block == gamedata.block.FLOWER_POT { return game.award_custom(who, gamedata.custom_stat.POT_FLOWER) }
+            // Vanilla does not count this one.
+            if block == gamedata.block.RESPAWN_ANCHOR { return }
+            let .Some(item) = held else { return }
+            if gamedata.block_tag.CAULDRONS.contains(block.id) {
+                let fills = item == gamedata.item.POWDER_SNOW_BUCKET || blocks.bucket_fluid(item) is .Some(_)
+                game.award_custom(who, if fills { gamedata.custom_stat.FILL_CAULDRON } else { gamedata.custom_stat.USE_CAULDRON })
+            }
+            game.award_item(who, .Used, item)
+        }
+        .Pass | .Kept | .Gives { .. } | .Sleeps { .. } | .Anchors { .. } => (),
+    }
+}
+
+/// Counts that a player opened the window of a block.
+pub fn Game.count_opening(mut game: Game, who: u64, source: WindowSource) {
+    if game.players[who].mode is .Spectator { return }
+    let pos = match source {
+        .Station(pos) | .Block(pos) | .EnderChest(pos) => pos,
+        .DoubleChest { right, .. } => right,
+        // Chests that travel do not count, in vanilla either.
+        .Player | .Vehicle(_) => return,
+    }
+    let .Some(block) = game.block_at(pos) else { return }
+    for (each, what) in OPENINGS {
+        if each == block { return game.award_custom(who, what) }
+    }
+    if gamedata.block_tag.ANVIL.contains(block.id) { return game.award_custom(who, gamedata.custom_stat.INTERACT_WITH_ANVIL) }
+    if gamedata.block_tag.SHULKER_BOXES.contains(block.id) {
+        return game.award_custom(who, gamedata.custom_stat.OPEN_SHULKER_BOX)
+    }
+    if gamedata.block_tag.COPPER_CHESTS.contains(block.id) { game.award_custom(who, gamedata.custom_stat.OPEN_CHEST) }
+}
+
+priv const OPENINGS: [(gamedata.Block, u16); 18] = [
+    (gamedata.block.CHEST, gamedata.custom_stat.OPEN_CHEST)
+    (gamedata.block.TRAPPED_CHEST, gamedata.custom_stat.TRIGGER_TRAPPED_CHEST)
+    (gamedata.block.ENDER_CHEST, gamedata.custom_stat.OPEN_ENDERCHEST)
+    (gamedata.block.BARREL, gamedata.custom_stat.OPEN_BARREL)
+    (gamedata.block.HOPPER, gamedata.custom_stat.INSPECT_HOPPER)
+    (gamedata.block.DISPENSER, gamedata.custom_stat.INSPECT_DISPENSER)
+    (gamedata.block.DROPPER, gamedata.custom_stat.INSPECT_DROPPER)
+    (gamedata.block.FURNACE, gamedata.custom_stat.INTERACT_WITH_FURNACE)
+    (gamedata.block.BLAST_FURNACE, gamedata.custom_stat.INTERACT_WITH_BLAST_FURNACE)
+    (gamedata.block.SMOKER, gamedata.custom_stat.INTERACT_WITH_SMOKER)
+    (gamedata.block.BREWING_STAND, gamedata.custom_stat.INTERACT_WITH_BREWINGSTAND)
+    (gamedata.block.CRAFTING_TABLE, gamedata.custom_stat.INTERACT_WITH_CRAFTING_TABLE)
+    (gamedata.block.GRINDSTONE, gamedata.custom_stat.INTERACT_WITH_GRINDSTONE)
+    (gamedata.block.SMITHING_TABLE, gamedata.custom_stat.INTERACT_WITH_SMITHING_TABLE)
+    (gamedata.block.STONECUTTER, gamedata.custom_stat.INTERACT_WITH_STONECUTTER)
+    (gamedata.block.LOOM, gamedata.custom_stat.INTERACT_WITH_LOOM)
+    (gamedata.block.CARTOGRAPHY_TABLE, gamedata.custom_stat.INTERACT_WITH_CARTOGRAPHY_TABLE)
+    (gamedata.block.LECTERN, gamedata.custom_stat.INTERACT_WITH_LECTERN)
+]
