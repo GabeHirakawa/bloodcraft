@@ -1,0 +1,200 @@
+/// What tags hold once data packs have added some and changed others.
+namespace gamedata
+
+/// Something that a tag lists.
+@derive(Eq)
+pub struct TagEntry {
+    /// A full name, without the `#` of a tag.
+    pub name: str
+    pub is_tag: bool = false
+    /// Whether it is a mistake if there is nothing with the name.
+    pub is_required: bool = true
+}
+
+/// What the file of a pack says about a tag.
+pub struct TagFile {
+    pub registry: Registry
+    /// The full name of the tag.
+    pub name: str
+    pub entries: Vec<TagEntry>
+    /// Whether the tag loses what the files before this one say, those of the game among them.
+    pub replaces: bool = false
+    /// Whether the game's own files come after this one.
+    pub is_under: bool = false
+}
+
+/// Some entries of a registry.
+@derive(Eq)
+pub enum Entries { Tagged(Tag), Listed(Vec<u16>) }
+
+/// The tags of a world. Those that no pack changes are the game's own, so without packs this holds nothing.
+pub struct Tags {
+    /// What differs from the game, by registry and full name.
+    pub changed: std.BTreeMap<(u8, str), Vec<u16>> = std.BTreeMap.new()
+    /// The entries that only packs have, which tags may list too.
+    pub added: Additions = .{}
+}
+
+pub fn Entries.has(entries: Entries, id: u16) -> bool {
+    match entries {
+        .Tagged(tag) => tag.contains(id)
+        .Listed(ids) => ids.contains(id)
+    }
+}
+
+/// The ids of all entries, in the order of the tag.
+pub fn Entries.ids(entries: Entries) -> Vec<u16> {
+    match entries {
+        .Tagged(tag) => [tag.at(i) for i in 0..tag.len()]
+        .Listed(ids) => ids.clone()
+    }
+}
+
+/// What a matcher of the game's own tables accepts.
+pub fn Entries.of(matcher: Matcher) -> Entries {
+    .Listed([matcher.at(i) for i in 0..matcher.len()])
+}
+
+/// What the tag with this full name holds. Nothing if there is no such tag.
+pub fn Tags.find(tags: Tags, registry: Registry, name: str) -> Option<Entries> {
+    // Without packs, there is no need to make a key.
+    if !tags.changed.is_empty() && tags.changed.get_cloned((registry.index, name.clone())) is .Some(ids) { return .Some(.Listed(ids)) }
+    .Some(.Tagged(registry.tag(name)?))
+}
+
+/// Whether all tags are the game's own.
+pub fn Tags.is_plain(tags: Tags) -> bool { tags.changed.is_empty() }
+
+/// The tags of a registry that the game does not have, in the order of their names.
+pub fn Tags.added_to(tags: Tags, registry: Registry) -> Vec<(str, Vec<u16>)> {
+    let found: Vec<(str, Vec<u16>)> = []
+    for ((index, name), ids) in move tags.changed.entries_cloned() {
+        if index == registry.index && registry.tag(name) is .None { found.push((name.clone(), ids.clone())) }
+    }
+    found
+}
+
+/// Puts together what the files of packs say, which come in the order of their packs, and what the game itself does.
+/// `added` are the entries that only packs have. A tag that lists something in vain keeps the rest, unlike in vanilla,
+/// where it is gone, and `problems` says so.
+pub fn Tags.from_files(files: [TagFile], added: Additions, mut problems: Vec<str>) -> Tags {
+    let lists: std.BTreeMap<(u8, str), Vec<TagEntry>> = std.BTreeMap.new()
+    // Which ones already have what the game says.
+    let settled: Set<(u8, str)> = Set.new()
+    for file in files {
+        let key = (file.registry.index, file.name.clone())
+        let entries = lists.get_cloned(key) ?? []
+        if !file.is_under && settled.insert(key.clone()) { for entry in game_entries(file.registry, file.name) { entries.push(entry.clone()) } }
+        if file.replaces { entries.clear() }
+        for entry in file.entries { entries.push(entry.clone()) }
+        lists.insert(key, entries)
+    }
+    for key in lists.keys_cloned() {
+        if settled.contains(key) { continue }
+        let entries = lists.get_cloned(key) ?? []
+        for entry in game_entries(Registry { index: key.0 }, key.1) { entries.push(entry.clone()) }
+        lists.insert(key.clone(), entries)
+    }
+    if lists.is_empty() { return Tags { added: added.clone() } }
+    add_outer_tags(mut lists)
+    let tags = Tags { added: added.clone() }
+    for key in lists.keys_cloned() {
+        let registry = Registry { index: key.0 }
+        let ids: Vec<u16> = []
+        let seen: Set<str> = Set.new()
+        collect(lists, added, registry, key.1, mut ids, mut seen)
+        for entry in lists.get_cloned(key) ?? [] {
+            let is_known = if entry.is_tag {
+                lists.contains((key.0, entry.name.clone())) || registry.tag(entry.name) is .Some(_)
+            } else { added.id_of(registry, entry.name) is .Some(_) }
+            if entry.is_required && !is_known {
+                problems.push("the tag ${key.1} of ${registry.name()} lists ${if entry.is_tag { "#" } else { "" }}${entry.name}, which does not exist")
+            }
+        }
+        tags.changed.insert(key.clone(), ids)
+    }
+    tags
+}
+
+/// What the game's own file says about a tag. Nothing if it has no such tag.
+priv fn game_entries(registry: Registry, name: str) -> Vec<TagEntry> {
+    let .Some(tag) = registry.tag(name) else { return [] }
+    let .Some(row) = parts_of(tag) else {
+        return [TagEntry { name: registry.entry_name(tag.at(i)) } for i in 0..tag.len()]
+    }
+    let entries: Vec<TagEntry> = []
+    for i in row.first..row.first + row.count {
+        let part = TAG_PARTS[i.to_u64()]
+        entries.push(if part >= INNER_TAG {
+            TagEntry { name: Tag { index: part - INNER_TAG }.name(), is_tag: true }
+        } else {
+            TagEntry { name: registry.entry_name(part) }
+        })
+    }
+    entries
+}
+
+/// Where the parts of a tag are that has other tags in it.
+priv fn parts_of(tag: Tag) -> Option<TagPartsRow> {
+    let (low, high) = (0u64, TAG_PART_ROWS.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        let row = TAG_PART_ROWS[middle]
+        if row.tag == tag.index { return .Some(row) }
+        if row.tag < tag.index { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// Adds the game's tags that have one of these in them, however deep, since they change along.
+priv fn add_outer_tags(mut lists: std.BTreeMap<(u8, str), Vec<TagEntry>>) {
+    let changed: Set<u16> = Set.new()
+    for (index, name) in lists.keys_cloned() {
+        if (Registry { index }).tag(name) is .Some(tag) { let _ = changed.insert(tag.index) }
+    }
+    let has_grown = !changed.is_empty()
+    while has_grown {
+        has_grown = false
+        for i in 0..TAG_PART_ROWS.len() {
+            let row = TAG_PART_ROWS[i]
+            if changed.contains(row.tag) { continue }
+            let is_outer = false
+            for at in row.first..row.first + row.count {
+                let part = TAG_PARTS[at.to_u64()]
+                if part >= INNER_TAG && changed.contains(part - INNER_TAG) { is_outer = true }
+            }
+            if !is_outer { continue }
+            let _ = changed.insert(row.tag)
+            has_grown = true
+            let .Some(registry) = registry_of(Tag { index: row.tag }) else { continue }
+            let name = Tag { index: row.tag }.name()
+            lists.insert((registry.index, name.clone()), game_entries(registry, name))
+        }
+    }
+}
+
+priv fn registry_of(tag: Tag) -> Option<Registry> {
+    for set in TAG_SETS {
+        if tag.index >= set.first && tag.index < set.first + set.count { return .Some(Registry { index: set.registry }) }
+    }
+    .None
+}
+
+/// Adds the ids of what a tag lists, each once. Looks at each tag once, since they can go around in circles.
+priv fn collect(
+    lists: std.BTreeMap<(u8, str), Vec<TagEntry>>, added: Additions, registry: Registry, name: str, mut ids: Vec<u16>, mut seen: Set<str>,
+) {
+    if !seen.insert(name.clone()) { return }
+    let .Some(entries) = lists.get_cloned((registry.index, name.clone())) else {
+        let .Some(tag) = registry.tag(name) else { return }
+        for i in 0..tag.len() { if !ids.contains(tag.at(i)) { ids.push(tag.at(i)) } }
+        return
+    }
+    for entry in entries {
+        if entry.is_tag {
+            collect(lists, added, registry, entry.name, mut ids, mut seen)
+        } else if added.id_of(registry, entry.name) is .Some(id) && !ids.contains(id) {
+            ids.push(id)
+        }
+    }
+}
