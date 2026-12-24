@@ -1,0 +1,206 @@
+/// RCON. The bytes that the server sends are those of the official server for the same requests.
+namespace bloodcraft
+
+/// The packets that Mojang's server and tools for RCON use, with numbers from the low byte up.
+priv fn rcon_packet(request: i32, kind: i32, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((text.len() + 10).to_u32())
+    out.push_u32_le(request.cast_unsigned())
+    out.push_u32_le(kind.cast_unsigned())
+    out.push_str(text)
+    out.push_bytes([0, 0])
+    out.view_of().to_vec()
+}
+
+priv fn taken(mut session: RconSession) -> str {
+    let text = std.enc.hex_str(session.out.view_of())
+    session.out.clear()
+    text
+}
+
+priv fn trusted() -> RconSession {
+    let session = RconSession.new("hunter2")
+    session.receive(rcon_packet(7, 3, "hunter2"))
+    assert session.next_command() is .None
+    assert session.is_trusted()
+    session.out.clear()
+    session
+}
+
+priv const REFUSED: str = "0a000000ffffffff020000000000"
+
+test "only the password opens the way to commands" {
+    let session = RconSession.new("hunter2")
+    for (kind, text) in [(2i32, "list"), (3, ""), (3, "nope"), (3, "hunter"), (2, "list")] {
+        session.receive(rcon_packet(5, kind, text))
+        assert session.next_command() is .None
+        assert taken(mut session) == REFUSED
+    }
+    session.receive(rcon_packet(7, 3, "hunter2"))
+    assert session.next_command() is .None
+    assert taken(mut session) == "0a00000007000000020000000000"
+    session.receive(rcon_packet(8, 2, "list"))
+    assert session.next_command() == .Some("list")
+    session.answer("There are 0 of a max of 20 players online: ")
+    assert taken(mut session) == "350000000800000000000000${std.enc.hex_str(std.bytes.of_str("There are 0 of a max of 20 players online: "))}0000"
+    // A wrong password takes the right away again.
+    session.receive(rcon_packet(9, 3, "nope"))
+    session.receive(rcon_packet(10, 2, "stop"))
+    assert session.next_command() is .None
+    assert taken(mut session) == "$REFUSED$REFUSED"
+}
+
+test "an empty password lets nobody in" {
+    let session = RconSession.new("")
+    session.receive(rcon_packet(1, 3, ""))
+    assert session.next_command() is .None
+    assert !session.is_trusted()
+    assert taken(mut session) == REFUSED
+}
+
+test "requests of an unknown kind get vanilla's answer" {
+    let session = trusted()
+    session.receive(rcon_packet(13, 200, ""))
+    assert session.next_command() is .None
+    assert taken(mut session) == "1c0000000d00000000000000556e6b6e6f776e20726571756573742063380000"
+    session.receive(rcon_packet(5, 0, "x"))
+    assert session.next_command() is .None
+    assert taken(mut session) == "1b0000000500000000000000556e6b6e6f776e207265717565737420300000"
+}
+
+test "packets may arrive in pieces and together, and run one after the other" {
+    let session = trusted()
+    let bytes = rcon_packet(1, 2, "say a")
+    bytes.append_copy(rcon_packet(2, 2, "say b"))
+    for i in 0..bytes.len() - 1 {
+        session.receive(bytes[i..i + 1])
+        if i < 18 { assert session.next_command() is .None }
+    }
+    assert session.next_command() == .Some("say a")
+    session.receive(bytes[bytes.len() - 1..bytes.len()])
+    assert session.is_busy() && session.next_command() is .None
+    session.answer("")
+    assert taken(mut session) == "0a00000001000000000000000000"
+    assert session.next_command() == .Some("say b")
+}
+
+test "a long answer comes in parts of 4096 characters" {
+    let session = trusted()
+    session.receive(rcon_packet(3, 2, "help"))
+    let _ = session.next_command()
+    let text = ""
+    for _ in 0..4095 { text.push("x") }
+    // Java counts this one twice, so it goes to the second part.
+    text.push("\u{1f600}y")
+    session.answer(text)
+    let bytes = session.out.view_of()
+    assert std.bytes.load_i32_le(bytes, 0) == 4095 + 10
+    assert std.bytes.load_i32_le(bytes, 4095 + 14) == 5 + 10
+    assert std.bytes.load_i32_le(bytes, 4095 + 14 + 4) == 3
+    assert bytes.len == 4095 + 14 + 5 + 14
+}
+
+test "impossible lengths and endless input break the session" {
+    for length in [-1i32, 0, 9, 1457, std.i32.MAX] {
+        let session = trusted()
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(length.cast_unsigned())
+        session.receive(bytes.view_of())
+        assert session.next_command() is .None
+        assert session.is_broken()
+    }
+    let flooded = trusted()
+    flooded.receive(rcon_packet(3, 2, "help"))
+    assert flooded.next_command() is .Some(_)
+    for _ in 0..200 { flooded.receive(rcon_packet(3, 2, "say this is one of a great many commands ...........................................................................................................................................................................................................................................................................................................")) }
+    assert flooded.is_broken()
+}
+
+test "a command from RCON answers its client, and operators hear of it" {
+    let game = operator_and_player()
+    game.console.clear()
+    game.run_remote(4, "/difficulty hard")
+    assert game.remote.answers.len() == 1
+    assert game.remote.answers[0].client == 4
+    assert game.remote.answers[0].text == "The difficulty is now hard"
+    assert game.console == ["[Rcon: The difficulty is now hard]"]
+    step(mut game, [])
+    assert sent_to(mut game, 2).contains(number(.SystemChat))
+    game.remote.answers.clear()
+
+    // Several lines have nothing between them, as in vanilla.
+    game.run_remote(4, "nonsense foo")
+    assert game.remote.answers[0].text == "That command is unknown or not completenonsense foo<-- here"
+    game.remote.answers.clear()
+
+    game.config.rcon_informs = false
+    game.console.clear()
+    game.run_remote(4, "difficulty easy")
+    assert game.remote.answers.len() == 1
+    assert game.console.is_empty()
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.SystemChat))
+    game.run_remote(4, "say hi")
+    assert game.remote.answers[1].text == ""
+    assert game.console == ["[Rcon] hi"]
+}
+
+test "operators hear of the console's commands unless the owner says otherwise" {
+    let game = operator_and_player()
+    game.config.console_informs = false
+    game.run_console("difficulty hard")
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.SystemChat))
+}
+
+test "RCON waits while Mojang is asked about a name" {
+    let game = operator_and_player()
+    game.config.online_mode = true
+    game.run_remote(4, "whitelist add Dora")
+    step(mut game, [])
+    assert game.remote.answers.is_empty()
+    let dora = admin.Account { id: std.Uuid { hi: 7, lo: 9 }, name: "Dora" }
+    game.finish_lookup(Found { name: "dora", answer: .Account(dora.clone()) })
+    assert game.access.is_listed(dora.id)
+    assert game.remote.answers.len() == 1 && game.remote.answers[0].text.contains("Dora")
+    // Nobody waits forever, and what comes too late does not run.
+    game.run_remote(4, "whitelist add Eve")
+    for _ in 0..REMOTE_PATIENCE + 1 { step(mut game, []) }
+    assert game.remote.answers.len() == 2 && game.remote.answers[1].text == ""
+    let eve = admin.Account { id: std.Uuid { hi: 7, lo: 10 }, name: "Eve" }
+    game.finish_lookup(Found { name: "eve", answer: .Account(eve.clone()) })
+    assert !game.access.is_listed(eve.id)
+    assert game.remote.answers.len() == 2
+}
+
+test "an old command that waited does not take the place of a newer one" {
+    let game = operator_and_player()
+    game.config.online_mode = true
+    game.run_remote(4, "whitelist add Dora")
+    for _ in 0..REMOTE_PATIENCE + 1 { step(mut game, []) }
+    assert game.remote.answers.len() == 1
+    game.run_remote(4, "whitelist add Eve")
+    let dora = admin.Account { id: std.Uuid { hi: 7, lo: 9 }, name: "Dora" }
+    game.finish_lookup(Found { name: "dora", answer: .Account(dora.clone()) })
+    assert !game.access.is_listed(dora.id) && game.remote.answers.len() == 1
+    let eve = admin.Account { id: std.Uuid { hi: 7, lo: 10 }, name: "Eve" }
+    game.finish_lookup(Found { name: "eve", answer: .Account(eve.clone()) })
+    assert game.access.is_listed(eve.id)
+    assert game.remote.answers.len() == 2 && game.remote.answers[1].text.contains("Eve")
+}
+
+test "RCON does not wait for what a function keeps to itself" {
+    // Nobody hears how the players were spread, and functions may not run commands that ask Mojang.
+    let (game, _) = with_pack([("far", "spreadplayers 9000 9000 0 10 false @a")])
+    game.run_remote(4, "function t:far")
+    assert game.remote.answers.len() == 1 && !game.remote.answers[0].text.is_empty()
+}
+
+test "RCON waits for the end of a command that said something before" {
+    let game = operator_and_player()
+    game.run_remote(4, "execute as @a run spreadplayers 9000 9000 0 10 false @s")
+    game.remote.open[0].text = "earlier"
+    game.remote.open[0].waits = .Some(7)
+    game.answer_remotes()
+    assert game.remote.answers.is_empty()
+}
