@@ -1,6 +1,6 @@
 #!/bin/sh
 # Extracts Minecraft's game data with the official server and regenerates the tables of
-# pkg/gamedata, pkg/loot, pkg/trading, pkg/blocks and pkg/advancements.
+# pkg/gamedata, pkg/loot, pkg/trading, pkg/blocks, pkg/advancements and pkg/trials.
 # Needs: a Java 25 JDK ($JAVA_HOME or `java` on PATH), blood, curl, python3, sha1sum.
 # Usage: tools/extract/run.sh [WORK_DIR]
 # The work directory keeps Mojang's jar and the extracted JSON between runs. Never commit it.

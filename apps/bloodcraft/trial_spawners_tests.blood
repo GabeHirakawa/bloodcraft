@@ -1,0 +1,154 @@
+/// Trial spawners and those who fight them, in a flat world.
+namespace bloodcraft
+
+priv const TRIAL: world.BlockPos = world.BlockPos { x: 8, y: -60, z: 8 }
+priv const FEW: str = "{total_mobs:2.0f,total_mobs_added_per_player:1.0f,simultaneous_mobs:1.0f,ticks_between_spawn:20,spawn_potentials:[{data:{entity:{id:'minecraft:zombie'},equipment:{loot_table:'equipment/trial_chamber_melee',slot_drop_chances:0.0f}},weight:1}]}"
+
+/// Two players in survival mode near a trial spawner that brings two zombies, one at a time.
+priv fn trial_with(more: str = "") -> Game {
+    let game = duel()
+    move_to(mut game, 0, spot(8.5, -60.0, 3.5))
+    move_to(mut game, 1, spot(40.5, -60.0, 0.5))
+    game.rules.set_flag(.SpawnMobs, true)
+    assert game.change_block(TRIAL, gamedata.block.TRIAL_SPAWNER.default_state())
+    let .Ok((read, _)) = try nbt.read_snbt("{id:'minecraft:trial_spawner',normal_config:$FEW,ominous_config:$FEW,target_cooldown_length:200$more}") else { assert false }
+    let .Compound(data) = move read else { assert false }
+    game.chunks.systems.containers.put_saved(TRIAL, gamedata.block.TRIAL_SPAWNER, data)
+    game
+}
+
+/// Keeps the players healthy and out of the way of the zombies while time goes by.
+priv fn comes_to(mut game: Game, state: str, most: u32) -> bool {
+    for _ in 0..most {
+        if property_at(game, TRIAL, "trial_spawner_state") == state { return true }
+        for who in 0..game.players.len() { game.players[who].vitals.life.health = 20.0 }
+        step(mut game, [])
+    }
+    property_at(game, TRIAL, "trial_spawner_state") == state
+}
+
+priv fn zombies(game: Game) -> Vec<u32> {
+    [entity.id for entity in game.entities.list if entity.kind == gamedata.entity.ZOMBIE && !entity.gone]
+}
+
+priv fn saved_trial(game: Game) -> trials.Spawner {
+    let .Some(saved) = game.chunks.systems.containers.saved_at(TRIAL) else { assert false }
+    trials.Spawner.from_saved(saved)
+}
+
+/// Removes the mobs until the spawner has no more. Answers how many there were.
+priv fn beat(mut game: Game) -> u32 {
+    let count: u32 = 0
+    for _ in 0..600 {
+        if property_at(game, TRIAL, "trial_spawner_state") != "active" { return count }
+        for id in zombies(game) {
+            game.remove_entity(id)
+            count += 1
+        }
+        step(mut game, [])
+    }
+    count
+}
+
+test "a trial spawner fights, gives a reward for each player and rests" {
+    let game = trial_with()
+    assert comes_to(mut game, "active", 30)
+    let shown = saved_trial(game)
+    assert shown.players.len() == 1 && shown.next_kind() == .Some("minecraft:zombie")
+    for _ in 0..200 {
+        if !zombies(game).is_empty() { break }
+        step(mut game, [])
+    }
+    assert zombies(game).len() == 1
+    let .Some(at) = game.entities.find(zombies(game)[0]) else { assert false }
+    let .Some(me) = game.mob_at(at) else { assert false }
+    // It stays, carries what the settings give it, and drops none of that.
+    let gear = game.entities.mobs[me.slot].gear.clone()
+    assert game.entities.mobs[me.slot].persistent && gear.at(.Mainhand) is .Some(_)
+    assert gear.odds[0] == 0.0 || gear.odds.any({ each => each == 0.0 })
+    // Another one waits for this one.
+    for _ in 0..60 { step(mut game, []) }
+    assert zombies(game).len() == 1
+
+    assert beat(mut game) == 2
+    assert property_at(game, TRIAL, "trial_spawner_state") == "waiting_for_reward_ejection"
+    assert comes_to(mut game, "ejecting_reward", 41) && comes_to(mut game, "cooldown", 91)
+    assert count_drops(game) > 0
+    for _ in 0..60 { step(mut game, []) }
+    assert property_at(game, TRIAL, "trial_spawner_state") == "cooldown"
+    assert comes_to(mut game, "waiting_for_players", 200)
+}
+
+test "a trial spawner ignores creative players, those behind walls and peaceful worlds" {
+    let hidden = trial_with()
+    for x in 0i32..17 { for y in 0i32..4 { assert hidden.change_block(world.BlockPos { x, y: -60 + y, z: 6 }, gamedata.block.STONE.default_state()) } }
+    assert !comes_to(mut hidden, "active", 45)
+    // Glass and grates hide nobody.
+    assert hidden.change_block(world.BlockPos { x: 8, y: -59, z: 6 }, gamedata.block.WAXED_COPPER_GRATE.default_state())
+    assert hidden.change_block(world.BlockPos { x: 8, y: -60, z: 6 }, gamedata.block.GLASS.default_state())
+    assert comes_to(mut hidden, "active", 45)
+
+    let creative = trial_with()
+    creative.players[0].mode = .Creative
+    assert !comes_to(mut creative, "active", 45)
+
+    let peaceful = trial_with()
+    peaceful.difficulty = .Peaceful
+    assert !comes_to(mut peaceful, "active", 45)
+}
+
+test "a bad omen makes a trial ominous" {
+    let game = trial_with()
+    assert comes_to(mut game, "active", 30)
+    for _ in 0..200 {
+        if !zombies(game).is_empty() { break }
+        step(mut game, [])
+    }
+    let old = zombies(game)
+    assert old.len() == 1
+    let _ = game.add_effect(.Player(0), items.Effect { id: gamedata.effect.BAD_OMEN, amplifier: 1, ticks: 1000 })
+    for _ in 0..21 { step(mut game, []) }
+    assert property_at(game, TRIAL, "ominous") == "true" && !zombies(game).contains(old[0])
+    assert !game.has_effect(.Player(0), gamedata.effect.BAD_OMEN)
+    assert game.players[0].vitals.effects.find(gamedata.effect.TRIAL_OMEN) is .Some(omen) && omen.amplifier == 0 && omen.ticks > 35_900
+
+    // Things rain down, one every eight seconds.
+    let seen = false
+    for _ in 0..400 {
+        for who in 0..2 { game.players[who].vitals.life.health = 20.0 }
+        step(mut game, [])
+        if game.entities.list.any({ entity => entity.what is .ItemSpawner(_) }) { seen = true }
+    }
+    assert seen
+    let _ = beat(mut game)
+    assert comes_to(mut game, "cooldown", 200) && property_at(game, TRIAL, "ominous") == "true"
+    assert comes_to(mut game, "waiting_for_players", 400) && property_at(game, TRIAL, "ominous") == "false"
+}
+
+test "an item in the air is shot down or falls" {
+    let game = duel()
+    for (item, kind) in [
+        (gamedata.item.ARROW, gamedata.entity.ARROW), (gamedata.item.FIRE_CHARGE, gamedata.entity.SMALL_FIREBALL),
+        (gamedata.item.WIND_CHARGE, gamedata.entity.WIND_CHARGE), (gamedata.item.STONE, gamedata.entity.ITEM),
+    ] {
+        let what: What = .ItemSpawner(ItemSpawner { stack: items.ItemStack.new(item), lasts: 40 })
+        let id = game.add_entity(gamedata.entity.OMINOUS_ITEM_SPAWNER, spot(20.5, -30.5, 20.5), physics.ZERO, what)
+        for _ in 0..39 { step(mut game, []) }
+        assert game.entities.find(id) is .Some(at) && game.entities.list[at].body.position.y == -30.5
+        step(mut game, [])
+        assert game.entities.find(id) is .None && game.entities.list.any({ entity => entity.kind == kind && !entity.gone })
+    }
+}
+
+test "a spawn egg changes what a trial spawner brings" {
+    let game = trial_with()
+    assert comes_to(mut game, "active", 30)
+    game.players[0].mode = .Creative
+    game.players[0].inventory[36] = holding(gamedata.item.BLAZE_SPAWN_EGG, 2)
+    step(mut game, [uses(2, TRIAL)])
+    let egged = saved_trial(game)
+    assert egged.players.is_empty() && egged.mobs.is_empty()
+    step(mut game, [])
+    assert saved_trial(game).next_kind() == .Some("minecraft:blaze")
+    assert game.entities.list.all({ entity => entity.kind != gamedata.entity.BLAZE })
+}

@@ -1,0 +1,106 @@
+/// The items that rain down in an ominous trial. Each hangs in the air for a while first.
+namespace bloodcraft
+
+/// The entity `ominous_item_spawner`.
+pub struct ItemSpawner {
+    pub stack: items.ItemStack
+    /// Lets go of the item at this age.
+    pub lasts: i64
+}
+
+priv const ITEM_FALLS: i32 = 3021
+priv const SHORTEST_HANG: i64 = 60
+priv const LONGEST_HANG: i64 = 120
+/// So long before the end it makes a sound.
+priv const WARNS_BEFORE: i64 = 36
+/// Trial spawners this near to each other draw from the same items.
+priv const SAME_RAIN: world.BlockPos = world.BlockPos { x: 30, y: 20, z: 30 }
+priv const DOWN: world.Vec3 = world.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+
+/// Has the next item appear above a player or a mob of the fight, if it is time.
+pub fn Game.rain_item(mut game: Game, trial: Trial, mut spawner: trials.Spawner) {
+    if trial.now < spawner.rested_at { return }
+    let .Some(stack) = game.draw_rain(trial.pos, spawner.config(true).rain) else { return }
+    let .Some(place) = game.place_for_rain(trial.pos, spawner) else { return }
+    let lasts = SHORTEST_HANG + game.entities.random.below((LONGEST_HANG - SHORTEST_HANG + 1).to_u64()).to_i64()
+    let _ = game.add_entity(gamedata.entity.OMINOUS_ITEM_SPAWNER, place, physics.ZERO, .ItemSpawner(ItemSpawner { stack, lasts }))
+    let pitch = (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2 + 1.0
+    game.play_block_sound(place.block(), gamedata.sound.BLOCK_TRIAL_SPAWNER_SPAWN_ITEM_BEGIN, 1.0, pitch, .None)
+    spawner.rested_at = trial.now + spawner.config(true).item_pause
+}
+
+/// One of the few items that rain down around here, always the same ones.
+priv fn Game.draw_rain(mut game: Game, pos: world.BlockPos, table: str) -> Option<items.ItemStack> {
+    let .Some(rain) = loot.Table.from_name(table) else { return .None }
+    let cell = world.BlockPos { x: cell_of(pos.x, SAME_RAIN.x), y: cell_of(pos.y, SAME_RAIN.y), z: cell_of(pos.z, SAME_RAIN.z) }
+    let same = std.rand.seeded((game.config.world_seed + packed(cell)).cast_unsigned())
+    let drops = rain.roll(loot.Event {}, mut same).drops
+    let stacks = [finished(drop, .None, .None, mut same) for drop in drops]
+    let total: u64 = 0
+    for stack in stacks { total += stack.count.to_u64() }
+    if total == 0 { return .None }
+    let roll = game.entities.random.below(total)
+    for stack in stacks {
+        if roll < stack.count.to_u64() { return .Some(items.ItemStack { count: 1, ..stack.clone() }) }
+        roll -= stack.count.to_u64()
+    }
+    .None
+}
+
+priv fn cell_of(at: i32, size: i32) -> i32 { (at.to_f64() / size.to_f64()).floor().to_i32() }
+
+/// A free place above one of the players, or one of the mobs.
+priv fn Game.place_for_rain(mut game: Game, pos: world.BlockPos, spawner: trials.Spawner) -> Option<world.Vec3> {
+    let middle = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let reach = spawner.reach * spawner.reach
+    // The feet of each, and how tall they are.
+    let players: Vec<(world.Vec3, f64)> = []
+    for player in game.players {
+        if !player.is_active() || player.mode is .Creative | .Spectator || !spawner.players.contains(player.profile.id) { continue }
+        if physics.distance_squared(player.position, middle) > reach { continue }
+        players.push((player.position, player.bounds().max.y - player.bounds().min.y))
+    }
+    if players.is_empty() { return .None }
+    let targets = players.clone()
+    if game.entities.random.below(2) == 0 {
+        targets = []
+        for at in game.trial_mobs(spawner) {
+            let body = game.entities.list[at].body
+            if physics.distance_squared(body.position, middle) <= reach { targets.push((body.position, body.bounds().max.y - body.bounds().min.y)) }
+        }
+    }
+    if targets.is_empty() { return .None }
+    let (feet, height) = targets[game.entities.random.below(targets.len())]
+    let above = world.Vec3 { y: feet.y + height + 2.0 + game.entities.random.below(4).to_f64(), ..feet }
+    let ceiling = if physics.cast(game.chunks, feet, above, true) is .Some(hit) { hit.pos } else { above.block() }
+    let place = ceiling.neighbor(.Down)
+    if gamedata.facts(game.chunks.block(place)?).collision.len() > 0 { return .None }
+    .Some(physics.add(physics.corner(place), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }))
+}
+
+pub fn Game.tick_item_spawner(mut game: Game, at: u64) {
+    let .ItemSpawner(spawner) = game.entities.list[at].what else { return }
+    let (stack, lasts) = (spawner.stack.clone(), spawner.lasts)
+    let Entity { body, ticks, .. } = game.entities.list[at]
+    let place = body.position
+    let age = ticks.to_i64()
+    if age == lasts - WARNS_BEFORE {
+        let middle = physics.add(physics.corner(place.block()), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+        game.play_sound(protocol.Sound { sound: gamedata.sound.BLOCK_TRIAL_SPAWNER_ABOUT_TO_SPAWN_ITEM, source: .Neutral, at: middle })
+    }
+    if age < lasts { return }
+    game.entities.list[at].gone = true
+    if !game.shoot_at_once(place, DOWN, stack) { let _ = game.drop_item(place, game.scatter(), stack, 0) }
+    game.show_event(place.block(), ITEM_FALLS, 1)
+}
+
+pub fn ItemSpawner.add_fields(spawner: ItemSpawner, mut out: nbt.Compound) {
+    out.insert("item", .Compound(spawner.stack.to_nbt()))
+    out.insert("spawn_item_after_ticks", .Long(spawner.lasts))
+}
+
+/// `.None` without an item, because then it does nothing.
+pub fn ItemSpawner.from_nbt(saved: nbt.Compound) -> Option<ItemSpawner> {
+    let stack = shown_stack(saved.get_compound_view("item")?)?
+    .Some(ItemSpawner { stack, lasts: saved.get_i64("spawn_item_after_ticks") ?? 0 })
+}

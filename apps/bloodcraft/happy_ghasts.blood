@@ -1,0 +1,386 @@
+/// Happy ghasts: how they drift about, whom they carry, and how they hold still for people on their backs.
+namespace bloodcraft
+
+/// What a happy ghast keeps between ticks.
+@derive(Copy)
+pub struct Glee {
+    /// Ticks for which it holds still, because someone stands on it or just got off.
+    still: u32
+    /// Ticks for which clients draw four leads from it.
+    holds: u32
+    /// Where it stays around, and how far from there it goes.
+    home: Option<(world.BlockPos, i32)>
+}
+
+/// Ticks for which it stays still, and how long after it came into the world that starts to count down.
+priv const STILL_FOR: u32 = 10
+priv const LOADS_FOR: u32 = 60
+priv const HOLDS_FOR: u32 = 5
+/// How many it carries.
+priv const SEATS: u64 = 4
+/// How far it goes from its home, and with a harness or as a young one. Farther than that and a bit more
+/// from home, it settles anew.
+priv const ROAMS_FAR: i32 = 64
+priv const ROAMS_NEAR: i32 = 32
+priv const HOME_LEEWAY: i32 = 16
+/// It heals a little in so many ticks, and faster in clouds and rain.
+priv const HEALS_IN: u32 = 600
+priv const HEALS_FAST_IN: u32 = 20
+priv const CLOUDS: (f64, f64) = (192.33, 196.33)
+/// How far it goes at a time, and how near blocks have to be there.
+priv const DRIFTS: f64 = 16.0
+priv const STAYS_NEAR: i32 = 16
+/// The square of how far off a place it gives up on.
+priv const GIVES_UP_AT: f64 = 3600.0
+priv const TRIES: u32 = 64
+/// From how far away it comes for a harness or a snowball, and how near.
+priv const LURED_FROM: f64 = 16.0
+priv const LURED_TO: f64 = 7.0
+/// From how far away a ghastling follows someone.
+priv const FOLLOWS_FROM: f64 = 16.0
+/// How much of a turn to where its rider looks it makes in a tick.
+priv const TURNS_BY: f32 = 0.08
+priv const COASTS: f64 = 0.91
+
+pub fn Glee.new() -> Glee { Glee { still: 0, holds: 0, home: .None } }
+
+/// Whether it is a leash holder and stays still, as clients see it.
+pub fn Glee.flags(glee: Glee) -> (bool, bool) { (glee.holds > 0, glee.still > 0) }
+
+pub fn Glee.data(glee: Glee) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .Bool(glee.holds > 0) },
+        protocol.EntityData { index: 19, value: .Bool(glee.still > 0) },
+    ]
+}
+
+pub fn Glee.add_fields(glee: Glee, mut out: nbt.Compound) { out.insert("still_timeout", .Int(glee.still.to_i32())) }
+
+pub fn Glee.from_nbt(saved: nbt.Compound) -> Glee {
+    let still = saved_number(saved, "still_timeout", 0.0, STILL_FOR.to_f64()) ?? 0.0
+    Glee { still: still.to_u32(), ..Glee.new() }
+}
+
+pub fn is_happy(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.HAPPY_GHAST }
+
+/// Whether it is a grown one, which people can ride and stand on.
+priv fn Game.is_airship(game: Game, me: Me) -> bool {
+    is_happy(game.entities.list[me.at].kind) && game.entities.mobs[me.slot].youth == 0
+}
+
+priv fn Game.wears_harness(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].gear.at(.Body) is .Some(_) }
+
+pub fn Game.holds_still(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].pet.glee.still > 0 }
+
+/// A click on a happy ghast. Answers whether it did something besides feeding.
+pub fn Game.use_on_happy(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if !game.is_airship(me) { return false }
+    if game.put_on_animal(who, me, hand) { return true }
+    if !game.wears_harness(me) || game.players[who].posture.sneaking { return false }
+    if game.entities.list[me.at].riders.len() < SEATS { game.mount(game.players[who].entity, game.entities.list[me.at].id) }
+    true
+}
+
+/// Someone sat down on it, who may be the first.
+pub fn Game.greet_rider(mut game: Game, at: u64, is_first: bool) {
+    if !is_happy(game.entities.list[at].kind) { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    if is_first { game.sound_goggles(me, gamedata.sound.ENTITY_HAPPY_GHAST_HARNESS_GOGGLES_DOWN) }
+    let still = game.entities.mobs[me.slot].pet.glee.still
+    game.keep_still(me, if game.carries_someone_standing(me) { std.num.min(still, STILL_FOR) } else { 0 })
+}
+
+/// Someone got off it, who may be the last.
+pub fn Game.miss_rider(mut game: Game, at: u64) {
+    if !is_happy(game.entities.list[at].kind) { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    game.keep_still(me, STILL_FOR)
+    if !game.entities.list[at].riders.is_empty() { return }
+    game.entities.mobs[me.slot].pet.glee.home = .None
+    game.sound_goggles(me, gamedata.sound.ENTITY_HAPPY_GHAST_HARNESS_GOGGLES_UP)
+}
+
+priv fn Game.sound_goggles(mut game: Game, me: Me, sound: u16) {
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[me.at].body.position })
+}
+
+priv fn Game.keep_still(mut game: Game, me: Me, ticks: u32) {
+    // Those on its back must see it exactly where it stops.
+    if ticks > 0 && !game.holds_still(me) { game.entities.list[me.at].needs_sync = true }
+    game.entities.mobs[me.slot].pet.glee.still = ticks
+}
+
+/// It holds the lead of something with room for four of them.
+pub fn Game.note_four_leads(mut game: Game, holder: u32) {
+    let .Some(at) = game.entities.find(holder) else { return }
+    if !is_happy(game.entities.list[at].kind) { return }
+    if game.mob_at(at) is .Some(me) { game.entities.mobs[me.slot].pet.glee.holds = HOLDS_FOR }
+}
+
+/// Whether a player, or what they ride, stands right on top of it.
+priv fn Game.carries_someone_standing(game: Game, me: Me) -> bool {
+    let box = game.entities.list[me.at].body.bounds()
+    let height = box.max.y - box.min.y
+    let above = gamedata.Box {
+        min: world.Vec3 { x: box.min.x - 1.0, y: box.max.y - 0.00001, z: box.min.z - 1.0 }
+        max: world.Vec3 { x: box.max.x + 1.0, y: box.max.y + height / 2.0, z: box.max.z + 1.0 }
+    }
+    for player in game.players {
+        if !player.is_present() || player.mode is .Spectator { continue }
+        let place = player.position
+        if player.vehicle is .Some(_) {
+            let .Some(under) = game.entities.find(game.root_of(player.entity)) else { continue }
+            if is_happy(game.entities.list[under].kind) { continue }
+            place = game.entities.list[under].body.position
+        }
+        let is_over = place.x >= above.min.x && place.x < above.max.x && place.z >= above.min.z && place.z < above.max.z
+        if is_over && place.y >= above.min.y && place.y < above.max.y { return true }
+    }
+    false
+}
+
+/// What goes on with it in every tick, whoever moves it.
+pub fn Game.tick_happy(mut game: Game, me: Me) {
+    let Entity { ticks, body, leash, riders, .. } = game.entities.list[me.at]
+    let Mob { life, youth, .. } = game.entities.mobs[me.slot]
+    let glee = game.entities.mobs[me.slot].pet.glee
+    glee.holds = std.u32.saturating_sub(glee.holds, 1)
+    if glee.still > 0 && ticks > LOADS_FOR { glee.still -= 1 }
+    if leash is .None && riders.is_empty() {
+        let radius = if youth == 0 && !game.wears_harness(me) { ROAMS_FAR } else { ROAMS_NEAR }
+        let here = body.position.block()
+        let settles = match glee.home {
+            .Some((middle, known)) => known != radius || !is_in_ball(middle, here, radius + HOME_LEEWAY),
+            .None => true,
+        }
+        if settles { glee.home = .Some((here, radius)) }
+    }
+    game.entities.mobs[me.slot].pet.glee = glee
+    if youth == 0 {
+        if game.carries_someone_standing(me) { game.keep_still(me, STILL_FOR) }
+    } else {
+        game.entities.mobs[me.slot].pet.glee.still = 0
+    }
+    if life.health >= life.most_health { return }
+    let is_in_clouds = game.here is .Overworld && body.position.y + body.height >= CLOUDS.0 && body.position.y <= CLOUDS.1
+    let heals_fast = is_in_clouds || !(game.precipitation(body.position.block()) is .None)
+    if ticks % (if heals_fast { HEALS_FAST_IN } else { HEALS_IN }) == 0 && game.rules.on(.NaturalHealthRegeneration) {
+        game.entities.mobs[me.slot].life.heal(1.0)
+    }
+}
+
+priv fn is_in_ball(middle: world.BlockPos, pos: world.BlockPos, reach: i32) -> bool {
+    let (dx, dy, dz) = ((middle.x - pos.x).to_i64(), (middle.y - pos.y).to_i64(), (middle.z - pos.z).to_i64())
+    dx * dx + dy * dy + dz * dz < reach.to_i64() * reach.to_i64()
+}
+
+/// Whether whoever sits in front steers it.
+pub fn Game.obeys_rider(game: Game, me: Me) -> bool {
+    game.is_airship(me) && game.wears_harness(me) && !game.holds_still(me) && !game.entities.mobs[me.slot].life.is_dead()
+}
+
+/// A tick of one that nobody steers.
+pub fn Game.float_about(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.entities.mobs[me.slot].youth == 0 {
+        game.drift_happily(me, depth)
+    } else {
+        game.think(me, depth)
+        game.beat_fins(me, depth)
+    }
+}
+
+/// A tick of a grown one.
+priv fn Game.drift_happily(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.holds_still(me) {
+        game.entities.mobs[me.slot].gait.rest()
+        game.entities.list[me.at].body.velocity = physics.ZERO
+        // It turns its flat sides to north, east, south and west.
+        let yaw = game.entities.list[me.at].rotation.yaw
+        game.face_happily(me, (yaw / 90.0).round() * 90.0)
+        return
+    }
+    if (depth.water > 0.0 || depth.lava > 0.0) && game.entities.random.unit_f32() < 0.8 {
+        game.entities.list[me.at].body.velocity.y += 0.04
+    }
+    let tempter = game.tempter_of(me)
+    if game.looks_now(me) {
+        if tempter is .Some(who) { game.go_for_lure(me, who) } else { game.choose_drift(me) }
+    }
+    let body = game.entities.list[me.at].body
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let left = game.entities.mobs[me.slot].gait.wish_left
+        game.entities.mobs[me.slot].gait.wish_left = std.u32.saturating_sub(left, 1)
+        if left == 0 {
+            game.entities.mobs[me.slot].gait.wish_left = game.entities.random.below(5).to_u32() + 1
+            let way = physics.subtract(goal, body.position)
+            if game.is_roomy(body, way, depth) {
+                let push = physics.scale(physics.normalize(way), game.flying_speed(me) * 5.0 / 3.0)
+                game.entities.list[me.at].body.velocity = physics.add(body.velocity, push)
+            } else {
+                game.entities.mobs[me.slot].gait.rest()
+            }
+        }
+    }
+    game.float_along(me, depth)
+    let ahead = match tempter {
+        .Some(who) => physics.subtract(game.players[who].position, body.position),
+        .None => game.entities.list[me.at].body.velocity,
+    }
+    if ahead.x * ahead.x + ahead.z * ahead.z > physics.EPSILON { game.face_happily(me, yaw_of(ahead)) }
+}
+
+/// A tick of a young one, which beats its fins toward where its goals send it.
+priv fn Game.beat_fins(mut game: Game, me: Me, depth: physics.Depth) {
+    let Legs { forward, rise, wants_jump, .. } = game.entities.mobs[me.slot].legs
+    game.entities.mobs[me.slot].legs.wants_jump = false
+    if wants_jump && (depth.water > 0.0 || depth.lava > 0.0) { game.entities.list[me.at].body.velocity.y += 0.04 }
+    let yaw = radians(game.entities.list[me.at].rotation.yaw)
+    let start = game.entities.list[me.at].body.position
+    // Fluids leave less of a stroke.
+    let stroke = (if depth.water > 0.0 || depth.lava > 0.0 { 0.02 } else { game.flying_speed(me) * 5.0 / 3.0 }) * 0.98
+    let push = world.Vec3 { x: -yaw.sin() * forward * stroke, y: rise * stroke, z: yaw.cos() * forward * stroke }
+    game.entities.list[me.at].body.velocity = physics.add(game.entities.list[me.at].body.velocity, push)
+    game.float_along(me, depth)
+    game.turn_chest(me, physics.subtract(game.entities.list[me.at].body.position, start))
+}
+
+/// Moves it by its own speed, with nothing to pull it down.
+priv fn Game.float_along(mut game: Game, me: Me, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    body.advance(game.chunks)
+    let drag = if depth.water > 0.0 { 0.8 } else if depth.lava > 0.0 { 0.5 } else { COASTS }
+    body.velocity = physics.scale(body.velocity, drag)
+    game.entities.list[me.at].body = body
+    game.entities.mobs[me.slot].life.fallen = 0.0
+}
+
+/// Turns it a little to where its rider looks.
+pub fn Game.turn_with_rider(mut game: Game, me: Me, looks: world.Rotation) {
+    let yaw = game.entities.list[me.at].rotation.yaw
+    game.face_happily(me, wrapped(yaw + wrapped(looks.yaw - yaw) * TURNS_BY))
+    game.entities.list[me.at].rotation.pitch = looks.pitch / 2.0
+}
+
+priv fn Game.face_happily(mut game: Game, me: Me, yaw: f32) {
+    game.entities.list[me.at].rotation = world.Rotation { yaw: wrapped(yaw), pitch: 0.0 }
+    game.entities.list[me.at].head_yaw = wrapped(yaw)
+}
+
+/// The nearest player who holds a harness, or a snowball once it wears one.
+priv fn Game.tempter_of(game: Game, me: Me) -> Option<u64> {
+    let lures = if game.wears_harness(me) { gamedata.item_tag.HAPPY_GHAST_FOOD } else { gamedata.item_tag.HAPPY_GHAST_TEMPT_ITEMS }
+    let position = game.entities.list[me.at].body.position
+    let nearest = LURED_FROM * LURED_FROM
+    let found: Option<u64> = .None
+    for who in 0..game.players.len() {
+        let player: view Player = game.players[who]
+        if !player.is_present() || player.mode is .Spectator { continue }
+        let holds = player.item_in(.Main) is .Some(main) && lures.contains(main.item.id)
+            || player.item_in(.Off) is .Some(other) && lures.contains(other.item.id)
+        let gap = physics.distance_squared(player.position, position)
+        if !holds || gap > nearest { continue }
+        nearest = gap
+        found = .Some(who)
+    }
+    found
+}
+
+priv fn Game.go_for_lure(mut game: Game, me: Me, who: u64) {
+    let position = game.entities.list[me.at].body.position
+    if physics.distance_squared(position, game.players[who].position) < LURED_TO * LURED_TO {
+        game.entities.mobs[me.slot].gait.rest()
+        return
+    }
+    let place = game.players[who].position
+    let eyes = world.Vec3 { y: place.y + game.players[who].eye_height(), ..place }
+    let way = physics.subtract(eyes, position)
+    let share = game.entities.random.range_f64(0.0, 1.0)
+    game.entities.mobs[me.slot].gait.wish = .Some(physics.add(position, physics.scale(way, share)))
+}
+
+/// Picks another place in the air, near some blocks and not far from home.
+priv fn Game.choose_drift(mut game: Game, me: Me) {
+    let position = game.entities.list[me.at].body.position
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let gap = physics.distance_squared(goal, position)
+        if gap >= 1.0 && gap <= GIVES_UP_AT { return }
+    }
+    let home = game.entities.mobs[me.slot].pet.glee.home
+    let last: Option<world.Vec3> = .None
+    for _ in 0..TRIES {
+        let place = game.somewhere_around(position)
+        last = .None
+        if home is .Some((middle, radius)) && !is_in_ball(middle, place.block(), radius) { continue }
+        if game.has_blocks_near(place.block()) {
+            game.entities.mobs[me.slot].gait.wish = .Some(place)
+            return
+        }
+        last = .Some(place)
+    }
+    // Nothing is near, so it goes down if there is ground.
+    let place = last ?? game.somewhere_around(position)
+    let bottom = game.here.height().min_y()
+    let ground = game.chunks.surface(place.block().x, place.block().z, .MotionBlocking) ?? bottom
+    if ground < place.block().y && ground > bottom {
+        place.y = position.y - (position.y - place.y).abs()
+    }
+    game.entities.mobs[me.slot].gait.wish = .Some(place)
+}
+
+priv fn Game.somewhere_around(mut game: Game, position: world.Vec3) -> world.Vec3 {
+    physics.add(position, world.Vec3 {
+        x: game.entities.random.range_f64(-DRIFTS, DRIFTS)
+        y: game.entities.random.range_f64(-DRIFTS, DRIFTS)
+        z: game.entities.random.range_f64(-DRIFTS, DRIFTS)
+    })
+}
+
+/// Whether a place is in the air, with some block straight above, below or beside it.
+priv fn Game.has_blocks_near(game: Game, pos: world.BlockPos) -> bool {
+    if !game.is_open_air(pos) { return false }
+    for side in world.FACES {
+        let next = pos
+        for _ in 1..STAYS_NEAR {
+            next = next.neighbor(side)
+            if game.chunks.block(next) is .Some(state) && !state.is_air() { return true }
+        }
+    }
+    false
+}
+
+/// Whether it fits all the way along `way`, with a block of air around where it ends.
+priv fn Game.is_roomy(game: Game, body: physics.Body, way: world.Vec3, depth: physics.Depth) -> bool {
+    let end = physics.inflated(physics.shifted(body.bounds(), way), world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let (from_, to) = (end.min.block(), end.max.block())
+    for y in from_.y..to.y + 1 {
+        for z in from_.z..to.z + 1 {
+            for x in from_.x..to.x + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let state = game.chunks.block(pos) ?? return false
+                if state.is_air() { continue }
+                if gamedata.block_tag.HAPPY_GHAST_AVOIDS.contains(gamedata.block_of(state).id) || game.is_solid(pos) { return false }
+                if physics.fluid_at(game.chunks, pos) is .Some(_) { return false }
+            }
+        }
+    }
+    game.is_open_way(body, way)
+}
+
+/// Whom a ghastling follows: a player nearby, or else any grown animal that it likes.
+pub fn Game.elder_near(game: Game, me: Me) -> Option<u32> {
+    let position = game.entities.list[me.at].body.position
+    if game.nearest_player(position, FOLLOWS_FROM) is .Some(who) { return .Some(game.players[who].entity) }
+    let nearest = FOLLOWS_FROM * FOLLOWS_FROM
+    let found: Option<u32> = .None
+    let around = world.Vec3 { x: FOLLOWS_FROM, y: FOLLOWS_FROM, z: FOLLOWS_FROM }
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        if !gamedata.entity_tag.FOLLOWABLE_FRIENDLY_MOBS.contains(game.entities.list[at].kind.id) { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        if game.entities.mobs[other.slot].youth > 0 || game.entities.mobs[other.slot].life.is_dead() { continue }
+        let gap = physics.distance_squared(game.entities.list[at].body.position, position)
+        if gap >= nearest { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    found
+}
