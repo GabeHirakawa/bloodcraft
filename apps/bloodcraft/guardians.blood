@@ -1,0 +1,235 @@
+/// Guardians of ocean monuments, whose beam hurts whoever stays in its sight, and the elder ones, which
+/// tire out the arms of players.
+namespace bloodcraft
+
+/// What a guardian remembers.
+@derive(Copy)
+pub struct Ward {
+    /// Whom its beam holds, for clients.
+    pub beam: Option<u32>
+    /// It is on its way somewhere, with its spikes in.
+    pub moves: bool
+    /// Whom it aims at, and for how many ticks. The beam appears at 0.
+    aims_at: Option<u32>
+    aimed: i32
+    /// Something made it want to be elsewhere.
+    restless: bool
+    /// An elder one stays around here.
+    home: Option<world.Vec3>
+}
+
+pub fn Ward.new() -> Ward {
+    Ward { beam: .None, moves: false, aims_at: .None, aimed: 0, restless: false, home: .None }
+}
+
+/// Nearer than this, common guardians let go.
+priv const LETS_GO_WITHIN: f64 = 9.0
+/// Ticks before the beam appears, and until it hurts.
+priv const BEAM_STARTS: i32 = -10
+priv const BEAM_LASTS: i32 = 80
+priv const ELDER_BEAM_LASTS: i32 = 60
+priv const HOME_RANGE: f64 = 16.0
+priv const GUARDIAN_PUSH: f64 = 0.1
+/// How often an elder one curses players, how far, for how long, and what is left when it does so again.
+priv const CURSE_EVERY: u32 = 1200
+priv const CURSE_RANGE: f64 = 50.0
+priv const CURSE_LASTS: i32 = 6000
+
+pub fn is_guardian(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.GUARDIAN || kind == gamedata.entity.ELDER_GUARDIAN
+}
+
+/// A tick of a guardian's life.
+pub fn Game.stand_guard(mut game: Game, me: Me, depth: physics.Depth) {
+    let is_elder = game.entities.list[me.at].kind == gamedata.entity.ELDER_GUARDIAN
+    if is_elder { game.curse(me) }
+    if game.looks_now(me) {
+        game.find_intruder(me, is_elder)
+        game.choose_post(me, is_elder)
+    }
+    game.aim_beam(me, is_elder)
+    if depth.water == 0.0 {
+        game.flounder(me, depth)
+        return
+    }
+    game.swim_guard(me)
+}
+
+/// Picks a player or a squid to aim at, and drops one that is gone.
+priv fn Game.find_intruder(mut game: Game, me: Me, is_elder: bool) {
+    if game.entities.mobs[me.slot].target is .Some(id) {
+        let sight = game.traits(me).sight
+        let gap: Option<f64> = if game.is_fair_game(id) { game.gap(me, id) } else { .None }
+        let keeps = gap is .Some(far) && far <= sight * sight && (is_elder || far > LETS_GO_WITHIN)
+        if !keeps { game.entities.mobs[me.slot].target = .None }
+        return
+    }
+    if game.entities.random.below(5) != 0 { return }
+    let sight = game.traits(me).sight
+    let body = game.entities.list[me.at].body
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for player in game.players {
+        if !player.is_here || !game.is_fair_game(player.entity) { continue }
+        let gap = physics.distance_squared(player.position, body.position)
+        let noticed = std.f64.max(sight * player.visibility(), 2.0)
+        if gap <= LETS_GO_WITHIN || gap > noticed * noticed || gap >= nearest { continue }
+        if !(game.being(player.entity) is .Some(being) && game.sees_being(me, being)) { continue }
+        nearest = gap
+        found = .Some(player.entity)
+    }
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: sight, y: sight, z: sight })) {
+        let Entity { id, kind, .. } = game.entities.list[at]
+        if kind != gamedata.entity.SQUID && kind != gamedata.entity.GLOW_SQUID && kind != gamedata.entity.AXOLOTL { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, body.position)
+        if gap <= LETS_GO_WITHIN || gap > sight * sight || gap >= nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    game.entities.mobs[me.slot].target = found
+}
+
+/// Holds its target in sight until the beam has done its work.
+priv fn Game.aim_beam(mut game: Game, me: Me, is_elder: bool) {
+    let ward = game.entities.mobs[me.slot].ward
+    let target = game.entities.mobs[me.slot].target
+    let being: Option<Being> = if target is .Some(id) { game.being(id) } else { .None }
+    let .Some(prey) = being else {
+        if ward.aims_at is .Some(_) { game.lower_beam(me) }
+        return
+    }
+    if ward.aims_at != target {
+        ward = Ward { aims_at: target, aimed: BEAM_STARTS, beam: .None, ..ward }
+        game.entities.mobs[me.slot].gait.rest()
+        game.entities.list[me.at].needs_sync = true
+    }
+    let Entity { id: own, body, rotation, .. } = game.entities.list[me.at]
+    let eyes = world.Vec3 { y: body.position.y + game.entities.list[me.at].eye_height(), ..body.position }
+    let way = physics.subtract(prey.eyes, eyes)
+    let yaw = turned_towards(rotation.yaw, yaw_of(way), 90.0)
+    let pitch = (-way.y.atan2((way.x * way.x + way.z * way.z).sqrt()) * 180.0 / std.f64.PI).to_f32()
+    game.entities.list[me.at].rotation = world.Rotation { yaw, pitch }
+    game.entities.list[me.at].head_yaw = yaw
+    if !game.sees_being(me, prey) {
+        game.lower_beam(me)
+        return
+    }
+    ward.aimed += 1
+    if ward.aimed == 0 {
+        ward.beam = target
+        let packets = game.packets()
+        packets.entity_event(own, .GuardianAims)
+        game.send_to_watchers(own, packets)
+    }
+    game.entities.mobs[me.slot].ward = ward
+    if ward.aimed < (if is_elder { ELDER_BEAM_LASTS } else { BEAM_LASTS }) { return }
+    let amount = (if game.difficulty is .Hard { 3.0f32 } else { 1.0f32 }) + (if is_elder { 2.0f32 } else { 0.0f32 })
+    let id = target ?? 0
+    let _ = game.hurt(id, Damage { kind: gamedata.damage.INDIRECT_MAGIC, amount, cause: .Some(own) })
+    game.strike(me, id)
+    game.lower_beam(me)
+}
+
+/// Lets go of its target, and goes elsewhere.
+priv fn Game.lower_beam(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].target = .None
+    let ward = game.entities.mobs[me.slot].ward
+    game.entities.mobs[me.slot].ward = Ward { beam: .None, aims_at: .None, restless: true, ..ward }
+}
+
+/// Picks another place to swim to now and then.
+priv fn Game.choose_post(mut game: Game, me: Me, is_elder: bool) {
+    let ward = game.entities.mobs[me.slot].ward
+    if ward.aims_at is .Some(_) || game.entities.mobs[me.slot].gait.is_under_way() { return }
+    let odds: u64 = if is_elder { 200 } else { 40 }
+    let is_bored = game.entities.mobs[me.slot].idle < TOO_IDLE && game.entities.random.below(odds) == 0
+    if !ward.restless && !is_bored { return }
+    let place = game.water_place(me, .None) ?? return
+    let home = ward.home ?? place
+    if physics.distance_squared(home, place) > HOME_RANGE * HOME_RANGE { return }
+    game.entities.mobs[me.slot].ward.restless = false
+    game.swim_to(me, .Some(place), .Whim, 1.0)
+}
+
+/// Swims towards its goal in a wavy line, or sinks slowly.
+priv fn Game.swim_guard(mut game: Game, me: Me) {
+    let Entity { id, ticks, body, rotation, .. } = game.entities.list[me.at]
+    let speed = game.entities.mobs[me.slot].legs.speed
+    let goal = game.entities.mobs[me.slot].gait.next_stop(body)
+    let yaw = rotation.yaw
+    if goal is .Some(place) {
+        let fastest = game.mob_attribute(me, gamedata.attribute.MOVEMENT_SPEED, game.traits(me).speed)
+        speed += (fastest - speed) * 0.125
+        let way = physics.subtract(place, body.position)
+        yaw = turned_towards(yaw, yaw_of(way), 90.0)
+        let age = (ticks + id).to_f64()
+        let (across, turn) = ((age * 0.5).sin() * 0.05, radians(yaw))
+        let rise = (age * 0.75).sin() * 0.05 * (turn.sin() + turn.cos()) * 0.25
+        body.velocity = physics.add(body.velocity, world.Vec3 {
+            x: across * turn.cos(), y: rise + speed * physics.normalize(way).y * 0.1, z: across * turn.sin()
+        })
+        game.entities.list[me.at].rotation = world.Rotation { yaw, pitch: 0.0 }
+        game.entities.list[me.at].head_yaw = yaw
+    } else {
+        speed = 0.0
+    }
+    game.entities.mobs[me.slot].legs.speed = speed
+    game.entities.mobs[me.slot].ward.moves = goal is .Some(_)
+    let (turn, push) = (radians(yaw), speed * 0.98 * GUARDIAN_PUSH)
+    body.velocity = physics.add(body.velocity, world.Vec3 { x: -turn.sin() * push, y: 0.0, z: turn.cos() * push })
+    body.advance(game.chunks)
+    body.velocity = physics.scale(body.velocity, 0.9)
+    if goal is .None && game.entities.mobs[me.slot].target is .None { body.velocity.y -= 0.005 }
+    game.entities.list[me.at].body = body
+}
+
+/// Throws itself about on land.
+priv fn Game.flounder(mut game: Game, me: Me, depth: physics.Depth) {
+    game.entities.mobs[me.slot].gait.rest()
+    game.entities.mobs[me.slot].legs.rest()
+    game.entities.mobs[me.slot].ward.moves = false
+    let body = game.entities.list[me.at].body
+    if body.on_ground {
+        let throw = world.Vec3 {
+            x: game.entities.random.range_f64(-0.4, 0.4), y: 0.5, z: game.entities.random.range_f64(-0.4, 0.4)
+        }
+        game.entities.list[me.at].body.velocity = physics.add(body.velocity, throw)
+        game.entities.list[me.at].body.on_ground = false
+        game.entities.list[me.at].rotation.yaw = wrapped(game.entities.random.unit_f32() * 360.0)
+        game.entities.list[me.at].needs_sync = true
+    }
+    game.walk(me, depth)
+}
+
+/// The spikes of one that stands still hurt whoever hits it, and any harm makes it move on.
+pub fn Game.bristle(mut game: Game, me: Me, damage: Damage) {
+    let ward = game.entities.mobs[me.slot].ward
+    game.entities.mobs[me.slot].ward.restless = true
+    if ward.moves || damage.kind == gamedata.damage.THORNS
+        || gamedata.damage_tag.AVOIDS_GUARDIAN_THORNS.contains(damage.kind)
+    {
+        return
+    }
+    let id = damage.direct ?? damage.cause ?? return
+    if game.being(id) is .None { return }
+    let own = game.entities.list[me.at].id
+    let _ = game.hurt(id, Damage { kind: gamedata.damage.THORNS, amount: 2.0, cause: .Some(own) })
+}
+
+/// Once a minute, an elder one shows itself to players around and makes them dig and hit slowly.
+priv fn Game.curse(mut game: Game, me: Me) {
+    let Entity { id, ticks, body, .. } = game.entities.list[me.at]
+    if game.entities.mobs[me.slot].ward.home is .None { game.entities.mobs[me.slot].ward.home = .Some(body.position) }
+    if (ticks + id) % CURSE_EVERY != 0 { return }
+    let effect = gamedata.effect.MINING_FATIGUE
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_here || !player.is_present() || !(player.mode is .Survival | .Adventure) { continue }
+        if physics.distance_squared(player.position, body.position) >= CURSE_RANGE * CURSE_RANGE { continue }
+        let known = player.vitals.effects.find(effect)
+        if known is .Some(old) && old.amplifier >= 2 && (old.ticks < 0 || old.ticks >= CURSE_EVERY.to_i32()) { continue }
+        let _ = game.add_effect(.Player(who), items.Effect { id: effect, amplifier: 2, ticks: CURSE_LASTS })
+        game.players[who].out.show_elder_guardian()
+    }
+}

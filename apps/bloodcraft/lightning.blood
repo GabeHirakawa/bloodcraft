@@ -1,12 +1,17 @@
 /// Lightning: where it strikes in thunderstorms, and what it does to those who are there.
 namespace bloodcraft
 
-@derive(Copy)
 pub struct Bolt {
     /// Ticks until the current flash is over. Below 0, the bolt waits for the next one.
     life: i32
     /// How many more flashes there are.
     flashes: u32
+    /// The player whose trident called it down.
+    cause: Option<u32> = .None
+    /// How many fires it lit so far.
+    pub fires: u32 = 0
+    /// Everyone it hit so far.
+    pub struck: Vec<u32> = []
 }
 
 /// One in so many chunks is struck in each tick of a thunderstorm.
@@ -16,54 +21,92 @@ priv const ROD_RANGE: i32 = 128
 /// How far around a bolt it hits, and how far above that.
 priv const BOLT_REACH: f64 = 3.0
 priv const BOLT_HEIGHT: f64 = 6.0
+/// How far from a bolt someone counts as a bystander, and how far away players have still seen it.
+priv const BYSTANDER_REACH: f64 = 15.0
+priv const SEEN_FROM: f64 = 256.0
 priv const BOLT_DAMAGE: f32 = 5.0
 priv const BOLT_BURNS: i32 = 160
 /// Places around the strike that may catch fire as well, unless the game is easy.
 priv const SPARKS: u32 = 4
 
-pub fn Game.spawn_bolt(mut game: Game, at: world.Vec3) -> u32 {
+pub fn Game.spawn_bolt(mut game: Game, at: world.Vec3, cause: Option<u32> = .None) -> u32 {
     let flashes = game.entities.random.below(3).to_u32() + 1
-    game.add_entity(gamedata.entity.LIGHTNING_BOLT, at, physics.ZERO, .Bolt(Bolt { life: 2, flashes }))
+    game.add_entity(gamedata.entity.LIGHTNING_BOLT, at, physics.ZERO, .Bolt(Bolt { life: 2, flashes, cause }))
 }
 
-pub fn Game.tick_bolt(mut game: Game, at: u64, before: Bolt) {
-    let bolt = before
+pub fn Game.tick_bolt(mut game: Game, at: u64) {
+    let .Bolt(before) = game.entities.list[at].what else { return }
+    let bolt = before.clone()
     let place = game.entities.list[at].body.position
-    if bolt.life == 2 { game.strike_blocks(place) }
+    if bolt.life == 2 { bolt.fires += game.strike_blocks(place) }
     bolt.life -= 1
-    if bolt.life < 0 {
-        if bolt.flashes == 0 {
-            game.entities.list[at].gone = true
-        } else if bolt.life < -game.entities.random.below(10).to_i32() {
-            bolt.flashes -= 1
-            bolt.life = 1
-            let rules = game.chunks.lend_rules()
-            rules.scorch(mut game, place.block(), 0)
-            game.finish_rules(rules)
-        }
+    let is_over = bolt.life < 0 && bolt.flashes == 0
+    if !is_over && bolt.life < 0 && bolt.life < -game.entities.random.below(10).to_i32() {
+        bolt.flashes -= 1
+        bolt.life = 1
+        let rules = game.chunks.lend_rules()
+        bolt.fires += rules.scorch(mut game, place.block(), 0)
+        game.finish_rules(rules)
     }
+    if bolt.life >= 0 { game.electrocute(place, mut bolt) }
+    let struck = bolt.struck.clone()
     game.entities.list[at].what = .Bolt(bolt)
-    if bolt.life >= 0 { game.electrocute(place) }
+    if is_over {
+        game.show_strike(at, place, struck)
+        game.entities.list[at].gone = true
+    }
 }
 
-priv fn Game.strike_blocks(mut game: Game, place: world.Vec3) {
+/// Tells the players who saw a bolt whom it missed.
+priv fn Game.show_strike(mut game: Game, at: u64, place: world.Vec3, struck: [u32]) {
+    let bolt = game.entities.list[at].id
+    let bystanders: Vec<u32> = []
+    for id in game.living_near(space_around(place, BYSTANDER_REACH)) { if !struck.any({ hit => hit == id }) { bystanders.push(id) } }
+    for who in 0..game.players.len() {
+        if game.players[who].leaving || game.players[who].dimension != game.here { continue }
+        if physics.distance_squared(game.players[who].position, place) < SEEN_FROM * SEEN_FROM { game.note_strike(who, bolt, bystanders) }
+    }
+}
+
+/// What is up to `reach` around a bolt.
+priv fn space_around(place: world.Vec3, reach: f64) -> gamedata.Box {
+    gamedata.Box {
+        min: world.Vec3 { x: place.x - reach, y: place.y - reach, z: place.z - reach }
+        max: world.Vec3 { x: place.x + reach, y: place.y + BOLT_HEIGHT + reach, z: place.z + reach }
+    }
+}
+
+/// Everything in a box that is not dead, except for other lightning.
+priv fn Game.living_near(game: Game, space: gamedata.Box) -> Vec<u32> {
+    game.entities_touching(space).filter({ id =>
+        if game.find_player(id) is .Some(who) { return !game.players[who].vitals.life.is_dead() }
+        let .Some(at) = game.entities.find(id) else { return false }
+        if game.mob_at(at) is .Some(me) { return !game.entities.mobs[me.slot].life.is_dead() }
+        !(game.entities.list[at].what is .Bolt(_))
+    })
+}
+
+/// Answers how many fires it lit.
+priv fn Game.strike_blocks(mut game: Game, place: world.Vec3) -> u32 {
     // A little lower, so that a bolt inside of a rod powers it.
     let struck = world.Vec3 { y: place.y - 0.000001, ..place }.block()
     let is_mild = game.difficulty is .Peaceful | .Easy
     let rules = game.chunks.lend_rules()
-    if !is_mild { rules.scorch(mut game, place.block(), SPARKS) }
+    let fires: u32 = if is_mild { 0 } else { rules.scorch(mut game, place.block(), SPARKS) }
     rules.strike(mut game, struck)
     game.finish_rules(rules)
+    fires
 }
 
 /// Hits everyone and everything around.
-priv fn Game.electrocute(mut game: Game, place: world.Vec3) {
-    let space = gamedata.Box {
-        min: world.Vec3 { x: place.x - BOLT_REACH, y: place.y - BOLT_REACH, z: place.z - BOLT_REACH }
-        max: world.Vec3 { x: place.x + BOLT_REACH, y: place.y + BOLT_HEIGHT + BOLT_REACH, z: place.z + BOLT_REACH }
-    }
+priv fn Game.electrocute(mut game: Game, place: world.Vec3, mut bolt: Bolt) {
+    let near = game.living_near(space_around(place, BOLT_REACH))
+    // Looked at before the blow, which can turn them into something else.
+    let caller: Option<u64> = match bolt.cause { .Some(id) => game.find_player(id), .None => .None }
+    let victims = match caller { .Some(who) => game.victims_of_bolt(who, near), .None => [] }
     let hit = Damage { kind: gamedata.damage.LIGHTNING_BOLT, amount: BOLT_DAMAGE }
-    for id in game.entities_touching(space) {
+    for id in near {
+        if !bolt.struck.contains(id) { bolt.struck.push(id) }
         if game.find_player(id) is .Some(who) {
             let burns = game.players[who].burning_time(BOLT_BURNS)
             if game.players[who].mode is .Survival | .Adventure { game.players[who].vitals.life.touch_fire(burns) }
@@ -79,13 +122,14 @@ priv fn Game.electrocute(mut game: Game, place: world.Vec3) {
             let _ = game.break_crystal(at, hit)
         }
     }
+    if caller is .Some(who) { game.trigger(who, .ChanneledLightning, victims) }
 }
 
 /// Lightning changes some mobs instead of hurting them.
 priv fn Game.shock(mut game: Game, me: Me, hit: Damage) {
     let kind = game.entities.list[me.at].kind
     if kind == gamedata.entity.PIG && !(game.difficulty is .Peaceful) {
-        if game.become(me, gamedata.entity.ZOMBIFIED_PIGLIN) { return }
+        if game.become(me, gamedata.entity.ZOMBIFIED_PIGLIN) is .Some(_) { return }
     }
     if !kind.has(.FireImmune) { game.entities.mobs[me.slot].life.touch_fire(BOLT_BURNS) }
     let _ = game.hurt_mob(me, hit)
@@ -93,20 +137,20 @@ priv fn Game.shock(mut game: Game, me: Me, hit: Damage) {
     game.note_changes(me)
 }
 
-/// Turns a mob into another kind for good. False if this server does not know that kind.
-priv fn Game.become(mut game: Game, me: Me, kind: gamedata.EntityType) -> bool {
+/// Turns a mob into another kind for good, and answers its places. `.None` if this server does not know that kind.
+pub fn Game.become(mut game: Game, me: Me, kind: gamedata.EntityType) -> Option<Me> {
     let Entity { body, rotation, head_yaw, .. } = game.entities.list[me.at]
     let name = game.entities.list[me.at].name.clone()
     let is_baby = game.entities.mobs[me.slot].youth > 0
-    let .Some(id) = game.spawn_mob(kind, body.position, is_baby) else { return false }
-    let .Some(at) = game.entities.find(id) else { return false }
-    let .Some(other) = game.mob_at(at) else { return false }
+    let .Some(id) = game.spawn_mob(kind, body.position, is_baby) else { return .None }
+    let .Some(at) = game.entities.find(id) else { return .None }
+    let .Some(other) = game.mob_at(at) else { return .None }
     game.entities.list[at].rotation = rotation
     game.entities.list[at].head_yaw = head_yaw
     game.entities.list[at].name = name
     game.entities.mobs[other.slot].persistent = true
     game.entities.list[me.at].gone = true
-    true
+    .Some(other)
 }
 
 /// Whether nothing but air and glass is above a block.

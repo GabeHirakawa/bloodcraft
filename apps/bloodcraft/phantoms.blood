@@ -1,0 +1,315 @@
+/// Phantoms, which circle over players who have not slept for days, and swoop down on them.
+namespace bloodcraft
+
+/// What a phantom remembers.
+@derive(Copy)
+pub struct Flight {
+    /// It circles below this place.
+    pub anchor: Option<world.BlockPos>
+    /// It heads down for its target.
+    pub swoops: bool
+    /// How much larger than usual it is.
+    pub size: u8
+    /// It is over someone, whom it swoops on after so many looks.
+    hunts: bool
+    swoop_wait: i32
+    scan_wait: i32
+    /// The next place of its circle, and that circle: how far around, how high and which way.
+    goal: world.Vec3
+    circles: bool
+    angle: f64
+    distance: f64
+    height: f64
+    way: f64
+    speed: f64
+    /// Until when it does not look for cats again.
+    cats_at: u64
+}
+
+pub fn Flight.new() -> Flight {
+    Flight {
+        anchor: .None, swoops: false, size: 0, hunts: false, swoop_wait: 0, scan_wait: 10, goal: physics.ZERO
+        circles: false, angle: 0.0, distance: 0.0, height: 0.0, way: 1.0, speed: 0.1, cats_at: 0
+    }
+}
+
+/// How far to the sides phantoms look for players, and how far in all.
+priv const PHANTOM_REACH: f64 = 16.0
+priv const PHANTOM_SIGHT: f64 = 64.0
+/// Looks for players between two scans. Like other mobs, they think every other tick.
+priv const SCAN_EVERY: i32 = 30
+priv const FEARS_CATS_WITHIN: f64 = 16.0
+priv const PHANTOM_BITES: i32 = 1039
+/// Ticks for which a blow keeps a phantom from biting.
+priv const SHOCK: u64 = 10
+/// Ticks without sleep before phantoms come.
+priv const SLEEPLESS: u64 = 72000
+/// How dark the sky has to be for them, as vanilla counts.
+priv const PHANTOM_DUSK: u8 = 5
+
+/// A tick of a phantom's life.
+pub fn Game.soar(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.looks_now(me) {
+        game.watch_from_above(me)
+        if game.entities.mobs[me.slot].flight.swoops { game.swoop(me) } else { game.circle_above(me) }
+    }
+    game.wheel(me)
+    let body = game.entities.list[me.at].body
+    body.advance(game.chunks)
+    body.velocity = physics.scale(body.velocity, if depth.water > 0.0 { 0.8 } else if depth.lava > 0.0 { 0.5 } else { 0.91 })
+    game.entities.list[me.at].body = body
+}
+
+/// Finds someone to hunt, and decides when to swoop.
+priv fn Game.watch_from_above(mut game: Game, me: Me) {
+    let flight = game.entities.mobs[me.slot].flight
+    let target = game.entities.mobs[me.slot].target
+    if target is .Some(id) && !game.can_hunt(me, id) {
+        // It rises again and circles where it is.
+        if flight.hunts && flight.anchor is .Some(anchor) {
+            let ground = game.chunks.surface(anchor.x, anchor.z, .MotionBlocking) ?? anchor.y
+            flight.anchor = .Some(world.BlockPos { y: ground + 10 + game.entities.random.below(20).to_i32(), ..anchor })
+        }
+        flight.hunts = false
+        flight.swoops = false
+        game.entities.mobs[me.slot].target = .None
+        target = .None
+    }
+    if target is .None {
+        flight.hunts = false
+        flight.scan_wait -= 1
+        if flight.scan_wait <= 0 {
+            flight.scan_wait = SCAN_EVERY
+            target = game.highest_player(me)
+            game.entities.mobs[me.slot].target = target
+        }
+    }
+    if target is .Some(id) && game.being(id) is .Some(being) {
+        if !flight.hunts {
+            flight.hunts = true
+            flight.swoops = false
+            flight.swoop_wait = 5
+            flight.anchor = .Some(game.above_head(being))
+        } else if !flight.swoops {
+            flight.swoop_wait -= 1
+            if flight.swoop_wait <= 0 {
+                flight.swoops = true
+                flight.circles = false
+                flight.swoop_wait = (8 + game.entities.random.below(4).to_i32()) * 10
+                flight.anchor = .Some(game.above_head(being))
+                let pitch = 0.95 + game.entities.random.unit_f32() * 0.1
+                let at = game.entities.list[me.at].body.position
+                game.play_sound(protocol.Sound {
+                    sound: gamedata.sound.ENTITY_PHANTOM_SWOOP, source: .Hostile, at, volume: 10.0, pitch
+                })
+            }
+        }
+    }
+    game.entities.mobs[me.slot].flight = flight
+}
+
+/// The anchor for whoever hunts `being`, above the sea at least.
+priv fn Game.above_head(mut game: Game, being: Being) -> world.BlockPos {
+    let feet = being.position.block()
+    let y = feet.y + 20 + game.entities.random.below(20).to_i32()
+    world.BlockPos { y: if y < game.sea_level() { game.sea_level() + 1 } else { y }, ..feet }
+}
+
+priv fn Game.can_hunt(game: Game, me: Me, id: u32) -> bool {
+    game.is_fair_game(id) && game.being(id) is .Some(being) && game.sees_being(me, being)
+}
+
+/// Of the players below, the one that is highest up.
+priv fn Game.highest_player(game: Game, me: Me) -> Option<u32> {
+    let body = game.entities.list[me.at].body
+    let around = physics.inflated(body.bounds(), world.Vec3 { x: PHANTOM_REACH, y: PHANTOM_SIGHT, z: PHANTOM_REACH })
+    let highest = -std.f64.INFINITY
+    let found: Option<u32> = .None
+    for player in game.players {
+        if !player.is_here || player.position.y <= highest || !physics.overlaps(around, player.bounds()) { continue }
+        let range = std.f64.max(PHANTOM_SIGHT * player.visibility(), 2.0)
+        if physics.distance_squared(player.position, body.position) > range * range { continue }
+        if !game.can_hunt(me, player.entity) { continue }
+        highest = player.position.y
+        found = .Some(player.entity)
+    }
+    found
+}
+
+/// A look at its way down, and a bite at the end.
+priv fn Game.swoop(mut game: Game, me: Me) {
+    let is_scared = game.age >= game.entities.mobs[me.slot].flight.cats_at && game.meets_cats(me)
+    let target = game.entities.mobs[me.slot].target
+    let being: Option<Being> = if target is .Some(id) { game.being(id) } else { .None }
+    let .Some(prey) = being else { game.stop_swooping(me); return }
+    if is_scared {
+        game.stop_swooping(me)
+        return
+    }
+    let middle = (prey.box.min.y + prey.box.max.y) / 2.0
+    game.entities.mobs[me.slot].flight.goal = world.Vec3 { y: middle, ..prey.position }
+    let body = game.entities.list[me.at].body
+    let near = physics.inflated(body.bounds(), world.Vec3 { x: 0.2, y: 0.2, z: 0.2 })
+    if physics.overlaps(near, prey.box) {
+        if game.sees_being(me, prey) {
+            game.strike(me, target ?? 0)
+            game.show_event(body.position.block(), PHANTOM_BITES)
+        }
+        game.stop_swooping(me)
+    } else if body.hit_side || game.entities.mobs[me.slot].harm is .Some((_, at)) && game.age - at < SHOCK {
+        game.stop_swooping(me)
+    }
+}
+
+/// Has it look for its next target, which may be the same, from above.
+priv fn Game.stop_swooping(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].target = .None
+    game.entities.mobs[me.slot].flight.swoops = false
+}
+
+/// Whether cats are near, which hiss at it.
+priv fn Game.meets_cats(mut game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].flight.cats_at = game.age + 20
+    let range = world.Vec3 { x: FEARS_CATS_WITHIN, y: FEARS_CATS_WITHIN, z: FEARS_CATS_WITHIN }
+    let meets = false
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), range)) {
+        if game.entities.list[at].kind != gamedata.entity.CAT { continue }
+        let .Some(cat) = game.mob_at(at) else { continue }
+        if game.entities.mobs[cat.slot].life.is_dead() { continue }
+        game.cat_noise(cat, "hiss")
+        meets = true
+    }
+    meets
+}
+
+/// A look at its circle around the anchor.
+priv fn Game.circle_above(mut game: Game, me: Me) {
+    let flight = game.entities.mobs[me.slot].flight
+    let place = game.entities.list[me.at].body.position
+    let feet = place.block()
+    if !flight.circles {
+        flight.circles = true
+        flight.distance = 5.0 + game.entities.random.unit() * 10.0
+        flight.height = -4.0 + game.entities.random.unit() * 9.0
+        flight.way = if game.entities.random.below(2) == 0 { 1.0 } else { -1.0 }
+        flight.turn_on(feet)
+    }
+    if game.entities.random.below(175) == 0 { flight.height = -4.0 + game.entities.random.unit() * 9.0 }
+    if game.entities.random.below(125) == 0 {
+        flight.distance += 1.0
+        if flight.distance > 15.0 {
+            flight.distance = 5.0
+            flight.way = -flight.way
+        }
+    }
+    if game.entities.random.below(225) == 0 {
+        flight.angle = game.entities.random.unit() * std.f64.TAU
+        flight.turn_on(feet)
+    }
+    if physics.distance_squared(flight.goal, place) < 4.0 { flight.turn_on(feet) }
+    if flight.goal.y < place.y && !game.is_air_at(feet.neighbor(.Down)) {
+        flight.height = std.f64.max(1.0, flight.height)
+        flight.turn_on(feet)
+    }
+    if flight.goal.y > place.y && !game.is_air_at(feet.neighbor(.Up)) {
+        flight.height = std.f64.min(-1.0, flight.height)
+        flight.turn_on(feet)
+    }
+    game.entities.mobs[me.slot].flight = flight
+}
+
+priv fn Game.is_air_at(game: Game, pos: world.BlockPos) -> bool { (game.chunks.block(pos) ?? world.AIR).is_air() }
+
+/// Goes on to the next place of the circle, 15 degrees farther.
+priv fn Flight.turn_on(mut flight: Flight, feet: world.BlockPos) {
+    let anchor = flight.anchor ?? feet
+    flight.anchor = .Some(anchor)
+    flight.angle += flight.way * std.f64.PI / 12.0
+    flight.goal = physics.add(physics.corner(anchor), world.Vec3 {
+        x: flight.distance * flight.angle.cos(), y: flight.height - 4.0, z: flight.distance * flight.angle.sin()
+    })
+}
+
+/// Turns towards its goal a little and speeds up on straight stretches.
+priv fn Game.wheel(mut game: Game, me: Me) {
+    let flight = game.entities.mobs[me.slot].flight
+    let entity = game.entities.list[me.at]
+    let yaw = entity.rotation.yaw
+    if entity.body.hit_side {
+        yaw = wrapped(yaw + 180.0)
+        flight.speed = 0.1
+    }
+    let way = physics.subtract(flight.goal, entity.body.position)
+    let flat = (way.x * way.x + way.z * way.z).sqrt()
+    if flat > 0.00001 {
+        // The steeper its way, the less it goes to the side.
+        let share = 1.0 - (way.y * 0.7).abs() / flat
+        way.x *= share
+        way.z *= share
+        flat = (way.x * way.x + way.z * way.z).sqrt()
+        let far = physics.length_squared(way).sqrt()
+        let turned = turned_towards(yaw, yaw_of(way), 4.0)
+        let is_straight = wrapped(turned - yaw).abs() < 3.0
+        yaw = turned
+        flight.speed = if is_straight {
+            std.f64.min(1.8, flight.speed + 0.005 * 1.8 / flight.speed)
+        } else if flight.speed > 0.2 {
+            std.f64.max(0.2, flight.speed - 0.025)
+        } else {
+            std.f64.min(0.2, flight.speed + 0.025)
+        }
+        let climb = way.y.atan2(flat)
+        let turn = radians(yaw)
+        let wanted = world.Vec3 {
+            x: -turn.sin() * flight.speed * (way.x / far).abs()
+            y: climb.sin() * flight.speed * (way.y / far).abs()
+            z: turn.cos() * flight.speed * (way.z / far).abs()
+        }
+        let velocity = entity.body.velocity
+        game.entities.list[me.at].body.velocity =
+            physics.add(velocity, physics.scale(physics.subtract(wanted, velocity), 0.2))
+        // Vanilla has the pitch the other way around for them, and clients draw it so.
+        game.entities.list[me.at].rotation.pitch = (climb * 180.0 / std.f64.PI).to_f32()
+    }
+    game.entities.list[me.at].rotation.yaw = yaw
+    game.entities.list[me.at].head_yaw = yaw
+    game.entities.mobs[me.slot].flight = flight
+}
+
+/// Makes a phantom so much larger and stronger than usual.
+pub fn Mob.grow_phantom(mut mob: Mob, size: u8) {
+    mob.flight.size = size
+    mob.traits.damage = 6.0 + size.to_f64()
+}
+
+/// How many times larger than usual a phantom is.
+pub fn Flight.scale(flight: Flight) -> f64 { 1.0 + 0.15 * flight.size.to_f64() }
+
+/// Now and then at night, sends phantoms to players who have not slept for three days.
+pub fn Game.send_phantoms(mut game: Game) {
+    if !(game.here is .Overworld) || !game.rules.on(.SpawnPhantoms) || !game.rules.on(.SpawnMonsters) { return }
+    if !game.rules.on(.SpawnMobs) || game.difficulty is .Peaceful { return }
+    if game.entities.phantoms_wait > 0 {
+        game.entities.phantoms_wait -= 1
+        return
+    }
+    game.entities.phantoms_wait = (60 + game.entities.random.below(60).to_u32()) * 20
+    if game.darkness() < PHANTOM_DUSK { return }
+    for who in 0..game.players.len() {
+        if !game.players[who].is_present() || game.players[who].mode is .Spectator { continue }
+        let feet = game.players[who].position.block()
+        if feet.y < game.sea_level() || game.chunks.light(.Sky, feet) < 15 { continue }
+        if game.harshness() <= game.entities.random.unit() * 3.0 { continue }
+        let awake = std.num.max(game.players[who].vitals.awake, 1)
+        if game.entities.random.below(awake) < SLEEPLESS { continue }
+        let pos = world.BlockPos {
+            x: feet.x - 10 + game.entities.random.below(21).to_i32()
+            y: feet.y + 20 + game.entities.random.below(15).to_i32()
+            z: feet.z - 10 + game.entities.random.below(21).to_i32()
+        }
+        if !game.is_empty_for_mobs(pos) { continue }
+        for _ in 0..1 + game.entities.random.below(game.difficulty.id().to_u64() + 1) {
+            let _ = game.spawn_mob(gamedata.entity.PHANTOM, physics.corner(pos))
+        }
+    }
+}
