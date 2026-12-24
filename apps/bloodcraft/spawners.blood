@@ -1,0 +1,212 @@
+/// Monster spawners. What one does next stays in the saved data of its block, in vanilla's format.
+namespace bloodcraft
+
+/// How a spawner works, from its saved data.
+@derive(Copy)
+priv struct SpawnerPlan {
+    /// Ticks between two batches.
+    shortest: u32
+    longest: u32
+    /// Mobs per batch, and how many of the kind may be around before it waits.
+    count: u32
+    most_nearby: u64
+    /// How near a player has to be, and how far from the spawner mobs appear.
+    needs_player: f64
+    reach: f64
+}
+
+priv const FIRST_DELAY: f64 = 20.0
+/// A save may ask for more, but nobody should stop the server with one block.
+priv const MOST_AT_ONCE: f64 = 64.0
+priv const MOST_REACH: f64 = 64.0
+priv const SHORTS: f64 = 32767.0
+/// Fire around the spawner and the mobs that it brings.
+priv const SPAWNER_FLAMES: i32 = 2004
+
+priv fn SpawnerPlan.of(saved: nbt.Compound) -> SpawnerPlan {
+    SpawnerPlan {
+        shortest: (saved_number(saved, "MinSpawnDelay", 0.0, SHORTS) ?? 200.0).to_u32()
+        longest: (saved_number(saved, "MaxSpawnDelay", 0.0, SHORTS) ?? 800.0).to_u32()
+        count: (saved_number(saved, "SpawnCount", 0.0, MOST_AT_ONCE) ?? 4.0).to_u32()
+        most_nearby: (saved_number(saved, "MaxNearbyEntities", 0.0, SHORTS) ?? 6.0).to_u64()
+        needs_player: saved_number(saved, "RequiredPlayerRange", 0.0, SHORTS) ?? 16.0
+        reach: saved_number(saved, "SpawnRange", 0.0, MOST_REACH) ?? 4.0
+    }
+}
+
+/// Has the spawners near players work for a tick.
+pub fn Game.tick_spawners(mut game: Game) {
+    // Clients did not know the mobs yet in the tick that brought them.
+    for id in std.mem.replace(mut game.entities.puffs, []) {
+        let packets = game.packets()
+        packets.entity_event(id, .Appears)
+        game.send_to_watchers(id, packets)
+    }
+    if game.chunks.systems.containers.spawners.is_empty() || !game.rules.on(.SpawnerBlocksWork) { return }
+    for pos in game.chunks.systems.containers.spawners.clone() {
+        if !game.chunks.is_ready(pos.chunk()) { continue }
+        let .Some(saved) = game.chunks.systems.containers.data_at(pos) else {
+            game.chunks.systems.containers.spawners.retain { each => each != pos }
+            continue
+        }
+        let plan = SpawnerPlan.of(saved)
+        let middle = physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+        if game.nearest_player(middle, plan.needs_player) is .None { continue }
+        let delay = (saved_number(saved, "Delay", -1.0, SHORTS) ?? FIRST_DELAY).to_i32()
+        if delay < 0 {
+            game.rest_spawner(pos, saved)
+        } else if delay > 0 {
+            game.chunks.systems.containers.set_spawner_delay(pos, delay - 1)
+        } else {
+            game.run_spawner(pos, saved, plan)
+        }
+    }
+}
+
+priv fn Containers.set_spawner_delay(mut all: Containers, pos: world.BlockPos, delay: i32) {
+    let _ = all.chunks.modify(pos.chunk()) { mut contents =>
+        for saved in mut contents.others {
+            if saved_pos(saved) == .Some(pos) { saved.insert("Delay", .Short(delay.to_i16())) }
+        }
+    }
+}
+
+/// Has a spawner wait for its next batch, and choose what that will be.
+priv fn Game.rest_spawner(mut game: Game, pos: world.BlockPos, saved: nbt.Compound) {
+    let SpawnerPlan { shortest, longest, .. } = SpawnerPlan.of(saved)
+    let delay = shortest
+    if longest > shortest { delay += game.entities.random.below((longest - shortest).to_u64()).to_u32() }
+    let next = game.choose_spawn(saved)
+    // Clients turn the little mob in the cage, so they hear only of another one.
+    if next is .Some(chosen) && saved.get_compound_view("SpawnData") != .Some(chosen) {
+        let changed = saved.clone()
+        changed.insert("SpawnData", .Compound(chosen))
+        changed.insert("Delay", .Short(delay.to_i16()))
+        game.chunks.systems.containers.put_data(pos, gamedata.block_entity.MOB_SPAWNER, changed)
+    } else {
+        game.chunks.systems.containers.set_spawner_delay(pos, delay.to_i32())
+    }
+    game.chunks.mark_unsaved(pos.chunk())
+    let packets = game.packets()
+    packets.block_event(pos, 1, 0, gamedata.block.SPAWNER)
+    game.send_to_viewers(pos.chunk(), packets)
+}
+
+/// Draws from what the spawner may bring. `.None` if it only knows one thing.
+priv fn Game.choose_spawn(mut game: Game, saved: nbt.Compound) -> Option<nbt.Compound> {
+    let options = saved.get_list_view("SpawnPotentials")?
+    let total: u64 = 0
+    for option in options { total += weight_of(option) }
+    if total == 0 { return .None }
+    let roll = game.entities.random.below(total)
+    for option in options {
+        let weight = weight_of(option)
+        if roll < weight { return .Some(option.as_compound_view()?.get_compound_view("data")?.to_owned()) }
+        roll -= weight
+    }
+    .None
+}
+
+priv fn weight_of(option: nbt.Tag) -> u64 {
+    let .Some(fields) = option.as_compound_view() else { return 0 }
+    (saved_number(fields, "weight", 0.0, 1.0e6) ?? 0.0).to_u64()
+}
+
+/// Brings a batch of mobs. If none of them finds a place, the spawner tries again in the next tick.
+priv fn Game.run_spawner(mut game: Game, pos: world.BlockPos, saved: nbt.Compound, plan: SpawnerPlan) {
+    let next: nbt.Compound = if saved.get_compound_view("SpawnData") is .Some(known) {
+        known.to_owned()
+    } else {
+        game.choose_spawn(saved) ?? nbt.Compound.new()
+    }
+    let entity: nbt.Compound = if next.get_compound_view("entity") is .Some(known) { known.to_owned() } else { nbt.Compound.new() }
+    let .Some(kind) = gamedata.EntityType.from_name(entity.get_str_view("id") ?? "") else {
+        game.rest_spawner(pos, saved)
+        return
+    }
+    let brought = false
+    for _ in 0..plan.count {
+        let place = vector(entity, "Pos") ?? game.place_by_spawner(pos, plan.reach)
+        let box = physics.box_at(place, kind.width().to_f64(), kind.height().to_f64())
+        if !game.chunks.is_ready(place.block().chunk()) || !physics.is_free(game.chunks, box) { continue }
+        if !game.allows_spawner(next, kind, place.block()) { continue }
+        if game.count_around(kind, pos, plan.reach) >= plan.most_nearby {
+            game.rest_spawner(pos, saved)
+            return
+        }
+        // Whatever is no mob does not mind company.
+        let is_mob = game.entities.species[kind.id.to_u64()].traits is .Some(_)
+        if is_mob && !game.has_space(kind, place) { continue }
+        let .Some(id) = game.bring(entity, kind, place) else {
+            game.rest_spawner(pos, saved)
+            return
+        }
+        let packets = game.packets()
+        packets.level_event(SPAWNER_FLAMES, pos, 0)
+        game.send_to_viewers(pos.chunk(), packets)
+        if is_mob { game.entities.puffs.push(id) }
+        brought = true
+    }
+    if brought { game.rest_spawner(pos, saved) }
+}
+
+priv fn Game.place_by_spawner(mut game: Game, pos: world.BlockPos, reach: f64) -> world.Vec3 {
+    // Most of them near it.
+    let x = (game.entities.random.range_f64(0.0, 1.0) - game.entities.random.range_f64(0.0, 1.0)) * reach
+    let z = (game.entities.random.range_f64(0.0, 1.0) - game.entities.random.range_f64(0.0, 1.0)) * reach
+    let y = game.entities.random.below(3).to_f64() - 1.0
+    physics.add(physics.corner(pos), world.Vec3 { x: x + 0.5, y, z: z + 0.5 })
+}
+
+/// Whether light is within a limit, which is one number, a pair of them or a compound.
+priv fn is_within(limits: nbt.Compound, name: str, light: i32) -> bool {
+    let .Some(limit) = limits.get_view(name) else { return true }
+    if limit.as_compound_view() is .Some(range) {
+        let least = saved_number(range, "min_inclusive", 0.0, 15.0) ?? 0.0
+        let most = saved_number(range, "max_inclusive", 0.0, 15.0) ?? 15.0
+        return light >= least.to_i32() && light <= most.to_i32()
+    }
+    if limit.as_list_view() is .Some(pair) && pair.len == 2 {
+        return light >= (pair[0].as_f64() ?? 0.0).to_i32() && light <= (pair[1].as_f64() ?? 15.0).to_i32()
+    }
+    if limit.as_f64() is .Some(only) { light == only.to_i32() } else { true }
+}
+
+priv fn Game.count_around(game: Game, kind: gamedata.EntityType, pos: world.BlockPos, reach: f64) -> u64 {
+    let corner = physics.corner(pos)
+    let block = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    let around = physics.inflated(block, world.Vec3 { x: reach, y: reach, z: reach })
+    game.entities.touching(around).count { at => game.entities.list[at].kind == kind }
+}
+
+/// Puts one of what a spawner brings in the world. A bare name gets everything that its kind comes with.
+priv fn Game.bring(mut game: Game, entity: nbt.Compound, kind: gamedata.EntityType, place: world.Vec3) -> Option<u32> {
+    if entity.len() == 1 && game.entities.species[kind.id.to_u64()].traits is .Some(_) {
+        let is_baby = game.is_born_young(kind) || is_zombie(kind) && game.entities.random.unit_f32() < BABY_CHANCE
+        return game.spawn_mob(kind, place, is_baby)
+    }
+    let saved = entity.clone()
+    saved.insert("Pos", doubles(place))
+    let id = game.wake_entity(saved)?
+    let yaw = game.entities.random.unit_f32() * 360.0
+    if game.entities.find(id) is .Some(at) {
+        game.entities.list[at].rotation.yaw = yaw
+        game.entities.list[at].head_yaw = yaw
+    }
+    .Some(id)
+}
+
+/// Uses a spawn egg on a spawner, which brings that kind from then on. Answers whether it was one.
+pub fn Game.fill_spawner(mut game: Game, pos: world.BlockPos, kind: gamedata.EntityType) -> bool {
+    if game.chunks.block(pos) is .Some(state) && gamedata.block_of(state) != gamedata.block.SPAWNER { return false }
+    if !game.rules.on(.SpawnerBlocksWork) { return false }
+    let saved = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    let next: nbt.Compound = if saved.get_compound_view("SpawnData") is .Some(known) { known.to_owned() } else { nbt.Compound.new() }
+    let entity: nbt.Compound = if next.get_compound_view("entity") is .Some(known) { known.to_owned() } else { nbt.Compound.new() }
+    entity.insert("id", .String(kind.name()))
+    next.insert("entity", .Compound(entity))
+    saved.insert("SpawnData", .Compound(next))
+    game.chunks.systems.containers.put_data(pos, gamedata.block_entity.MOB_SPAWNER, saved)
+    game.chunks.mark_unsaved(pos.chunk())
+    true
+}
