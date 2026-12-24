@@ -17,6 +17,7 @@ bloodcraft 127.0.0.1:25565 --offline --world /tmp/world
 /tmp/players 127.0.0.1:25565 --only join --only chunks
 /tmp/players 127.0.0.1:25566 --survival          # for a server that runs with --survival
 /tmp/players 127.0.0.1:25565 --part 2/3          # the second third of the scenarios
+/tmp/players 127.0.0.1:25565 --jar none          # for a Bloodcraft without --server-jar, see below
 /tmp/players list
 ```
 
@@ -28,6 +29,10 @@ server in between.
 ```sh
 apps/players/run.sh /tmp/players bloodcraft /tmp/play
 ```
+
+Bloodcraft has vanilla's structures only if it runs with Mojang's `server.jar`. Set `SERVER_JAR` to that file,
+and `run.sh` starts one more server for the scenarios that need them. It plays those with `--jar only`, and the
+others with `--jar none`. Without the option, `players` plays them all.
 
 `operators` makes two players operators: the one in the scenarios about commands, and the caretaker,
 who removes every item and animal after each scenario.
@@ -51,7 +56,7 @@ and `normal`, and `flat` with `--survival` if it needs survival mode.
 A scenario is a function in a file of its feature, such as `scenarios_pets.blood`. Give a new feature a
 new file. Then add its name to `Scenario` in `scenarios.blood` and its call to `Scenario.play`, both by the
 alphabet, so that two changes that add scenarios rarely touch the same lines. If it needs survival mode,
-name it in `Scenario.mode` too.
+name it in `Scenario.mode` too, and in `Scenario.needs_jar` if it needs vanilla's own structures or features.
 
 ```blood
 /// A placed block shows up for another player.
