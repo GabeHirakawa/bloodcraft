@@ -1,0 +1,122 @@
+/// The horses of skeletons and zombies, and the trap that lightning sets with one.
+namespace bloodcraft
+
+/// A horse that waits for a player to come near, and then turns out to have company.
+@derive(Copy)
+pub struct Trap {
+    is_set: bool
+    /// Ticks for which it has waited.
+    time: u32
+}
+
+priv const TRAP_LASTS: u32 = 18000
+priv const TRAP_RANGE: f64 = 10.0
+/// How many riders come along with the one on the first horse.
+priv const COMPANY: u32 = 3
+/// Ticks for which the lightning cannot hurt them.
+priv const SHELTERED: u32 = 60
+/// The most by which the horses start to move apart.
+priv const COMPANY_APART: f64 = 1.1485
+/// What vanilla divides by to get from blocks in a second to a horse's strength.
+priv const SPEED_SHARE: f64 = 42.16
+
+pub fn Trap.new() -> Trap { Trap { is_set: false, time: 0 } }
+
+pub fn Trap.add_fields(trap: Trap, mut out: nbt.Compound) {
+    out.insert("SkeletonTrap", nbt.Tag.from_bool(trap.is_set))
+    out.insert("SkeletonTrapTime", .Int(trap.time.to_i32()))
+}
+
+pub fn Trap.from_nbt(saved: nbt.Compound) -> Trap {
+    Trap {
+        is_set: saved.get_bool("SkeletonTrap") ?? false
+        time: (saved_number(saved, "SkeletonTrapTime", 0.0, TRAP_LASTS.to_f64()) ?? 0.0).to_u32()
+    }
+}
+
+/// Gives a dead horse its strengths. Those of skeletons differ in how high they jump only.
+pub fn Game.dress_dead_horse(mut game: Game, me: Me) {
+    if game.entities.list[me.at].kind == gamedata.entity.ZOMBIE_HORSE {
+        let jump = 0.5 + game.entities.some_of_three(0.2)
+        let speed = (9.0 + game.entities.some_of_three(3.0)) / SPEED_SHARE
+        game.entities.mobs[me.slot].attributes.set_base(gamedata.attribute.JUMP_STRENGTH, .Some(jump))
+        game.entities.mobs[me.slot].attributes.set_base(gamedata.attribute.MOVEMENT_SPEED, .Some(speed))
+    } else {
+        let jump = LEAST_JUMP + game.entities.some_of_three(MOST_JUMP - LEAST_JUMP)
+        game.entities.mobs[me.slot].attributes.set_base(gamedata.attribute.JUMP_STRENGTH, .Some(jump))
+    }
+    game.fit_strengths(me)
+}
+
+/// Whether lightning in a storm leaves a trap. The rougher the game, the more often it does. Vanilla
+/// also counts how long players have been around, which this server does not know.
+pub fn Game.leaves_trap(mut game: Game, target: world.BlockPos) -> bool {
+    if !game.rules.on(.SpawnMobs) || blocks_rod(game.chunks.block(target.neighbor(.Down))) { return false }
+    let rank: f64 = match game.difficulty {
+        .Peaceful => 0.0,
+        .Easy => 1.0,
+        .Normal => 2.0,
+        .Hard => 3.0,
+    }
+    let age = ((game.age.to_f64() - 72000.0) / 1440000.0).clamp(0.0, 1.0)
+    game.entities.random.unit() < rank * (0.75 + 0.25 * age) * 0.01
+}
+
+priv fn blocks_rod(state: Option<world.BlockState>) -> bool {
+    gamedata.block_tag.LIGHTNING_RODS.contains(gamedata.block_of(state ?? world.AIR).id)
+}
+
+pub fn Game.set_trap(mut game: Game, at: world.Vec3) {
+    let .Some(id) = game.spawn_mob(gamedata.entity.SKELETON_HORSE, at) else { return }
+    if game.mob_of(id) is .Some(me) { game.entities.mobs[me.slot].pet.steed.trap.is_set = true }
+}
+
+/// Has a trap wait on, or go off when a player is near. Answers whether it waited in vain and is gone.
+pub fn Game.springs_trap(mut game: Game, me: Me) -> bool {
+    let trap = game.entities.mobs[me.slot].pet.steed.trap
+    if !trap.is_set { return false }
+    if !game.entities.mobs[me.slot].persistent {
+        if trap.time >= TRAP_LASTS {
+            game.entities.list[me.at].gone = true
+            return true
+        }
+        game.entities.mobs[me.slot].pet.steed.trap.time = trap.time + 1
+    }
+    let at = game.entities.list[me.at].body.position
+    let is_near = game.players.any { player =>
+        player.is_active() && physics.distance_squared(player.position, at) < TRAP_RANGE * TRAP_RANGE
+    }
+    if !is_near { return false }
+    game.entities.mobs[me.slot].pet.steed.trap.is_set = false
+    game.entities.mobs[me.slot].pet.steed.tame = true
+    game.entities.mobs[me.slot].youth = 0
+    game.fit_body(me)
+    let _ = game.spawn_bolt(at, .None, true)
+    // Without skeletons there is no company at all.
+    if game.difficulty is .Peaceful { return false }
+    game.saddle_up(game.entities.list[me.at].id)
+    for _ in 0..COMPANY {
+        let .Some(id) = game.spawn_mob(gamedata.entity.SKELETON_HORSE, at) else { continue }
+        let .Some(other) = game.mob_of(id) else { continue }
+        game.entities.mobs[other.slot].pet.steed.tame = true
+        game.entities.mobs[other.slot].persistent = true
+        game.entities.mobs[other.slot].life.protection = SHELTERED
+        game.entities.list[other.at].body.velocity = world.Vec3 { x: game.some_push(), y: 0.0, z: game.some_push() }
+        game.entities.list[other.at].needs_sync = true
+        game.saddle_up(id)
+    }
+    false
+}
+
+priv fn Game.some_push(mut game: Game) -> f64 { COMPANY_APART * (game.entities.random.unit() - game.entities.random.unit()) }
+
+/// Puts a skeleton with a helmet on a horse.
+priv fn Game.saddle_up(mut game: Game, horse: u32) {
+    let .Some(at) = game.entities.find(horse) else { return }
+    let .Some(id) = game.spawn_mob(gamedata.entity.SKELETON, game.entities.list[at].body.position) else { return }
+    let .Some(rider) = game.mob_of(id) else { return }
+    game.entities.mobs[rider.slot].persistent = true
+    game.entities.mobs[rider.slot].life.protection = SHELTERED
+    game.entities.mobs[rider.slot].gear.put(.Head, .Some(items.ItemStack.new(gamedata.item.IRON_HELMET)))
+    game.mount(id, horse)
+}
