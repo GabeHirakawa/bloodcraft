@@ -1,0 +1,203 @@
+/// Potent sulfur under water: the gas that makes whoever breathes it sick, and the geysers that throw up
+/// whatever is above them. `pkg/blocks` knows by what is below the block whether it erupts.
+///
+/// Players are thrown up by their own clients.
+namespace bloodcraft
+
+/// Ticks between two whiffs of gas, and how long each makes sick.
+priv const GAS_EVERY: i64 = 10
+priv const SICK_TICKS: i32 = 80
+/// How far to the sides of the spring the gas spreads, and how near the eyes have to be to its middle.
+priv const GAS_SPREADS: f64 = 2.5
+priv const GAS_REACHES: f64 = 3.0
+/// The countdown runs in seconds.
+priv const COUNTDOWN_STEP: i64 = 20
+/// Water of up to so many blocks lets the gas and the geyser through.
+priv const DEEPEST_SPRING: i32 = 4
+/// How many blocks a geyser rises for each block of water.
+priv const RISES: i32 = 6
+priv const LAUNCH_PUSH: f64 = 0.2
+/// Whatever rises faster than this, and a tenth more for each block of water, gets no push.
+priv const LAUNCH_SPEED: f64 = 0.3
+/// Sets the times of geysers apart from the other numbers that come from the world's seed.
+priv const GEYSER_SALT: i64 = -904_011_478
+/// Geysers break the fall of what they carry to so many blocks.
+priv const SOFT_FALL: f64 = 1.0
+
+/// What potent sulfur keeps besides its state.
+@derive(Copy)
+pub struct Geyser {
+    /// Seconds until it erupts or rests. Not above 0 if nobody has worked them out yet.
+    countdown: i32
+}
+
+pub fn is_potent_sulfur(state: world.BlockState) -> bool { gamedata.block_of(state) == gamedata.block.POTENT_SULFUR }
+
+/// Whether a saved block entity is that of potent sulfur.
+pub fn is_geyser_data(saved: nbt.Compound) -> bool { saved.get_str_view("id") == .Some("minecraft:potent_sulfur") }
+
+pub fn Geyser.new() -> Geyser { Geyser { countdown: -1 } }
+
+pub fn Geyser.from_saved(saved: nbt.Compound) -> Geyser {
+    Geyser { countdown: (saved_number(saved, "countdown", -1.0, 1.0e6) ?? -1.0).to_i32() }
+}
+
+pub fn Geyser.to_saved(geyser: Geyser, pos: world.BlockPos) -> nbt.Compound {
+    let saved = new_block_entity("minecraft:potent_sulfur", pos)
+    saved.insert("countdown", .Int(geyser.countdown))
+    saved
+}
+
+/// The block entities of a chunk that are potent sulfur.
+pub fn ChunkSystems.save_geysers(systems: ChunkSystems, chunk: world.ChunkPos) -> Vec<nbt.Tag> {
+    let list: Vec<nbt.Tag> = []
+    for i in 0..systems.geysers.len() {
+        let pos = systems.geysers.keys_view()[i]
+        if pos.chunk() == chunk { list.push(.Compound(systems.geysers.values_view()[i].to_saved(pos))) }
+    }
+    list
+}
+
+/// Follows every change of the block at `pos`, also of its state alone.
+pub fn Game.settle_geyser(mut game: Game, pos: world.BlockPos, old: world.BlockState, new: world.BlockState) {
+    let was_here = is_potent_sulfur(old)
+    if !is_potent_sulfur(new) {
+        if was_here { let _ = game.chunks.systems.geysers.remove(pos) }
+        return
+    }
+    let now = blocks.sulfur_mood(new)
+    // One that rests after an eruption goes on with its countdown. All others start afresh.
+    if !was_here || now is .Dormant && !(blocks.sulfur_mood(old) is .Erupting) { game.chunks.systems.geysers.insert(pos, Geyser.new()) }
+    if !(now is .Erupting | .Continuous) { return }
+    let packets = game.packets()
+    // Clients show the plume from this moment on.
+    packets.block_event(pos, 0, 0, gamedata.block.POTENT_SULFUR)
+    game.send_to_viewers(pos.chunk(), packets)
+    let sound = if now is .Erupting { gamedata.sound.BLOCK_POTENT_SULFUR_GEYSER_ERUPTION } else { gamedata.sound.BLOCK_POTENT_SULFUR_GEYSER_CONTINUOUS_ERUPTION }
+    game.play_block_sound(pos, sound, 1.0, 1.0, .None)
+    game.emit(gamedata.game_event.BLOCK_ACTIVATE, vibrations.middle(pos), .None, .Some(new))
+}
+
+/// A tick of all potent sulfur in the dimension.
+pub fn Game.tick_geysers(mut game: Game) {
+    if game.chunks.systems.geysers.is_empty() { return }
+    let places = [pos for pos in game.chunks.systems.geysers.keys()]
+    for pos in places {
+        if game.chunks.is_ready(pos.chunk()) { game.tick_geyser(pos) }
+    }
+}
+
+priv fn Game.tick_geyser(mut game: Game, pos: world.BlockPos) {
+    let state = game.chunks.block(pos) ?? return
+    if !is_potent_sulfur(state) { return }
+    let mood = blocks.sulfur_mood(state)
+    if mood is .Dry { return }
+    let time = game.time()
+    let launches = mood is .Erupting | .Continuous
+    if !launches && time % GAS_EVERY != 0 { return }
+    let .Some(spring) = game.spring_above(pos) else { return }
+    if launches { game.blow_up_from(pos, spring) }
+    if mood is .Dormant | .Erupting && time % COUNTDOWN_STEP == 0 { game.count_down(pos, state, spring) }
+    if !launches { game.spread_gas(spring) }
+}
+
+/// Counts a second, and lets the geyser erupt or rest when the time has come.
+priv fn Game.count_down(mut game: Game, pos: world.BlockPos, state: world.BlockState, spring: world.BlockPos) {
+    let .Some(geyser) = game.chunks.systems.geysers.get_cloned(pos) else { return }
+    let is_erupting = blocks.sulfur_mood(state) is .Erupting
+    if geyser.countdown <= 0 {
+        let depth = spring.y - pos.y - 1
+        let source = terrain.Random.xoroshiro(game.config.world_seed ^ GEYSER_SALT)
+        let dice = source.fork_positional().at(pos.x, pos.y, pos.z)
+        geyser.countdown = if is_erupting {
+            let _ = dice.next_i32()
+            depth - 1 + dice.next_between(1, 2)
+        } else {
+            10 * (depth - 1) + dice.next_between(15, 30)
+        }
+    }
+    if geyser.countdown > 0 { geyser.countdown -= 1 }
+    game.chunks.systems.geysers.insert(pos, geyser)
+    game.chunks.mark_unsaved(pos.chunk())
+    if geyser.countdown != 0 { return }
+    let _ = game.change_block(pos, blocks.with_sulfur_mood(state, if is_erupting { .Dormant } else { .Erupting }))
+    if is_erupting { game.emit(gamedata.game_event.BLOCK_DEACTIVATE, vibrations.middle(pos), .None, .Some(state)) }
+}
+
+/// The first block above the water on potent sulfur, unless the water is too deep or something covers it.
+priv fn Game.spring_above(game: Game, pos: world.BlockPos) -> Option<world.BlockPos> {
+    for up in 1..DEEPEST_SPRING + 2 {
+        let place = world.BlockPos { y: pos.y + up, ..pos }
+        let state = game.chunks.block(place) ?? world.AIR
+        if !lets_gas_through(state) { return .None }
+        if !is_still_water(state) { return .Some(place) }
+    }
+    .None
+}
+
+priv fn lets_gas_through(state: world.BlockState) -> bool {
+    gamedata.facts(state).collision.len() == 0 || gamedata.block_of(state) == gamedata.block.SCAFFOLDING
+}
+
+/// Makes everybody sick who has their head just above the water around the spring.
+priv fn Game.spread_gas(mut game: Game, spring: world.BlockPos) {
+    let low = physics.corner(spring)
+    let area = gamedata.Box {
+        min: world.Vec3 { x: low.x - GAS_SPREADS, y: low.y, z: low.z - GAS_SPREADS }
+        max: world.Vec3 { x: low.x + 1.0 + GAS_SPREADS, y: low.y + 1.0, z: low.z + 1.0 + GAS_SPREADS }
+    }
+    let dose = items.Effect { id: gamedata.effect.NAUSEA, amplifier: 0, ticks: SICK_TICKS, ambient: true }
+    for at in game.entities.touching(area) {
+        let .Some(me) = game.mob_at(at) else { continue }
+        if game.entities.mobs[me.slot].life.is_dead() { continue }
+        let entity = game.entities.list[at]
+        let eyes = world.Vec3 { y: entity.body.position.y + entity.eye_height(), ..entity.body.position }
+        if game.smells(spring, eyes) { let _ = game.add_effect(.Mob(me), dose) }
+    }
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_present() || !physics.overlaps(player.bounds(), area) { continue }
+        let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+        if game.smells(spring, eyes) { let _ = game.add_effect(.Player(who), dose) }
+    }
+}
+
+/// Whether the gas of a spring reaches somebody's eyes. It keeps to the water, and goes around no corners.
+priv fn Game.smells(game: Game, spring: world.BlockPos, eyes: world.Vec3) -> bool {
+    if !lets_gas_through(game.chunks.block(eyes.block()) ?? world.AIR) { return false }
+    let middle = physics.add(physics.corner(spring), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    if physics.distance_squared(eyes, middle) > GAS_REACHES * GAS_REACHES { return false }
+    let under = world.Vec3 { y: eyes.y - 1.0, ..eyes }
+    is_still_water(game.chunks.block(under.block()) ?? world.AIR)
+        && physics.is_clear(game.chunks, world.Vec3 { y: middle.y - 1.0, ..middle }, under)
+}
+
+/// Throws up what is above an erupting geyser.
+priv fn Game.blow_up_from(mut game: Game, pos: world.BlockPos, spring: world.BlockPos) {
+    let depth = spring.y - pos.y - 1
+    let height = 0
+    while height < RISES * depth && lets_gas_through(game.chunks.block(world.BlockPos { y: pos.y + 1 + height, ..pos }) ?? world.AIR) { height += 1 }
+    let low = physics.corner(pos.neighbor(.Up))
+    let area = gamedata.Box { min: low, max: world.Vec3 { x: low.x + 1.0, y: low.y + height.to_f64(), z: low.z + 1.0 } }
+    for who in 0..game.players.len() {
+        if game.players[who].is_present() && physics.overlaps(game.players[who].bounds(), area) {
+            game.players[who].vitals.life.fallen = std.f64.min(game.players[who].vitals.life.fallen, SOFT_FALL)
+        }
+    }
+    for at in game.entities.touching(area) {
+        let Entity { kind, vehicle, body, .. } = game.entities.list[at]
+        let speed = body.velocity.y
+        if speed > -0.5 { game.soften_fall(at) }
+        if vehicle is .Some(_) || game.driver_of(at) is .Some(_) || kind == gamedata.entity.ENDER_DRAGON { continue }
+        if speed < LAUNCH_SPEED + depth.to_f64() * 0.1 { game.entities.list[at].body.velocity.y = speed + LAUNCH_PUSH }
+    }
+}
+
+priv fn Game.soften_fall(mut game: Game, at: u64) {
+    if game.mob_at(at) is .Some(me) {
+        game.entities.mobs[me.slot].life.fallen = std.f64.min(game.entities.mobs[me.slot].life.fallen, SOFT_FALL)
+    }
+    if game.entities.list[at].what is .Falling(block) {
+        game.entities.list[at].what = .Falling(FallingBlock { fallen: std.f64.min(block.fallen, SOFT_FALL), ..block })
+    }
+}
