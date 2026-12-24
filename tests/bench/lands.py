@@ -75,10 +75,10 @@ def _wait_until_there(server: Vanilla, x: int, z: int) -> None:
 def _populate(server: Vanilla) -> None:
     _load(server, [(x * TILE, z * TILE) for x in range(-2, 2) for z in range(-2, 2)])
     # The animals that came with the land differ from the herd: they may vanish. Entities load after
-    # their chunks, and the second time takes what the first ones dropped.
-    for _ in range(2):
-        time.sleep(5)
-        server.say("kill @e[type=!player]")
+    # their chunks, and what dies leaves drops, so this goes on until there is nothing left.
+    time.sleep(5)
+    while server.ask("kill @e[type=!player]", r"Killed|No entity", 60)[0] == "Killed":
+        time.sleep(3)
     # The dark keeps zombies from burning.
     server.say("gamerule advance_time false")
     server.say("time set midnight")
