@@ -1,0 +1,141 @@
+/// The chests that donkeys, mules and llamas carry, and the window in which players load and dress an animal.
+namespace bloodcraft
+
+/// How many slots the chest of a donkey or a mule has in each row.
+priv const DONKEY_COLUMNS: u8 = 5
+
+/// What clicks in a window change about the animal itself.
+pub struct Outfit { saddle: Option<items.ItemStack>, body: Option<items.ItemStack> }
+
+priv const OUTFIT_SLOTS: [gamedata.EquipmentSlot; 2] = [.Saddle, .Body]
+
+/// Whether animals of this kind can carry a chest.
+pub fn carries_chest(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.DONKEY || kind == gamedata.entity.MULE || is_llama(kind)
+}
+
+/// The length of a row in its chest, or 0 without one.
+pub fn Mob.bag_columns(mob: Mob) -> u8 { (mob.bags.len() / menus.BAG_ROWS).to_u8() }
+
+/// Gives an animal a chest, or takes the chest and all in it away.
+pub fn Mob.set_chest(mut mob: Mob, kind: gamedata.EntityType, has_chest: bool) {
+    if has_chest == mob.pet.steed.chested { return }
+    mob.pet.steed.chested = has_chest
+    let columns = if is_llama(kind) { mob.pet.steed.strength } else { DONKEY_COLUMNS }
+    let size: u64 = if has_chest { columns.to_u64() * menus.BAG_ROWS } else { 0 }
+    mob.bags = Vec.filled(size, .None)
+}
+
+/// Straps the chest that a player holds to an animal. Answers whether it was one, and there was room.
+pub fn Game.strap_chest(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let kind = game.entities.list[me.at].kind
+    if !carries_chest(kind) || game.entities.mobs[me.slot].pet.steed.chested { return false }
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    if held.item != gamedata.item.CHEST { return false }
+    game.entities.mobs[me.slot].set_chest(kind, true)
+    game.take_held(who, hand)
+    let pitch = 1.0 + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+    if sound_of(game.entities.mobs[me.slot].steed_voice(kind), "chest") is .Some(sound) {
+        game.play_sound(protocol.Sound {
+            sound, source: .Neutral, at: game.entities.list[me.at].body.position, volume: 1.0, pitch
+        })
+    }
+    true
+}
+
+/// Shows a player what an animal wears and carries, if it is tame and carries nobody else.
+pub fn Game.open_bags(mut game: Game, who: u64, me: Me) {
+    let Entity { id, kind, riders, .. } = game.entities.list[me.at]
+    if !is_steed(kind) || !game.entities.mobs[me.slot].pet.steed.tame { return }
+    if !riders.is_empty() && !riders.any({ rider => rider == game.players[who].entity }) { return }
+    let columns = game.entities.mobs[me.slot].bag_columns()
+    game.show_window(who, .Mount { animal: kind, columns }, .Mount(id))
+    game.players[who].out.open_mount_window(game.players[who].window.number, columns, id)
+}
+
+/// The places of the mob with this id, if there is one and it lives.
+pub fn Game.mob_of(game: Game, id: u32) -> Option<Me> {
+    let me = game.mob_at(game.entities.find(id)?)?
+    if game.entities.mobs[me.slot].life.is_dead() { .None } else { .Some(me) }
+}
+
+/// Whether an animal still is what a player's window shows, and near enough.
+pub fn Game.is_mount_near(game: Game, who: u64, id: u32) -> bool {
+    let .Some(me) = game.mob_of(id) else { return false }
+    let .Mount { columns, .. } = game.players[who].window.menu.kind else { return false }
+    // Whoever gets or loses a chest has a different window.
+    columns == game.entities.mobs[me.slot].bag_columns()
+        && (game.players[who].vehicle == .Some(id)
+            || game.players[who].can_hit(game.entities.list[me.at].bounds(), WINDOW_LEEWAY))
+}
+
+/// Exchanges the slots of a player's window with what the animal has.
+pub fn Game.swap_bags(mut game: Game, who: u64, id: u32) {
+    let .Some(me) = game.mob_of(id) else { return }
+    for i in 0..OUTFIT_SLOTS.len {
+        let worn = game.entities.mobs[me.slot].gear.copy_of(OUTFIT_SLOTS[i])
+        let shown = std.mem.replace(mut game.players[who].window.menu.slots[i], worn)
+        game.entities.mobs[me.slot].gear.put(OUTFIT_SLOTS[i], shown)
+    }
+    let slots = std.num.min(
+        game.entities.mobs[me.slot].bags.len(), game.players[who].window.menu.slots.len() - menus.BAGS_START,
+    )
+    for i in 0..slots {
+        std.mem.swap(mut game.players[who].window.menu.slots[menus.BAGS_START + i], mut game.entities.mobs[me.slot].bags[i])
+    }
+}
+
+/// What the animal in a player's window wears. Compare it after a click with `settle_outfit`.
+pub fn Game.outfit(game: Game, who: u64) -> Option<Outfit> {
+    let .Mount(id) = game.players[who].window.source else { return .None }
+    let me = game.mob_of(id)?
+    let gear = game.entities.mobs[me.slot].gear
+    .Some(Outfit { saddle: gear.copy_of(.Saddle), body: gear.copy_of(.Body) })
+}
+
+/// Lets everybody see and hear what a click changed about the animal in a player's window.
+pub fn Game.settle_outfit(mut game: Game, who: u64, before: Outfit) {
+    let .Mount(id) = game.players[who].window.source else { return }
+    let .Some(me) = game.mob_of(id) else { return }
+    let earlier = [before.saddle.clone(), before.body.clone()]
+    for i in 0..OUTFIT_SLOTS.len {
+        let now = game.entities.mobs[me.slot].gear.copy_of(OUTFIT_SLOTS[i])
+        if now == earlier[i] { continue }
+        game.entities.mobs[me.slot].gear.put(OUTFIT_SLOTS[i], earlier[i].clone())
+        let is_on = now is .Some(_)
+        game.wear_on_animal(me, OUTFIT_SLOTS[i], now)
+        if is_on {
+            game.entities.mobs[me.slot].gear.keep(OUTFIT_SLOTS[i])
+            game.entities.mobs[me.slot].persistent = true
+        }
+    }
+}
+
+/// What a dead animal leaves of its chest, whatever the rules say about loot.
+pub fn Game.drop_bags(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].pet.steed.chested { return }
+    let position = game.entities.list[me.at].body.position
+    let left: Vec<items.ItemStack> = []
+    for i in 0..game.entities.mobs[me.slot].bags.len() {
+        let .Some(stack) = game.entities.mobs[me.slot].bags[i].take() else { continue }
+        if stack.enchantment_level(gamedata.enchantment.VANISHING_CURSE) == 0 { left.push(stack) }
+    }
+    left.push(items.ItemStack.new(gamedata.item.CHEST))
+    game.entities.mobs[me.slot].set_chest(game.entities.list[me.at].kind, false)
+    for stack in move left {
+        let velocity = game.scatter()
+        let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
+    }
+}
+
+pub fn Mob.add_bag_fields(mob: Mob, mut out: nbt.Compound) {
+    out.insert("ChestedHorse", nbt.Tag.from_bool(mob.pet.steed.chested))
+    if mob.pet.steed.chested { out.insert("Items", save_slots(mob.bags)) } else { let _ = out.remove("Items") }
+}
+
+pub fn Mob.restore_bags(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {
+    // How much a llama carries may be new.
+    mob.set_chest(kind, false)
+    mob.set_chest(kind, saved.get_bool("ChestedHorse") ?? false)
+    mob.bags = load_slots(saved, "Items", mob.bags.len())
+}

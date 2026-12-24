@@ -2,7 +2,7 @@
 <script lang="ts">
 	import { Button } from '@ui-sdk/svelte/button';
 	import { Game } from './game.svelte';
-	import poster from './poster.png';
+	import { asset } from '$app/paths';
 	import { tools } from './tools';
 
 	const game = new Game();
@@ -11,7 +11,7 @@
 </script>
 
 <div class="world">
-	<img src={poster} alt="" width="1000" height="860" fetchpriority="high" class={{ hidden: game.state === 'ready' }} />
+	<img src={asset('island.png')} alt="" width="1000" height="860" fetchpriority="high" class={{ hidden: game.state === 'ready' }} />
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_interactive_element_to_noninteractive_role -->
 	<canvas
 		{@attach game.start}
