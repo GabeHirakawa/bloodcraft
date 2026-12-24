@@ -4,21 +4,26 @@ Puts the same players on Bloodcraft, Mojang's server and [Paper](https://papermc
 time, and measures what each server costs and how well it keeps up.
 
 ```sh
-python3 -m tests.bench /tmp/bench --accept-eula --out /tmp/crowd.json \
-    --server bloodcraft --server vanilla --server paper --players 10,50,100,200 --rounds 3 \
-    --server-cpus 0-2 --load-cpus 3
+python3 -m tests.bench /tmp/bench --accept-eula --out results.json --rounds 3 --server-cpus 0-2 --load-cpus 3
 ```
+
+That plays the whole set, which takes hours. `--scenario` and `--server` pick parts of it, and
+`--players`, `--seconds` and `--warmup` make a run shorter.
 
 It needs Linux, Python 3.11, Blood, and Java 25 from `$JAVA_HOME` or the `PATH`. The jars are
 downloaded into the directory you name; keep it outside the repository. `--accept-eula` says that you
 accept the [Minecraft EULA](https://aka.ms/MinecraftEULA).
 
-| Scenario | Options | What it stresses |
+| Scenario | What happens | What it stresses |
 |---|---|---|
-| Crowd | the defaults | Everyone walks within sight of everyone, so moves sent grow with the square of the players |
-| Explore | `--roam 10000 --speed 1 --fly 100` | Everyone flies apart at 20 blocks a second into chunks that nobody has loaded |
-| Natural | `--world normal --roam 10000 --speed 1 --fly 200 --players 1,5,20` | The same over natural terrain, which costs far more to generate |
-| Stock | `--stock --world normal --fly 200` | Every server's own game rules on natural terrain: mobs, growth, weather |
+| `crowd` | Everyone walks within sight of everyone on flat land | Moves sent grow with the square of the players |
+| `travel` | Everyone flies at 20 blocks a second over natural land that is on the disk | Loading, lighting and sending chunks |
+| `frontier` | Everyone flies apart into natural land that nobody has seen | Making terrain |
+| `herd` | Everyone hovers near the same 500 mobs | What mobs do, and telling players about it |
+| `everything` | Natural land from the disk, with every server's own game rules | All at once: mobs that spawn, growth, weather |
+
+`travel`, `herd` and `everything` start from saved worlds, which `lands.py` has Mojang's server make the
+first time, in a few minutes. Every server gets a copy, so they all load the same blocks and mobs.
 
 ## What is measured
 
@@ -29,31 +34,33 @@ accept the [Minecraft EULA](https://aka.ms/MinecraftEULA).
 - **`loaded_s`**: from connecting until the last chunk of the first view arrives, when `new` players
   join at once.
 - **`tick_ms`**: from `/tick query`, on the Java servers only.
+- **`entities`**: how many the overworld had after the measurement, besides players.
 - **`memory_mb`**: what the process holds. The Java servers get a fixed 4 GB heap and use most of it
   by design, so this is what they take from the machine, not what they need.
 
 ## What makes it fair, and what does not
 
 All servers get the same cores, seed, view distance, compression threshold and bots, which take the
-same walks. Unless `--stock` is given, `servers.py` turns off mobs, random ticks, weather, wandering
-traders and the locator bar on all of them: Bloodcraft lacked these when the benchmark began. Java gets
-time to compile before each measurement. Vanilla runs with no JVM flags but the heap size, and Paper
-with the ones it recommends.
+same walks. Except in `everything`, `servers.py` turns off mobs that spawn, random ticks, weather,
+wandering traders and the locator bar on all of them. Java gets time to compile before each
+measurement. Vanilla runs with no JVM flags but the heap size, and Paper with the ones it recommends.
 
-Use `--server paper-tuned` for the natural scenario. By default Paper generates chunks on half the
-cores, and on one thread if there are three or fewer, so there it would lose for its settings rather
-than its speed.
+By default Paper generates chunks on half the cores, and on one thread if there are three or fewer, so
+with natural terrain it would lose for its settings rather than its speed. `paper-tuned` gives it a
+thread for each core. Show both.
 
-Add `--players 20 --warmup 45` to measure later in the flight, when players no longer share land. Paper
-26.4.1 build 83, an alpha, then stops sending chunks with either setting. Say so instead of presenting
-that as its speed.
+Add `--players 20 --warmup 45` to `frontier` to measure later in the flight, when players no longer
+share land. Paper 26.4.1 build 83, an alpha, then stops sending chunks with either setting. Say so
+instead of presenting that as its speed.
 
-What cannot be turned off, so that **the Java servers still do more**:
+What is still not the same:
 
-- they run their full chunk generator even for flat chunks;
-- they check each move against blocks, let players push each other, and send footsteps.
+- In `everything`, Bloodcraft lacks some kinds of mobs, and which ones spawn is chance on every server.
+  Compare `entities`, and rely on `herd` for the cost of mobs.
+- New flat land is not compared at all, since the Java servers run their full generator even for that.
 
-Results from before commit 8873c5f have one more difference: Bloodcraft ran no Nether or End.
+Older results have more differences: Bloodcraft did not check moves against blocks, let players push
+each other, send footsteps or have a locator bar, and before commit 8873c5f it ran no Nether or End.
 
 Say so wherever the numbers are shown, and take a line out when Bloodcraft catches up.
 
