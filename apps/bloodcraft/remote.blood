@@ -1,0 +1,263 @@
+/// The sockets of RCON and of the query protocol. Each has a task of its own, which runs only if the owner
+/// turned it on.
+namespace bloodcraft
+
+priv const REMOTE_LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+priv const FIRST_REMOTE: u64 = 1
+/// How long these tasks take to notice that the server stops.
+priv const REMOTE_NOTICE: u64 = 200_000_000
+/// How often to look for the answer to a command that runs.
+priv const ANSWER_PAUSE: u64 = 10_000_000
+/// How long a client may take to give the password.
+priv const PASSWORD_TIME: u64 = 30_000_000_000
+/// Tools use one or two.
+priv const MAX_REMOTES: u64 = 64
+/// A client that lets this much pile up has stopped reading.
+priv const MAX_REMOTE_WAITING: u64 = 0x40_0000
+priv const REMOTE_READ: u64 = 0x1000
+
+/// A command that a client of RCON sent.
+pub struct RemoteCall { pub client: u64, pub line: str }
+
+/// All that the command had to say.
+pub struct RemoteAnswer { pub client: u64, pub text: str }
+
+priv linear struct RemoteClient {
+    id: u64
+    fd: std.os.Fd
+    session: RconSession
+    awaits_room: bool
+    /// When to cut the connection off, unless the client has given the password.
+    deadline: u64
+}
+
+priv linear struct Remotes {
+    poller: std.sys.Poller
+    /// In order of their ids.
+    clients: Vec<RemoteClient>
+    next_id: u64
+    password: str
+    calls: std.sync.Sink<RemoteCall>
+}
+
+/// Serves RCON until the game closes `answers`, or not at all without an address.
+pub fn run_rcon(
+    wanted: Option<std.sys.SocketAddr>,
+    password: str,
+    move calls: std.sync.Sink<RemoteCall>,
+    answers: std.sync.Channel<RemoteAnswer>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(address) = wanted else {
+        std.sync.Sink.release(move calls)
+        return
+    }
+    let served = try serve_rcon(address, password, move calls, answers)
+    if served is .Err(e) { std.sys.Stdio.eprintln("bloodcraft: no RCON on ${address.text()}: $e") }
+}
+
+priv fn serve_rcon(
+    address: std.sys.SocketAddr,
+    password: str,
+    move calls: std.sync.Sink<RemoteCall>,
+    answers: std.sync.Channel<RemoteAnswer>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sync.Sink.release(move calls)
+            fail e
+        }
+    }
+    let remotes = Remotes {
+        poller, clients: Vec.new_linear(), next_id: FIRST_REMOTE, password: password.clone(), calls
+    }
+    defer Remotes.close(move remotes)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut remotes.poller, listener.borrow(), REMOTE_LISTENER, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("bloodcraft: RCON on ${address.text()}")
+    let events: Vec<std.sys.PollEvent> = []
+    while !answers.is_closed() {
+        let patience = if remotes.clients.any({ client => client.session.is_busy() }) { ANSWER_PAUSE } else { REMOTE_NOTICE }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut remotes.poller, mut events, .Some(patience))?
+        for event in events {
+            if event.token == REMOTE_LISTENER {
+                remotes.accept(listener)
+            } else if remotes.find(event.token.raw) is .Some(at) {
+                if remotes.read(at) { remotes.go_on(at) } else { remotes.drop(at) }
+            }
+        }
+        remotes.pass_on(answers)
+        remotes.sweep(std.sys.Clock.now())
+    }
+    // What `/stop` answered.
+    remotes.pass_on(answers)
+}
+
+priv fn Remotes.close(move remotes: Remotes) needs { std.sys.Net, std.sys.Poll } {
+    let Remotes { poller, clients, calls, .. } = move remotes
+    clients.drain_with { move client => RemoteClient.close(move client) }
+    std.sync.Sink.release(move calls)
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn RemoteClient.close(move client: RemoteClient) needs { std.sys.Net } {
+    let RemoteClient { fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Remotes.accept(mut remotes: Remotes, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                // As for players: out of file descriptors, most likely, and without a pause this would spin.
+                if !(e.kind is std.sys.IoKind.WouldBlock) { std.sys.Clock.sleep(ACCEPT_PAUSE) }
+                return
+            }
+        }
+        let watched = try std.sys.Poll.register_fd(
+            mut remotes.poller, fd.borrow(), std.sys.Token { raw: remotes.next_id }, std.sys.Interest.of(.Readable),
+        )
+        if watched is .Err(_) || remotes.clients.len() >= MAX_REMOTES {
+            if watched is .Ok(_) { let _ = try std.sys.Poll.deregister_fd(mut remotes.poller, fd.borrow()) }
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        remotes.clients.push_linear(RemoteClient {
+            id: remotes.next_id
+            fd: move fd
+            session: RconSession.new(remotes.password)
+            awaits_room: false
+            deadline: std.sys.Clock.now() + PASSWORD_TIME
+        })
+        remotes.next_id += 1
+    }
+}
+
+priv fn Remotes.find(remotes: Remotes, id: u64) -> Option<u64> {
+    for at in 0..remotes.clients.len() { if remotes.clients[at].id == id { return .Some(at) } }
+    .None
+}
+
+/// Answers false once the connection is gone.
+priv fn Remotes.read(mut remotes: Remotes, at: u64) -> bool needs { std.sys.Net } {
+    let input = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(remotes.clients[at].fd, mut input, REMOTE_READ) catch {
+        e => return e.kind is std.sys.IoKind.WouldBlock
+    }
+    remotes.clients[at].session.receive(input.view_of())
+    count > 0
+}
+
+/// Gives the game the client's next command and sends what there is to say.
+priv fn Remotes.go_on(mut remotes: Remotes, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    if remotes.clients[at].session.next_command() is .Some(line) {
+        let _ = remotes.calls.try_send(RemoteCall { client: remotes.clients[at].id, line })
+    }
+    let is_gone = false
+    while !remotes.clients[at].session.out.is_empty() {
+        match (try std.sys.Net.send_from(remotes.clients[at].fd, remotes.clients[at].session.out, 0)) {
+            .Ok(count) => remotes.clients[at].session.out.consume(count),
+            .Err(e) => {
+                is_gone = !(e.kind is std.sys.IoKind.WouldBlock)
+                break
+            }
+        }
+    }
+    let waiting = remotes.clients[at].session.out.len()
+    if is_gone || waiting > MAX_REMOTE_WAITING || remotes.clients[at].session.is_broken() {
+        remotes.drop(at)
+        return
+    }
+    if remotes.clients[at].awaits_room == (waiting > 0) { return }
+    remotes.clients[at].awaits_room = waiting > 0
+    let interest = std.sys.Interest.of(.Readable)
+    if waiting > 0 { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: remotes.clients[at].id }
+    let changed = try std.sys.Poll.modify_fd(mut remotes.poller, remotes.clients[at].fd.borrow(), token, interest)
+    if changed is .Err(_) { remotes.drop(at) }
+}
+
+priv fn Remotes.drop(mut remotes: Remotes, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    match remotes.clients.try_remove(at) {
+        .Some(gone) => {
+            let _ = try std.sys.Poll.deregister_fd(mut remotes.poller, gone.fd.borrow())
+            RemoteClient.close(move gone)
+        }
+        .None => (),
+    }
+}
+
+priv fn Remotes.pass_on(mut remotes: Remotes, answers: std.sync.Channel<RemoteAnswer>)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let ready: Vec<RemoteAnswer> = []
+    let _ = answers.drain(mut ready)
+    for answer in ready {
+        // They may have left before the answer came.
+        if remotes.find(answer.client) is .Some(at) {
+            remotes.clients[at].session.answer(answer.text)
+            remotes.go_on(at)
+        }
+    }
+}
+
+/// Cuts off those who never give the password.
+priv fn Remotes.sweep(mut remotes: Remotes, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let at = remotes.clients.len()
+    while at > 0 {
+        at -= 1
+        if !remotes.clients[at].session.is_trusted() && now > remotes.clients[at].deadline { remotes.drop(at) }
+    }
+}
+
+/// Answers questions over UDP until the game closes `players`, through which come the names of all players
+/// whenever they change. Without an address, nobody can ask.
+pub fn run_query(wanted: Option<std.sys.SocketAddr>, query: Query, players: std.sync.Channel<Vec<str>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    let .Some(address) = wanted else { return }
+    let known = Query { players: [], ..query.clone() }
+    let served = try serve_query(address, mut known, players)
+    if served is .Err(e) { std.sys.Stdio.eprintln("bloodcraft: no queries on ${address.text()}: $e") }
+}
+
+priv fn serve_query(address: std.sys.SocketAddr, mut query: Query, players: std.sync.Channel<Vec<str>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let socket = std.sys.bind_udp(address)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), REMOTE_LISTENER, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("bloodcraft: queries on ${address.text()}")
+    let events: Vec<std.sys.PollEvent> = []
+    let question = std.bytes.Bytes.new()
+    while !players.is_closed() {
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(REMOTE_NOTICE))?
+        let news: Vec<Vec<str>> = []
+        let _ = players.drain(mut news)
+        for names in move news { query.players = move names }
+        if ready == 0 { continue }
+        question.clear()
+        // A question that is too long, or an answer that could not be delivered, is no reason to stop.
+        let from_ = std.sys.Net.recv_from(socket, mut question, MAX_QUESTION) catch { std.sys.IoError { .. } => continue }
+        let now = std.sys.Clock.now() / 1_000_000_000
+        if query.reply(from_.addr.text(), question.view_of(), now) is .Some(answer) {
+            let _ = try std.sys.Net.send_to(socket, from_.addr, answer.view_of())
+        }
+    }
+}
+
+/// The address that players can use, as far as this computer knows.
+pub fn own_address(listening: std.sys.SocketAddr) -> str needs { std.sys.Net } {
+    let any = std.sys.SocketAddr.unspecified(listening.port())
+    if listening != any { return listening.ip().text() }
+    let known = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => return any.ip().text() }
+    for address in known { if address != std.sys.Ipv4Addr.LOCALHOST { return address.text() } }
+    any.ip().text()
+}

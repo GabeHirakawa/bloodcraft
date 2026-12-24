@@ -1,0 +1,405 @@
+/// What mobs hold and wear: where they get it, what it does for them, and what becomes of it.
+namespace bloodcraft
+
+pub struct Gear {
+    pub worn: Vec<Worn>
+    /// In the order of `WORN`: how likely each thing falls when its wearer dies. What a mob found always does, and says so with
+    /// a number above 1.
+    pub odds: [f32; 6]
+    /// Whether it takes what it finds.
+    pub takes: bool
+}
+
+/// A thing in its slot. Each slot has one at most.
+pub struct Worn { pub place: gamedata.EquipmentSlot, pub stack: items.ItemStack }
+
+/// How often mobs leave what they came into the world with, and how much more a level of Looting gives.
+pub const USUAL_ODDS: f32 = 0.085
+priv const LOOTING_ADDS: f32 = 0.01
+priv const ALWAYS_DROPS: f32 = 2.0
+
+/// Pieces of armor from the head down, each with the next better one.
+priv const HELMETS: [gamedata.Item; 6] = [
+    gamedata.item.LEATHER_HELMET, gamedata.item.COPPER_HELMET, gamedata.item.GOLDEN_HELMET,
+    gamedata.item.CHAINMAIL_HELMET, gamedata.item.IRON_HELMET, gamedata.item.DIAMOND_HELMET,
+]
+priv const CHESTPLATES: [gamedata.Item; 6] = [
+    gamedata.item.LEATHER_CHESTPLATE, gamedata.item.COPPER_CHESTPLATE, gamedata.item.GOLDEN_CHESTPLATE,
+    gamedata.item.CHAINMAIL_CHESTPLATE, gamedata.item.IRON_CHESTPLATE, gamedata.item.DIAMOND_CHESTPLATE,
+]
+priv const LEGGINGS: [gamedata.Item; 6] = [
+    gamedata.item.LEATHER_LEGGINGS, gamedata.item.COPPER_LEGGINGS, gamedata.item.GOLDEN_LEGGINGS,
+    gamedata.item.CHAINMAIL_LEGGINGS, gamedata.item.IRON_LEGGINGS, gamedata.item.DIAMOND_LEGGINGS,
+]
+priv const BOOTS: [gamedata.Item; 6] = [
+    gamedata.item.LEATHER_BOOTS, gamedata.item.COPPER_BOOTS, gamedata.item.GOLDEN_BOOTS,
+    gamedata.item.CHAINMAIL_BOOTS, gamedata.item.IRON_BOOTS, gamedata.item.DIAMOND_BOOTS,
+]
+
+pub fn Gear.new() -> Gear { Gear { worn: [], odds: [USUAL_ODDS; 6], takes: false } }
+
+pub fn Gear.at(gear: Gear, slot: gamedata.EquipmentSlot) -> Option<view items.ItemStack> from { gear } {
+    for i in 0..gear.worn.len() { if gear.worn[i].place == slot { return .Some(gear.worn[i].stack) } }
+    .None
+}
+
+pub fn Gear.copy_of(gear: Gear, slot: gamedata.EquipmentSlot) -> Option<items.ItemStack> {
+    if gear.at(slot) is .Some(stack) { .Some(stack.to_owned()) } else { .None }
+}
+
+pub fn Gear.holds(gear: Gear, slot: gamedata.EquipmentSlot, item: gamedata.Item) -> bool {
+    gear.at(slot) is .Some(stack) && stack.item == item
+}
+
+pub fn Gear.put(mut gear: Gear, slot: gamedata.EquipmentSlot, move stack: Option<items.ItemStack>) {
+    gear.worn.retain { each => each.place != slot }
+    if move stack is .Some(given) { gear.worn.push(Worn { place: slot, stack: given }) }
+}
+
+/// Marks a thing to fall whole when its wearer dies.
+pub fn Gear.keep(mut gear: Gear, slot: gamedata.EquipmentSlot) { gear.odds[place_in_worn(slot)] = ALWAYS_DROPS }
+
+/// The points of protection that enchanted armor gives a mob against a kind of damage.
+pub fn Gear.protection(gear: Gear, damage: u16) -> f32 {
+    let points: f32 = 0.0
+    for place in ARMOR {
+        if gear.at(place) is .Some(stack) { points += combat.protection(stack, damage) }
+    }
+    points
+}
+
+/// Applies what a thing in a slot does to one of its wearer's numbers.
+pub fn modify_by(stack: items.ItemStack, place: gamedata.EquipmentSlot, attribute: u16, mut value: combat.Attribute) {
+    let item = stack.item
+    for i in 0..item.modifier_count() {
+        let modifier = item.modifier_at(i)
+        if modifier.attribute != attribute || modifier.slot != place { continue }
+        value.modify(modifier.operation, modifier.amount)
+    }
+    for each in stack.enchantments() {
+        if combat.change_by(each.id, each.level, place) is .Some(change) && change.attribute == attribute {
+            value.modify(change.operation, change.amount)
+        }
+    }
+}
+
+/// The same as a list, for clients and commands.
+pub fn push_worn_modifiers(
+    stack: items.ItemStack, place: gamedata.EquipmentSlot, attribute: u16, mut found: Vec<protocol.AttributeModifier>,
+) {
+    for i in 0..stack.item.modifier_count() {
+        let gamedata.ItemModifier { id, amount, operation, slot, .. } = stack.item.modifier_at(i)
+        if stack.item.modifier_at(i).attribute != attribute || slot != place { continue }
+        found.push(protocol.AttributeModifier { id: id.clone(), amount, operation })
+    }
+    for each in stack.enchantments() {
+        let .Some(change) = combat.change_by(each.id, each.level, place) else { continue }
+        if change.attribute != attribute { continue }
+        let combat.Change { operation, amount, id, .. } = change
+        found.push(protocol.AttributeModifier { id, amount, operation })
+    }
+}
+
+/// How hard the place makes it for players, from 0 to 1: more on later days, by a full moon and on
+/// harder difficulties. Vanilla also counts how long players were in the chunk, which nobody notes here.
+pub fn Game.hardship(game: Game) -> f64 {
+    let level = game.difficulty.id().to_f64()
+    if level == 0.0 { return 0.0 }
+    let age = ((game.time().to_f64() - 72000.0) / 1440000.0).clamp(0.0, 1.0) * 0.25
+    let phase = (game.day_time() / DAY % 8).to_i32()
+    let moon = std.f64.min((phase - 4).abs().to_f64() / 4.0 * 0.25, age)
+    if game.difficulty is .Easy { moon *= 0.5 }
+    (((0.75 + age + moon) * level - 2.0) / 2.0).clamp(0.0, 1.0)
+}
+
+/// Gives a mob that comes into the world what its kind may have.
+pub fn Game.equip(mut game: Game, me: Me) {
+    let kind = game.entities.list[me.at].kind
+    let weapon = game.traits(me).weapon
+    let hardship = game.hardship()
+    let wears = is_zombie(kind) && kind != gamedata.entity.ZOMBIFIED_PIGLIN || is_archer(kind)
+    if wears {
+        game.entities.mobs[me.slot].gear.takes = game.entities.random.unit() < 0.55 * hardship
+        if game.entities.random.unit() < 0.15 * hardship { game.put_armor_on(me) }
+        if weapon is .None && kind != gamedata.entity.DROWNED { weapon = game.weapon_of_zombie() }
+    }
+    if weapon is .Some(item) {
+        game.entities.mobs[me.slot].gear.put(.Mainhand, .Some(items.ItemStack.new(item)))
+    }
+    if game.entities.mobs[me.slot].gear.worn.is_empty() { return }
+    if game.entities.random.unit() < 0.25 * hardship { game.enchant_gear(me, .Mainhand, hardship) }
+    for place in ARMOR { if game.entities.random.unit() < 0.5 * hardship { game.enchant_gear(me, place, hardship) } }
+}
+
+/// Few zombies hold anything.
+priv fn Game.weapon_of_zombie(mut game: Game) -> Option<gamedata.Item> {
+    if game.entities.random.unit() >= (if game.difficulty is .Hard { 0.05 } else { 0.01 }) { return .None }
+    .Some(match game.entities.random.below(6) {
+        0 => gamedata.item.IRON_SWORD,
+        1 => gamedata.item.IRON_SPEAR,
+        _ => gamedata.item.IRON_SHOVEL,
+    })
+}
+
+/// Armor of one material, from the head down until chance ends it.
+priv fn Game.put_armor_on(mut game: Game, me: Me) {
+    let material = game.entities.random.below(3)
+    for _ in 0..3 { if game.entities.random.unit() < 0.1087 { material += 1 } }
+    let ends = if game.difficulty is .Hard { 0.1 } else { 0.25 }
+    for (nth, piece) in [
+        (0u32, HELMETS[material]), (1, CHESTPLATES[material]), (2, LEGGINGS[material]), (3, BOOTS[material]),
+    ] {
+        if nth > 0 && game.entities.random.unit() < ends { return }
+        let slot = piece.equipment_slot() ?? .Head
+        game.entities.mobs[me.slot].gear.put(slot, .Some(items.ItemStack.new(piece)))
+    }
+}
+
+priv fn Game.enchant_gear(mut game: Game, me: Me, slot: gamedata.EquipmentSlot, hardship: f64) {
+    let .Some(plain) = game.entities.mobs[me.slot].gear.at(slot) else { return }
+    let stack = plain.to_owned()
+    let allowed = gamedata.enchantment_tag.ON_MOB_SPAWN_EQUIPMENT
+    let options = [allowed.at(i) for i in 0..allowed.len()]
+    let levels = 5 + game.entities.random.below((hardship * 17.0).to_u64() + 1)
+    stack.enchant_with_levels(levels.to_u32(), options, mut game.entities.random)
+    game.entities.mobs[me.slot].gear.put(slot, .Some(stack))
+}
+
+/// Changes what a mob has in a slot, for everybody to see.
+pub fn Game.put_on_mob(mut game: Game, me: Me, slot: gamedata.EquipmentSlot, move stack: Option<items.ItemStack>) {
+    game.entities.mobs[me.slot].gear.put(slot, stack)
+    if slot is .Mainhand {
+        game.show_in_hand(me)
+        return
+    }
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.equipment(id, slot, game.entities.mobs[me.slot].gear.copy_of(slot))
+    game.send_to_watchers(id, packets)
+}
+
+/// All that a mob has on, for someone who sees it for the first time.
+pub fn Mob.write_equipment(mob: Mob, id: u32, mut out: protocol.Packets) {
+    if mob.in_hand() is .Some(held) { out.equipment(id, .Mainhand, .Some(held)) }
+    for each in mob.gear.worn {
+        if !(each.place is .Mainhand) { out.equipment(id, each.place, .Some(each.stack.clone())) }
+    }
+}
+
+/// Lets a mob pick up what lies around it, as far as it wants that.
+pub fn Game.gather(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].gear.takes || !game.rules.on(.MobGriefing) { return }
+    let space = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: 1.0, y: 0.0, z: 1.0 })
+    for at in game.entities.touching(space) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay > 0 { continue }
+        let stack = item.stack.clone()
+        if game.try_on(me, stack) { game.take_from_ground(me, at, 1) }
+    }
+}
+
+/// Takes some of a stack that lies there away.
+pub fn Game.take_from_ground(mut game: Game, me: Me, at: u64, count: u8) {
+    let thing = game.entities.list[at].id
+    let packets = game.packets()
+    packets.take_item(thing, game.entities.list[me.at].id, count.to_u32())
+    game.send_to_watchers(thing, packets)
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Item(item) {
+        item.stack.count -= std.num.min(count, item.stack.count)
+        if item.stack.count == 0 { game.entities.list[at].gone = true }
+        game.entities.list[at].what = .Item(item)
+        game.entities.list[at].changed = true
+    }
+}
+
+/// Puts one of a stack on or into the hand of a mob, if that is better than what it has. What it had
+/// may fall.
+pub fn Game.try_on(mut game: Game, me: Me, stack: items.ItemStack) -> bool {
+    let slot = stack.item.equipment_slot() ?? .Mainhand
+    if slot is .Body | .Saddle { return false }
+    let gets = game.is_better(me, stack, slot)
+    if !gets && slot is .Head | .Chest | .Legs | .Feet {
+        // It carries armor that it has no use for, if a hand is free.
+        slot = .Mainhand
+        gets = game.entities.mobs[me.slot].gear.at(slot) is .None
+    }
+    if !gets { return false }
+    if game.entities.mobs[me.slot].gear.at(slot) is .Some(old) {
+        let odds = game.entities.mobs[me.slot].gear.odds[place_in_worn(slot)]
+        let given_up = old.to_owned()
+        if std.f32.max(game.entities.random.unit_f32() - 0.1, 0.0) < odds { game.let_fall(me, given_up) }
+    }
+    game.entities.mobs[me.slot].gear.keep(slot)
+    game.entities.mobs[me.slot].persistent = true
+    game.put_on_mob(me, slot, .Some(items.ItemStack { count: 1, ..stack.clone() }))
+    true
+}
+
+/// Drops something at a mob's feet.
+pub fn Game.let_fall(mut game: Game, me: Me, move stack: items.ItemStack) {
+    let velocity = game.scatter()
+    let _ = game.drop_item(game.entities.list[me.at].body.position, velocity, stack, USUAL_PICKUP_DELAY)
+}
+
+/// The things that a kind of mob prefers to all others.
+priv fn favorites_of(kind: gamedata.EntityType) -> Option<gamedata.Tag> {
+    if kind == gamedata.entity.DROWNED { return .Some(gamedata.item_tag.DROWNED_PREFERRED_WEAPONS) }
+    if gamedata.entity_tag.SKELETONS.contains(kind.id) { return .Some(gamedata.item_tag.SKELETON_PREFERRED_WEAPONS) }
+    .None
+}
+
+/// Whether a mob would rather have this in the slot than what it has there.
+priv fn Game.is_better(game: Game, me: Me, stack: items.ItemStack, slot: gamedata.EquipmentSlot) -> bool {
+    let .Some(old) = game.entities.mobs[me.slot].gear.at(slot) else { return true }
+    if slot is .Offhand { return false }
+    if slot is .Mainhand {
+        if favorites_of(game.entities.list[me.at].kind) is .Some(tag) {
+            let likes = tag.contains(stack.item.id)
+            if likes != tag.contains(old.item.id) { return likes }
+        }
+        let mine = worth_in(stack, slot, gamedata.attribute.ATTACK_DAMAGE)
+        let theirs = worth_in(old, slot, gamedata.attribute.ATTACK_DAMAGE)
+        return if mine == theirs { is_nicer(stack, old) } else { mine > theirs }
+    }
+    if old.enchantment_level(gamedata.enchantment.BINDING_CURSE) > 0 { return false }
+    for attribute in [gamedata.attribute.ARMOR, gamedata.attribute.ARMOR_TOUGHNESS] {
+        let mine = worth_in(stack, slot, attribute)
+        let theirs = worth_in(old, slot, attribute)
+        if mine != theirs { return mine > theirs }
+    }
+    is_nicer(stack, old)
+}
+
+/// What the item alone does to one of its wearer's numbers.
+priv fn worth_in(stack: items.ItemStack, slot: gamedata.EquipmentSlot, attribute: u16) -> f64 {
+    let value = combat.Attribute.of(0.0)
+    for i in 0..stack.item.modifier_count() {
+        let modifier = stack.item.modifier_at(i)
+        if modifier.attribute == attribute && modifier.slot == slot { value.modify(modifier.operation, modifier.amount) }
+    }
+    value.total()
+}
+
+/// Settles between equally strong things: more enchantments, then less damage, then a name.
+priv fn is_nicer(new: items.ItemStack, old: items.ItemStack) -> bool {
+    let more = new.enchantments().len()
+    let fewer = old.enchantments().len()
+    if more != fewer { return more > fewer }
+    if new.damage() != old.damage() { return new.damage() < old.damage() }
+    new.components.get_view(gamedata.component.CUSTOM_NAME) is .Some(_)
+        && old.components.get_view(gamedata.component.CUSTOM_NAME) is .None
+}
+
+/// What a dead mob leaves of its things.
+pub fn Game.drop_gear(mut game: Game, me: Me, damage: Damage, by_player: bool) {
+    if game.entities.mobs[me.slot].gear.worn.is_empty() { return }
+    let looting: u8 = if damage.cause is .Some(id) && game.weapon_against(id) is .Some(weapon) {
+        weapon.enchantment_level(gamedata.enchantment.LOOTING)
+    } else {
+        0
+    }
+    for i in 0..WORN.len {
+        let odds = game.entities.mobs[me.slot].gear.odds[i]
+        let is_found = odds > 1.0
+        let .Some(worn) = game.entities.mobs[me.slot].gear.at(WORN[i]) else { continue }
+        if odds == 0.0 || !by_player && !is_found || worn.enchantment_level(gamedata.enchantment.VANISHING_CURSE) > 0 { continue }
+        let stack = worn.to_owned()
+        if game.entities.random.unit_f32() >= odds + looting.to_f32() * LOOTING_ADDS { continue }
+        if !is_found { game.entities.use_up(mut stack) }
+        game.let_fall(me, stack)
+        game.entities.mobs[me.slot].gear.put(WORN[i], .None)
+    }
+}
+
+/// Makes a thing look as if it has seen better days.
+priv fn Entities.use_up(mut entities: Entities, mut stack: items.ItemStack) {
+    let most = (stack.max_damage() ?? 0).to_u64()
+    if most == 0 { return }
+    let good = entities.random.below(1 + entities.random.below(std.num.max(most, 4) - 3))
+    stack.set_damage((most - good).to_u32())
+}
+
+/// How much more experience is in a mob for the things that it came into the world with.
+pub fn Game.worth_of_gear(mut game: Game, me: Me) -> u32 {
+    let more: u32 = 0
+    for i in 0..game.entities.mobs[me.slot].gear.worn.len() {
+        let gear = game.entities.mobs[me.slot].gear
+        let counts = gear.odds[place_in_worn(gear.worn[i].place)] <= 1.0
+        if counts { more += 1 + game.entities.random.below(3).to_u32() }
+    }
+    more
+}
+
+/// What somebody hits with, player or mob.
+pub fn Game.weapon_against(game: Game, id: u32) -> Option<items.ItemStack> {
+    if game.find_player(id) is .Some(who) { return game.players[who].fights_with() }
+    let at = game.entities.find(id)?
+    let me = game.mob_at(at)?
+    game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+}
+
+/// Whether something on its head keeps the sun off a mob. The sun wears it out.
+pub fn Game.has_shade(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].gear.at(.Head) is .None { return false }
+    game.wear_out(me, .Head, game.entities.random.below(2).to_u32())
+    true
+}
+
+/// Wears down something that a mob has on.
+pub fn Game.wear_out(mut game: Game, me: Me, slot: gamedata.EquipmentSlot, points: u32) {
+    let worn = game.entities.mobs[me.slot].gear.copy_of(slot)
+    if items.wear(mut worn, points, mut game.entities.random) {
+        game.put_on_mob(me, slot, worn)
+    } else {
+        game.entities.mobs[me.slot].gear.put(slot, worn)
+    }
+}
+
+/// Has a dispenser put something on a mob in front of it. Only those who pick things up let it.
+pub fn Game.dress_mob_in(mut game: Game, space: gamedata.Box, part: gamedata.EquipmentSlot, stack: items.ItemStack) -> bool {
+    for at in game.entities.touching(space) {
+        let .Some(me) = game.mob_at(at) else { continue }
+        let gear = game.entities.mobs[me.slot].gear
+        if !gear.takes || gear.at(part) is .Some(_) || game.entities.mobs[me.slot].life.is_dead() { continue }
+        game.entities.mobs[me.slot].gear.keep(part)
+        game.entities.mobs[me.slot].persistent = true
+        game.put_on_mob(me, part, .Some(items.ItemStack { count: 1, ..stack.clone() }))
+        return true
+    }
+    false
+}
+
+/// Adds what a mob has to its save. Slots that this server does not know stay as they were.
+pub fn Gear.add_fields(gear: Gear, mut out: nbt.Compound) {
+    out.insert("CanPickUpLoot", nbt.Tag.from_bool(gear.takes))
+    let worn = nbt.Compound.new()
+    let odds = nbt.Compound.new()
+    if out.get_compound_view("equipment") is .Some(saved) { worn = saved.to_owned() }
+    if out.get_compound_view("drop_chances") is .Some(saved) { odds = saved.to_owned() }
+    for i in 0..WORN.len {
+        let _ = worn.remove(WORN_NAMES[i])
+        let _ = odds.remove(WORN_NAMES[i])
+        if gear.odds[i] != USUAL_ODDS { odds.insert(WORN_NAMES[i].clone(), .Float(gear.odds[i])) }
+        if gear.at(WORN[i]) is .Some(stack) { worn.insert(WORN_NAMES[i].clone(), .Compound(stack.to_nbt())) }
+    }
+    let _ = out.remove("equipment")
+    let _ = out.remove("drop_chances")
+    if !worn.is_empty() { out.insert("equipment", .Compound(worn)) }
+    if !odds.is_empty() { out.insert("drop_chances", .Compound(odds)) }
+}
+
+pub fn Gear.from_nbt(saved: nbt.Compound) -> Gear {
+    let gear = Gear.new()
+    gear.takes = saved.get_bool("CanPickUpLoot") ?? false
+    for i in 0..WORN.len {
+        if saved.get_compound_view("equipment") is .Some(worn) && worn.get_compound_view(WORN_NAMES[i]) is .Some(tag) {
+            gear.put(WORN[i], items.ItemStack.from_nbt(tag))
+        }
+        if saved.get_compound_view("drop_chances") is .Some(odds) {
+            gear.odds[i] = (saved_number(odds, WORN_NAMES[i], 0.0, 100.0) ?? USUAL_ODDS.to_f64()).to_f32()
+        }
+    }
+    gear
+}
