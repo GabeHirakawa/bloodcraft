@@ -1,0 +1,457 @@
+/// Nautiluses and zombie nautiluses: how players tame, ride and dress them, how they dash and charge, and stay near
+/// where they were left.
+namespace bloodcraft
+
+/// What only nautiluses keep.
+@derive(Copy)
+pub struct Nautilus {
+    /// It dashes with its rider, for everybody to see.
+    pub dashes: bool
+    /// Ticks until it can dash again.
+    rest: u32
+    /// Ticks until it may charge again, and until it thinks of hunting.
+    charge_wait: u32
+    hunt_wait: u32
+    /// Who hurt it, and for how many ticks it remembers that.
+    angry_at: Option<std.Uuid>
+    angry_for: u32
+    charge: Option<Onrush>
+}
+
+/// A charge at somebody: where it began, and how fast it goes.
+@derive(Copy)
+priv struct Onrush { from_: world.Vec3, velocity: world.Vec3 }
+
+/// Ticks between dashes, and what is left of them when a dash ends.
+priv const NAUTILUS_DASH_PAUSE: u32 = 40
+priv const NAUTILUS_DASH_ENDS: u32 = 35
+/// How long its rider can breathe under water, and how often that begins anew.
+priv const RIDER_BREATHES: i32 = 60
+priv const BREATHES_EVERY: i64 = 40
+/// How far a tame one goes from where it was left, less with a saddle or while it is young, and how much
+/// farther it has to be before that place is its new home.
+priv const HOME_REACHES: i32 = 32
+priv const HOME_REACHES_LESS: i32 = 16
+priv const MOVES_HOME_AFTER: i32 = 8
+/// Ticks between two charges, between two hunts, and for which it is angry.
+priv const CHARGE_PAUSE: u32 = 80
+priv const HUNT_PAUSE: (u32, u32) = (2400, 3600)
+priv const ANGRY_FOR: u32 = 400
+/// How far it charges, and how near its victim has to stay.
+priv const CHARGES_FAR: f64 = 12.0
+priv const VICTIM_WITHIN: f64 = 11.0
+/// Blocks per tick.
+priv const CHARGE_SPEED: f64 = 0.6
+priv const DEAD_CHARGE_SPEED: f64 = 0.5
+priv const CHARGE_FORCE: f64 = 2.0
+/// What is left of its speed to the sides after it hit somebody.
+priv const AFTER_HIT: f64 = 0.6
+/// How often a drowned with a trident comes on a zombie nautilus.
+priv const DROWNED_ON_NAUTILUSES: f64 = 0.5
+
+priv const ANGER_MEMORY: str = "minecraft:angry_at"
+priv const NEXT_HUNT_MEMORY: str = "minecraft:attack_target_cooldown"
+priv const CHARGE_MEMORY: str = "minecraft:charge_cooldown_ticks"
+
+pub fn Nautilus.new() -> Nautilus {
+    Nautilus { dashes: false, rest: 0, charge_wait: 0, hunt_wait: 0, angry_at: .None, angry_for: 0, charge: .None }
+}
+
+pub fn is_nautilus(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.NAUTILUS || is_dead_nautilus(kind)
+}
+
+priv fn is_dead_nautilus(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.ZOMBIE_NAUTILUS }
+
+pub fn nautilus_goals(kind: gamedata.EntityType) -> Vec<Goal> {
+    let goals = [
+        Goal { rank: 1, kind: .Lunge },
+        Goal { rank: 3, kind: .Tempt { pace: if is_dead_nautilus(kind) { 0.9 } else { 1.3 }, shy: false } },
+        Goal { rank: 4, kind: .Paddle { pace: 1.0 } },
+    ]
+    if !is_dead_nautilus(kind) {
+        goals.push(Goal { rank: 0, kind: .Panic { pace: 1.6, bold: false } })
+        goals.push(Goal { rank: 2, kind: .Breed { pace: 0.4 } })
+    }
+    goals
+}
+
+/// What clients draw one from, besides what every animal has.
+pub fn Mob.nautilus_data(mob: Mob, kind: gamedata.EntityType) -> Vec<protocol.EntityData> {
+    let data = [
+        protocol.EntityData { index: 18, value: .Byte(if mob.pet.owner is .Some(_) { 4 } else { 0 }) },
+        protocol.EntityData { index: 19, value: .Owner(mob.pet.owner) },
+        protocol.EntityData { index: 20, value: .Bool(mob.nautilus.dashes) },
+    ]
+    if is_dead_nautilus(kind) { data.push(protocol.EntityData { index: 21, value: .ZombieNautilusVariant(mob.pet.variant) }) }
+    data
+}
+
+pub fn Mob.add_nautilus_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    match mob.pet.owner {
+        .Some(owner) => out.insert("Owner", anvil.uuid_tag(owner)),
+        .None => { let _ = out.remove("Owner") }
+    }
+    out.insert("Sitting", nbt.Tag.from_bool(false))
+    if is_dead_nautilus(kind) {
+        out.insert("variant", .String(gamedata.registry.ZOMBIE_NAUTILUS_VARIANT.entry_name(mob.pet.variant)))
+    }
+    let memories = nbt.Compound.new()
+    for (name, ticks) in [(NEXT_HUNT_MEMORY, mob.nautilus.hunt_wait), (CHARGE_MEMORY, mob.nautilus.charge_wait)] {
+        if ticks == 0 { continue }
+        let memory = nbt.Compound.new()
+        memory.insert("value", .Int(ticks.to_i32()))
+        memories.insert(name.clone(), .Compound(memory))
+    }
+    if mob.nautilus.angry_at is .Some(them) {
+        let memory = nbt.Compound.new()
+        memory.insert("value", anvil.uuid_tag(them))
+        memory.insert("ttl", .Long(mob.nautilus.angry_for.to_i64()))
+        memories.insert(ANGER_MEMORY.clone(), .Compound(memory))
+    }
+    let brain = nbt.Compound.new()
+    brain.insert("memories", .Compound(memories))
+    out.insert("Brain", .Compound(brain))
+}
+
+/// Reads what `add_nautilus_fields` wrote.
+pub fn Mob.restore_nautilus(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {
+    mob.nautilus = Nautilus.new()
+    mob.pet.owner = saved_uuid(saved, "Owner")
+    if is_dead_nautilus(kind) {
+        let known = gamedata.registry.ZOMBIE_NAUTILUS_VARIANT.id_of(saved.get_str_view("variant") ?? "")
+        mob.pet.variant = known ?? variant_of_nautilus("minecraft:temperate")
+    }
+    let .Some(brain) = saved.get_compound_view("Brain") else { return }
+    let .Some(memories) = brain.get_compound_view("memories") else { return }
+    if memories.get_compound_view(NEXT_HUNT_MEMORY) is .Some(memory) {
+        mob.nautilus.hunt_wait = (saved_number(memory, "value", 0.0, 2147483647.0) ?? 0.0).to_u32()
+    }
+    if memories.get_compound_view(CHARGE_MEMORY) is .Some(memory) {
+        mob.nautilus.charge_wait = (saved_number(memory, "value", 0.0, 2147483647.0) ?? 0.0).to_u32()
+    }
+    if memories.get_compound_view(ANGER_MEMORY) is .Some(memory) {
+        mob.nautilus.angry_for = (saved_number(memory, "ttl", 0.0, 1.0e9) ?? 0.0).to_u32()
+        if mob.nautilus.angry_for > 0 { mob.nautilus.angry_at = saved_uuid(memory, "value") }
+    }
+}
+
+priv fn variant_of_nautilus(name: str) -> u16 { gamedata.registry.ZOMBIE_NAUTILUS_VARIANT.id_of(name) ?? 0 }
+
+/// Settles when a new one first hunts, and what the undead look like where it is.
+pub fn Game.dress_nautilus(mut game: Game, me: Me) {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    game.entities.mobs[me.slot].nautilus.hunt_wait = game.entities.hunt_pause()
+    if !is_dead_nautilus(kind) { return }
+    let is_warm = gamedata.biome_tag.SPAWNS_CORAL_VARIANT_ZOMBIE_NAUTILUS.contains(game.chunks.biome(body.position.block()))
+    game.entities.mobs[me.slot].pet.variant = variant_of_nautilus(if is_warm { "minecraft:warm" } else { "minecraft:temperate" })
+}
+
+priv fn Entities.hunt_pause(mut entities: Entities) -> u32 {
+    let (least, most) = HUNT_PAUSE
+    least + entities.random.below((most - least + 1).to_u64()).to_u32()
+}
+
+/// Gives a young one to the owner of the parent that has it.
+pub fn Game.raise_nautilus(mut game: Game, child: Me, me: Me) {
+    game.entities.mobs[child.slot].pet.owner = game.entities.mobs[me.slot].pet.owner
+}
+
+priv fn Game.has_wet_nautilus_eyes(game: Game, me: Me) -> bool {
+    let entity = game.entities.list[me.at]
+    entity.body.depth(game.chunks, entity.eye_height()).eyes_in_water
+}
+
+/// Its sound for `what`, which is another one out of the water.
+pub fn Game.voice_of_nautilus(game: Game, me: Me, what: str) -> Option<u16> {
+    let kind = game.entities.list[me.at].kind
+    let voice = if game.entities.mobs[me.slot].youth > 0 { "baby_nautilus" } else { voice_of(kind) }
+    sound_of(voice, if game.has_wet_nautilus_eyes(me) { what.clone() } else { "${what}_land" })
+}
+
+pub fn Game.nautilus_saddle_sound(game: Game, me: Me) -> u16 {
+    if game.has_wet_nautilus_eyes(me) { gamedata.sound.ITEM_NAUTILUS_SADDLE_UNDERWATER_EQUIP } else { gamedata.sound.ITEM_NAUTILUS_SADDLE_EQUIP }
+}
+
+priv fn Game.munch(mut game: Game, me: Me) {
+    let voice = if game.entities.mobs[me.slot].youth > 0 { "baby_nautilus" } else { voice_of(game.entities.list[me.at].kind) }
+    game.mob_sound(me, sound_of(voice, "eat"))
+}
+
+/// Whether it is grown and belongs to somebody, without which it carries nobody and wears nothing.
+pub fn Mob.is_broken_in(mob: Mob) -> bool { mob.youth == 0 && mob.pet.owner is .Some(_) }
+
+/// A click on one. Answers whether it did something.
+pub fn Game.use_on_nautilus(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let Entity { id, kind, .. } = game.entities.list[me.at]
+    let is_young = game.entities.mobs[me.slot].youth > 0
+    let is_tame = game.entities.mobs[me.slot].pet.owner is .Some(_)
+    let is_sneaking = game.players[who].posture.sneaking
+    if is_tame && !is_young && is_sneaking {
+        game.open_bags(who, me)
+        return true
+    }
+    let item: gamedata.Item = match game.players[who].item_in(hand) {
+        .Some(held) => held.item,
+        .None => gamedata.item.AIR,
+    }
+    // Wild ones are choosier.
+    let food = if is_tame || is_young { gamedata.item_tag.NAUTILUS_FOOD } else { gamedata.item_tag.NAUTILUS_TAMING_ITEMS }
+    let is_food = food.contains(item.id)
+    if is_food && !is_young {
+        if !is_tame {
+            game.take_food(who, hand)
+            game.woo_nautilus(who, me)
+            game.swing_hand(who, hand)
+            return true
+        }
+        let life = game.entities.mobs[me.slot].life
+        if life.health < life.most_health {
+            let filling: f32 = if item.food() is .Some(meal) { 2.0 * meal.nutrition.to_f32() } else { 1.0 }
+            game.entities.mobs[me.slot].life.heal(filling)
+            game.take_food(who, hand)
+            game.munch(me)
+            return true
+        }
+    }
+    if !is_young && game.put_on_animal(who, me, hand) { return true }
+    if is_food {
+        if !game.feed(who, me, hand) { return false }
+        game.munch(me)
+        return true
+    }
+    if !is_tame || is_young || is_sneaking { return false }
+    if game.entities.list[me.at].riders.is_empty() { game.mount(game.players[who].entity, id) }
+    true
+}
+
+/// One try in three wins it over.
+priv fn Game.woo_nautilus(mut game: Game, who: u64, me: Me) {
+    let id = game.entities.list[me.at].id
+    let is_won = game.entities.random.below(3) == 0
+    if is_won {
+        game.entities.mobs[me.slot].pet.owner = .Some(game.players[who].profile.id)
+        game.entities.mobs[me.slot].legs.rest()
+        game.end_charge(me)
+        game.note_taming(who, id)
+    }
+    let packets = game.packets()
+    packets.entity_event(id, if is_won { .Tamed } else { .NotTamed })
+    game.send_to_watchers(id, packets)
+    game.munch(me)
+}
+
+/// Dries out a little on land, or takes in all the water that it needs. Answers whether that hurts it.
+pub fn Game.dry_nautilus(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    if game.entities.mobs[me.slot].is_still { return false }
+    if depth.water == 0.0 { return game.entities.mobs[me.slot].life.breathe(true) }
+    game.entities.mobs[me.slot].life.air = combat.FULL_AIR
+    false
+}
+
+/// A tick of one that may also have no will: its rider breathes, and a dash ends.
+pub fn Game.tick_nautilus(mut game: Game, me: Me) {
+    if game.entities.list[me.at].riders.len() > 0 && game.find_player(game.entities.list[me.at].riders[0]) is .Some(who) {
+        let breath = gamedata.effect.BREATH_OF_THE_NAUTILUS
+        if game.time() % BREATHES_EVERY == 0 || !game.players[who].vitals.effects.has(breath) {
+            let _ = game.add_effect(.Player(who), items.Effect { id: breath, amplifier: 0, ticks: RIDER_BREATHES, ambient: true })
+        }
+    }
+    let rest = game.entities.mobs[me.slot].nautilus.rest
+    if rest < NAUTILUS_DASH_ENDS { game.entities.mobs[me.slot].nautilus.dashes = false }
+    if rest == 0 { return }
+    game.entities.mobs[me.slot].nautilus.rest = rest - 1
+    if rest == 1 { game.mob_sound(me, game.voice_of_nautilus(me, "dash_ready")) }
+}
+
+/// One dashes when its rider lets go of the jump key. Their client moves it.
+pub fn Game.dash_nautilus(mut game: Game, me: Me) {
+    game.mob_sound(me, game.voice_of_nautilus(me, "dash"))
+    game.emit_at(gamedata.game_event.ENTITY_ACTION, me.at, .Some(game.entities.list[me.at].id))
+    let Nautilus { dashes, rest, .. } = game.entities.mobs[me.slot].nautilus
+    if !dashes && rest == 0 { game.entities.mobs[me.slot].nautilus.rest = NAUTILUS_DASH_PAUSE }
+    game.entities.mobs[me.slot].nautilus.dashes = true
+}
+
+/// A tick of one that does as it likes.
+pub fn Game.mind_nautilus(mut game: Game, me: Me) {
+    let nautilus = game.entities.mobs[me.slot].nautilus
+    nautilus.charge_wait = std.u32.saturating_sub(nautilus.charge_wait, 1)
+    nautilus.hunt_wait = std.u32.saturating_sub(nautilus.hunt_wait, 1)
+    nautilus.angry_for = std.u32.saturating_sub(nautilus.angry_for, 1)
+    if nautilus.angry_for == 0 { nautilus.angry_at = .None }
+    game.entities.mobs[me.slot].nautilus = nautilus
+    game.keep_home(me)
+}
+
+/// Has a tame one that nobody leads or rides stay around here.
+priv fn Game.keep_home(mut game: Game, me: Me) {
+    let Entity { body, leash, riders, .. } = game.entities.list[me.at]
+    if leash is .Some(_) || !riders.is_empty() || game.entities.mobs[me.slot].pet.owner is .None { return }
+    let is_free = game.entities.mobs[me.slot].youth == 0 && !game.entities.mobs[me.slot].gear.has_saddle()
+    let radius = if is_free { HOME_REACHES } else { HOME_REACHES_LESS }
+    let pos = body.position.block()
+    let far = (radius + MOVES_HOME_AFTER).to_i64()
+    if game.entities.mobs[me.slot].visit.home is .Some(home) && home.radius == radius && gap_squared(home.pos, pos) < far * far { return }
+    game.entities.mobs[me.slot].visit.home = .Some(Homestead { pos, radius })
+}
+
+/// Whether it is about to attack somebody, or would like to.
+pub fn Game.is_aggravated(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].nautilus.angry_at is .Some(_) || game.entities.mobs[me.slot].target is .Some(_)
+}
+
+/// Remembers who hurt it.
+pub fn Game.anger_nautilus(mut game: Game, me: Me, by: u32) {
+    if !game.is_worth_a_charge(me, by) { return }
+    let .Some(them) = game.uuid_of(.Some(by)) else { return }
+    game.entities.mobs[me.slot].nautilus.angry_at = .Some(them)
+    game.entities.mobs[me.slot].nautilus.angry_for = ANGRY_FOR
+}
+
+/// Whether it may attack somebody who is near enough. It need not see them.
+priv fn Game.is_worth_a_charge(game: Game, me: Me, id: u32) -> bool {
+    if id == game.entities.list[me.at].id || !game.is_fair_game(id) { return false }
+    let .Some(gap) = game.gap(me, id) else { return false }
+    let sight = game.traits(me).sight
+    if game.find_player(id) is .Some(who) { sight = std.f64.max(sight * game.players[who].visibility(), 2.0) }
+    gap <= sight * sight
+}
+
+/// Goes for whoever hurt it, or now and then for something that it hunts, if both are in the water.
+pub fn Game.choose_nautilus_target(mut game: Game, me: Me) {
+    let Mob { nautilus, target, mind, youth, pet, .. } = game.entities.mobs[me.slot]
+    if target is .Some(_) || mind.partner is .Some(_) || youth > 0 || pet.owner is .Some(_) { return }
+    if !game.is_bathing(game.entities.list[me.at].id) { return }
+    if nautilus.angry_at is .Some(_) && game.with_uuid(nautilus.angry_at) is .Some(id)
+        && game.is_bathing(id) && game.is_worth_a_charge(me, id)
+    {
+        return game.pick_quarrel(me, id, .Avenge)
+    }
+    if nautilus.hunt_wait > 0 { return }
+    game.entities.mobs[me.slot].nautilus.hunt_wait = game.entities.hunt_pause()
+    if game.entities.random.below(2) == 0 { return }
+    if game.nautilus_prey(me) is .Some(id) { game.pick_quarrel(me, id, .Prey) }
+}
+
+/// The nearest one that it hunts and sees.
+priv fn Game.nautilus_prey(game: Game, me: Me) -> Option<u32> {
+    let sight = game.traits(me).sight
+    let body = game.entities.list[me.at].body
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: sight, y: sight, z: sight })) {
+        let Entity { id, kind, body: theirs, .. } = game.entities.list[at]
+        if !gamedata.entity_tag.NAUTILUS_HOSTILES.contains(kind.id) { continue }
+        let gap = physics.distance_squared(theirs.position, body.position)
+        if gap >= nearest || !game.is_worth_a_charge(me, id) || !game.is_bathing(id) { continue }
+        if !(game.being(id) is .Some(being) && game.sees_being(me, being)) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+pub fn Game.wants_to_charge(mut game: Game, me: Me) -> bool {
+    let Mob { target, nautilus, mind, .. } = game.entities.mobs[me.slot]
+    target is .Some(_) && nautilus.charge_wait == 0 && mind.partner is .None && !game.smells_food(me)
+}
+
+/// Whether it still has its victim before it, and has not gone too far.
+pub fn Game.goes_on_with_charge(game: Game, me: Me) -> bool {
+    let Mob { target, nautilus, pet, .. } = game.entities.mobs[me.slot]
+    let .Some(onrush) = nautilus.charge else { return false }
+    let .Some(id) = target else { return false }
+    let .Some(being) = game.being(id) else { return false }
+    let at = game.entities.list[me.at].body.position
+    pet.owner is .None && physics.distance_squared(at, onrush.from_) < CHARGES_FAR * CHARGES_FAR
+        && physics.distance_squared(being.position, at) < VICTIM_WITHIN * VICTIM_WITHIN && game.sees_being(me, being)
+}
+
+pub fn Game.begin_charge(mut game: Game, me: Me) {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let .Some(id) = game.entities.mobs[me.slot].target else { return }
+    let to = if game.being(id) is .Some(being) { being.position } else { body.position }
+    let way = physics.subtract(to, body.position)
+    let speed = if is_dead_nautilus(kind) { DEAD_CHARGE_SPEED } else { CHARGE_SPEED }
+    let velocity = if physics.length_squared(way) < physics.EPSILON { physics.ZERO } else { physics.scale(physics.normalize(way), speed) }
+    game.entities.mobs[me.slot].nautilus.charge = .Some(Onrush { from_: body.position, velocity })
+    if !game.goes_on_with_charge(me) { return }
+    let .Some(sound) = sound_of(voice_of(kind), "dash") else { return }
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: body.position })
+}
+
+/// Forgets its victim, and waits before it charges at anybody again.
+pub fn Game.end_charge(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].nautilus.charge is .Some(_) { game.entities.mobs[me.slot].nautilus.charge_wait = CHARGE_PAUSE }
+    game.entities.mobs[me.slot].nautilus.charge = .None
+    game.end_quarrel(me)
+}
+
+/// A tick of a charge. It goes straight on, and hits whoever is in its way.
+pub fn Game.charge_ahead(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].nautilus.charge is .None { return }
+    if !game.goes_on_with_charge(me) { return game.end_charge(me) }
+    let Mob { target, nautilus, .. } = game.entities.mobs[me.slot]
+    let (.Some(onrush), .Some(id)) = (nautilus.charge, target) else { return }
+    if game.being(id) is .Some(being) { game.face_victim(me, being.eyes) }
+    game.entities.list[me.at].body.velocity = onrush.velocity
+    let body = game.entities.list[me.at].body
+    for other in game.living_in(body.bounds()) {
+        if !game.may_run_into(me, other) { continue }
+        // Whoever rides it keeps it from hitting anybody else.
+        if game.vehicle_of(other) == .Some(game.entities.list[me.at].id) { return }
+        game.run_into(me, other)
+        return game.end_charge(me)
+    }
+}
+
+priv fn Game.face_victim(mut game: Game, me: Me, eyes: world.Vec3) {
+    let entity = game.entities.list[me.at]
+    let from_ = world.Vec3 { y: entity.body.position.y + entity.eye_height(), ..entity.body.position }
+    let way = physics.subtract(eyes, from_)
+    let yaw = yaw_of(way)
+    let pitch = (-std.f64.atan2(way.y, (way.x * way.x + way.z * way.z).sqrt()) * 180.0 / std.f64.PI).to_f32()
+    game.entities.list[me.at].rotation = world.Rotation { yaw, pitch }
+    game.entities.list[me.at].head_yaw = yaw
+    game.entities.mobs[me.slot].legs.chest = yaw
+}
+
+priv fn Game.may_run_into(game: Game, me: Me, id: u32) -> bool {
+    if id == game.entities.list[me.at].id || !game.is_fair_game(id) { return false }
+    if game.entities.find(id) is .Some(at) {
+        if game.entities.list[at].kind == gamedata.entity.ARMOR_STAND && !game.rules.on(.MobGriefing) { return false }
+        if game.entities.list[at].rest.get_bool("Invulnerable") ?? false { return false }
+    }
+    game.being(id) is .Some(being) && game.border.holds(being.position.block()) && game.sees_being(me, being)
+}
+
+priv fn Game.run_into(mut game: Game, me: Me, victim: u32) {
+    let Entity { id, kind, body, rotation, .. } = game.entities.list[me.at]
+    let strength = game.mob_attribute(me, gamedata.attribute.ATTACK_DAMAGE, game.traits(me).damage)
+    let hit = Damage { kind: gamedata.damage.MOB_ATTACK, amount: strength.to_f32(), cause: .Some(id), from_: .Some(body.position) }
+    if game.hurt(victim, hit) { game.after_blow(victim, hit) }
+    let effects = game.entities.mobs[me.slot].effects
+    let haste = effects.level(gamedata.effect.SPEED).to_f64() - effects.level(gamedata.effect.SLOWNESS).to_f64()
+    let speed = (if is_dead_nautilus(kind) { DEAD_CHARGE_SPEED } else { CHARGE_SPEED }) * game.walking_speed(me)
+    let power = (std.f64.clamp(speed, 0.2, 2.0) + 0.25 * haste) * CHARGE_FORCE
+    if power <= 0.0 { return }
+    let yaw = radians(rotation.yaw)
+    game.knock(victim, power, world.Vec3 { x: yaw.sin(), y: 0.0, z: -yaw.cos() })
+    let velocity = game.entities.list[me.at].body.velocity
+    game.entities.list[me.at].body.velocity = world.Vec3 { x: velocity.x * AFTER_HIT, y: velocity.y, z: velocity.z * AFTER_HIT }
+}
+
+/// Half of the drowned that come into the world by themselves with a trident do so on a zombie nautilus, but not in rivers.
+pub fn Game.man_nautilus(mut game: Game, drowned: u32) {
+    let .Some(me) = game.mob_of(drowned) else { return }
+    if !game.has_trident(me) || game.entities.random.unit() >= DROWNED_ON_NAUTILUSES || !game.is_grown(me) { return }
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    if gamedata.biome_tag.MORE_FREQUENT_DROWNED_SPAWNS.contains(game.chunks.biome(body.position.block())) { return }
+    let .Some(nautilus) = game.spawn_mob(gamedata.entity.ZOMBIE_NAUTILUS, body.position) else { return }
+    if game.entities.find(nautilus) is .Some(at) {
+        game.entities.list[at].rotation = world.Rotation { yaw: rotation.yaw, pitch: 0.0 }
+        game.entities.list[at].head_yaw = rotation.yaw
+    }
+    game.mount(drowned, nautilus)
+}
