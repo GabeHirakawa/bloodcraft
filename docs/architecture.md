@@ -394,6 +394,8 @@ make a conduit's frame. The game does the rest:
   every change to it.
 - `geysers.blood` ticks potent sulfur (`ChunkSystems.geysers`): its gas, when it erupts, and what it throws up.
   `pkg/blocks` chooses its state. Clients show the plume and throw up their own player.
+- `sulfur_cubes.blood` says what each block makes of the cube that swallowed it, and does the kicking, pushing and
+  burning. How cubes hop and split is in `gaits.blood` with the slimes, and how they roll in `walking.blood`.
 
 ## Mining
 
