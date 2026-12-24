@@ -1,0 +1,252 @@
+/// Camels: how they lie down and get up, dash with their riders, and carry two of them.
+namespace bloodcraft
+
+/// How a camel holds itself.
+@derive(Copy, Eq)
+pub struct Bearing {
+    /// The tick of the world's age in which it last lay down or got up. Negative if it lies, which is how
+    /// clients and saves have it.
+    pub since: i64
+    /// Its rider made it dash, and it is still in the air.
+    pub dashes: bool
+    /// Ticks until it can dash again.
+    rest: u32
+}
+
+/// Ticks that it takes to lie down and to get up.
+priv const LYING_DOWN: i64 = 40
+priv const GETTING_UP: i64 = 52
+/// Ticks between dashes, and what is left of them when the shortest dash ends.
+priv const DASH_PAUSE: u32 = 55
+priv const DASH_LANDS: u32 = 50
+/// Ticks for which it stays as it is before it lies down or gets up by itself.
+priv const CONTENT: i64 = 400
+/// How rarely it then does so at each look. Vanilla draws what an idle camel does next about every other
+/// second, from fewer things while it lies.
+priv const GETS_UP_IN: u64 = 25
+priv const LIES_DOWN_IN: u64 = 90
+/// How much lower it is while it lies, and how young ones compare to grown ones.
+priv const LYING_DROP: f64 = 1.4299999475479126
+priv const YOUNG: f64 = 0.6000000238418579
+/// What cactus does for a camel: health, and ticks by which the young grow.
+priv const FOOD_HEALTH: f32 = 2.0
+priv const FOOD_GROWTH: u32 = 200
+
+pub fn Bearing.new() -> Bearing { Bearing { since: 0, dashes: false, rest: 0 } }
+
+pub fn is_camel(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.CAMEL || kind == gamedata.entity.CAMEL_HUSK
+}
+
+pub fn Bearing.lies(bearing: Bearing) -> bool { bearing.since < 0 }
+
+/// Whether it lies, or is still getting up, and so goes nowhere.
+priv fn Bearing.is_settled(bearing: Bearing, now: i64) -> bool { bearing.lies() || bearing.is_turning(now) }
+
+/// Whether it is lying down or getting up right now.
+priv fn Bearing.is_turning(bearing: Bearing, now: i64) -> bool {
+    now - bearing.since.abs() < (if bearing.lies() { LYING_DOWN } else { GETTING_UP })
+}
+
+/// Its width and height.
+pub fn camel_size(kind: gamedata.EntityType, is_young: bool, lies: bool) -> (f64, f64) {
+    if is_young { return (0.95, if lies { 0.425 } else { 1.4 }) }
+    let height = kind.height().to_f64()
+    (kind.width().to_f64(), if lies { height - LYING_DROP } else { height })
+}
+
+pub fn Bearing.data(bearing: Bearing) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: protocol.POSE, value: .Lies(bearing.lies()) },
+        protocol.EntityData { index: 19, value: .Bool(bearing.dashes) },
+        protocol.EntityData { index: 20, value: .Long(bearing.since) },
+    ]
+}
+
+/// Camels belong to nobody, and let anyone ride them.
+pub fn Game.dress_camel(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].pet.steed.tame = true
+    game.entities.mobs[me.slot].pet.steed.bearing.since = game.risen()
+}
+
+/// What `Bearing.since` is for a camel that has stood for long enough to walk.
+priv fn Game.risen(game: Game) -> i64 { std.num.max(game.time() - GETTING_UP - 1, 0) }
+
+/// Whether a camel cannot walk, because it lies or is getting up.
+pub fn Game.cannot_walk(game: Game, me: Me) -> bool {
+    is_camel(game.entities.list[me.at].kind) && game.entities.mobs[me.slot].pet.steed.bearing.is_settled(game.time())
+}
+
+/// Whether there is room for a camel to get up, or to lie down.
+priv fn Game.can_change_bearing(game: Game, me: Me) -> bool {
+    let Mob { pet, youth, .. } = game.entities.mobs[me.slot]
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let (width, height) = camel_size(kind, youth > 0, !pet.steed.bearing.lies())
+    physics.is_free(game.chunks, physics.box_at(body.position, width, height))
+}
+
+priv fn Game.set_bearing(mut game: Game, me: Me, since: i64) {
+    game.entities.mobs[me.slot].pet.steed.bearing.since = since
+    game.fit_body(me)
+}
+
+priv fn Game.kneel(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].pet.steed.bearing.lies() { return }
+    game.camel_noise(me, "sit")
+    // Not zero, which would be standing.
+    game.set_bearing(me, -std.num.max(game.time(), 1))
+}
+
+priv fn Game.stand_up(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].pet.steed.bearing.lies() { return }
+    game.camel_noise(me, "stand")
+    game.set_bearing(me, game.time())
+}
+
+/// Has a camel stand at once when something hurts it, or water reaches it.
+pub fn Game.jump_up(mut game: Game, me: Me) { game.set_bearing(me, game.risen()) }
+
+priv fn Game.camel_noise(mut game: Game, me: Me, what: str) {
+    game.mob_sound(me, sound_of(voice_of(game.entities.list[me.at].kind), what))
+}
+
+/// A tick of a camel: a dash ends, and those in water get up.
+pub fn Game.tick_camel(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { kind, body, vehicle, .. } = game.entities.list[me.at]
+    let bearing = game.entities.mobs[me.slot].pet.steed.bearing
+    let is_wet = depth.water > 0.0
+    let has_landed = body.on_ground || is_wet || depth.lava > 0.0 || vehicle is .Some(_)
+    if bearing.rest < DASH_LANDS && has_landed { bearing.dashes = false }
+    if bearing.rest > 0 {
+        bearing.rest -= 1
+        if bearing.rest == 0 && sound_of(voice_of(kind), "dash_ready") is .Some(sound) {
+            game.play_sound(protocol.Sound { sound, source: .Neutral, at: body.position })
+        }
+    }
+    game.entities.mobs[me.slot].pet.steed.bearing = bearing
+    if is_wet && bearing.lies() { game.jump_up(me) }
+}
+
+/// A camel that its rider walks away with stands. Clients have it get up without telling anyone, so vanilla
+/// lets everybody else see it slide along on its knees.
+pub fn Game.walk_off(mut game: Game, at: u64) {
+    if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].pet.steed.bearing.lies() { game.jump_up(me) }
+}
+
+/// Keeps a camel that cannot walk where it is. One that lies gets up first if it wants to go somewhere.
+pub fn Game.hold_camel(mut game: Game, me: Me) {
+    if !game.cannot_walk(me) { return }
+    let wants_to_go = !game.entities.mobs[me.slot].legs.has_arrived()
+    if wants_to_go && game.entities.list[me.at].leash is .None { game.tug_camel(me) }
+    if !game.entities.list[me.at].body.on_ground { return }
+    game.entities.mobs[me.slot].legs.stand()
+    let velocity = game.entities.list[me.at].body.velocity
+    game.entities.list[me.at].body.velocity = world.Vec3 { x: 0.0, y: velocity.y, z: 0.0 }
+}
+
+/// Has a camel that lies get up because someone pulls at it, or because it wants to go somewhere.
+pub fn Game.tug_camel(mut game: Game, me: Me) {
+    let bearing = game.entities.mobs[me.slot].pet.steed.bearing
+    if !is_camel(game.entities.list[me.at].kind) || !bearing.lies() || bearing.is_turning(game.time()) { return }
+    if game.can_change_bearing(me) { game.stand_up(me) }
+}
+
+/// Whether an idle camel feels like lying down or getting up.
+pub fn Game.feels_like_turning(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let bearing = game.entities.mobs[me.slot].pet.steed.bearing
+    if depth.water > 0.0 || !game.entities.list[me.at].body.on_ground || game.entities.list[me.at].leash is .Some(_) { return false }
+    if game.time() - bearing.since.abs() < CONTENT || !game.entities.mobs[me.slot].legs.has_arrived() { return false }
+    game.entities.random.below(if bearing.lies() { GETS_UP_IN } else { LIES_DOWN_IN }) == 0 && game.can_change_bearing(me)
+}
+
+pub fn Game.turn_bearing(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].pet.steed.bearing.lies() {
+        game.stand_up(me)
+    } else if !game.is_panicking(me) {
+        game.kneel(me)
+    }
+}
+
+/// A camel dashes when its rider lets go of the jump key. Their client moves it.
+pub fn Game.dash(mut game: Game, me: Me) {
+    if game.cannot_walk(me) { return }
+    game.camel_noise(me, "dash")
+    let bearing = game.entities.mobs[me.slot].pet.steed.bearing
+    bearing.dashes = true
+    if bearing.rest == 0 { bearing.rest = DASH_PAUSE }
+    game.entities.mobs[me.slot].pet.steed.bearing = bearing
+}
+
+/// A click on a camel. Two can ride it, and nobody has to tame it.
+pub fn Game.use_on_camel(mut game: Game, who: u64, me: Me, hand: protocol.Hand) {
+    let Entity { id, kind, rotation, .. } = game.entities.list[me.at]
+    // The undead ones vanish unless someone took notice of them.
+    if kind == gamedata.entity.CAMEL_HUSK { game.entities.mobs[me.slot].persistent = true }
+    let is_young = game.entities.mobs[me.slot].youth > 0
+    if game.players[who].posture.sneaking && !is_young {
+        game.open_bags(who, me)
+        return
+    }
+    if game.put_on_animal(who, me, hand) { return }
+    if game.players[who].item_in(hand) is .Some(held) && game.traits(me).food is .Some(food) && food.contains(held.item.id) {
+        if game.feed_camel(who, me, hand) { game.swing_hand(who, hand) }
+        return
+    }
+    if is_young || game.entities.list[me.at].riders.len() >= 2 { return }
+    game.entities.mobs[me.slot].pet.steed.eats = false
+    game.players[who].rotation = rotation
+    game.mount(game.players[who].entity, id)
+}
+
+/// Answers whether the camel wanted the food.
+priv fn Game.feed_camel(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let kind = game.entities.list[me.at].kind
+    let Mob { youth, parent_rest, love, life, .. } = game.entities.mobs[me.slot]
+    let is_hurt = life.health < life.most_health
+    let may_love = youth == 0 && parent_rest == 0 && love == 0 && kind == gamedata.entity.CAMEL
+    if is_hurt { game.entities.mobs[me.slot].life.heal(FOOD_HEALTH) }
+    if may_love { game.fall_in_love(me, who) }
+    if youth > 0 { game.grow(me, FOOD_GROWTH, false) }
+    if !is_hurt && !may_love && youth == 0 { return false }
+    if sound_of(voice_of(kind), "eat") is .Some(sound) {
+        let pitch = 1.0 + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+        game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[me.at].body.position, volume: 1.0, pitch })
+    }
+    game.take_held(who, hand)
+    true
+}
+
+/// Where riders sit on a camel: how far ahead of its middle, and how high above its feet.
+pub fn Game.camel_seat(game: Game, me: Me, nth: u64, rider: u32) -> (f64, f64) {
+    let Entity { body, riders, .. } = game.entities.list[me.at]
+    let Mob { pet, youth, .. } = game.entities.mobs[me.slot]
+    let size = if youth > 0 { YOUNG } else { 1.0 }
+    let ahead: f64 = 0.5
+    if riders.len() > 1 {
+        if nth > 0 { ahead = -0.7 }
+        // Animals are longer than people.
+        if game.entities.find(rider) is .Some(at) && game.entities.list[at].kind.category() is .Creature { ahead += 0.2 }
+    }
+    let back = body.height - (if youth > 0 { 0.09375 } else { 0.375 })
+    (ahead * size, back + size * pet.steed.bearing.lift(game.time(), nth == 0))
+}
+
+/// How far the back of a camel is above where the height of its body says, while it lies or changes
+/// that. Its hind legs move at other times than its forelegs.
+priv fn Bearing.lift(bearing: Bearing, now: i64, is_front: bool) -> f64 {
+    let lowest: f64 = 0.2
+    if !bearing.is_turning(now) { return if bearing.lies() { lowest } else { 0.0 } }
+    let time = std.num.max(now - bearing.since.abs(), 0).to_f64()
+    let way = LYING_DROP - lowest
+    if bearing.lies() {
+        let bend = LYING_DROP - (if is_front { 0.5 } else { 0.1 }) * way
+        return if time < 28.0 { mixed(time / 28.0, LYING_DROP, bend) } else { mixed((time - 28.0) / 12.0, bend, lowest) }
+    }
+    let half = if is_front { 24.0 } else { 32.0 }
+    let bend = LYING_DROP - (if is_front { 0.6 } else { 0.35 }) * way
+    if time < half { return mixed(time / half, lowest - LYING_DROP, lowest - bend) }
+    mixed((time - half) / (GETTING_UP.to_f64() - half), lowest - bend, 0.0)
+}
+
+/// The number that is this `share` of the way from one to another.
+priv fn mixed(share: f64, from_: f64, to: f64) -> f64 { from_ + (to - from_) * share }
