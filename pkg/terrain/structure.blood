@@ -15,6 +15,10 @@ priv struct Structures {
     /// The numbers of pools and joints, by their names without `minecraft:`. Only commands ask for them.
     pool_ids: Map<str, u32> = Map.new()
     joint_ids: Map<str, u32> = Map.new()
+    /// The same for structure files, also those that are missing.
+    template_ids: Map<str, u32> = Map.new()
+    /// What had to be left out.
+    problems: Vec<DataError> = []
 }
 
 priv struct Structure {
@@ -113,6 +117,23 @@ priv struct Element {
     kind: ElementKind
     /// Whether each of its columns goes to the height of the ground there, as streets do.
     follows_ground: bool
+    /// It only goes where all of these pass.
+    corners: Vec<CornerTest> = []
+}
+
+/// Looks at how much ground there is at the corners of a building.
+priv struct CornerTest {
+    density: Density
+    least: f64
+    most: f64
+    /// How far outside of the building the corners are.
+    padding: i32
+    /// Which ones: the lower, the upper or all of them.
+    looks_down: bool
+    looks_up: bool
+    /// How many of them have to be right.
+    fewest: i32
+    largest: i32
 }
 
 priv enum ElementKind {
@@ -145,19 +166,23 @@ priv struct StructureLoader {
     templates: Names
     made: Structures
     heights: HeightRange
+    densities: DensityLoader
+    /// Whether a structure or pool that cannot be used is only left out. The files of data packs are often wrong, and
+    /// the others should work all the same.
+    is_lenient: bool
 }
 
 /// Loads all structures that can start in one of `possible` biomes. If `for_commands`, loads all there are, for any
-/// biome, and all pools.
+/// biome, and all pools. Gives the density functions back, with those that structures need.
 priv fn load_structures(
-    data: WorldgenData, heights: HeightRange, possible: Vec<bool>, seed: i64, for_commands: bool = false,
-) -> Structures fails { DataError } {
+    data: WorldgenData, heights: HeightRange, possible: Vec<bool>, seed: i64, move densities: DensityLoader, for_commands: bool = false,
+) -> (Structures, DensityGraph) fails { DataError } {
     let (sets, structures, pools) = (new_names(), new_names(), new_names())
     let nowhere = pools.id("empty")
     // Data packs' structures are in the order of their names, whatever sets they are in.
     for file in data.files_in("structure/") { let _ = structures.id(file.replace("structure/", "")) }
     let l = StructureLoader {
-        pools: move pools, joints: new_names(), templates: new_names(), heights
+        pools: move pools, joints: new_names(), templates: new_names(), heights, densities: move densities, is_lenient: for_commands
         made: Structures { sets: [], kinds: [], pools: [], elements: [Element { kind: .Nothing, follows_ground: false }], templates: [], nowhere, fading: beard_fading() }
     }
     let files = data.files_in("structure_set/")
@@ -173,11 +198,12 @@ priv fn load_structures(
     }
     let turns = Vec.filled(STEP_NAMES.len, 0i32)
     for i in 0..structures.all.len() {
-        let file = "structure/${structures.all[i]}"
-        let root = data.open(file)?
-        let kind = try { read_structure(mut l, data, root, structures.all[i], possible, for_commands)? } catch {
-            std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
-            e => fail in_file(e, file)
+        let kind = match (try open_structure(mut l, data, structures.all[i], possible, for_commands)) {
+            .Ok(kind) => kind
+            .Err(e) => {
+                l.leave_out(move e)?
+                Structure { name: structures.all[i].clone(), biomes: [], step: 0, turn: 0, ground: .Untouched, plan: .Unknown }
+            }
         }
         kind.turn = turns[kind.step.to_u64()]
         turns[kind.step.to_u64()] += 1
@@ -200,8 +226,21 @@ priv fn load_structures(
     if for_commands {
         l.made.pool_ids = l.pools.ids.clone()
         l.made.joint_ids = l.joints.ids.clone()
+        l.made.template_ids = l.templates.ids.clone()
     }
-    move l.made
+    let StructureLoader { made, densities, .. } = move l
+    (move made, move densities.graph)
+}
+
+priv fn open_structure(
+    mut l: StructureLoader, data: WorldgenData, name: str, possible: Vec<bool>, anywhere: bool,
+) -> Structure fails { DataError } {
+    let file = "structure/$name"
+    let root = data.open(file)?
+    try { read_structure(mut l, data, root, name, possible, anywhere)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
 }
 
 priv fn read_structure(
@@ -277,7 +316,7 @@ priv fn read_jigsaw_plan(mut l: StructureLoader, json: std.json.Cursor) -> Jigsa
     }
     let from_ground: Option<bool> = match json.str_or("project_start_to_heightmap", "")? {
         "" => .None
-        "WORLD_SURFACE_WG" | "WORLD_SURFACE" => .Some(true)
+        "WORLD_SURFACE_WG" | "WORLD_SURFACE" | "MOTION_BLOCKING" | "MOTION_BLOCKING_NO_LEAVES" => .Some(true)
         _ => .Some(false)
     }
     let anchor: Option<u32> = if json.opt_str("start_jigsaw_name")? is .Some(name) { .Some(l.joints.id(name)) } else { .None }
@@ -319,6 +358,12 @@ priv fn read_aliases(mut l: StructureLoader, json: std.json.Cursor) -> Vec<PoolA
     all
 }
 
+/// Goes on without something that cannot be used, or fails for good.
+priv fn StructureLoader.leave_out(mut l: StructureLoader, move e: DataError) fails { DataError } {
+    if !l.is_lenient { fail e }
+    l.made.problems.push(e)
+}
+
 /// Reads every pool that has a number. Its buildings name more pools, which get theirs on the way.
 priv fn load_pools(mut l: StructureLoader, data: WorldgenData) fails { DataError } {
     let next: u64 = 0
@@ -330,12 +375,22 @@ priv fn load_pools(mut l: StructureLoader, data: WorldgenData) fails { DataError
             l.made.pools.push(Pool { fallback: l.made.nowhere })
             continue
         }
-        let root = data.open(file)?
-        let pool = try { read_pool(mut l, data, root)? } catch {
-            std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
-            e => fail in_file(e, file)
+        let pool = match (try open_pool(mut l, data, file)) {
+            .Ok(found) => found
+            .Err(e) => {
+                l.leave_out(move e)?
+                Pool { fallback: l.made.nowhere }
+            }
         }
-        l.made.pools.push(move pool)
+        l.made.pools.push(pool)
+    }
+}
+
+priv fn open_pool(mut l: StructureLoader, data: WorldgenData, file: str) -> Pool fails { DataError } {
+    let root = data.open(file)?
+    try { read_pool(mut l, data, root)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
     }
 }
 
@@ -355,7 +410,7 @@ priv fn read_pool(mut l: StructureLoader, data: WorldgenData, json: std.json.Cur
 priv fn read_element(mut l: StructureLoader, data: WorldgenData, json: std.json.Cursor) -> u32 fails { std.json.Bad, DataError } {
     let kind = local_name(json.field("element_type")?.as_str()?)
     if kind == "empty_pool_element" { return NOTHING }
-    if json.opt_field("corner_constraint")? is .Some(_) { fail unsupported("corner constraints are not supported") }
+    let corners: Vec<CornerTest> = if json.opt_field("corner_constraint")? is .Some(tests) { read_corner_tests(mut l, data, tests)? } else { [] }
     let follows_ground = json.field("projection")?.as_str()? == "terrain_matching"
     let made: ElementKind = match kind {
         "single_pool_element" | "legacy_single_pool_element" => {
@@ -391,8 +446,45 @@ priv fn read_element(mut l: StructureLoader, data: WorldgenData, json: std.json.
         }
         _ => fail unsupported("unknown pool element $kind")
     }
-    l.made.elements.push(Element { kind: move made, follows_ground })
+    l.made.elements.push(Element { kind: move made, follows_ground, corners })
     (l.made.elements.len() - 1).to_u32()
+}
+
+priv fn read_corner_tests(mut l: StructureLoader, data: WorldgenData, json: std.json.Cursor) -> Vec<CornerTest> fails { std.json.Bad, DataError } {
+    let tests: Vec<CornerTest> = []
+    let items = json
+    while items.next_elem()? is .Some(item) {
+        let which = item.str_or("corners", "all")?
+        if which != "all" && which != "top" && which != "bottom" { fail unsupported("unknown corners") }
+        let (least, most) = read_interval(item.field("acceptable_density")?)?
+        let (fewest, largest) = read_interval(item.field("required_corners")?)?
+        let all = if which == "all" { 8.0 } else { 4.0 }
+        if fewest < 1.0 || largest > all { fail unsupported("there are not that many corners") }
+        // Only names, as in vanilla.
+        let density = l.densities.load(data, item.field("density_function")?.as_str()?)?
+        tests.push(CornerTest {
+            density: l.densities.graph.optimize(density), least, most
+            padding: if item.opt_field("padding")? is .Some(x) { read_ranged(x, 0, 8)? } else { 0 }
+            looks_down: which != "top", looks_up: which != "bottom", fewest: fewest.to_i32(), largest: largest.to_i32()
+        })
+    }
+    if tests.is_empty() || tests.len() > 10 { fail unsupported("a corner constraint has one to ten tests") }
+    tests
+}
+
+/// A number, two of them, or both by name.
+priv fn read_interval(json: std.json.Cursor) -> (f64, f64) fails { std.json.Bad, DataError } {
+    let ends: Vec<f64> = []
+    match json.kind()? {
+        .Number => ends = [json.as_f64()?, json.as_f64()?]
+        .Array => {
+            let items = json
+            while items.next_elem()? is .Some(item) { ends.push(item.as_f64()?) }
+        }
+        _ => ends = [json.field("min_inclusive")?.as_f64()?, json.field("max_inclusive")?.as_f64()?]
+    }
+    if ends.len() != 2 || !(ends[0] <= ends[1]) { fail unsupported("a range goes from a number to a larger one") }
+    (ends[0], ends[1])
 }
 
 /// The number of a template, which is loaded if it is not yet.
@@ -400,9 +492,14 @@ priv fn template_named(mut l: StructureLoader, data: WorldgenData, name: str, us
     let template = l.templates.id(name)
     if template.to_u64() == l.made.templates.len() {
         // Vanilla's own data names a wall that has no file. It counts as a building of nothing.
-        l.made.templates.push(if data.has_template(name) { load_template(data, name, use)? } else {
-            Template { width: 0, height: 0, depth: 0, palettes: [] }
-        })
+        let building = Template { width: 0, height: 0, depth: 0, palettes: [] }
+        if data.has_template(name) {
+            match (try load_template(data, name, use)) {
+                .Ok(found) => building = found
+                .Err(e) => l.leave_out(move e)?
+            }
+        }
+        l.made.templates.push(building)
     }
     template
 }
