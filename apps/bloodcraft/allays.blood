@@ -1,0 +1,642 @@
+/// Allays: they fetch what they were given, bring it to who gave it or to a note block, and dance to music.
+/// Like breezes, they follow what they have on their minds instead of a fixed list of goals.
+namespace bloodcraft
+
+/// What only allays keep. The numbers without another unit are ticks that count down to 0.
+@derive(Copy)
+pub struct Allay {
+    /// Who gave it something to look for.
+    friend: Option<std.Uuid>
+    /// The note block that it brings things to for a while.
+    note: Option<(world.Dimension, world.BlockPos)>
+    note_left: u32
+    pickup_wait: u32
+    pub dances: bool
+    jukebox: Option<world.BlockPos>
+    /// Until it can become two again.
+    split_wait: u32
+    /// The nearest thing in sight that it looks for.
+    found: Option<u32>
+    errand: Option<AllayTrip>
+    /// The block that it is on its way to, and for how long it goes on trying.
+    bound: Option<world.BlockPos>
+    trying: u32
+    /// After it got stuck.
+    walk_wait: u32
+    panics: u32
+    gives: u32
+    idles: u32
+    gaze: Option<AllayGoal>
+    gaze_left: u32
+    glance_wait: u32
+}
+
+@derive(Copy)
+priv enum AllayGoal { Spot(world.BlockPos), One(u32) }
+
+@derive(Copy)
+priv struct AllayTrip {
+    to: AllayGoal
+    pace: f64
+    /// How many blocks from there is near enough.
+    near: i32
+}
+
+priv const FETCHES_AT: f64 = 1.75
+priv const DELIVERS_AT: f64 = 2.25
+priv const PANICS_AT: f64 = 2.5
+/// How far away it notices things, and how far from its friend it strays.
+priv const SPOTS_WITHIN: f64 = 32.0
+priv const SPOTS_UP: f64 = 16.0
+priv const LEAVES_FRIEND: f64 = 16.0
+/// How far away its friend may be.
+priv const FRIEND_WITHIN: f64 = 64.0
+/// How far away its note block may be, and for how long it remembers one that it does not hear again.
+priv const NOTE_WITHIN: f64 = 1024.0
+priv const NOTE_LASTS: u32 = 600
+/// From how near it throws.
+priv const THROWS_FROM: f64 = 3.0
+priv const GIVES_FOR: u32 = 20
+priv const PICKUP_PAUSE: u32 = 60
+priv const SPLIT_PAUSE: u32 = 6000
+priv const NOTICES_EVERY: u32 = 20
+priv const GLANCES_AT: f64 = 6.0
+/// How far it hears note blocks and jukeboxes.
+priv const HEARS_NOTES: f64 = 16.0
+priv const HEARS_MUSIC: f64 = 10.0
+/// How it throws things to its friend, and the pitches of that.
+priv const TOSS: world.Vec3 = world.Vec3 { x: 0.2, y: 0.3, z: 0.2 }
+priv const TOSS_PITCHES: [f32; 16] = [
+    0.5625, 0.625, 0.75, 0.9375, 1.0, 1.0, 1.125, 1.25, 1.5, 1.875, 2.0, 2.25, 2.5, 3.0, 3.75, 4.0,
+]
+
+pub fn Allay.new() -> Allay {
+    Allay {
+        friend: .None, note: .None, note_left: 0, pickup_wait: 0, dances: false, jukebox: .None, split_wait: 0
+        found: .None, errand: .None, bound: .None, trying: 0, walk_wait: 0, panics: 0, gives: 0, idles: 0
+        gaze: .None, gaze_left: 0, glance_wait: 0
+    }
+}
+
+pub fn is_allay(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.ALLAY }
+
+/// Whether it dances, and whether it can become two, as clients see it.
+pub fn Allay.seen(allay: Allay) -> (bool, bool) { (allay.dances, allay.split_wait == 0) }
+
+pub fn Allay.data(allay: Allay) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 16, value: .Bool(allay.dances) },
+        protocol.EntityData { index: 17, value: .Bool(allay.split_wait == 0) },
+    ]
+}
+
+priv const FRIEND_MEMORY: str = "minecraft:liked_player"
+priv const NOTE_MEMORY: str = "minecraft:liked_noteblock"
+priv const NOTE_LEFT_MEMORY: str = "minecraft:liked_noteblock_cooldown_ticks"
+
+pub fn Allay.add_fields(allay: Allay, mut out: nbt.Compound) {
+    out.insert("DuplicationCooldown", .Long(allay.split_wait.to_i64()))
+    let memories = nbt.Compound.new()
+    if allay.friend is .Some(friend) { memories.insert(FRIEND_MEMORY.clone(), memory(anvil.uuid_tag(friend))) }
+    if allay.note is .Some((dimension, pos)) {
+        let place = nbt.Compound.new()
+        place.insert("dimension", .String(dimension.name()))
+        place.insert("pos", .IntArray([pos.x, pos.y, pos.z]))
+        memories.insert(NOTE_MEMORY.clone(), memory(.Compound(place)))
+    }
+    if allay.note_left > 0 { memories.insert(NOTE_LEFT_MEMORY.clone(), memory(.Int(allay.note_left.to_i32()))) }
+    let brain = nbt.Compound.new()
+    brain.insert("memories", .Compound(memories))
+    out.insert("Brain", .Compound(brain))
+}
+
+priv fn memory(move value: nbt.Tag) -> nbt.Tag {
+    let out = nbt.Compound.new()
+    out.insert("value", value)
+    .Compound(out)
+}
+
+pub fn Allay.from_nbt(saved: nbt.Compound) -> Allay {
+    let allay = Allay.new()
+    allay.split_wait = (saved_number(saved, "DuplicationCooldown", 0.0, 2147483647.0) ?? 0.0).to_u32()
+    let .Some(brain) = saved.get_compound_view("Brain") else { return allay }
+    let .Some(memories) = brain.get_compound_view("memories") else { return allay }
+    if memories.get_compound_view(FRIEND_MEMORY) is .Some(friend) { allay.friend = saved_uuid(friend, "value") }
+    if memories.get_compound_view(NOTE_MEMORY) is .Some(note) && note.get_compound_view("value") is .Some(place) {
+        if world.Dimension.from_name(place.get_str_view("dimension") ?? "") is .Some(dimension) && block_in(place, "pos") is .Some(pos) {
+            allay.note = .Some((dimension, pos))
+        }
+    }
+    if memories.get_compound_view(NOTE_LEFT_MEMORY) is .Some(left) {
+        allay.note_left = (saved_number(left, "value", 0.0, 2147483647.0) ?? 0.0).to_u32()
+    }
+    allay
+}
+
+// Its body.
+
+/// What an allay does whether it can think or not.
+pub fn Game.tick_allay(mut game: Game, me: Me) {
+    let ticks = game.entities.list[me.at].ticks
+    if ticks % 10 == 0 { game.entities.mobs[me.slot].life.heal(1.0) }
+    let allay = game.entities.mobs[me.slot].allay
+    game.entities.mobs[me.slot].allay.split_wait = std.u32.saturating_sub(allay.split_wait, 1)
+    if allay.panics > 0 || allay.dances && ticks % 20 == 0 && !game.hears_jukebox(me) {
+        game.entities.mobs[me.slot].allay.dances = false
+        if allay.panics == 0 { game.entities.mobs[me.slot].allay.jukebox = .None }
+    }
+    game.let_note_arrive(me)
+}
+
+priv fn Game.hears_jukebox(game: Game, me: Me) -> bool {
+    let .Some(pos) = game.entities.mobs[me.slot].allay.jukebox else { return false }
+    let gap = physics.distance_squared(vibrations.middle(pos), game.entities.list[me.at].body.position)
+    gap < HEARS_MUSIC * HEARS_MUSIC && game.block_at(pos) == .Some(gamedata.block.JUKEBOX)
+}
+
+priv fn Game.eyes_of(game: Game, me: Me) -> world.Vec3 {
+    let entity = game.entities.list[me.at]
+    world.Vec3 { y: entity.body.position.y + entity.eye_height(), ..entity.body.position }
+}
+
+/// Has the allays around hear a note block or a jukebox.
+pub fn Game.tell_allays(mut game: Game, event: u16, at: world.Vec3) {
+    let is_note = event == gamedata.game_event.NOTE_BLOCK_PLAY
+    let starts = event == gamedata.game_event.JUKEBOX_PLAY
+    if !is_note && !starts && event != gamedata.game_event.JUKEBOX_STOP_PLAY { return }
+    let source = at.block()
+    for i in 0..game.entities.list.len() {
+        if !is_allay(game.entities.list[i].kind) || game.entities.list[i].gone { continue }
+        let .Some(me) = game.mob_at(i) else { continue }
+        if game.entities.mobs[me.slot].is_still { continue }
+        let gap = block_distance(source, game.eyes_of(me).block())
+        if is_note {
+            if gap <= HEARS_NOTES { game.hear_note(me, at) }
+            continue
+        }
+        if gap > HEARS_MUSIC { continue }
+        let Allay { dances, jukebox, panics, .. } = game.entities.mobs[me.slot].allay
+        if starts {
+            if dances { continue }
+            game.entities.mobs[me.slot].allay.jukebox = .Some(source)
+            game.entities.mobs[me.slot].allay.dances = panics == 0
+        } else if jukebox is .None || jukebox == .Some(source) {
+            game.entities.mobs[me.slot].allay.jukebox = .None
+            game.entities.mobs[me.slot].allay.dances = false
+        }
+    }
+}
+
+/// A note is on its way to it, unless it only listens to another note block or wool is in between.
+priv fn Game.hear_note(mut game: Game, me: Me, at: world.Vec3) {
+    let ears = game.eyes_of(me)
+    if !game.entities.mobs[me.slot].ear.is_free() { return }
+    if game.entities.mobs[me.slot].allay.note is .Some(note) && note != (game.here, at.block()) { return }
+    if game.is_muffled_by_wool(at, ears) { return }
+    let now = game.chunks.systems.sculk.now
+    game.entities.mobs[me.slot].ear.hear(vibrations.Vibration {
+        event: gamedata.game_event.NOTE_BLOCK_PLAY, distance: physics.distance_squared(at, ears).sqrt().to_f32(), pos: at
+    }, now)
+}
+
+priv fn Game.let_note_arrive(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].ear.is_idle() { return }
+    let now = game.chunks.systems.sculk.now
+    let ears = game.eyes_of(me)
+    let news = game.entities.mobs[me.slot].ear.tick(now, ears)
+    if news.shows is .Some(flight) {
+        let entity = game.entities.list[me.at]
+        game.show_particles(protocol.ParticleCloud {
+            particle: protocol.Particle {
+                kind: gamedata.particle.VIBRATION
+                options: .VibrationTo { entity: entity.id, height: entity.eye_height().to_f32(), ticks: flight.ticks.to_i32() }
+            }
+            at: flight.pos, spread: physics.ZERO, speed: 0.0, count: 1, force: false
+        })
+        game.entities.mobs[me.slot].ear.seen()
+    }
+    let .Some(sound) = news.arrives else { return }
+    let note = (game.here, sound.pos.block())
+    let known = game.entities.mobs[me.slot].allay.note
+    if known != .None && known != .Some(note) { return }
+    game.entities.mobs[me.slot].allay.note = .Some(note)
+    game.entities.mobs[me.slot].allay.note_left = NOTE_LASTS
+}
+
+/// A click on an allay. Answers whether it did something.
+pub fn Game.use_on_allay(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if !is_allay(game.entities.list[me.at].kind) { return false }
+    let offered = game.players[who].item_in(hand).to_owned()
+    let held = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    let allay = game.entities.mobs[me.slot].allay
+    let id = game.entities.list[me.at].id
+    if offered is .Some(stack) {
+        if allay.dances && allay.split_wait == 0 && gamedata.item_tag.DUPLICATES_ALLAYS.contains(stack.item.id) {
+            game.split_allay(me)
+            let packets = game.packets()
+            packets.entity_event(id, .Hearts)
+            game.send_to_watchers(id, packets)
+            game.allay_chimes(me, gamedata.sound.BLOCK_AMETHYST_BLOCK_CHIME, who)
+            game.take_held(who, hand)
+            return true
+        }
+        if held is .Some(_) { return false }
+        game.entities.mobs[me.slot].gear.keep(.Mainhand)
+        game.put_on_mob(me, .Mainhand, .Some(items.ItemStack { count: 1, ..stack.clone() }))
+        game.take_held(who, hand)
+        game.allay_chimes(me, gamedata.sound.ENTITY_ALLAY_ITEM_GIVEN, who)
+        game.entities.mobs[me.slot].allay.friend = .Some(game.players[who].profile.id)
+        return true
+    }
+    let .Some(back) = held else { return false }
+    if hand is .Off { return false }
+    game.put_on_mob(me, .Mainhand, .None)
+    game.allay_chimes(me, gamedata.sound.ENTITY_ALLAY_ITEM_TAKEN, who)
+    let packets = game.packets()
+    packets.swing(id, .Main)
+    game.send_to_watchers(id, packets)
+    let feet = game.entities.list[me.at].body.position
+    for stack in move std.mem.replace(mut game.entities.mobs[me.slot].pouch, []) {
+        game.throw_from_mob(me, stack, feet, physics.ZERO, 0.3)
+    }
+    game.entities.mobs[me.slot].allay.friend = .None
+    let _ = game.give(who, back)
+    true
+}
+
+/// The player who clicked plays the sound without being told.
+priv fn Game.allay_chimes(mut game: Game, me: Me, sound: u16, who: u64) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    game.play_sound_from(id, protocol.Sound { sound, source: .Neutral, at: body.position, volume: 2.0 }, .Some(who))
+}
+
+priv fn Game.split_allay(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].allay.split_wait = SPLIT_PAUSE
+    let place = game.entities.list[me.at].body.position
+    let .Some(twin) = game.spawn_mob(gamedata.entity.ALLAY, place, false) else { return }
+    let .Some(at) = game.entities.find(twin) else { return }
+    let .Some(other) = game.mob_at(at) else { return }
+    game.entities.mobs[other.slot].persistent = true
+    game.entities.mobs[other.slot].allay.split_wait = SPLIT_PAUSE
+}
+
+/// Whether this player gave it what it holds. They cannot hurt it.
+pub fn Game.is_friend_of_allay(game: Game, me: Me, id: u32) -> bool {
+    if !is_allay(game.entities.list[me.at].kind) { return false }
+    game.find_player(id) is .Some(who) && game.entities.mobs[me.slot].allay.friend == .Some(game.players[who].profile.id)
+}
+
+pub fn Game.voice_of_allay(game: Game, me: Me) -> u16 {
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) {
+        gamedata.sound.ENTITY_ALLAY_AMBIENT_WITH_ITEM
+    } else {
+        gamedata.sound.ENTITY_ALLAY_AMBIENT_WITHOUT_ITEM
+    }
+}
+
+/// Throws something from a mob's hands towards a point. `speed` says how fast along each axis.
+priv fn Game.throw_from_mob(
+    mut game: Game, me: Me, move stack: items.ItemStack, to: world.Vec3, speed: world.Vec3, below_eyes: f64,
+) {
+    let eyes = game.eyes_of(me)
+    let way = physics.normalize(physics.subtract(to, game.entities.list[me.at].body.position))
+    let velocity = world.Vec3 { x: way.x * speed.x, y: way.y * speed.y, z: way.z * speed.z }
+    let _ = game.add_entity(gamedata.entity.ITEM, world.Vec3 { y: eyes.y - below_eyes, ..eyes }, velocity, .Item(DroppedItem {
+        stack, pickup_delay: USUAL_PICKUP_DELAY, age: 0, owner: .None, thrower: .Some(game.entities.list[me.at].uuid)
+    }))
+}
+
+/// Moves an allay, which nothing pulls down.
+pub fn Game.glide_like_allay(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let start = body.position
+    let Legs { speed, forward, rise, wants_jump, .. } = game.entities.mobs[me.slot].legs
+    let is_wet = depth.water > 0.0 || depth.lava > 0.0
+    if wants_jump && is_wet { body.velocity.y += 0.04 }
+    let yaw = radians(rotation.yaw)
+    let push = world.Vec3 { x: 0.0, y: rise * 0.98, z: forward * 0.98 }
+    if physics.length_squared(push) > 1.0 { push = physics.normalize(push) }
+    let strength = if is_wet { 0.02 } else { speed }
+    body.velocity.x -= yaw.sin() * push.z * strength
+    body.velocity.y += push.y * strength
+    body.velocity.z += yaw.cos() * push.z * strength
+    body.advance(game.chunks)
+    body.velocity = physics.scale(body.velocity, if depth.water > 0.0 { 0.8 } else if is_wet { 0.5 } else { 0.91 })
+    game.entities.list[me.at].body = body
+    game.entities.mobs[me.slot].legs.wants_jump = false
+    game.turn_chest(me, physics.subtract(body.position, start))
+}
+
+/// Picks up what it looks for, as much as it can carry.
+pub fn Game.gather_for_friend(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].allay.pickup_wait > 0 { return }
+    let space = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    for at in game.entities.touching(space) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay > 0 || !game.allay_wants(me, item.stack) { continue }
+        let stack = item.stack.clone()
+        let carried: u8 = if game.entities.mobs[me.slot].pouch.is_empty() { 0 } else { game.entities.mobs[me.slot].pouch[0].count }
+        let count = std.num.min(stack.count, stack.max_stack() - std.num.min(carried, stack.max_stack()))
+        game.entities.mobs[me.slot].pouch = [items.ItemStack { count: carried + count, ..stack.clone() }]
+        game.take_from_ground(me, at, count)
+    }
+}
+
+/// Whether this is what it holds, and it can still carry some.
+priv fn Game.allay_wants(game: Game, me: Me, stack: items.ItemStack) -> bool {
+    let .Some(sample) = game.entities.mobs[me.slot].gear.at(.Mainhand) else { return false }
+    if sample.item != stack.item || !game.rules.on(.MobGriefing) { return false }
+    let potion = gamedata.component.POTION_CONTENTS
+    if sample.components.get_view(potion) != stack.components.get_view(potion) { return false }
+    if game.entities.mobs[me.slot].pouch.is_empty() { return true }
+    let carried = game.entities.mobs[me.slot].pouch[0]
+    items.can_stack(carried, stack) && carried.count < carried.max_stack()
+}
+
+// Its mind.
+
+/// A tick of making up its mind: it begins things in this order, and then goes on with them.
+pub fn Game.live_as_allay(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    let allay = game.entities.mobs[me.slot].allay
+    game.entities.mobs[me.slot].allay.note_left = std.u32.saturating_sub(allay.note_left, 1)
+    game.entities.mobs[me.slot].allay.pickup_wait = std.u32.saturating_sub(allay.pickup_wait, 1)
+    if (ticks + id) % NOTICES_EVERY == 0 {
+        let found = game.thing_for_allay(me)
+        game.entities.mobs[me.slot].allay.found = found
+    }
+    if (depth.water > game.entities.list[me.at].wading_depth() || depth.lava > 0.0) && game.entities.random.unit_f32() < 0.8 {
+        game.entities.mobs[me.slot].legs.wants_jump = true
+    }
+    if allay.panics == 0 && game.has_cause_to_panic(me) {
+        game.entities.mobs[me.slot].allay.panics = 100 + game.entities.random.below(21).to_u32()
+        game.entities.mobs[me.slot].allay.errand = .None
+        game.entities.mobs[me.slot].legs.rest()
+    }
+    game.set_out_on_errand(me)
+    game.go_for_thing(me)
+    game.begin_to_give(me)
+    game.stay_with_friend(me)
+    game.glance_about(me)
+    game.while_away(me)
+    game.go_on_panicking(me)
+    game.gaze_on(me)
+    game.go_on_errand(me)
+    game.go_on_giving(me)
+}
+
+/// The nearest thing in sight that it looks for.
+priv fn Game.thing_for_allay(game: Game, me: Me) -> Option<u32> {
+    let eyes = game.eyes_of(me)
+    let place = game.entities.list[me.at].body.position
+    let nearest = SPOTS_WITHIN * SPOTS_WITHIN
+    let found: Option<u32> = .None
+    let around = world.Vec3 { x: SPOTS_WITHIN, y: SPOTS_UP, z: SPOTS_WITHIN }
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if game.entities.list[at].gone || !game.allay_wants(me, item.stack) { continue }
+        let thing = game.entities.list[at].body.position
+        let gap = physics.distance_squared(thing, place)
+        let top = world.Vec3 { y: thing.y + game.entities.list[at].eye_height(), ..thing }
+        if gap >= nearest || !physics.is_clear(game.chunks, eyes, top) { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    found
+}
+
+priv fn Game.has_cause_to_panic(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].harm is .Some((what, at)) && game.age - at <= KNOWS_HARM_FOR
+        && gamedata.damage_tag.PANIC_CAUSES.contains(what)
+}
+
+/// For how long a mob knows what hurt it.
+priv const KNOWS_HARM_FOR: u64 = 40
+
+/// The player who gave it something, if they are near enough.
+priv fn Game.friend_of_allay(game: Game, me: Me) -> Option<u64> {
+    let friend = game.entities.mobs[me.slot].allay.friend?
+    let place = game.entities.list[me.at].body.position
+    game.players.find_index { player =>
+        player.profile.id == friend && player.is_here && player.mode is .Survival | .Creative
+            && physics.distance_squared(player.position, place) < FRIEND_WITHIN * FRIEND_WITHIN
+    }
+}
+
+/// Where it brings things: above its note block, or to its friend.
+priv fn Game.drop_off(mut game: Game, me: Me) -> Option<AllayGoal> {
+    if game.entities.mobs[me.slot].allay.note is .Some((dimension, pos)) {
+        let gap = block_distance(pos, game.entities.list[me.at].body.position.block())
+        let is_there = dimension == game.here && gap <= NOTE_WITHIN && game.block_at(pos) == .Some(gamedata.block.NOTE_BLOCK)
+        if is_there && game.entities.mobs[me.slot].allay.note_left > 0 { return .Some(.Spot(pos.neighbor(.Up))) }
+        game.entities.mobs[me.slot].allay.note = .None
+    }
+    let who = game.friend_of_allay(me)?
+    .Some(.One(game.players[who].entity))
+}
+
+/// The point that it looks at and throws to.
+priv fn Game.point_of(game: Game, mark: AllayGoal) -> Option<world.Vec3> {
+    match mark {
+        .Spot(pos) => .Some(vibrations.middle(pos)),
+        .One(id) => {
+            if game.being(id) is .Some(being) { return .Some(being.eyes) }
+            let at = game.entities.find(id)?
+            .Some(game.entities.list[at].body.position)
+        }
+    }
+}
+
+priv fn Game.block_of_mark(game: Game, mark: AllayGoal) -> Option<world.BlockPos> {
+    match mark {
+        .Spot(pos) => .Some(pos),
+        .One(id) => {
+            if game.being(id) is .Some(being) { return .Some(being.position.block()) }
+            let at = game.entities.find(id)?
+            .Some(game.entities.list[at].body.position.block())
+        }
+    }
+}
+
+priv fn Game.send_allay(mut game: Game, me: Me, to: AllayGoal, pace: f64, near: i32, looks: bool = true) {
+    game.entities.mobs[me.slot].allay.errand = .Some(AllayTrip { to, pace, near })
+    if looks { game.entities.mobs[me.slot].allay.gaze = .Some(to) }
+}
+
+priv fn Game.is_at_mark(game: Game, me: Me, errand: AllayTrip, pos: world.BlockPos) -> bool {
+    let feet = game.entities.list[me.at].body.position.block()
+    (pos.x - feet.x).abs() + (pos.y - feet.y).abs() + (pos.z - feet.z).abs() <= errand.near
+}
+
+priv fn Game.set_out_on_errand(mut game: Game, me: Me) {
+    let Allay { errand, bound, walk_wait, .. } = game.entities.mobs[me.slot].allay
+    if bound is .Some(_) { return }
+    let .Some(task) = errand else { return }
+    if walk_wait > 0 {
+        game.entities.mobs[me.slot].allay.walk_wait -= 1
+        return
+    }
+    if game.block_of_mark(task.to) is .Some(pos) && !game.is_at_mark(me, task, pos) && game.fly_to_mark(me, pos, task.pace) {
+        game.entities.mobs[me.slot].allay.bound = .Some(pos)
+        game.entities.mobs[me.slot].allay.trying = 150 + game.entities.random.below(101).to_u32()
+    } else {
+        game.entities.mobs[me.slot].allay.errand = .None
+    }
+}
+
+/// Looks for a way to a place, or at least for a step in that direction.
+priv fn Game.fly_to_mark(mut game: Game, me: Me, pos: world.BlockPos, pace: f64) -> bool {
+    if game.go_to(me, pos, 0, pace) { return true }
+    let way = physics.subtract(middle_of(pos), game.entities.list[me.at].body.position)
+    game.random_place(me, 10, 7, .Some(way)) is .Some(step) && game.go_to(me, step, 0, pace)
+}
+
+priv fn Game.go_on_errand(mut game: Game, me: Me) {
+    let Allay { errand, bound, trying, .. } = game.entities.mobs[me.slot].allay
+    let .Some(last) = bound else { return }
+    game.entities.mobs[me.slot].allay.trying = std.u32.saturating_sub(trying, 1)
+    if trying > 0 && errand is .Some(task) && !game.entities.mobs[me.slot].legs.has_arrived() {
+        if game.block_of_mark(task.to) is .Some(pos) && !game.is_at_mark(me, task, pos) {
+            let moved = block_distance(pos, last)
+            if moved * moved > 4.0 && game.fly_to_mark(me, pos, task.pace) { game.entities.mobs[me.slot].allay.bound = .Some(pos) }
+            return
+        }
+    }
+    // Without a path, it got stuck.
+    if game.entities.mobs[me.slot].legs.path is .None { game.entities.mobs[me.slot].allay.walk_wait = game.entities.random.below(40).to_u32() }
+    game.entities.mobs[me.slot].legs.rest()
+    game.entities.mobs[me.slot].allay.errand = .None
+    game.entities.mobs[me.slot].allay.bound = .None
+}
+
+priv fn Game.go_for_thing(mut game: Game, me: Me) {
+    let Allay { found, pickup_wait, .. } = game.entities.mobs[me.slot].allay
+    let .Some(id) = found else { return }
+    if pickup_wait > 0 || game.entities.mobs[me.slot].gear.at(.Mainhand) is .None { return }
+    let .Some(at) = game.entities.find(id) else { return }
+    let gap = physics.distance_squared(game.entities.list[at].body.position, game.entities.list[me.at].body.position)
+    if gap < SPOTS_WITHIN * SPOTS_WITHIN { game.send_allay(me, .One(id), FETCHES_AT, 0) }
+}
+
+priv fn Game.begin_to_give(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].allay.gives > 0 || game.entities.mobs[me.slot].pouch.is_empty() { return }
+    let .Some(to) = game.drop_off(me) else { return }
+    game.entities.mobs[me.slot].allay.gives = GIVES_FOR
+    game.send_allay(me, to, DELIVERS_AT, 3)
+}
+
+/// Throws one thing in each tick while it is near enough.
+priv fn Game.go_on_giving(mut game: Game, me: Me) {
+    let gives = game.entities.mobs[me.slot].allay.gives
+    if gives == 0 { return }
+    let target = if game.entities.mobs[me.slot].pouch.is_empty() { Option<AllayGoal>.None } else { game.drop_off(me) }
+    let .Some(to) = target else {
+        game.entities.mobs[me.slot].allay.gives = 0
+        return
+    }
+    game.entities.mobs[me.slot].allay.gives = gives - 1
+    let .Some(point) = game.point_of(to) else { return }
+    if physics.distance_squared(point, game.eyes_of(me)) >= THROWS_FROM * THROWS_FROM { return }
+    game.entities.mobs[me.slot].allay.pickup_wait = PICKUP_PAUSE
+    let stack = items.ItemStack { count: 1, ..game.entities.mobs[me.slot].pouch[0].clone() }
+    let _ = game.entities.mobs[me.slot].take_from_pouch(stack.item, 1)
+    game.throw_from_mob(me, stack.clone(), world.Vec3 { y: point.y + 1.0, ..point }, TOSS, 0.2)
+    if game.friend_of_allay(me) is .Some(who) {
+        game.note_block(who, .AllayDropItemOnBlock, point.block().neighbor(.Down), .Some(stack))
+    }
+    if game.age % 7 == 0 && game.entities.random.unit() < 0.9 {
+        let pitch = TOSS_PITCHES[game.entities.random.below(TOSS_PITCHES.len)]
+        let Entity { id, body, .. } = game.entities.list[me.at]
+        game.play_sound_from(id, protocol.Sound { sound: gamedata.sound.ENTITY_ALLAY_ITEM_THROWN, source: .Neutral, at: body.position, pitch })
+    }
+}
+
+priv fn Game.stay_with_friend(mut game: Game, me: Me) {
+    let .Some(to) = game.drop_off(me) else { return }
+    if game.entities.mobs[me.slot].allay.found is .Some(_) { return }
+    let .Some(point) = game.point_of(to) else { return }
+    if physics.distance_squared(point, game.entities.list[me.at].body.position) < LEAVES_FRIEND * LEAVES_FRIEND { return }
+    game.send_allay(me, to, DELIVERS_AT, 4)
+}
+
+/// Now and then it looks at whoever is nearest.
+priv fn Game.glance_about(mut game: Game, me: Me) {
+    let Allay { gaze, glance_wait, .. } = game.entities.mobs[me.slot].allay
+    if gaze is .Some(_) { return }
+    let .Some(id) = game.nearest_to_allay(me) else { return }
+    if glance_wait == 0 {
+        game.entities.mobs[me.slot].allay.glance_wait = 29 + game.entities.random.below(31).to_u32()
+        return
+    }
+    game.entities.mobs[me.slot].allay.glance_wait = glance_wait - 1
+    if glance_wait == 1 { game.entities.mobs[me.slot].allay.gaze = .Some(.One(id)) }
+}
+
+priv fn Game.nearest_to_allay(game: Game, me: Me) -> Option<u32> {
+    let place = game.entities.list[me.at].body.position
+    let ids: Vec<u32> = [player.entity for player in game.players if player.is_here && !(player.mode is .Spectator)]
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: GLANCES_AT, y: GLANCES_AT, z: GLANCES_AT })
+    for at in game.entities.touching(around) {
+        if at != me.at && game.entities.list[at].what is .Mob(_) { ids.push(game.entities.list[at].id) }
+    }
+    let nearest = GLANCES_AT * GLANCES_AT
+    let found: Option<u32> = .None
+    for id in ids {
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, place)
+        if gap > nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+priv fn Game.gaze_on(mut game: Game, me: Me) {
+    let Allay { gaze, gaze_left, .. } = game.entities.mobs[me.slot].allay
+    let .Some(mark) = gaze else { return }
+    if gaze_left == 0 {
+        gaze_left = 46 + game.entities.random.below(46).to_u32()
+    }
+    game.entities.mobs[me.slot].allay.gaze_left = gaze_left - 1
+    let point: Option<world.Vec3> = if gaze_left > 1 { game.point_of(mark) } else { .None }
+    if point is .Some(there) {
+        game.entities.mobs[me.slot].legs.look_at(there)
+        return
+    }
+    game.entities.mobs[me.slot].allay.gaze = .None
+    game.entities.mobs[me.slot].allay.gaze_left = 0
+}
+
+/// With nothing else to do it flies about, goes to what it looks at, or does nothing for a while.
+priv fn Game.while_away(mut game: Game, me: Me) {
+    let Allay { idles, errand, gaze, .. } = game.entities.mobs[me.slot].allay
+    if idles > 0 {
+        game.entities.mobs[me.slot].allay.idles = idles - 1
+        return
+    }
+    if errand is .None {
+        let roll = game.entities.random.below(5)
+        // Without anything to look at, that choice falls to the others.
+        if roll >= 2 && roll < 4 && gaze is .None { roll = if game.entities.random.below(3) < 2 { 0 } else { 4 } }
+        if roll < 2 {
+            if game.place_in_sky(me, 10, 7) is .Some(pos) { game.send_allay(me, .Spot(pos), 1.0, 0, false) }
+            return
+        }
+        if roll < 4 && gaze is .Some(mark) {
+            game.send_allay(me, mark, 1.0, 3)
+            return
+        }
+    }
+    game.entities.mobs[me.slot].allay.idles = 30 + game.entities.random.below(31).to_u32()
+}
+
+priv fn Game.go_on_panicking(mut game: Game, me: Me) {
+    let panics = game.entities.mobs[me.slot].allay.panics
+    if panics == 0 { return }
+    game.entities.mobs[me.slot].allay.panics = panics - 1
+    if !game.entities.mobs[me.slot].legs.has_arrived() { return }
+    let water = if game.entities.mobs[me.slot].life.burning > 0 { game.water_near(me) } else { Option<world.BlockPos>.None }
+    let refuge = if water is .Some(_) { water } else { game.random_place(me, 5, 4) }
+    if refuge is .Some(pos) { game.send_allay(me, .Spot(pos), PANICS_AT, 0, false) }
+}
