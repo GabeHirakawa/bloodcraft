@@ -1,8 +1,7 @@
 /// Running functions: `/function`, `/return`, `/reload` and the tags `minecraft:load` and `minecraft:tick`.
 ///
 /// Functions call each other as often as they like, so their calls wait in `Runs.calls` rather than on
-/// the stack of this program. Only `/execute if function` has to know the answer at once and runs its
-/// functions in place.
+/// the stack of this program. The end of a line behind `/execute if function` waits there too.
 namespace bloodcraft
 
 /// The functions that are there, and those that run right now.
@@ -24,10 +23,6 @@ pub struct Runs {
     pub halted: bool
     /// While functions run that vanilla runs before the time of the world moves on.
     pub is_early: bool
-    /// How many `/execute if function` are inside each other.
-    depth: u64
-    /// What the functions of the last `/execute if function` returned, if they did.
-    answer: Option<CommandEnd>
     /// Set by a command whose result comes later, from the functions that it called.
     pub comes_later: bool
     /// Commands that wait for a worker, see `Game.pause`. Every one has a ticket of its own.
@@ -56,6 +51,19 @@ pub struct Call {
     /// The call that returns what this one does, or that adds it up.
     above: Option<u64>
     sum: Option<Sum>
+    pub condition: Option<Condition>
+}
+
+/// Stands for a line that goes on behind `/execute if function` once the functions ran for everyone before it.
+pub struct Condition {
+    /// Whether the functions have to return anything but 0, or the opposite.
+    wants: bool
+    /// What to run for each, as the first of them.
+    pub functions: Vec<Call>
+    /// Those to ask for, the next one last, and those for whom the line goes on.
+    pub left: Vec<Source>
+    pub passed: Vec<Source>
+    rest: Vec<command.Stage>
 }
 
 /// Stands for several functions that were called with a tag.
@@ -65,18 +73,17 @@ priv struct Sum {
     /// Whether this is for `/execute if function`.
     asked: bool
     total: Option<CommandEnd>
+    /// Whether one gave up without an answer, see `Game.lose_answer`.
+    lost: bool
 }
 
 /// The functions that one command called, and what adds up their results.
 pub struct Batch { pub sum: Option<Call>, pub calls: Vec<Call> }
 
-/// How many `/execute if function` may be inside each other, each of which takes some of the stack.
-priv const DEEPEST: u64 = 32
-
 pub fn Runs.new() -> Runs {
     Runs {
-        library: Library.new(), loads: 0, created: [], is_new: false, calls: [], waiting: [], ran: 0, halted: false, is_early: false, depth: 0
-        answer: .None, comes_later: false, paused: [], tickets: 0, pausing: .None, rest: .None
+        library: Library.new(), loads: 0, created: [], is_new: false, calls: [], waiting: [], ran: 0, halted: false, is_early: false
+        comes_later: false, paused: [], tickets: 0, pausing: .None, rest: .None
     }
 }
 
@@ -138,7 +145,7 @@ pub fn Game.run_alone(mut game: Game, places: [u64], caller: Source) {
     let calls = [game.call_of(place, source) for place in places]
     game.runs.waiting.push(Batch { sum: .None, calls })
     game.start_waiting()
-    game.go_on(0)
+    game.go_on()
     // Commands turn to the dimension that they act on.
     game.enter(back)
 }
@@ -150,14 +157,16 @@ pub fn Game.start_running(mut game: Game) {
     game.runs.halted = false
 }
 
+/// For whom the commands of a function run. What they say is for nobody, and nothing waits for their results.
+priv fn inside(caller: Source) -> Source {
+    Source { level: std.num.max(caller.level, FUNCTION_LEVEL), store: .None, frame: .None, returns: false, silent: true, ..caller }
+}
+
 priv fn Game.call_of(game: Game, place: u64, caller: Source) -> Call {
-    // What its commands say is for nobody, and nothing waits for their results.
-    let source = Source {
-        level: std.num.max(caller.level, FUNCTION_LEVEL), store: .None, frame: .None, returns: false, silent: true, ..caller
-    }
     Call {
-        script: .Some(place), lines: [], name: game.runs.library.scripts[place].name.clone(), next: 0, source, caller
-        ended: false, answered: false, above: .None, sum: .None
+        script: .Some(place), lines: [], name: game.runs.library.scripts[place].name.clone(), next: 0
+        source: inside(caller), caller
+        ended: false, answered: false, above: .None, sum: .None, condition: .None
     }
 }
 
@@ -219,7 +228,7 @@ pub fn Game.command_function(mut game: Game, source: Source, stage: command.Stag
         sum = .Some(Call {
             script: .None, lines: [], name: "", next: 0, source, caller: source, ended: false, answered: false
             above: if source.returns { source.frame } else { .None }
-            sum: .Some(Sum { first: false, asked: false, total: .None })
+            sum: .Some(Sum { first: false, asked: false, total: .None, lost: false }), condition: .None
         })
         for call in mut calls { call.caller.store = .None }
     } else if source.returns {
@@ -280,19 +289,24 @@ pub fn Game.start_waiting(mut game: Game) {
     }
 }
 
-/// Runs calls until only the first `base` are left, or until one has to wait.
-pub fn Game.go_on(mut game: Game, base: u64) {
+/// Runs calls until none is left, or until one has to wait.
+pub fn Game.go_on(mut game: Game) {
     let most = game.rules.number(.MaxCommandSequenceLength).to_u64()
     if game.set_aside() { return }
-    while game.runs.calls.len() > base {
+    while !game.runs.calls.is_empty() {
         if game.runs.halted {
-            game.runs.calls.truncate(base)
+            game.runs.calls.clear()
             return
         }
         let at = game.runs.calls.len() - 1
+        if game.runs.calls[at].condition is .Some(_) && game.runs.ran < most {
+            game.ask_next(at)
+            if game.set_aside() { return }
+            continue
+        }
         let call = game.runs.calls[at]
         let count = if call.script is .Some(place) { game.runs.library.scripts[place].script.lines.len() } else { call.lines.len() }
-        if call.ended || call.next >= count || game.is_settled(call.above) {
+        if call.condition is .None && (call.ended || call.next >= count || game.is_settled(call.above)) {
             game.finish_call(at)
             continue
         }
@@ -311,37 +325,33 @@ pub fn Game.go_on(mut game: Game, base: u64) {
             if game.set_aside() { return }
             continue
         }
-        // A line that asks another function may come up again before it is done, so it stays where it is.
-        if asks_function(game.runs.library.scripts[place].script.lines[line]) {
-            let stages = game.runs.library.scripts[place].script.lines[line].clone()
-            game.run_stages(stages, source)
-        } else {
-            let stages = std.mem.replace(mut game.runs.library.scripts[place].script.lines[line], [])
-            game.run_stages(stages, source)
-            game.runs.library.scripts[place].script.lines[line] = stages
-        }
+        let stages = std.mem.replace(mut game.runs.library.scripts[place].script.lines[line], [])
+        game.run_stages(stages, source)
+        game.runs.library.scripts[place].script.lines[line] = stages
         if game.set_aside() { return }
     }
 }
 
-/// Whether an `/execute if function` runs the functions right now.
-pub fn Runs.is_asked(runs: Runs) -> bool { runs.depth > 0 }
-
 /// Makes a call independent of the library.
 pub fn Call.keep_lines(mut call: Call, library: Library) {
+    if call.condition.take() is .Some(condition) {
+        for function in mut condition.functions { function.keep_lines(library) }
+        call.condition = .Some(condition)
+    }
     let .Some(place) = call.script.take() else { return }
     call.lines = library.scripts[place].script.lines.clone()
 }
 
-priv fn asks_function(stages: [command.Stage]) -> bool {
-    stages.any({ stage => stage.words[0] == "execute" && stage.words.len() > 2 && stage.words[2] == "function" })
-}
-
-/// Whether one of several functions returned something already, and only the first counts.
+/// Whether nobody waits any more for what a call returns: one of several functions returned something already and
+/// only the first counts, or the function that wanted to return it has an answer from another source.
 priv fn Game.is_settled(game: Game, above: Option<u64>) -> bool {
-    let .Some(at) = above else { return false }
-    let .Some(sum) = game.runs.calls[at].sum else { return false }
-    sum.first && sum.total is .Some(_)
+    let next = above
+    while next is .Some(at) {
+        let .Some(sum) = game.runs.calls[at].sum else { return game.runs.calls[at].answered }
+        if sum.first { return sum.total is .Some(_) || sum.lost }
+        next = game.runs.calls[at].above
+    }
+    false
 }
 
 /// Counts commands towards the limit.
@@ -354,7 +364,7 @@ pub fn Game.end_function(mut game: Game, source: Source) {
 
 priv fn Game.finish_call(mut game: Game, at: u64) {
     if game.runs.calls[at].sum is .Some(sum) {
-        if sum.asked { game.runs.answer = sum.total } else if sum.total is .Some(end) { game.hand_up(at, end) }
+        if sum.asked { if !sum.lost { game.take_answer(at, sum.total) } } else if sum.total is .Some(end) { game.hand_up(at, end) }
     } else if game.runs.calls[at].ended && !game.runs.calls[at].answered {
         // It wanted to return what a command comes to that never ran.
         game.hand_up(at, CommandEnd { done: false, result: 0 })
@@ -388,31 +398,77 @@ pub fn Game.hand_up(mut game: Game, at: u64, end: CommandEnd) {
     }
 }
 
-/// Whether the functions of an `/execute if function` return anything but 0.
-pub fn Game.asks_functions(mut game: Game, source: Source, stage: command.Stage) -> bool fails { Refusal } {
+/// Whether a stage asks functions.
+pub fn asks_functions(stage: command.Stage) -> bool {
+    stage.words[0] == "execute" && stage.words.len() > 2 && stage.words[2] == "function"
+}
+
+/// Gets ready to ask functions for each source whether the rest of a line runs. As in vanilla, no mistake is
+/// reported, the line ends if there is no function, and only those before one that needs arguments are asked.
+pub fn Game.ask_functions(mut game: Game, stage: command.Stage, sources: [Source], rest: [command.Stage]) {
+    if sources.is_empty() { return }
     let places = game.functions_named(stage) catch { Refusal { .. } => [] }
-    // Vanilla says nothing about any mistake here.
-    if places.is_empty() || game.runs.depth >= DEEPEST { fail Refusal.silent() }
-    let calls: Vec<Call> = []
-    for place in places {
-        let call = game.call_of(place, Source { store: .None, frame: .None, returns: false, silent: true, ..source })
-        game.fill_in(mut call, nbt.Compound.new()) catch { Refusal { .. } => fail Refusal.silent() }
-        calls.push(call)
+    if places.is_empty() {
+        if sources[0].returns && sources[0].frame is .Some(at) { game.lose_answer(at) }
+        return
     }
+    let functions: Vec<Call> = []
+    for place in places {
+        let call = game.call_of(place, sources[0])
+        if (try game.fill_in(mut call, nbt.Compound.new())) is .Err(_) { break }
+        functions.push(call)
+    }
+    let left = sources.to_vec()
+    left.reverse()
+    let condition = Condition { wants: stage.said("if"), functions, left, passed: [], rest: rest.to_vec() }
+    game.runs.calls.push(Call {
+        script: .None, lines: [], name: "", next: 0, source: sources[0], caller: sources[0], ended: false, answered: false
+        above: .None, sum: .None, condition: .Some(condition)
+    })
+}
+
+/// Marks a function as over that wanted to return what a line comes to whose condition names no function. In vanilla
+/// nobody ever hears of its result then, not even that it failed: nothing is stored, and a condition that asked it
+/// neither holds nor fails.
+priv fn Game.lose_answer(mut game: Game, at: u64) {
+    let i = at
+    while game.runs.calls[i].sum is .None {
+        game.runs.calls[i].answered = true
+        let .Some(above) = game.runs.calls[i].above else { return }
+        i = above
+    }
+    if game.runs.calls[i].sum is .Some(sum) && sum.first { game.runs.calls[i].sum = .Some(Sum { lost: true, ..sum }) }
+}
+
+/// Runs the functions of the condition at the top for the next source, or after the last one the rest of its line.
+priv fn Game.ask_next(mut game: Game, at: u64) {
+    let .Some(condition) = game.runs.calls[at].condition.take() else { return }
+    let .Ok(source) = (try condition.left.pop()) else {
+        let _ = try game.runs.calls.pop()
+        game.run_rest(condition.rest, condition.passed, true)
+        return
+    }
+    let asker = Source { store: .None, frame: .None, returns: false, ..source }
+    let calls = [Call { source: inside(asker), caller: Source { silent: true, ..asker }, ..function.clone() }
+        for function in condition.functions]
+    game.runs.calls[at].condition = .Some(condition)
+    // Functions that ask themselves would go on for ever.
+    game.count_commands(1)
     let sum = Call {
         script: .None, lines: [], name: "", next: 0, source, caller: source, ended: false, answered: false, above: .None
-        sum: .Some(Sum { first: true, asked: true, total: .None })
+        sum: .Some(Sum { first: true, asked: true, total: .None, lost: false }), condition: .None
     }
-    let base = game.runs.calls.len()
     game.runs.waiting.push(Batch { sum: .Some(sum), calls })
     game.start_waiting()
-    game.runs.answer = .None
-    game.runs.depth += 1
-    game.go_on(base)
-    game.runs.depth -= 1
-    let answer = game.runs.answer.take()
-    if game.runs.halted { fail Refusal.silent() }
-    answer is .Some(end) && end.done && end.result != 0
+}
+
+/// Lets the source of the call at `at` go on if its functions returned what the condition below wants.
+priv fn Game.take_answer(mut game: Game, at: u64, answer: Option<CommandEnd>) {
+    let source = game.runs.calls[at].source
+    let holds = answer is .Some(end) && end.done && end.result != 0
+    let .Some(condition) = game.runs.calls[at - 1].condition.take() else { return }
+    if holds == condition.wants { condition.passed.push(source) }
+    game.runs.calls[at - 1].condition = .Some(condition)
 }
 
 /// What clients complete, with a `#` before tags.
