@@ -1,0 +1,116 @@
+/// Maps in chests, with made-up answers of the worker that looks for the structures.
+namespace bloodcraft
+
+priv const SHIPWRECK: str = "minecraft:chests/shipwreck_map"
+priv const TREASURE_SPOT: world.BlockPos = world.BlockPos { x: 905, y: 0, z: -295 }
+
+/// A game in a world with structures, and a chest with the loot table of a shipwreck.
+priv fn shipwreck() -> Game {
+    let game = beside(gamedata.state.CHEST)
+    game.structures.names.push("minecraft:buried_treasure")
+    game.structures.tags.insert("minecraft:on_treasure_maps", ["minecraft:buried_treasure"])
+    let chest = saved_block("minecraft:chest", [])
+    chest.insert("LootTable", .String(SHIPWRECK))
+    load(mut game, [.Compound(chest)])
+    game
+}
+
+/// One tick, but without the work of the workers.
+priv fn plays(mut game: Game, move messages: Vec<ToGame>) { game.tick(move messages, game.age * 50) }
+
+/// The searches that went to the workers since the last time.
+priv fn hunts(mut game: Game) -> Vec<MapHunt> {
+    let found: Vec<MapHunt> = []
+    for order in move std.mem.replace(mut game.work, []) { if move order.job is .DrawMaps { hunt } { found.push(move hunt) } }
+    found
+}
+
+priv fn answers_hunt(mut game: Game, hunt: MapHunt, place: Option<world.BlockPos>) {
+    let answer = MapsFound { ticket: hunt.ticket, found: [.None], claimed: [] }
+    if place is .Some(spot) {
+        answer.found = [.Some(FoundMap { place: spot, chart: maps.Chart.around(spot.x, spot.z, 1, OVERWORLD) })]
+        answer.claimed.push(terrain.StructureId { name: "minecraft:buried_treasure", chunk: spot.chunk() })
+    }
+    game.install_chunk(ChunkAnswer { dimension: .Overworld, result: .MapsDrawn { answer } })
+}
+
+priv fn treasure_map_in(slots: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    for slot in slots { if slot is .Some(stack) && stack.item == gamedata.item.BURIED_TREASURE_MAP { return .Some(stack.clone()) } }
+    .None
+}
+
+test "a chest opens once its map leads somewhere" {
+    let game = shipwreck()
+    plays(mut game, [uses(2, TARGET)])
+    assert game.players[0].window.number == 0
+    let asked = hunts(mut game)
+    assert asked.len() == 1 && asked[0].origin == TARGET && asked[0].wishes[0].names == ["minecraft:buried_treasure"]
+    assert asked[0].wishes[0].zoom == 1 && !asked[0].wishes[0].skips_known
+    // Another player wants to see it too, but one search will do.
+    plays(mut game, [uses(3, TARGET)])
+    assert hunts(mut game).is_empty() && game.players[1].window.number == 0
+
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    for i in 0..2 { assert game.players[i].window.source == .Block(TARGET) }
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    assert !storage.rest.contains("LootTable")
+    let .Some(map) = treasure_map_in(storage.slots) else { assert false; return }
+    assert map_number(map) == .Some(0) && game.atlas.count == 1
+    let .Some(.MapMarks(marks)) = map.components.get_view(gamedata.component.MAP_DECORATIONS) else { assert false; return }
+    assert marks.len() == 1 && marks[0].key == "+" && marks[0].x == 905.0 && marks[0].z == -295.0 && marks[0].turn == 180.0
+    assert gamedata.registry.MAP_DECORATION_TYPE.entry_name(marks[0].kind) == "minecraft:red_x"
+}
+
+test "a map that leads nowhere is not in the chest" {
+    let game = shipwreck()
+    plays(mut game, [uses(2, TARGET)])
+    answers_hunt(mut game, hunts(mut game)[0], .None)
+    assert game.players[0].window.source == .Block(TARGET)
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    assert treasure_map_in(storage.slots) is .None && storage.slots.any({ slot => slot is .Some(_) })
+
+    // Without Mojang's files there are no structures, and nobody has to wait.
+    let plain = shipwreck()
+    plain.structures = StructureNames {}
+    plays(mut plain, [uses(2, TARGET)])
+    assert plain.players[0].window.source == .Block(TARGET) && hunts(mut plain).is_empty()
+}
+
+test "a chest that breaks too early drops its items with the map" {
+    let game = shipwreck()
+    plays(mut game, [uses(2, TARGET)])
+    let asked = hunts(mut game)
+    let _ = game.change_block(TARGET, world.AIR)
+    assert lying(game).is_empty()
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    assert lying(game).any({ drop => drop == (gamedata.item.BURIED_TREASURE_MAP, 1u8) }) && lying(game).len() > 1
+    assert game.players[0].window.number == 0
+
+    // Nor does it have to be opened first.
+    let other = shipwreck()
+    let _ = other.change_block(TARGET, world.AIR)
+    answers_hunt(mut other, hunts(mut other)[0], .Some(TREASURE_SPOT))
+    assert !lying(other).is_empty()
+}
+
+test "maps are looked for one after the other, and remember what others found" {
+    let game = shipwreck()
+    let saved = nbt.Compound.new()
+    saved.push("id", .String("minecraft:chest_minecart"))
+    saved.push("Pos", .List([.Double(2.5), .Double(-60.0), .Double(2.5)]))
+    saved.push("LootTable", .String(SHIPWRECK))
+    let cart = game.wake_entity(saved) ?? 0
+    game.open_cargo(0, game.entities.find(cart) ?? 0)
+    plays(mut game, [uses(2, TARGET)])
+    let first = hunts(mut game)
+    assert first.len() == 1 && first[0].known.is_empty()
+    answers_hunt(mut game, first[0], .Some(TREASURE_SPOT))
+    assert game.players[0].window.source == .Vehicle(cart)
+    let second = hunts(mut game)
+    assert second.len() == 1 && second[0].known.len() == 1
+    // An answer that nobody waits for changes nothing.
+    answers_hunt(mut game, first[0], .Some(TREASURE_SPOT))
+    assert game.atlas.count == 1
+    let known = load_known(save_known(game.treasures.known))
+    assert known.len() == 1 && known.contains(terrain.StructureId { name: "minecraft:buried_treasure", chunk: TREASURE_SPOT.chunk() })
+}

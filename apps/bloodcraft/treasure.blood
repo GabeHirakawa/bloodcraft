@@ -1,0 +1,228 @@
+/// The maps in chests that lead to buried treasure, camps, temples and more. Finding a structure can take seconds,
+/// so a worker does it. Meanwhile the chest keeps its loot table and looks empty, and the window of whoever opened
+/// it waits.
+namespace bloodcraft
+
+/// How far away a structure may be, each step as long as structures of its kind are apart.
+priv const TREASURE_STEPS: i32 = 50
+
+/// One map that a worker makes.
+pub struct MapWish {
+    /// The structures that it may lead to.
+    names: Vec<str>
+    zoom: u8
+    skips_known: bool
+}
+
+pub struct MapHunt {
+    ticket: u64
+    origin: world.BlockPos
+    wishes: Vec<MapWish>
+    /// Where maps lead already.
+    known: Set<terrain.StructureId>
+}
+
+pub struct MapsFound {
+    ticket: u64
+    /// By wish. `.None` where no structure is near enough.
+    found: Vec<Option<FoundMap>>
+    /// What counts as known from now on.
+    claimed: Vec<terrain.StructureId>
+}
+
+pub struct FoundMap { place: world.BlockPos, chart: maps.Chart }
+
+/// Where the items go once the maps are there.
+@derive(Copy, Eq)
+pub enum DigPlace {
+    Block { pos: world.BlockPos }
+    /// By its entity id.
+    Vehicle { id: u32 }
+    /// What held them is gone, so they fall there.
+    Air { corner: world.Vec3 }
+}
+
+priv struct Dig {
+    ticket: u64
+    dimension: world.Dimension
+    place: DigPlace
+    origin: world.BlockPos
+    roll: Roll
+    /// Players who wait to look inside.
+    watchers: Vec<ConnectionId>
+}
+
+pub struct Treasures {
+    /// Structures that a map leads to, or whose own chests had maps. Others look for the next ones.
+    known: Set<terrain.StructureId>
+    /// Only the first is with a worker, because the next one has to know what it found.
+    digs: Vec<Dig> = []
+    last_ticket: u64 = 0
+}
+
+pub fn Treasures.new(move known: Set<terrain.StructureId>) -> Treasures { Treasures { known } }
+
+pub fn load_known(saved: nbt.Compound) -> Set<terrain.StructureId> {
+    let known: Set<terrain.StructureId> = []
+    if saved.get_view("structures") is .Some(.List(entries)) {
+        for entry in entries {
+            let .Compound(each) = entry else { continue }
+            let (.Some(name), .Some(x), .Some(z)) = (each.get_str_view("name"), each.get_i64("x"), each.get_i64("z")) else { continue }
+            known.insert(terrain.StructureId { name: name.to_owned(), chunk: world.ChunkPos { x: chunk_part(x), z: chunk_part(z) } })
+        }
+    }
+    known
+}
+
+/// No chunk is farther away than this, whatever a file says.
+priv fn chunk_part(saved: i64) -> i32 { std.num.clamp(saved, -2_000_000, 2_000_000).to_i32() }
+
+pub fn save_known(known: Set<terrain.StructureId>) -> nbt.Compound {
+    let entries: Vec<nbt.Tag> = []
+    for id in known.items() {
+        let entry = nbt.Compound.new()
+        entry.push("name", .String(id.name.clone()))
+        entry.push("x", .Int(id.chunk.x))
+        entry.push("z", .Int(id.chunk.z))
+        entries.push(.Compound(entry))
+    }
+    let saved = nbt.Compound.new()
+    saved.push("structures", .List(entries))
+    saved
+}
+
+/// Finds and draws the maps. Runs on a worker.
+pub fn ChunkSource.draw_maps(source: ChunkSource, dimension: world.Dimension, mut maker: ChunkMaker, hunt: MapHunt) -> MapsFound {
+    let nth = dimension.index()
+    let done = MapsFound { ticket: hunt.ticket, found: [], claimed: [] }
+    let .Some(generator) = source.generators[nth] else { return done }
+    let scratch = maker.scratches[nth].take() ?? generator.new_scratch()
+    let known = hunt.known.clone()
+    let nothing: Set<terrain.StructureId> = []
+    for wish in hunt.wishes {
+        // Nobody needs a map to where they are.
+        if wish.skips_known && generator.structure_around(mut scratch, wish.names, hunt.origin) is .Some(home) {
+            if known.insert(home.clone()) { done.claimed.push(home) }
+        }
+        let skipped = if wish.skips_known { known.clone() } else { nothing.clone() }
+        let .Some(found) = generator.locate_structure(mut scratch, wish.names, hunt.origin, TREASURE_STEPS, skipped) else {
+            done.found.push(.None)
+            continue
+        }
+        if wish.skips_known && known.insert(found.id.clone()) { done.claimed.push(found.id.clone()) }
+        let place = found.position
+        let chart = maps.Chart.around(place.x, place.z, std.num.min(wish.zoom, maps.LARGEST), dimension.name())
+        chart.shows_all = true
+        let survey = terrain.BiomeSurvey.new()
+        let height = generator.sea_level()
+        chart.sketch { x, z =>
+            let biome = generator.biome_of_block(mut scratch, mut survey, world.BlockPos { x, y: height, z })
+            gamedata.biome_tag.WATER_ON_MAP_OUTLINES.contains(biome.id)
+        }
+        done.found.push(.Some(FoundMap { place, chart }))
+    }
+    maker.scratches[nth] = .Some(scratch)
+    done
+}
+
+/// Whether the items for this place wait for their maps.
+pub fn Game.is_digging(game: Game, place: DigPlace) -> bool {
+    game.treasures.digs.any({ dig => dig.place == place && dig.dimension == game.here })
+}
+
+/// Whether a player has to wait before looking into this place. Its window opens once the maps are there.
+pub fn Game.waits_for_maps(mut game: Game, who: u64, place: DigPlace) -> bool {
+    let here = game.here
+    let .Some(at) = game.treasures.digs.find_index({ dig => dig.place == place && dig.dimension == here }) else { return false }
+    let connection = game.players[who].connection
+    if !game.treasures.digs[at].watchers.contains(connection) { game.treasures.digs[at].watchers.push(connection) }
+    true
+}
+
+/// The items for this place fall to the ground once they are complete, because what should hold them is gone.
+pub fn Game.dig_in_air(mut game: Game, place: DigPlace, corner: world.Vec3) {
+    let here = game.here
+    let .Some(at) = game.treasures.digs.find_index({ dig => dig.place == place && dig.dimension == here }) else { return }
+    game.treasures.digs[at].place = .Air { corner }
+}
+
+/// Keeps what a loot table gave until its maps are there. `origin` is where they are looked for from.
+pub fn Game.dig(mut game: Game, place: DigPlace, origin: world.BlockPos, move roll: Roll) {
+    game.treasures.last_ticket += 1
+    game.treasures.digs.push(Dig {
+        ticket: game.treasures.last_ticket, dimension: game.here, place, origin, roll, watchers: []
+    })
+    if game.treasures.digs.len() == 1 { game.search_for_first() }
+}
+
+priv fn Game.search_for_first(mut game: Game) {
+    if game.treasures.digs.is_empty() { return }
+    let dig = game.treasures.digs[0]
+    let wishes = [
+        MapWish { names: game.structures.under(map.target.structures), zoom: map.target.zoom, skips_known: map.target.skip_known_chunks }
+        for map in dig.roll.maps
+    ]
+    let hunt = MapHunt { ticket: dig.ticket, origin: dig.origin, wishes, known: game.treasures.known.clone() }
+    game.work.push(ChunkOrder { dimension: dig.dimension, job: .DrawMaps { hunt } })
+}
+
+/// Puts the items with their maps where they belong.
+pub fn Game.finish_dig(mut game: Game, move answer: MapsFound) {
+    if game.treasures.digs.is_empty() || game.treasures.digs[0].ticket != answer.ticket { return }
+    let .Ok(Dig { dimension, place, roll, watchers, .. }) = (try game.treasures.digs.remove(0)) else { return }
+    game.enter(dimension)
+    match place {
+        .Block(pos) => {
+            // It may be gone from memory by now. Then whoever opens it next gets other items.
+            if game.has_loot_table(pos) {
+                game.write_maps(mut roll, answer)
+                game.fill_block(pos, roll)
+                game.slots_changed(pos)
+                for who in watchers {
+                    let .Some(i) = game.find(who) else { continue }
+                    if game.may_look(i) && game.is_near(i, pos) { let _ = game.open_container(i, pos) }
+                }
+            }
+        }
+        .Vehicle(id) => {
+            if game.entities.find(id) is .Some(at) && game.entities.list[at].rest.contains("LootTable") {
+                game.write_maps(mut roll, answer)
+                game.fill_cargo(at, roll)
+                for who in watchers {
+                    let .Some(i) = game.find(who) else { continue }
+                    if game.may_look(i) && game.is_cargo_near(i, id) { game.open_cargo(i, at) }
+                }
+            }
+        }
+        .Air(corner) => {
+            game.write_maps(mut roll, answer)
+            for stack in move roll.stacks { game.spill_over(corner, stack) }
+        }
+    }
+    game.search_for_first()
+}
+
+/// Whether a player who asked for a window still wants it.
+priv fn Game.may_look(game: Game, who: u64) -> bool {
+    let player = game.players[who]
+    player.is_here && !player.leaving && !player.vitals.life.is_dead() && player.window.source is .Player
+}
+
+/// Gives the maps their numbers and marks, and takes out those that lead nowhere if the loot table says so.
+pub fn Game.write_maps(mut game: Game, mut roll: Roll, answer: MapsFound) {
+    for id in answer.claimed { game.treasures.known.insert(id.clone()) }
+    let useless: Vec<u64> = []
+    for i in 0..roll.maps.len() {
+        let UnfinishedMap { stack, target, is_needed } = roll.maps[i].clone()
+        if i < answer.found.len() && answer.found[i] is .Some(FoundMap { place, chart }) {
+            roll.stacks[stack].components.set(.MapId(game.atlas.add(chart.clone())))
+            roll.stacks[stack].components.set(.MapMarks([items.MapMark {
+                key: "+", kind: target.decoration, x: place.x.to_f64(), z: place.z.to_f64(), turn: 180.0,
+            }]))
+        } else if is_needed {
+            useless.push(stack)
+        }
+    }
+    roll.stacks = [roll.stacks[i].clone() for i in 0..roll.stacks.len() if !useless.contains(i)]
+    roll.maps = []
+}
