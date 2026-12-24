@@ -112,7 +112,8 @@ EOF
     workers=$(echo "$load_cpus" | tr ',' '\n' | wc -l)
     echo "The servers get the processors $server_cpus and the players $load_cpus. Port $port, reachable from this machine only."
 
-    rm -f ../results.json ../results.txt
+    rm -f ../results.json
+    echo "Started. The first numbers come in a few minutes." > ../results.txt
     JAVA_HOME=$folder/java setsid nohup "$python" -m tests.bench "$folder/work" --accept-eula --out "$folder/results.json" \
         --program "$folder/downloads/$PROGRAM" --program-version "$build ($(echo "$commit" | cut -c 1-7))" \
         --rounds "$rounds" --port "$port" --server-cpus "$server_cpus" --load-cpus "$load_cpus" --workers "$workers" \
