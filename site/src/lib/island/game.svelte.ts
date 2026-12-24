@@ -1,7 +1,7 @@
 import { prefersReducedMotion } from 'svelte/motion';
 import { resize } from '#lib/paint.svelte.ts';
 import { Kind, kindOf } from './blocks';
-import rulesUrl from './rules.wasm?url';
+import { asset } from '$app/paths';
 import { tools } from './tools';
 import { View } from './view';
 import { World } from './world';
@@ -69,7 +69,7 @@ export class Game {
 
 	async #open(signal: AbortSignal) {
 		this.#view = new View(this.#canvas);
-		const module = await WebAssembly.compileStreaming(fetch(rulesUrl, { signal }));
+		const module = await WebAssembly.compileStreaming(fetch(asset('rules.wasm'), { signal }));
 		signal.throwIfAborted();
 		this.#world = new World(module, this.#seed);
 		this.#grown = this.#calm ? ALL : 0;

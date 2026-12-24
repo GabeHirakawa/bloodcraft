@@ -6,6 +6,11 @@ export default defineConfig({
 	plugins: [
 		sveltekit({
 			adapter: adapter({ worker: false }),
+			// One file holds the page, its code and its styles, so a visitor never gets half of an update.
+			// Import no pictures or other files in the code, because their addresses get lost this way: use static/.
+			output: { bundleStrategy: 'inline' },
+			// Addresses inside the styles would otherwise be relative to a file that is now part of the page.
+			paths: { relative: false },
 			compilerOptions: {
 				runes: ({ filename }) => (filename.split(/[/\\]/).includes('node_modules') ? undefined : true)
 			},
@@ -23,6 +28,6 @@ export default defineConfig({
 			}
 		})
 	],
-	// Fonts and the picture of the island are better off as files of their own, which browsers keep.
+	// Fonts are better off as files of their own, which browsers keep.
 	build: { assetsInlineLimit: 0 }
 });
