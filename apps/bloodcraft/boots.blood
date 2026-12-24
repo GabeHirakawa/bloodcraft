@@ -1,0 +1,169 @@
+/// What enchanted boots do to the ground, and the ground to them: Soul Speed and Frost Walker.
+namespace bloodcraft
+
+/// Where a player's boots last did something. Vanilla looks again only when the player gets to another
+/// block, lands or changes their boots.
+pub struct Tread {
+    boots: Option<items.ItemStack>
+    block: Option<world.BlockPos>
+    /// Whether Soul Speed is at work. It goes on in the air until the player lands on something else.
+    on_souls: bool
+}
+
+/// How likely it is that a step on souls wears the boots.
+priv const SOUL_WEAR: f64 = 0.04
+/// Ticks between two wisps of a runner's trail, and how likely it is that one can be heard.
+priv const WISP_EVERY: u64 = 5
+priv const WISP_SOUND: f64 = 0.35
+/// Frost Walker freezes this far without any level.
+priv const FROST_REACH: i32 = 2
+priv const MOST_FROST_REACH: i32 = 16
+/// The feet look this far down for the block that decides how fast they go.
+priv const SOLE_DEPTH: f64 = 0.500001
+/// What touches the feet from below counts as holding them up.
+priv const SUPPORT_DEPTH: f64 = 0.000001
+
+pub fn Tread.new() -> Tread { Tread { boots: .None, block: .None, on_souls: false } }
+
+/// What Soul Speed changes about the player now.
+pub fn Player.soul_changes(player: Player) -> Vec<combat.Change> {
+    if !player.vitals.tread.on_souls { return [] }
+    let level = player.boots_level(gamedata.enchantment.SOUL_SPEED)
+    if level == 0 { [] } else { [change.clone() for change in combat.soul_speed(level)] }
+}
+
+priv fn Player.boots_level(player: Player, enchantment: u16) -> u8 {
+    match player.worn(.Feet) {
+        .Some(boots) => boots.enchantment_level(enchantment),
+        .None => 0,
+    }
+}
+
+/// A tick of a player's feet.
+pub fn Game.tread(mut game: Game, who: u64) {
+    let has_same = match game.players[who].worn(.Feet) {
+        .Some(boots) => game.players[who].vitals.tread.boots is .Some(old) && old == boots,
+        .None => game.players[who].vitals.tread.boots is .None,
+    }
+    if !has_same {
+        game.players[who].vitals.tread.boots = game.players[who].worn(.Feet).to_owned()
+        game.set_on_souls(who, false)
+        game.meet_ground(who)
+    }
+    let block = game.players[who].position.block()
+    if game.players[who].vitals.tread.block != .Some(block) {
+        game.players[who].vitals.tread.block = .Some(block)
+        game.meet_ground(who)
+    }
+    game.trail_souls(who)
+}
+
+priv fn Game.set_on_souls(mut game: Game, who: u64, on_souls: bool) {
+    if game.players[who].vitals.tread.on_souls == on_souls { return }
+    game.players[who].vitals.tread.on_souls = on_souls
+    game.players[who].vitals.traits.outdated = true
+}
+
+/// Has the boots work on the block that the player just came to.
+pub fn Game.meet_ground(mut game: Game, who: u64) {
+    let frost = game.players[who].boots_level(gamedata.enchantment.FROST_WALKER)
+    if frost > 0 && game.players[who].on_ground && game.players[who].vehicle is .None { game.freeze_around(who, frost) }
+    if game.players[who].boots_level(gamedata.enchantment.SOUL_SPEED) == 0 { return }
+    let on_ground = game.players[who].on_ground
+    let is_soul = game.walks_on_souls(who)
+    let was = game.players[who].vitals.tread.on_souls
+    let stays = game.players[who].vehicle is .None && !game.players[who].flying && (is_soul || was && !on_ground)
+    game.set_on_souls(who, stays)
+    if is_soul && on_ground && game.entities.random.unit() < SOUL_WEAR { game.wear_item(who, .Feet, 1) }
+}
+
+/// Little souls rise behind a runner.
+priv fn Game.trail_souls(mut game: Game, who: u64) {
+    let player = game.players[who]
+    if (game.age - player.born) % WISP_EVERY != 0 || !player.on_ground || player.flying { return }
+    if player.boots_level(gamedata.enchantment.SOUL_SPEED) == 0 { return }
+    let speed = game.speed_of(who)
+    if speed.x == 0.0 && speed.z == 0.0 || !game.walks_on_souls(who) { return }
+    let at = player.position
+    let half = gamedata.entity.PLAYER.width().to_f64() / 2.0
+    let cloud = protocol.ParticleCloud {
+        particle: protocol.Particle { kind: gamedata.particle.SOUL, options: .Plain }
+        at: world.Vec3 {
+            x: at.x + game.entities.random.range_f64(-half, half)
+            y: at.y + 0.1
+            z: at.z + game.entities.random.range_f64(-half, half)
+        }
+        spread: world.Vec3 { x: speed.x * -0.2, y: 0.1, z: speed.z * -0.2 }
+        speed: 1.0
+        count: 0
+        force: false
+    }
+    game.show_particles(cloud)
+    if game.entities.random.unit() >= WISP_SOUND { return }
+    let pitch = game.entities.random.range_f64(0.6, 1.0).to_f32()
+    game.play_sound(protocol.Sound { sound: gamedata.sound.PARTICLE_SOUL_ESCAPE, source: .Players, at, volume: 0.6, pitch })
+}
+
+/// Turns still water around a player's feet into ice that melts again.
+priv fn Game.freeze_around(mut game: Game, who: u64, level: u8) {
+    let at = game.players[who].position
+    let reach = std.num.min(FROST_REACH + level.to_i32(), MOST_FROST_REACH)
+    let middle = at.block().neighbor(.Down)
+    for z in middle.z - reach..middle.z + reach + 1 {
+        for x in middle.x - reach..middle.x + reach + 1 {
+            let pos = world.BlockPos { x, z, ..middle }
+            let away_x = x.to_f64() + 0.5 - at.x
+            let away_z = z.to_f64() + 0.5 - at.z
+            if away_x * away_x + away_z * away_z >= (reach * reach).to_f64() { continue }
+            if game.chunks.block(pos) != .Some(gamedata.state.WATER) { continue }
+            let .Some(above) = game.chunks.block(pos.neighbor(.Up)) else { continue }
+            if !above.is_air() || blocks.is_obstructed(game, pos, gamedata.state.FROSTED_ICE) { continue }
+            let _ = game.change_block(pos, gamedata.state.FROSTED_ICE)
+        }
+    }
+}
+
+priv fn Game.walks_on_souls(game: Game, who: u64) -> bool {
+    let .Some(sole) = game.chunks.block(game.sole_of(who)) else { return false }
+    gamedata.block_tag.SOUL_SPEED_BLOCKS.contains(gamedata.block_of(sole).id)
+}
+
+/// The block that decides how fast a player walks.
+priv fn Game.sole_of(game: Game, who: u64) -> world.BlockPos {
+    let feet = game.players[who].position
+    let under = world.Vec3 { y: feet.y - SOLE_DEPTH, ..feet }.block()
+    if !game.players[who].on_ground { return under }
+    let .Some(support) = game.support_of(feet, gamedata.entity.PLAYER.width().to_f64()) else { return under }
+    let block = gamedata.block_of(game.chunks.block(support) ?? world.AIR).id
+    // These reach into the block above them, so what is under the feet is only the air beside them.
+    let is_tall = gamedata.block_tag.WALLS.contains(block) || gamedata.block_tag.FENCE_GATES.contains(block)
+    if is_tall { support } else { world.BlockPos { y: under.y, ..support } }
+}
+
+/// The block that holds up something `width` wide: of those that touch its feet, the nearest one.
+priv fn Game.support_of(game: Game, feet: world.Vec3, width: f64) -> Option<world.BlockPos> {
+    let box = physics.box_at(world.Vec3 { y: feet.y - SUPPORT_DEPTH, ..feet }, width, SUPPORT_DEPTH)
+    let low = box.min.block()
+    let high = box.max.block()
+    let best: Option<world.BlockPos> = .None
+    let nearest = std.f64.MAX
+    // Fences and walls are taller than their block.
+    for y in low.y - 1..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let shape = gamedata.facts(game.chunks.block(pos) ?? world.AIR).collision
+                let holds = false
+                for i in 0..shape.len() {
+                    if physics.overlaps(physics.shifted(shape.box_at(i), physics.corner(pos)), box) { holds = true }
+                }
+                if !holds { continue }
+                let away = physics.distance_squared(physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }), feet)
+                if away > nearest { continue }
+                nearest = away
+                best = .Some(pos)
+            }
+        }
+    }
+    best
+}
