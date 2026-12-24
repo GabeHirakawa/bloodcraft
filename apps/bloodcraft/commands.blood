@@ -466,6 +466,7 @@ pub fn Refusal.new(key: str, move args: Vec<protocol.Text> = []) -> Refusal {
 pub struct Source {
     /// The player who typed it, by their place in `game.players`, or `None` for the server's console.
     pub typist: Option<u64>
+    pub hearer: Hearer = .Typist
     /// What `@s` means.
     pub who: Option<Target>
     pub level: u8
@@ -484,16 +485,6 @@ pub struct Source {
     pub frame: Option<u64> = .None
     /// Whether that function returns what the command comes to.
     pub returns: bool = false
-    pub hearer: Hearer = .Typist
-}
-
-/// Who gets the answers of a command.
-@derive(Copy, Eq, Show)
-pub enum Hearer {
-    /// `Source.typist`, or else the console.
-    Typist
-    /// The command block or minecart in `Game.block_run`.
-    Block
 }
 
 pub fn Commands.new(catalog: advancements.Catalog) -> Commands {
@@ -643,7 +634,7 @@ pub fn Game.run_stages(mut game: Game, stages: [command.Stage], source: Source) 
                 end = CommandEnd { done: true, result }
             }
             .Err(refusal) => {
-                if !forked { game.refuse(from_, refusal) }
+                if !forked || refusal.is_waiting { game.refuse(from_, refusal) }
                 // What waits for an answer from elsewhere runs again and is stored then.
                 if refusal.is_waiting { continue }
             }
@@ -764,26 +755,37 @@ pub fn Game.speaker(game: Game, source: Source) -> protocol.Text {
     match source.who {
         .Some(target) => game.name_text(target),
         .None if source.hearer is .Block => game.block_run.name.clone(),
-        .None => protocol.Text.literal(CONSOLE),
+        .None => protocol.Text.literal(source.own_name()),
+    }
+}
+
+/// What a source calls itself that is neither a player nor an entity.
+pub fn Source.own_name(source: Source) -> str {
+    match source.hearer {
+        .Typist => CONSOLE,
+        // A name that someone gave it is a text, which this has no place for.
+        .Block => NAMELESS,
+        .Remote { .. } => REMOTE,
     }
 }
 
 /// Shows whoever typed the command a line.
 pub fn Game.tell(mut game: Game, source: Source, text: protocol.Text) {
     if source.silent { return }
-    if source.hearer is .Block {
-        game.note_output(text)
-        return
-    }
-    match source.typist {
-        .Some(who) => game.players[who].out.message(text),
-        .None => game.log(text),
+    match (source.hearer, source.typist) {
+        (.Block, _) => game.note_output(text),
+        (.Remote { call, .. }, _) => {
+            // Whoever is gone leaves the answer to the console.
+            if !game.remote.hear(call, console_line(text)) { game.log(text) }
+        }
+        (.Typist, .Some(who)) => game.players[who].out.message(text),
+        (.Typist, .None) => game.log(text),
     }
 }
 
-/// Answers whoever typed the command. The rule is not about the console, which always gets an answer.
+/// Answers whoever typed the command. The rule is only about players and command blocks.
 pub fn Game.answer(mut game: Game, source: Source, text: protocol.Text) {
-    if source.typist is .None && source.hearer is .Typist || game.rules.on(.SendCommandFeedback) { game.tell(source, text) }
+    if source.typist is .None && !(source.hearer is .Block) || game.rules.on(.SendCommandFeedback) { game.tell(source, text) }
 }
 
 /// Answers whoever typed the command and shows other operators what they did.
@@ -792,7 +794,7 @@ pub fn Game.report(mut game: Game, source: Source, text: protocol.Text) {
     game.answer(source, text)
     if !game.may_inform(source) { return }
     let shown = protocol.Text.translated("chat.type.admin", [game.speaker(source), text.clone()])
-    let is_console = source.typist is .None && source.hearer is .Typist
+    let is_console = source.hearer is .Typist && source.typist is .None
     if !is_console && game.rules.on(.LogAdminCommands) { game.log(shown) }
     if !game.rules.on(.SendCommandFeedback) { return }
     let packets = game.packets()
@@ -802,15 +804,17 @@ pub fn Game.report(mut game: Game, source: Source, text: protocol.Text) {
     }
 }
 
-/// Whether other operators hear what the command did.
+/// Whether operators hear what a command from here did.
 priv fn Game.may_inform(game: Game, source: Source) -> bool {
     match source.hearer {
-        .Typist => true,
+        .Typist => source.typist is .Some(_) || game.config.console_informs,
+        .Remote { .. } => game.config.rcon_informs,
         .Block => game.rules.on(.CommandBlockOutput) && game.block_run.tracks,
     }
 }
 
 pub fn Game.refuse(mut game: Game, source: Source, refusal: Refusal) {
+    if refusal.is_waiting { game.remote.wait(source) }
     if refusal.is_waiting || refusal.is_silent { return }
     game.tell(source, failure(refusal.reason.clone()))
 }
