@@ -2,6 +2,7 @@
 # Plays every scenario on a Bloodcraft that this starts, in parts on several servers at once.
 # Usage: apps/players/run.sh [--short] PLAYERS BLOODCRAFT WORK_DIR [PARTS]
 # With --short, plays only a few that everything else rests on, and stops and starts the server between them.
+# If SERVER_JAR names Mojang's server.jar, also plays what needs vanilla's data, on a server that reads it.
 # Leaves a log for each part in WORK_DIR. Fails if a scenario does, or if a server does not stop well.
 set -eu
 
@@ -41,7 +42,7 @@ play() (
     exit $outcome
 )
 
-rm -rf "$work"/part* "$work/survival" "$work/short"
+rm -rf "$work"/part* "$work/survival" "$work/jar" "$work/short"
 if [ $is_short ]; then
     outcome=0
     # The second time, the server has to load the world that it saved.
@@ -54,11 +55,18 @@ fi
 
 runs=
 for part in $(seq "$parts"); do
-    play "part$part" $((port + part)) "" --part "$part/$parts" &
+    play "part$part" $((port + part)) "" --jar none --part "$part/$parts" &
     runs="$runs part$part:$!"
 done
 play survival $port --survival --survival &
 runs="$runs survival:$!"
+if [ -n "${SERVER_JAR:-}" ]; then
+    # The parts take the ports after the first.
+    play jar $((port + parts + 1)) "--server-jar $(realpath "$SERVER_JAR")" --jar only &
+    runs="$runs jar:$!"
+else
+    echo "SERVER_JAR is not set: leaving out the scenarios that need vanilla's data"
+fi
 
 failed=0
 for run in $runs; do

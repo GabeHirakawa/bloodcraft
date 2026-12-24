@@ -4,8 +4,10 @@ namespace bloodcraft
 
 /// All structure files, by their full names. They are all in memory, since redstone may ask for one at any time.
 pub struct Buildings {
-    /// Those of vanilla, by their names without `minecraft:`.
-    pub built_in: Map<str, Vec<u8>>
+    /// Those of vanilla, and what its structures consist of.
+    pub data: terrain.WorldgenData
+    /// What builds whole structures, by the index of the dimension, from the first time that something asks for it.
+    priv generators: Vec<Option<terrain.WorldGenerator>>
     /// Those that structure blocks of this world saved, which go before vanilla's.
     priv on_disk: std.BTreeMap<str, Vec<u8>>
     /// Those that were saved since the last reload, which go first. The disk need not have them.
@@ -22,6 +24,13 @@ pub struct Held {
 /// The author of a building from a file, as vanilla puts it.
 priv const UNKNOWN: str = "?"
 
+/// The ways to turn and to mirror a building, in the order in which structure blocks and commands count them.
+pub const BUILDING_TURNS: [terrain.QuarterTurn; 4] = [.None, .Right, .Around, .Left]
+pub const BUILDING_MIRRORS: [terrain.Mirror; 3] = [.None, .LeftRight, .FrontBack]
+
+/// The first free height of a flat overworld.
+priv const FLAT_TOP: i32 = -60
+
 /// How a building goes down.
 @derive(Copy)
 pub struct Layout {
@@ -36,7 +45,7 @@ pub struct Layout {
 }
 
 pub fn Buildings.new() -> Buildings {
-    Buildings { built_in: [], on_disk: std.BTreeMap.new(), held: std.BTreeMap.new() }
+    Buildings { data: terrain.WorldgenData.new(), generators: [.None for _ in world.DIMENSIONS], on_disk: std.BTreeMap.new(), held: std.BTreeMap.new() }
 }
 
 pub fn Buildings.find(all: Buildings, name: str) -> Option<Held> {
@@ -44,11 +53,19 @@ pub fn Buildings.find(all: Buildings, name: str) -> Option<Held> {
     let packed: Option<Vec<u8>> = if all.on_disk.get_view(name) is .Some(file) {
         .Some(file.to_owned())
     } else if name.starts_with("minecraft:") {
-        all.built_in.get_cloned(name[10..name.len()].clone())
+        all.data.packed_template(name)
     } else {
         .None
     }
     .Some(Held { root: terrain.unpack_template(packed?.view_of())?, author: UNKNOWN.clone() })
+}
+
+/// The full names of all buildings, for the ends of command lines.
+pub fn Buildings.names(all: Buildings) -> Vec<str> {
+    let names = ["minecraft:$name" for name in all.data.template_names()]
+    for name in all.on_disk.keys_cloned() { names.push(name.clone()) }
+    for name in all.held.keys_cloned() { if !all.on_disk.contains(name) { names.push(name.clone()) } }
+    names
 }
 
 pub fn Buildings.hold(mut all: Buildings, name: str, move held: Held) { all.held.insert(name.clone(), held) }
@@ -226,4 +243,117 @@ priv fn Game.move_in(mut game: Game, entity: terrain.TemplateEntity, stance: ter
     let (_, data) = entity.moved_in(stance, at)
     let _ = data.remove("Passengers")
     let _ = game.wake_entity(data)
+}
+
+/// What the server knows of vanilla's world generation, for commands and structure blocks. Call it before anyone joins.
+pub fn Game.know_worldgen(mut game: Game, data: terrain.WorldgenData) {
+    game.buildings.data = data.clone()
+    for what in [command.Worldgen.Structure, .Pool, .Feature] {
+        let names: Set<str> = []
+        for name in game.worldgen_names(what) { let _ = names.insert(name.clone()) }
+        game.commands.tree.know_worldgen(what, names)
+    }
+}
+
+pub fn Game.worldgen_names(game: Game, what: command.Worldgen) -> Vec<str> {
+    let data = game.buildings.data
+    let names = match what {
+        .Structure => data.structures(),
+        .Pool => data.pools(),
+        .Feature => data.features(),
+    }
+    [command.full_name(name) for name in names]
+}
+
+/// Loads what builds structures in this dimension, unless it is there already, which holds the game up for about half a
+/// second. Vanilla has it ready, but it takes too much memory for something that most servers never use. False if this
+/// server has no `server.jar` to take it from.
+priv fn Game.prepare_generator(mut game: Game) -> bool {
+    let nth = game.here.index()
+    if game.buildings.generators[nth] is .Some(_) { return true }
+    let flat_top: Option<i32> = if game.config.flat && game.here is .Overworld { .Some(FLAT_TOP) } else { .None }
+    let made = try terrain.WorldGenerator.load_for_commands(
+        game.buildings.data, "minecraft:normal", game.here.name(), game.config.world_seed, game.here.height(), flat_top,
+    )
+    match made {
+        .Ok(generator) => {
+            game.buildings.generators[nth] = .Some(generator)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// How building a whole structure went.
+@derive(Copy, Eq, Show)
+pub enum Built { Done, Unsuitable, Unloaded }
+
+/// Builds the structure called `name` as it would start in the chunk of `at`, as far as that is known.
+pub fn Game.build_structure(mut game: Game, name: str, at: world.BlockPos) -> Built {
+    if !game.prepare_generator() { return .Unsuitable }
+    let .Some(generator) = game.buildings.generators[game.here.index()] else { return .Unsuitable }
+    let scratch = generator.new_scratch()
+    let .Some(planned) = generator.plan_structure(mut scratch, name, at.chunk()) else { return .Unsuitable }
+    let (low, high) = planned.chunks()
+    for x in low.x..high.x + 1 {
+        for z in low.z..high.z + 1 { if !game.chunks.is_ready(world.ChunkPos { x, z }) { return .Unloaded } }
+    }
+    let made = generator.build(planned, game.chunks.copies(low, high), game.random.next().cast_signed())
+    game.settle_in(made)
+    .Done
+}
+
+/// Builds what connects to a joint called `target` at `at`, `levels` buildings of `pool` and others deep. Unlike vanilla, does not load
+/// chunks that are not there, but leaves out what would be in them.
+pub fn Game.build_from_pool(mut game: Game, pool: str, target: str, levels: i32, at: world.BlockPos, keeps_joints: bool) -> Built {
+    if !game.prepare_generator() { return .Unsuitable }
+    let .Some(generator) = game.buildings.generators[game.here.index()] else { return .Unsuitable }
+    let scratch = generator.new_scratch()
+    let .Some(planned) = generator.plan_buildings(mut scratch, pool, target, levels, at) else { return .Unsuitable }
+    // Without levels, vanilla does not build even the first one, and calls that a success.
+    if levels < 1 { return .Done }
+    let (low, high) = planned.chunks()
+    let made = generator.build(planned, game.chunks.copies(low, high), game.random.next().cast_signed(), keeps_joints)
+    game.settle_in(made)
+    .Done
+}
+
+pub fn Game.build_feature(mut game: Game, name: str, at: world.BlockPos) -> Built {
+    let around = game.chunks.copies(at.chunk(), at.chunk())
+    if around.len() != 9 { return .Unloaded }
+    if !game.prepare_generator() { return .Unsuitable }
+    let .Some(generator) = game.buildings.generators[game.here.index()] else { return .Unsuitable }
+    let made = generator.build_feature(game.buildings.data, name, at, around, game.random.next().cast_signed())
+    let .Some(placement) = made else { return .Unsuitable }
+    game.settle_in(placement)
+    .Done
+}
+
+/// The chunks from `low` to `high` and those around them, by x, then z, without those that are not there.
+priv fn ChunkStore.copies(store: ChunkStore, low: world.ChunkPos, high: world.ChunkPos) -> Vec<world.Chunk> {
+    let found: Vec<world.Chunk> = []
+    for x in low.x - 1..high.x + 2 {
+        for z in low.z - 1..high.z + 2 {
+            let pos = world.ChunkPos { x, z }
+            if store.is_ready(pos) && store.map.get_view(pos) is .Some(entry) { found.push(entry.chunk.clone()) }
+        }
+    }
+    found
+}
+
+/// Puts into the world what the terrain generator built.
+priv fn Game.settle_in(mut game: Game, made: terrain.Placement) {
+    let rules = game.chunks.lend_rules()
+    for write in made.writes { let _ = rules.set_block(mut game, write.at, world.BlockState { id: write.new }, blocks.BUILT) }
+    let filled: Vec<world.BlockPos> = []
+    for data in made.contents {
+        let pos = saved_pos(data) ?? continue
+        let block = gamedata.block_of(game.chunks.block(pos) ?? continue)
+        game.chunks.systems.containers.put_saved(pos, block, data.clone())
+        filled.push(pos)
+        rules.update_comparators(mut game, pos)
+    }
+    game.finish_rules(rules)
+    for pos in filled { game.start_command(pos, false) }
+    for entity in made.entities { let _ = game.wake_entity(entity) }
 }
