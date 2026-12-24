@@ -1,0 +1,471 @@
+/// Withers: building one, its three heads and the skulls that they shoot, and the roses it leaves.
+namespace bloodcraft
+
+/// What a wither has on its minds.
+pub struct Storm {
+    /// Ticks until it is done growing. Until then, nothing hurts it and it does nothing.
+    pub growing: u32
+    /// Whom each head looks at, the middle one first. Clients turn the heads by it.
+    pub aims: [Option<u32>; 3]
+    /// The age at which each side head does something again, and how often it had nothing to do.
+    next: [u32; 2]
+    bored: [u32; 2]
+    /// Ticks until it breaks the blocks around it.
+    breaks_in: u32
+    /// How full its bar is, and how full and under which name clients have it.
+    filled: f32
+    told: f32
+    title: Option<nbt.Tag>
+}
+
+pub fn Storm.new() -> Storm {
+    Storm {
+        growing: 0, aims: [.None, .None, .None], next: [0, 0], bored: [0, 0], breaks_in: 0
+        filled: 1.0, told: 1.0, title: .None
+    }
+}
+
+/// Ticks from the last skull until the wither is ready.
+priv const GROWS_FOR: u32 = 220
+/// How much it grows, every so many ticks.
+priv const GROWTH: f32 = 10.0
+priv const GROWS_EVERY: u32 = 10
+priv const BIRTH_POWER: f32 = 7.0
+/// The world events for the sounds of a new wither, of a skull on its way and of breaking blocks.
+priv const WITHER_BORN: i32 = 1023
+priv const WITHER_SHOOTS: i32 = 1024
+priv const WITHER_BREAKS_BLOCKS: i32 = 1022
+/// How far around a new wither players count as its builders.
+priv const BUILDERS_WITHIN: f64 = 50.0
+/// The square of how far its middle head shoots from where it is.
+pub const WITHER_RANGE_SQUARED: f64 = 400.0
+/// The same for the side heads, which notice others only from nearer.
+priv const SIDE_RANGE_SQUARED: f64 = 900.0
+priv const SIDE_NOTICES: f64 = 20.0
+priv const SIDE_NOTICES_UP: f64 = 8.0
+/// Looks without a target after which a side head shoots at nothing in particular.
+priv const BORED_AFTER: u32 = 15
+/// How much sooner that is with every blow.
+priv const BLOW_BORES: u32 = 3
+priv const WEARS_DOWN_AFTER: u32 = 20
+/// How far above its target it flies while it has no shield.
+priv const FLIES_ABOVE: f64 = 5.0
+/// The square of how near it comes.
+priv const COMES_WITHIN: f64 = 9.0
+/// One of so many skulls of the middle head is charged.
+priv const CHARGED_ONE_IN: u64 = 1000
+priv const SKULL_THRUST: f64 = 0.1
+priv const SKULL_HARM: f32 = 8.0
+/// The harm of a skull that nobody shot.
+priv const STRAY_SKULL_HARM: f32 = 5.0
+priv const SKULL_FEEDS: f32 = 5.0
+/// How long an item stays that a wither leaves, as an age to start with: twice as long as others.
+priv const STAR_AGE: i32 = -6000
+/// Ticks for which a rose withers whoever touches it.
+priv const ROSE_WITHERS_FOR: i32 = 40
+
+// Building one.
+
+/// Looks for a wither whose last skull is at `pos` and brings it to life. It may lie or stand on its head.
+pub fn Game.build_wither(mut game: Game, pos: world.BlockPos) {
+    if game.difficulty is .Peaceful { return }
+    let .Some((parts, foot, side, down)) = game.wither_shape(pos, false) else { return }
+    game.take_apart(parts)
+    // It faces along the axis that the shape does not fill.
+    let is_across = side.dx() == 0 && down.dx() == 0
+    let yaw: f32 = if is_across { 0.0 } else { 90.0 }
+    let .Some(me) = game.let_out(gamedata.entity.WITHER, in_block(foot, 0.5, 0.55, 0.5), yaw, false) else { return }
+    game.entities.mobs[me.slot].legs.chest = yaw
+    game.entities.mobs[me.slot].storm.growing = GROWS_FOR
+    game.entities.mobs[me.slot].storm.filled = 0.0
+    game.entities.mobs[me.slot].life.health = game.entities.mobs[me.slot].life.most_health / 3.0
+    let Entity { id, .. } = game.entities.list[me.at]
+    let around = world.Vec3 { x: BUILDERS_WITHIN, y: BUILDERS_WITHIN, z: BUILDERS_WITHIN }
+    let near = physics.inflated(game.entities.list[me.at].bounds(), around)
+    for who in 0..game.players.len() {
+        if game.players[who].is_present() && physics.overlaps(game.players[who].bounds(), near) { game.note_summoning(who, id) }
+    }
+}
+
+/// Has a dispenser put a skull at `pos` if a wither's body waits for one there. Answers whether it did.
+pub fn Game.dispense_skull(mut game: Game, pos: world.BlockPos, face: world.Face) -> bool {
+    let is_free = game.chunks.block(pos) is .Some(state) && state.is_air()
+    if !is_free || game.difficulty is .Peaceful || pos.y < game.here.height().min_y() + 2 { return false }
+    if game.wither_shape(pos, true) is .None { return false }
+    // Sixteenths of a turn from the south.
+    let turn: u16 = match face {
+        .West => 4,
+        .North => 8,
+        .East => 12,
+        _ => 0,
+    }
+    let skull = blocks.with_index(gamedata.block.WITHER_SKELETON_SKULL.default_state(), .Rotation, turn)
+    let _ = game.place_state(pos, skull, true)
+    game.emit(gamedata.game_event.BLOCK_PLACE, vibrations.middle(pos))
+    game.build_wither(pos)
+    true
+}
+
+/// Finds the blocks of a wither with one of its skulls at `pos`, the block that it stands on, and the ways
+/// to one side and down. If `headless`, no skull has to be there yet.
+priv fn Game.wither_shape(
+    game: Game, pos: world.BlockPos, headless: bool,
+) -> Option<(Vec<world.BlockPos>, world.BlockPos, world.Face, world.Face)> {
+    for down in world.FACES {
+        for side in [world.Face.East, .South, .Up] {
+            if side == down || side.opposite() == down { continue }
+            for middle in [pos, pos.neighbor(side), pos.neighbor(side.opposite())] {
+                let chest = middle.neighbor(down)
+                let foot = chest.neighbor(down)
+                let heads = [middle, middle.neighbor(side), middle.neighbor(side.opposite())]
+                let body = [chest, chest.neighbor(side), chest.neighbor(side.opposite()), foot]
+                let gaps = [foot.neighbor(side), foot.neighbor(side.opposite())]
+                if !body.all({ each => game.makes_withers(each) }) { continue }
+                if !gaps.all({ each => game.chunks.block(each) is .Some(state) && state.is_air() }) { continue }
+                if !headless && !heads.all({ each => game.is_wither_head(each) }) { continue }
+                let parts: Vec<world.BlockPos> = []
+                for each in heads { parts.push(each) }
+                for each in body { parts.push(each) }
+                return .Some((parts, foot, side, down))
+            }
+        }
+    }
+    .None
+}
+
+priv fn Game.makes_withers(game: Game, pos: world.BlockPos) -> bool {
+    let state = game.chunks.block(pos) ?? world.AIR
+    gamedata.block_tag.WITHER_SUMMON_BASE_BLOCKS.contains(gamedata.block_of(state).id)
+}
+
+priv fn Game.is_wither_head(game: Game, pos: world.BlockPos) -> bool {
+    let block = gamedata.block_of(game.chunks.block(pos) ?? world.AIR)
+    block == gamedata.block.WITHER_SKELETON_SKULL || block == gamedata.block.WITHER_SKELETON_WALL_SKULL
+}
+
+// Living.
+
+/// Below half of its health, a shield keeps arrows off a wither.
+priv fn Mob.has_storm_shield(mob: Mob) -> bool { mob.life.health <= mob.life.most_health / 2.0 }
+
+/// A tick of a wither's life, up to where it wants to go and look.
+pub fn Game.live_as_wither(mut game: Game, me: Me, depth: physics.Depth) {
+    game.chase_through_air(me)
+    if game.entities.mobs[me.slot].storm.growing > 0 {
+        game.entities.mobs[me.slot].legs.rest()
+        // It has a target by the time that it is ready.
+        game.choose_wither_target(me)
+        game.grow_wither(me)
+        return
+    }
+    game.decide(me, depth)
+    for nth in 0..2 { game.turn_side_head(me, nth) }
+    game.aim_head(me, 0, game.entities.mobs[me.slot].target)
+    game.wear_down_blocks(me)
+    if game.entities.list[me.at].ticks % 20 == 0 { game.entities.mobs[me.slot].life.heal(1.0) }
+    let life = game.entities.mobs[me.slot].life
+    game.entities.mobs[me.slot].storm.filled = life.health / life.most_health
+}
+
+/// Flies at its target, whatever its legs do.
+priv fn Game.chase_through_air(mut game: Game, me: Me) {
+    let Entity { body, .. } = game.entities.list[me.at]
+    let v = world.Vec3 { y: body.velocity.y * 0.6, ..body.velocity }
+    if game.entities.mobs[me.slot].storm.aims[0] is .Some(target) && game.being(target) is .Some(being) {
+        let above = if game.entities.mobs[me.slot].has_storm_shield() { 0.0 } else { FLIES_ABOVE }
+        if body.position.y < being.position.y + above {
+            let up = std.f64.max(0.0, v.y)
+            v.y = up + 0.3 - up * 0.6
+        }
+        let way = physics.subtract(being.position, body.position)
+        way.y = 0.0
+        if physics.length_squared(way) > COMES_WITHIN {
+            let ahead = physics.normalize(way)
+            v.x += ahead.x * 0.3 - v.x * 0.6
+            v.z += ahead.z * 0.3 - v.z * 0.6
+        }
+    }
+    game.entities.list[me.at].body.velocity = v
+    if v.x * v.x + v.z * v.z > 0.05 { game.entities.list[me.at].rotation.yaw = yaw_of(v) }
+}
+
+/// A tick of a new wither, which ends with a bang.
+priv fn Game.grow_wither(mut game: Game, me: Me) {
+    let left = game.entities.mobs[me.slot].storm.growing - 1
+    game.entities.mobs[me.slot].storm.filled = 1.0 - left.to_f32() / GROWS_FOR.to_f32()
+    if left == 0 {
+        let Entity { id, body, .. } = game.entities.list[me.at]
+        let eyes = world.Vec3 { y: body.position.y + game.entities.list[me.at].eye_height(), ..body.position }
+        game.explode(Blast { at: eyes, power: BIRTH_POWER, kind: .Mob, source: .Some(id), cause: .Some(id) })
+        game.cry_out(body.position, WITHER_BORN)
+    }
+    game.entities.mobs[me.slot].storm.growing = left
+    game.entities.list[me.at].changed = true
+    if game.entities.list[me.at].ticks % GROWS_EVERY == 0 { game.entities.mobs[me.slot].life.heal(GROWTH) }
+}
+
+/// Has one of the heads look at somebody, or at nobody.
+priv fn Game.aim_head(mut game: Game, me: Me, head: u64, target: Option<u32>) {
+    if game.entities.mobs[me.slot].storm.aims[head] == target { return }
+    game.entities.mobs[me.slot].storm.aims[head] = target
+    game.entities.list[me.at].changed = true
+}
+
+/// A tick of one of its two side heads, which choose for themselves whom they shoot.
+priv fn Game.turn_side_head(mut game: Game, me: Me, nth: u64) {
+    let now = game.entities.list[me.at].ticks
+    if now < game.entities.mobs[me.slot].storm.next[nth] { return }
+    game.entities.mobs[me.slot].storm.next[nth] = now + 10 + game.entities.random.below(10).to_u32()
+    if game.difficulty is .Normal | .Hard {
+        let bored = game.entities.mobs[me.slot].storm.bored[nth]
+        game.entities.mobs[me.slot].storm.bored[nth] = bored + 1
+        if bored > BORED_AFTER {
+            let from_ = game.entities.list[me.at].body.position
+            let anywhere = world.Vec3 {
+                x: from_.x + game.entities.random.range_f64(-10.0, 10.0)
+                y: from_.y + game.entities.random.range_f64(-5.0, 5.0)
+                z: from_.z + game.entities.random.range_f64(-10.0, 10.0)
+            }
+            game.shoot_skull(me, .Some(nth), anywhere, true)
+            game.entities.mobs[me.slot].storm.bored[nth] = 0
+        }
+    }
+    if game.entities.mobs[me.slot].storm.aims[nth + 1] is .Some(target) {
+        let gap = game.gap(me, target) ?? std.f64.INFINITY
+        if game.is_fair_game(target) && gap <= SIDE_RANGE_SQUARED && game.being(target) is .Some(being) && game.sees_being(me, being) {
+            game.shoot_skull(me, .Some(nth), chest_of(being), false)
+            game.entities.mobs[me.slot].storm.next[nth] = now + 40 + game.entities.random.below(20).to_u32()
+            game.entities.mobs[me.slot].storm.bored[nth] = 0
+        } else {
+            game.aim_head(me, nth + 1, .None)
+        }
+        return
+    }
+    let near = game.wither_prey(me, SIDE_NOTICES, SIDE_NOTICES_UP)
+    if near.is_empty() { return }
+    game.aim_head(me, nth + 1, .Some(near[game.entities.random.below(near.len())]))
+}
+
+/// Halfway up to the eyes.
+priv fn chest_of(being: Being) -> world.Vec3 {
+    world.Vec3 { y: (being.position.y + being.eyes.y) / 2.0, ..being.position }
+}
+
+/// Everyone within `range` blocks, and `up` blocks above and below, whom a wither sees and hates.
+priv fn Game.wither_prey(game: Game, me: Me, range: f64, up: f64) -> Vec<u32> {
+    let Entity { id: own, body, .. } = game.entities.list[me.at]
+    let found: Vec<u32> = []
+    for id in game.entities_touching(physics.inflated(body.bounds(), world.Vec3 { x: range, y: up, z: range })) {
+        if id == own || !game.is_fair_game(id) { continue }
+        let kind = game.kind_of(id) ?? continue
+        if kind == gamedata.entity.ARMOR_STAND || gamedata.entity_tag.WITHER_FRIENDS.contains(kind.id) { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let noticed = if game.find_player(id) is .Some(who) { range * game.players[who].visibility() } else { range }
+        if noticed < 2.0 { noticed = 2.0 }
+        if physics.distance_squared(being.position, body.position) > noticed * noticed { continue }
+        if game.sees_being(me, being) { found.push(id) }
+    }
+    found
+}
+
+/// Turns a wither against whoever hurt it, or else against the nearest being. It never loses anyone from its
+/// sight who stays in reach.
+pub fn Game.choose_wither_target(mut game: Game, me: Me) {
+    let is_busy = !(game.entities.mobs[me.slot].mind.quarrel is .None)
+    if is_busy && !game.stays_angry(me) {
+        game.end_quarrel(me)
+        is_busy = false
+    }
+    if game.takes_offense(me) || is_busy { return }
+    let sight = game.traits(me).sight
+    let Entity { body, .. } = game.entities.list[me.at]
+    let eyes = world.Vec3 { y: body.position.y + game.entities.list[me.at].eye_height(), ..body.position }
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for id in game.wither_prey(me, sight, sight) {
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, eyes)
+        if gap >= nearest { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    if found is .Some(id) { game.pick_quarrel(me, id, .Foe) }
+}
+
+/// Breaks what is around it, a second after a blow.
+priv fn Game.wear_down_blocks(mut game: Game, me: Me) {
+    let left = game.entities.mobs[me.slot].storm.breaks_in
+    if left == 0 { return }
+    game.entities.mobs[me.slot].storm.breaks_in = left - 1
+    if left > 1 || !game.rules.on(.MobGriefing) { return }
+    let Entity { body, .. } = game.entities.list[me.at]
+    let feet = body.position.block()
+    let side = (body.width / 2.0 + 1.0).floor().to_i32()
+    let is_broken = false
+    for y in feet.y..feet.y + body.height.floor().to_i32() + 1 {
+        for z in feet.z - side..feet.z + side + 1 {
+            for x in feet.x - side..feet.x + side + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let state = game.chunks.block(pos) ?? world.AIR
+                if state.is_air() || gamedata.block_tag.WITHER_IMMUNE.contains(gamedata.block_of(state).id) { continue }
+                if game.destroy_block(pos, true) { is_broken = true }
+            }
+        }
+    }
+    if is_broken { game.show_level_event(WITHER_BREAKS_BLOCKS, feet, 0) }
+}
+
+/// Whether a blow does nothing to a wither. The others make it angrier.
+pub fn Game.shrugs_off(mut game: Game, me: Me, damage: Damage) -> bool {
+    if gamedata.damage_tag.WITHER_IMMUNE_TO.contains(damage.kind) { return true }
+    let by: Option<gamedata.EntityType> = if damage.cause is .Some(id) { game.kind_of(id) } else { .None }
+    if by == .Some(gamedata.entity.WITHER) { return true }
+    let mob = game.entities.mobs[me.slot]
+    if mob.storm.growing > 0 && !gamedata.damage_tag.BYPASSES_INVULNERABILITY.contains(damage.kind) { return true }
+    if mob.has_storm_shield() && damage.direct is .Some(id) && game.entities.place_of(id) is .Some(at) {
+        let kind = game.entities.list[at].kind
+        if game.entities.list[at].what is .Arrow(_) || kind == gamedata.entity.WIND_CHARGE || kind == gamedata.entity.ICE_BALL { return true }
+    }
+    if by is .Some(kind) && gamedata.entity_tag.WITHER_FRIENDS.contains(kind.id) { return true }
+    if game.entities.mobs[me.slot].storm.breaks_in == 0 { game.entities.mobs[me.slot].storm.breaks_in = WEARS_DOWN_AFTER }
+    for nth in 0..2 { game.entities.mobs[me.slot].storm.bored[nth] += BLOW_BORES }
+    false
+}
+
+/// Whether neither boats nor minecarts take it along.
+pub fn stays_on_foot(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.WARDEN || kind == gamedata.entity.WITHER
+}
+
+// Its skulls.
+
+/// Has the middle head shoot at its target.
+pub fn Game.shoot_from_middle(mut game: Game, me: Me, target: Being) {
+    let is_charged = game.entities.random.below(CHARGED_ONE_IN) == 0
+    game.shoot_skull(me, .None, chest_of(target), is_charged)
+}
+
+/// Shoots a skull from the middle head, or from the side head `side`.
+priv fn Game.shoot_skull(mut game: Game, me: Me, side: Option<u64>, to: world.Vec3, charged: bool) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let from_ = world.Vec3 { y: body.position.y + 3.0, ..body.position }
+    if side is .Some(nth) {
+        // Vanilla has them shoot out of each other's mouth.
+        let turn = radians(game.entities.mobs[me.slot].legs.chest + 180.0 * (nth + 1).to_f32())
+        from_ = physics.add(body.position, world.Vec3 { x: turn.cos() * 1.3, y: 2.2, z: turn.sin() * 1.3 })
+    }
+    game.show_level_event(WITHER_SHOOTS, body.position.block(), 0)
+    let velocity = physics.scale(physics.normalize(physics.subtract(to, from_)), SKULL_THRUST)
+    let shooter = Shooter { id: .Some(id), is_past: false }
+    let _ = game.launch(gamedata.entity.WITHER_SKULL, from_, velocity, .Fireball(Fireball { shooter, charged }))
+}
+
+/// A skull hits somebody. Whoever survives withers.
+pub fn Game.hit_with_skull(mut game: Game, at: u64, ball: Fireball, victim: u32) {
+    let Entity { id, body, .. } = game.entities.list[at]
+    let owner: Option<u32> = if ball.shooter.id is .Some(shooter) && game.kind_of(shooter) is .Some(_) { .Some(shooter) } else { .None }
+    let hit = Damage { kind: gamedata.damage.MAGIC, amount: STRAY_SKULL_HARM }
+    if owner is .Some(_) {
+        hit = Damage {
+            kind: gamedata.damage.WITHER_SKULL, amount: SKULL_HARM
+            cause: owner, direct: .Some(id), from_: .Some(body.position)
+        }
+    }
+    if !game.hurt(victim, hit) { return }
+    if game.being(victim) is .Some(_) {
+        game.after_blow(victim, hit)
+    } else if owner is .Some(shooter) && game.patient(shooter) is .Some(fed) {
+        let life = game.life_of(fed)
+        life.heal(SKULL_FEEDS)
+        game.set_life(fed, life)
+    }
+    let ticks = match game.difficulty {
+        .Peaceful | .Easy => return,
+        .Normal => 200,
+        .Hard => 800,
+    }
+    if game.patient(victim) is .Some(body) { let _ = game.add_effect(body, items.Effect { id: gamedata.effect.WITHER, amplifier: 1, ticks }) }
+}
+
+// What it leaves.
+
+/// The star that every wither drops.
+pub fn Game.drop_star(mut game: Game, me: Me) {
+    let velocity = game.scatter()
+    let stack = items.ItemStack.new(gamedata.item.NETHER_STAR)
+    let _ = game.add_entity(gamedata.entity.ITEM, game.entities.list[me.at].body.position, velocity, .Item(DroppedItem {
+        stack, pickup_delay: USUAL_PICKUP_DELAY, age: STAR_AGE, owner: .None
+    }))
+}
+
+/// Leaves a rose where somebody died if `killer` is a wither.
+pub fn Game.leave_rose(mut game: Game, at: world.Vec3, killer: Option<u32>) {
+    if !(killer is .Some(id) && game.kind_of(id) == .Some(gamedata.entity.WITHER)) { return }
+    let pos = at.block()
+    let rose = gamedata.block.WITHER_ROSE.default_state()
+    if game.rules.on(.MobGriefing) && game.chunks.block(pos) is .Some(state) && state.is_air() && blocks.survives(game, pos, rose) {
+        let _ = game.place_state(pos, rose, true)
+        return
+    }
+    let _ = game.drop_item(at, game.scatter(), items.ItemStack.new(gamedata.item.WITHER_ROSE), 0)
+}
+
+/// Whoever hurt a mob last, in the last few seconds.
+pub fn Game.last_to_hurt(game: Game, me: Me, damage: Damage) -> Option<u32> {
+    let credited = game.killer_of(me, damage)
+    if credited is .Some(_) { return credited }
+    if game.entities.mobs[me.slot].hurt_by is .Some((id, at)) && game.age - at <= GRUDGE_LASTS { .Some(id) } else { .None }
+}
+
+/// What a wither rose does to a player or a mob that touches it.
+pub fn Game.touch_rose(mut game: Game, body: Patient) {
+    if game.difficulty is .Peaceful { return }
+    let _ = game.add_effect(body, items.Effect { id: gamedata.effect.WITHER, amplifier: 0, ticks: ROSE_WITHERS_FOR })
+}
+
+// Its health at the top of the screen.
+
+/// Shows a wither's health to those who see it, and tells them what changed about it.
+pub fn Game.show_wither_health(mut game: Game, me: Me) {
+    let Entity { id, uuid, .. } = game.entities.list[me.at]
+    let title = game.name_text(.Thing(id)).to_nbt()
+    let bar = protocol.BarLook {
+        title, filled: game.entities.mobs[me.slot].storm.filled, color: .Purple, style: .Whole, is_dark: true
+    }
+    let is_renamed = !(game.entities.mobs[me.slot].storm.title is .Some(told) && told == bar.title)
+    let is_changed = game.entities.mobs[me.slot].storm.told != bar.filled
+    for who in 0..game.players.len() {
+        if !game.players[who].is_here || !game.players[who].sees.contains(id) { continue }
+        if !game.players[who].bars.any({ shown => shown.0 == id }) {
+            game.players[who].out.add_boss_bar(uuid, bar)
+            game.players[who].bars.push((id, uuid))
+            continue
+        }
+        if is_changed { game.players[who].out.fill_boss_bar(uuid, bar) }
+        if is_renamed { game.players[who].out.title_boss_bar(uuid, bar) }
+    }
+    game.entities.mobs[me.slot].storm.told = bar.filled
+    if is_renamed { game.entities.mobs[me.slot].storm.title = .Some(bar.title.clone()) }
+}
+
+/// Takes the bars of withers from players who no longer see them, wherever either went.
+pub fn Game.hide_wither_health(mut game: Game) {
+    for player in mut game.players {
+        if player.bars.is_empty() { continue }
+        let left: Vec<(u32, std.Uuid)> = []
+        for (id, bar) in player.bars {
+            if player.sees.contains(id) { left.push((id, bar)) } else { player.out.remove_boss_bar(bar) }
+        }
+        player.bars = left
+    }
+}
+
+/// What clients draw a wither from, besides what they do of every mob.
+pub fn Storm.data(storm: Storm) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 16, value: .Int(storm.aims[0] ?? 0) },
+        protocol.EntityData { index: 17, value: .Int(storm.aims[1] ?? 0) },
+        protocol.EntityData { index: 18, value: .Int(storm.aims[2] ?? 0) },
+        protocol.EntityData { index: 19, value: .Int(storm.growing) },
+    ]
+}

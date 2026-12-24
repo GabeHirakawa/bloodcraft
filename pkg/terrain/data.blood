@@ -8,13 +8,29 @@ pub struct WorldgenData {
     priv templates: Map<str, Vec<u8>>
     /// Those of the game itself that others took the place of, for when the others are damaged.
     priv covered: Map<str, Vec<u8>>
+    /// The same for `files`, and which of those come from packs.
+    priv covered_files: Map<str, Vec<u8>>
+    priv pack_files: Set<str>
+    /// What tags list, by their directories and names, such as `biome/is_forest`.
+    priv tags: Map<str, Vec<TagEntry>>
+    /// Whether anything comes from packs.
+    priv has_packs: bool
 }
 
-/// The directories that data packs can add to, and of which commands and jigsaw blocks see what they add. New chunks
-/// go without.
-pub const PACK_DIRECTORIES: [str; 6] = [
-    "structure", "template_pool", "processor_list", "feature", "placed_feature", "block_state_provider"
+/// A name without `minecraft:`, or another tag with a `#`.
+priv struct TagEntry {
+    name: str
+    is_required: bool
+    /// Whether it is from a pack below the game's own files.
+    is_under: bool
+}
+
+/// The directories under `worldgen/` that data packs can add to.
+pub const PACK_DIRECTORIES: [str; 7] = [
+    "structure", "structure_set", "template_pool", "processor_list", "feature", "placed_feature", "block_state_provider"
 ]
+/// The directories under `tags/worldgen/` that matter here. Packs can add to those, too.
+pub const TAG_DIRECTORIES: [str; 2] = ["biome", "structure"]
 
 /// Why world generation data could not be used. `file` is a path under `worldgen/`, or one
 /// that starts with `structure/`.
@@ -24,7 +40,11 @@ pub enum DataError {
     Invalid { file: str, reason: str }
 }
 
-pub fn WorldgenData.new() -> WorldgenData { WorldgenData { files: Map.new(), templates: Map.new(), covered: Map.new() } }
+pub fn WorldgenData.new() -> WorldgenData {
+    WorldgenData {
+        files: Map.new(), templates: Map.new(), covered: Map.new(), covered_files: Map.new(), pack_files: Set.new(), tags: Map.new(), has_packs: false
+    }
+}
 
 /// `file` is the path under `worldgen/` without its extension, such as `noise/offset`.
 pub fn WorldgenData.add(mut d: WorldgenData, move file: str, move json: Vec<u8>) { d.files.insert(move file, move json) }
@@ -35,6 +55,7 @@ pub fn WorldgenData.add_template(mut d: WorldgenData, move name: str, move nbt: 
 /// Puts a structure file from elsewhere in the place of the game's own, if there is one.
 pub fn WorldgenData.cover_template(mut d: WorldgenData, name: str, move nbt: Vec<u8>) {
     let local = local_name(name)
+    d.has_packs = true
     if d.templates.remove(local) is .Some(old) && !d.covered.contains(local) { d.covered.insert(local.clone(), old) }
     d.templates.insert(local, move nbt)
 }
@@ -43,7 +64,55 @@ pub fn WorldgenData.cover_template(mut d: WorldgenData, name: str, move nbt: Vec
 pub fn WorldgenData.add_from_pack(mut d: WorldgenData, directory: str, name: str, move json: Vec<u8>, is_under: bool = false) {
     let file = "$directory/${local_name(name)}"
     if is_under && d.files.contains(file) { return }
+    d.has_packs = true
+    let old = d.files.remove(file)
+    if old is .Some(own) && !d.pack_files.contains(file) { d.covered_files.insert(file.clone(), own) }
+    let _ = d.pack_files.insert(file.clone())
     d.files.insert(file, move json)
+}
+
+/// Adds what a tag's file lists to what the ones before it do, unless it says that it replaces them. `directory` is one
+/// of `TAG_DIRECTORIES`. A file that is `is_under` the game's own only replaces others that are.
+pub fn WorldgenData.add_tag(mut d: WorldgenData, directory: str, name: str, json: [u8], is_under: bool = false) fails { DataError } {
+    let key = "$directory/${local_name(name)}"
+    let (replaces, more) = try { read_tag(std.json.Cursor.new(json), is_under)? } catch { std.json.Bad { at, expected, .. } => fail bad_json("tags/$key", at, expected) }
+    let entries = d.tags.get_cloned(key) ?? []
+    if replaces { entries.retain { entry => is_under && !entry.is_under } }
+    for entry in move more { entries.push(move entry) }
+    d.tags.insert(key, entries)
+}
+
+/// Like `add_tag`, for a file of a data pack.
+pub fn WorldgenData.add_tag_from_pack(mut d: WorldgenData, directory: str, name: str, json: [u8], is_under: bool = false) fails { DataError } {
+    d.has_packs = true
+    d.add_tag(directory, name, json, is_under)?
+}
+
+priv fn read_tag(json: std.json.Cursor, is_under: bool) -> (bool, Vec<TagEntry>) fails { std.json.Bad } {
+    let replaces = if json.opt_field("replace")? is .Some(value) { value.as_bool()? } else { false }
+    let entries: Vec<TagEntry> = []
+    let rest = json.field("values")?
+    while rest.next_elem()? is .Some(value) {
+        if value.kind()? == .Str {
+            entries.push(TagEntry { name: local_entry(value.as_str()?), is_required: true, is_under })
+        } else {
+            let is_required = if value.opt_field("required")? is .Some(told) { told.as_bool()? } else { true }
+            entries.push(TagEntry { name: local_entry(value.field("id")?.as_str()?), is_required, is_under })
+        }
+    }
+    (replaces, entries)
+}
+
+priv fn local_entry(name: str) -> str { if name.starts_with("#") { "#${local_name(name[1..name.len()].clone())}" } else { local_name(name) } }
+
+/// The game's own files alone, for where those of packs cannot be used.
+priv fn own_files(d: WorldgenData) -> WorldgenData {
+    let own = d.clone()
+    own.has_packs = false
+    for file in d.files.keys() { if d.pack_files.contains(file) { let _ = own.files.remove(file) } }
+    for file in d.covered_files.keys() { if d.covered_files.get_cloned(file) is .Some(json) { own.files.insert(file.clone(), json) } }
+    for name in d.covered.keys() { if d.covered.get_cloned(name) is .Some(packed) { own.templates.insert(name.clone(), packed) } }
+    own
 }
 
 /// A structure file as it is packed.
@@ -65,23 +134,98 @@ pub fn WorldgenData.files_in(d: WorldgenData, directory: str) -> Vec<str> {
     found
 }
 
+/// The names of the files in a directory in the order in which vanilla counts them: without the namespace first.
+priv fn names_in_order(d: WorldgenData, directory: str) -> Vec<str> {
+    let names = [file[directory.len()..file.len()].clone() for file in d.files_in(directory)]
+    names.sort_by_key { name => {
+        let colon = name.find(":") ?? return (name.clone(), "minecraft")
+        (name[colon + 1..name.len()].clone(), name[0..colon].clone())
+    } }
+    names
+}
+
 /// The root of a file's JSON.
 pub fn WorldgenData.open(d: WorldgenData, file: str) -> std.json.Cursor from { d } fails { DataError } {
     let .Some(json) = d.files.get_view(file) else { fail .Missing { file: file.clone() } }
     std.json.Cursor.new(json.view_of())
 }
 
-/// What a tag's file lists: names, and other tags with a `#`.
-pub fn WorldgenData.tag_entries(d: WorldgenData, file: str) -> Vec<str> fails { DataError } {
-    try {
-        let entries: Vec<str> = []
-        let rest = d.open(file)?.field("values")?
-        while rest.next_elem()? is .Some(entry) { entries.push(entry.as_str()?) }
-        entries
-    } catch {
-        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
-        e => fail e
+/// The names of all tags of structures, without `minecraft:`.
+pub fn WorldgenData.structure_tags(d: WorldgenData) -> Vec<str> {
+    [key["structure/".len()..key.len()].clone() for key in d.tags.keys() if key.starts_with("structure/")]
+}
+
+/// What a tag of structures lists: full names, and other tags with a `#`.
+pub fn WorldgenData.structure_tag(d: WorldgenData, name: str) -> Vec<str> {
+    [
+        if entry.name.starts_with("#") { "#${full_name(entry.name[1..entry.name.len()].clone())}" } else { full_name(entry.name) }
+        for entry in d.tags.get_cloned("structure/${local_name(name)}") ?? []
+    ]
+}
+
+/// Marks the biomes of a tag by their ids. False if there is no such tag. What it lists in vain is in `tag_problems`.
+priv fn mark_biomes(d: WorldgenData, tag: str, mut set: Vec<bool>) -> bool {
+    let seen: Set<str> = Set.new()
+    mark_tag(d, tag, mut set, mut seen)
+}
+
+/// Looks at each tag once, since they can go around in circles.
+priv fn mark_tag(d: WorldgenData, tag: str, mut set: Vec<bool>, mut seen: Set<str>) -> bool {
+    if !seen.insert(tag.clone()) { return true }
+    let .Some(entries) = d.tags.get_cloned("biome/$tag") else {
+        // The files of tests have none.
+        let .Some(known) = gamedata.registry.BIOME.tag("minecraft:$tag") else { return false }
+        for i in 0..known.len() { set[known.at(i).to_u64()] = true }
+        return true
     }
+    for entry in entries {
+        if entry.name.starts_with("#") {
+            let _ = mark_tag(d, entry.name[1..entry.name.len()].clone(), mut set, mut seen)
+        } else if gamedata.registry.BIOME.id_of(full_name(entry.name)) is .Some(id) {
+            set[id.to_u64()] = true
+        }
+    }
+    true
+}
+
+/// Whether a tag has itself among the tags that it lists, or those that they do.
+priv fn has_itself(d: WorldgenData, key: str) -> bool {
+    let directory = if key.starts_with("biome/") { "biome" } else { "structure" }
+    let inside: Vec<str> = ["$key"]
+    let next: u64 = 0
+    while next < inside.len() {
+        for entry in d.tags.get_cloned(inside[next]) ?? [] {
+            if !entry.name.starts_with("#") { continue }
+            let other = "$directory/${entry.name[1..entry.name.len()]}"
+            if other == key { return true }
+            if !inside.contains(other) { inside.push(other) }
+        }
+        next += 1
+    }
+    false
+}
+
+/// What tags list although nothing has the name. Vanilla does not start with such a tag. Here the rest of it counts.
+pub fn WorldgenData.tag_problems(d: WorldgenData) -> Vec<DataError> {
+    let problems: Vec<DataError> = []
+    let keys = [key.clone() for key in d.tags.keys()]
+    keys.sort()
+    for key in keys {
+        if has_itself(d, key) { problems.push(.Invalid { file: "tags/$key", reason: "it contains itself" }) }
+        let is_biomes = key.starts_with("biome/")
+        for entry in d.tags.get_cloned(key) ?? [] {
+            let is_known = if entry.name.starts_with("#") {
+                let directory = if is_biomes { "biome" } else { "structure" }
+                d.tags.contains("$directory/${entry.name[1..entry.name.len()]}")
+            } else if is_biomes {
+                gamedata.registry.BIOME.id_of(full_name(entry.name)) is .Some(_)
+            } else {
+                d.files.contains("structure/${entry.name}")
+            }
+            if entry.is_required && !is_known { problems.push(.Invalid { file: "tags/$key", reason: "there is no ${entry.name}" }) }
+        }
+    }
+    problems
 }
 
 /// Drops the `minecraft:` that names in data packs may carry.
