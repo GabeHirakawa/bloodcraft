@@ -1,0 +1,325 @@
+/// Trading with villagers: their offers and prices, and how they get better at their work.
+namespace bloodcraft
+
+/// What a villager keeps for its customers.
+pub struct Shop {
+    /// `.None` until someone asks for them.
+    pub offers: Option<Vec<trading.Offer>>
+    /// What it learned from trading.
+    pub xp: u32
+    /// The entity id of whoever looks at the offers.
+    pub customer: Option<u32>
+    /// Who took an offer in this tick.
+    sold_to: Option<std.Uuid>
+    pub rumors: trading.Rumors
+    /// The tick in which it last forgot some of them, or 0.
+    faded_at: u64
+    /// Ticks for which it still shakes its head.
+    pub sulk: u32
+}
+
+/// What a villager has to learn for each level but the first.
+priv const LESSONS: [u32; 4] = [10, 70, 150, 250]
+priv const SHAKES_HEAD_FOR: u32 = 40
+/// It thinks aloud about what someone puts down, but not all the time.
+priv const HUMS_AGAIN: i32 = 20
+priv const FORGETS_EVERY: u64 = 24000
+/// How far customers can walk away.
+priv const SHOP_LEEWAY: f64 = 4.0
+/// How near a villager comes to its customer.
+priv const COUNTER: f64 = 4.0
+
+pub fn Shop.new() -> Shop {
+    Shop { offers: .None, xp: 0, customer: .None, sold_to: .None, rumors: trading.Rumors.new(), faded_at: 0, sulk: 0 }
+}
+
+/// A right click on a villager. False if that means something else.
+pub fn Game.visit_shop(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if game.entities.list[me.at].kind != gamedata.entity.VILLAGER || game.entities.mobs[me.slot].shop.customer is .Some(_) {
+        return false
+    }
+    // Clients try the other hand when nothing came of this one.
+    if !(hand is .Main) { return true }
+    if game.entities.mobs[me.slot].youth > 0 {
+        game.shake_head(me)
+        return true
+    }
+    game.award_custom(who, gamedata.custom_stat.TALKED_TO_VILLAGER)
+    game.stock_shop(me)
+    let is_empty = game.entities.mobs[me.slot].shop.offers is .Some(offers) && offers.is_empty()
+    if is_empty {
+        game.shake_head(me)
+        return true
+    }
+    game.entities.mobs[me.slot].shop.set_prices(game.reputation_of(me, who), game.discount_of(who))
+    let id = game.entities.list[me.at].id
+    game.open_window(who, .Merchant, gamedata.menu.MERCHANT, game.shop_name(me).to_nbt(), .Merchant(id))
+    game.entities.mobs[me.slot].shop.customer = .Some(game.players[who].entity)
+    game.show_offers(who, me)
+    true
+}
+
+priv fn Game.shake_head(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].shop.sulk = SHAKES_HEAD_FOR
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_VILLAGER_NO))
+}
+
+/// Villagers go by their profession.
+priv fn Game.shop_name(game: Game, me: Me) -> protocol.Text {
+    if game.entities.list[me.at].name is .Some(_) { return game.entities.list[me.at].bare_name() }
+    let profession = gamedata.registry.VILLAGER_PROFESSION.entry_name(game.entities.mobs[me.slot].trade.profession)
+    protocol.Text.translated("entity.minecraft.villager.${profession.replace("minecraft:", "")}")
+}
+
+/// Makes the offers of a villager that was never asked for them.
+priv fn Game.stock_shop(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].shop.offers is .Some(_) { return }
+    game.entities.mobs[me.slot].shop.offers = .Some([])
+    game.add_offers(me)
+}
+
+/// Adds the offers of the level that it is at now.
+priv fn Game.add_offers(mut game: Game, me: Me) {
+    let Trade { clothes, profession, level } = game.entities.mobs[me.slot].trade
+    let name = "${gamedata.registry.VILLAGER_PROFESSION.entry_name(profession)}/level_$level"
+    // Maps have to wait until villagers can ask where the structures are.
+    let added = trading.new_offers(name, clothes, { _wanted => Option<items.ItemStack>.None }, mut game.entities.random)
+    let offers = game.entities.mobs[me.slot].shop.offers.take() ?? []
+    for offer in move added { offers.push(offer) }
+    game.entities.mobs[me.slot].shop.offers = .Some(offers)
+}
+
+pub fn Game.reputation_of(game: Game, me: Me, who: u64) -> i32 {
+    game.entities.mobs[me.slot].shop.rumors.reputation(game.players[who].profile.id)
+}
+
+/// The share of the price that a hero of the village saves.
+priv fn Game.discount_of(game: Game, who: u64) -> f64 {
+    match game.players[who].vitals.effects.find(gamedata.effect.HERO_OF_THE_VILLAGE) {
+        .Some(effect) => 0.3 + 0.0625 * effect.amplifier.to_f64(),
+        .None => 0.0,
+    }
+}
+
+/// Changes the prices for someone with this reputation.
+priv fn Shop.set_prices(mut shop: Shop, reputation: i32, discount: f64) {
+    let offers = shop.offers.take() ?? []
+    for offer in mut offers {
+        offer.special = -(reputation.to_f64() * offer.multiplier.to_f64()).floor().to_i32()
+        if discount > 0.0 {
+            offer.special -= std.num.max((discount * offer.wants.count.to_f64()).floor().to_i32(), 1)
+        }
+    }
+    shop.offers = .Some(offers)
+}
+
+priv fn Game.show_offers(mut game: Game, who: u64, me: Me) {
+    let Mob { shop, trade, .. } = game.entities.mobs[me.slot]
+    let .Some(offers) = shop.offers else { return }
+    game.players[who].out.merchant_offers(
+        game.players[who].window.number, offers
+        protocol.Merchant { level: trade.level, xp: shop.xp, shows_progress: true, restocks: true }
+    )
+}
+
+/// The merchant with this entity id, if it still lives.
+priv fn Game.merchant(game: Game, id: u32) -> Option<Me> {
+    let me = game.mob_at(game.entities.find(id)?)?
+    if game.entities.mobs[me.slot].life.is_dead() { .None } else { .Some(me) }
+}
+
+/// Whether a player still trades with the merchant, and is near enough.
+pub fn Game.is_customer(game: Game, who: u64, id: u32) -> bool {
+    let .Some(me) = game.merchant(id) else { return false }
+    game.entities.mobs[me.slot].shop.customer == .Some(game.players[who].entity)
+        && game.players[who].can_hit(game.entities.list[me.at].bounds(), SHOP_LEEWAY)
+}
+
+/// Lends the merchant's offers to the window of a player, or takes them back.
+pub fn Game.swap_offers(mut game: Game, who: u64, id: u32) {
+    let .Some(me) = game.merchant(id) else { return }
+    let theirs = std.mem.replace(mut game.players[who].window.menu.work.trades, [])
+    let ours = game.entities.mobs[me.slot].shop.offers.take() ?? []
+    game.players[who].window.menu.work.trades = ours
+    game.entities.mobs[me.slot].shop.offers = .Some(theirs)
+}
+
+/// Picks an offer from the list.
+pub fn Game.choose_offer(mut game: Game, who: u64, index: u32) {
+    let .Merchant(id) = game.players[who].window.source else { return }
+    if game.players[who].mode is .Spectator || !game.window_stands(who) { return }
+    game.swap_offers(who, id)
+    let owner = game.players[who].owner()
+    game.players[who].window.menu.choose_offer(mut game.players[who].inventory, index.to_u64(), owner)
+    game.swap_offers(who, id)
+    game.settle_shop(who, id)
+}
+
+/// Call this after a click in a merchant's window.
+pub fn Game.settle_shop(mut game: Game, who: u64, id: u32) {
+    let .Some(me) = game.merchant(id) else { return }
+    let pleased = game.players[who].window.menu.take_verdict()
+    let sales = game.players[who].window.menu.take_sales()
+    if pleased is .Some(yes) && game.entities.mobs[me.slot].voice > HUMS_AGAIN - game.traits(me).silence {
+        game.entities.mobs[me.slot].voice = -game.traits(me).silence
+        game.mob_sound(me, .Some(if yes { gamedata.sound.ENTITY_VILLAGER_YES } else { gamedata.sound.ENTITY_VILLAGER_NO }))
+    }
+    let level = game.entities.mobs[me.slot].trade.level
+    for sale in sales { game.learn_from_sale(who, me, sale) }
+    if game.entities.mobs[me.slot].trade.level != level {
+        game.entities.mobs[me.slot].shop.set_prices(game.reputation_of(me, who), game.discount_of(who))
+        game.show_offers(who, me)
+        // What lies on the counter may pay for something new.
+        game.swap_offers(who, id)
+        game.players[who].window.menu.update_goods()
+        game.swap_offers(who, id)
+        let _ = game.players[who].window.menu.take_verdict()
+    }
+}
+
+/// The villager learns from a sale, and both get something out of it.
+priv fn Game.learn_from_sale(mut game: Game, who: u64, me: Me, sale: u64) {
+    let (xp, rewards_xp, sold) = if game.entities.mobs[me.slot].shop.offers is .Some(offers) && sale < offers.len() {
+        (offers[sale].xp, offers[sale].rewards_xp, offers[sale].gives.clone())
+    } else {
+        return
+    }
+    let worth = 3 + game.entities.random.below(4).to_u32()
+    game.entities.mobs[me.slot].voice = -game.traits(me).silence
+    game.entities.mobs[me.slot].shop.xp = game.entities.mobs[me.slot].shop.xp.saturating_add(xp)
+    game.entities.mobs[me.slot].shop.sold_to = .Some(game.players[who].profile.id)
+    let level = game.entities.mobs[me.slot].trade.level
+    let is_ready = level >= 1 && level.to_u64() <= LESSONS.len()
+        && game.entities.mobs[me.slot].shop.xp >= LESSONS[level.to_u64() - 1]
+    if is_ready {
+        game.entities.mobs[me.slot].trade.level = level + 1
+        game.add_offers(me)
+        let _ = game.add_effect(.Mob(me), items.Effect { id: gamedata.effect.REGENERATION, amplifier: 0, ticks: 200 })
+        worth += 5
+    }
+    let at = game.entities.list[me.at].body.position
+    if rewards_xp { game.spawn_experience(world.Vec3 { y: at.y + 0.5, ..at }, worth) }
+    game.note_trade(who, game.entities.list[me.at].id, sold)
+    game.award_custom(who, gamedata.custom_stat.TRADED_WITH_VILLAGER)
+}
+
+/// The customer leaves, and the next one pays the usual prices.
+pub fn Game.leave_shop(mut game: Game, who: u64, id: u32) {
+    let .Some(me) = game.merchant(id) else { return }
+    if game.entities.mobs[me.slot].shop.customer != .Some(game.players[who].entity) { return }
+    game.entities.mobs[me.slot].shop.close()
+}
+
+priv fn Shop.close(mut shop: Shop) {
+    shop.customer = .None
+    shop.set_prices(0, 0.0)
+}
+
+/// What a villager does in every tick apart from thinking.
+pub fn Game.tick_villager(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].shop.sulk > 0 { game.entities.mobs[me.slot].shop.sulk -= 1 }
+    let faded_at = game.entities.mobs[me.slot].shop.faded_at
+    if faded_at == 0 {
+        game.entities.mobs[me.slot].shop.faded_at = game.age
+    } else if game.age >= faded_at + FORGETS_EVERY {
+        game.entities.mobs[me.slot].shop.faded_at = game.age
+        game.entities.mobs[me.slot].shop.rumors.fade()
+    }
+    if game.entities.mobs[me.slot].shop.customer is .Some(customer) {
+        // They may have left the game or this dimension.
+        let stays = game.find_player(customer) is .Some(who)
+            && game.players[who].window.source == .Merchant(game.entities.list[me.at].id)
+        if !stays { game.entities.mobs[me.slot].shop.close() }
+    }
+    let .Some(buyer) = game.entities.mobs[me.slot].shop.sold_to.take() else { return }
+    game.entities.mobs[me.slot].shop.rumors.add(buyer, .Trading, 2)
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .VillagerPleased)
+    game.send_to_watchers(id, packets)
+}
+
+/// Whether it has to serve someone.
+pub fn Game.has_customer(game: Game, me: Me) -> bool {
+    let .Some(id) = game.entities.mobs[me.slot].shop.customer else { return false }
+    game.entities.list[me.at].body.on_ground && game.gap(me, id) is .Some(gap) && gap <= 16.0
+}
+
+/// Turns to the customer, and comes near.
+pub fn Game.serve(mut game: Game, me: Me, pace: f64) {
+    let .Some(id) = game.entities.mobs[me.slot].shop.customer else { return }
+    let .Some(being) = game.being(id) else { return }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes)
+    if physics.distance_squared(being.position, game.entities.list[me.at].body.position) <= COUNTER {
+        game.entities.mobs[me.slot].legs.rest()
+    } else {
+        let _ = game.go_to(me, being.position.block(), 2, pace)
+    }
+}
+
+pub fn Shop.add_fields(shop: Shop, mut out: nbt.Compound) {
+    if shop.offers is .Some(offers) {
+        let recipes = nbt.Compound.new()
+        recipes.insert("Recipes", trading.offers_to_nbt(offers))
+        out.insert("Offers", .Compound(recipes))
+    }
+    out.insert("Xp", .Int(shop.xp.to_i32()))
+    out.insert("LastGossipDecay", .Long(shop.faded_at.to_i64()))
+    let rumors: Vec<nbt.Tag> = []
+    for rumor in shop.rumors.list {
+        let one = nbt.Compound.new()
+        one.insert("Target", anvil.uuid_tag(rumor.about))
+        one.insert("Type", .String(rumor.kind.name()))
+        one.insert("Value", .Int(rumor.points.to_i32()))
+        rumors.push(.Compound(one))
+    }
+    out.insert("Gossips", .List(rumors))
+}
+
+/// Villagers of one save know at most so many rumors.
+priv const MOST_RUMORS: u64 = 1024
+
+pub fn Shop.from_nbt(saved: nbt.Compound) -> Shop {
+    let shop = Shop.new()
+    if saved.get_compound_view("Offers") is .Some(found) && found.get_view("Recipes") is .Some(recipes) {
+        shop.offers = .Some(trading.offers_from_nbt(recipes))
+    }
+    shop.xp = (saved_number(saved, "Xp", 0.0, 1000000.0) ?? 0.0).to_u32()
+    shop.faded_at = (saved_number(saved, "LastGossipDecay", 0.0, 1e15) ?? 0.0).to_u64()
+    let .Some(rumors) = saved.get_list_view("Gossips") else { return shop }
+    for tag in rumors {
+        let .Some(one) = tag.as_compound_view() else { continue }
+        let .Some(about) = saved_uuid(one, "Target") else { continue }
+        let .Some(kind) = trading.Gossip.from_name(one.get_str_view("Type") ?? "") else { continue }
+        let points = (saved_number(one, "Value", 0.0, 255.0) ?? 0.0).to_u8()
+        if shop.rumors.list.len() < MOST_RUMORS { shop.rumors.add(about, kind, points) }
+    }
+    shop
+}
+
+/// The player that a villager holds something against after such damage.
+priv fn Game.culprit(game: Game, damage: Damage) -> Option<std.Uuid> {
+    let who = game.find_player(damage.cause?)?
+    .Some(game.players[who].profile.id)
+}
+
+/// A villager remembers who hurt it.
+pub fn Game.resent(mut game: Game, me: Me, damage: Damage) {
+    if gamedata.damage_tag.NO_ANGER.contains(damage.kind) { return }
+    let .Some(culprit) = game.culprit(damage) else { return }
+    game.entities.mobs[me.slot].shop.rumors.add(culprit, .MinorNegative, 25)
+    if game.entities.mobs[me.slot].life.is_dead() { return }
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .VillagerAngry)
+    game.send_to_watchers(id, packets)
+}
+
+/// The villagers who saw another one die remember by whose hand.
+pub fn Game.witness_murder(mut game: Game, me: Me, damage: Damage) {
+    let .Some(culprit) = game.culprit(damage) else { return }
+    for witness in game.neighbors_of(me) {
+        if game.entities.list[witness.at].kind != gamedata.entity.VILLAGER || !game.sees_mob(me, witness) { continue }
+        game.entities.mobs[witness.slot].shop.rumors.add(culprit, .MajorNegative, 25)
+    }
+}
