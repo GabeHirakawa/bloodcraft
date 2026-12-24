@@ -1,0 +1,178 @@
+/// Pufferfish: how they blow themselves up when somebody comes near, and sting whoever touches them.
+namespace bloodcraft
+
+/// How far a pufferfish is blown up.
+@derive(Copy)
+pub struct Puff {
+    /// 0 for a small one, 1 for one that is half blown up, and 2 for one that is all spines.
+    pub state: u8
+    /// Ticks for which somebody has scared it, or 0 if nobody does.
+    scared_for: u32
+    /// Ticks for which it has been left alone since.
+    calm_for: u32
+}
+
+priv const FULL: u8 = 2
+/// How near somebody has to come to scare it, and to touch it. Players touch things from farther away.
+priv const SCARES_WITHIN: f64 = 2.0
+priv const STINGS_WITHIN: f64 = 0.3
+/// Ticks of fright after which it is fully blown up, and of peace after which it shrinks to half and to nothing.
+priv const FULL_AFTER: u32 = 40
+priv const HALF_AFTER: u32 = 60
+priv const SMALL_AFTER: u32 = 100
+/// Ticks of poison for each step that it is blown up.
+priv const POISON_LASTS: i32 = 60
+
+pub fn Puff.new() -> Puff { Puff { state: 0, scared_for: 0, calm_for: 0 } }
+
+pub fn is_pufferfish(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.PUFFERFISH }
+
+/// Reads the field that saves have for it.
+pub fn Puff.from_nbt(saved: nbt.Compound) -> Puff {
+    Puff { state: (saved_number(saved, "PuffState", 0.0, FULL.to_f64()) ?? 0.0).to_u8(), ..Puff.new() }
+}
+
+/// How large it is, as a part of its full size.
+pub fn Puff.scale(puff: Puff, kind: gamedata.EntityType) -> f64 {
+    if !is_pufferfish(kind) { return 1.0 }
+    match puff.state {
+        0 => 0.5,
+        1 => 0.7,
+        _ => 1.0,
+    }
+}
+
+/// Has a pufferfish swell or shrink, look out for others and sting the mobs that touch it.
+pub fn Game.tick_pufferfish(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].is_still {
+        game.breathe_in_or_out(me)
+        // As with all that mobs decide, every other tick.
+        if (game.age + game.entities.list[me.at].id.to_u64()) % 2 == 0 {
+            let puff = game.entities.mobs[me.slot].puff
+            if !game.is_scared(me) {
+                puff.scared_for = 0
+            } else if puff.scared_for == 0 {
+                puff.scared_for = 1
+                puff.calm_for = 0
+            }
+            game.entities.mobs[me.slot].puff = puff
+        }
+    }
+    if game.entities.mobs[me.slot].puff.state > 0 { game.sting_mobs(me) }
+}
+
+priv fn Game.breathe_in_or_out(mut game: Game, me: Me) {
+    let puff = game.entities.mobs[me.slot].puff
+    let was = puff.state
+    if puff.scared_for > 0 {
+        if was == 0 || was == 1 && puff.scared_for > FULL_AFTER { puff.state += 1 }
+        puff.scared_for += 1
+    } else if was > 0 {
+        if puff.calm_for > (if was == FULL { HALF_AFTER } else { SMALL_AFTER }) { puff.state -= 1 }
+        puff.calm_for += 1
+    } else {
+        return
+    }
+    game.entities.mobs[me.slot].puff = puff
+    if puff.state == was { return }
+    let blows_up = puff.state > was
+    game.mob_sound(me, .Some(if blows_up {
+        gamedata.sound.ENTITY_PUFFER_FISH_BLOW_UP
+    } else {
+        gamedata.sound.ENTITY_PUFFER_FISH_BLOW_OUT
+    }))
+    let before = game.entities.list[me.at].body.bounds()
+    game.fit_body(me)
+    if blows_up { game.make_space(me, before) }
+}
+
+/// Whether anyone is near who is not used to pufferfish. It notices them through walls too.
+priv fn Game.is_scared(game: Game, me: Me) -> bool {
+    let body = game.entities.list[me.at].body
+    let around = world.Vec3 { x: SCARES_WITHIN, y: SCARES_WITHIN, z: SCARES_WITHIN }
+    let space = physics.inflated(body.bounds(), around)
+    for player in game.players {
+        if player.is_present() && !(player.mode is .Creative) && physics.overlaps(player.bounds(), space) { return true }
+    }
+    game.entities.touching(space).any { at =>
+        let is_stand = game.entities.list[at].what is .Stand(_)
+        at != me.at && !is_used_to_pufferfish(game.entities.list[at].kind) && (is_stand || game.is_live_mob(at))
+    }
+}
+
+priv fn is_used_to_pufferfish(kind: gamedata.EntityType) -> bool {
+    gamedata.entity_tag.NOT_SCARY_FOR_PUFFERFISH.contains(kind.id)
+}
+
+priv fn Game.is_live_mob(game: Game, at: u64) -> bool {
+    game.mob_at(at) is .Some(me) && !game.entities.mobs[me.slot].life.is_dead()
+}
+
+/// What its spines do to whoever touches them.
+priv fn Game.sting_of(game: Game, me: Me) -> (Damage, items.Effect) {
+    let state = game.entities.mobs[me.slot].puff.state
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let blow = Damage {
+        kind: gamedata.damage.MOB_ATTACK, amount: 1.0 + state.to_f32(), cause: .Some(id), from_: .Some(body.position)
+    }
+    (blow, items.Effect { id: gamedata.effect.POISON, amplifier: 0, ticks: POISON_LASTS * state.to_i32() })
+}
+
+priv fn Game.sting_mobs(mut game: Game, me: Me) {
+    let around = world.Vec3 { x: STINGS_WITHIN, y: STINGS_WITHIN, z: STINGS_WITHIN }
+    let (blow, poison) = game.sting_of(me)
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        if at == me.at || is_used_to_pufferfish(game.entities.list[at].kind) || !game.is_live_mob(at) { continue }
+        let .Some(victim) = game.mob_at(at) else { continue }
+        if !game.may_harm(game.member_name(me.at), game.member_name(at)) || !game.hurt_mob(victim, blow) { continue }
+        let _ = game.add_effect(.Mob(victim), poison)
+        game.play_sound(protocol.Sound {
+            sound: gamedata.sound.ENTITY_PUFFER_FISH_STING
+            source: .Neutral
+            at: game.entities.list[me.at].body.position
+            volume: 1.0
+            pitch: 1.0
+        })
+    }
+}
+
+/// Stings a player who touches this entity, if it is a pufferfish that is blown up.
+pub fn Game.sting_player(mut game: Game, who: u64, at: u64) {
+    let .Some(me) = game.mob_at(at) else { return }
+    if !is_pufferfish(game.entities.list[at].kind) || game.entities.mobs[me.slot].puff.state == 0 { return }
+    if !game.may_harm(game.member_name(at), game.players[who].profile.name) { return }
+    let (blow, poison) = game.sting_of(me)
+    if !game.hurt_player(who, blow) { return }
+    game.players[who].out.sound_puffer_sting()
+    let _ = game.add_effect(.Player(who), poison)
+}
+
+/// Moves a body that has just grown out of the blocks that it now reaches into. It grows around its middle.
+pub fn Game.make_space(mut game: Game, me: Me, before: gamedata.Box) {
+    let body = game.entities.list[me.at].body
+    let wider = (body.width - (before.max.x - before.min.x)) / 2.0
+    let higher = (body.height - (before.max.y - before.min.y)) / 2.0
+    let box = before
+    for step in [
+        world.Vec3 { x: wider, y: 0.0, z: 0.0 },
+        world.Vec3 { x: 0.0, y: 0.0, z: wider },
+        world.Vec3 { x: 0.0, y: higher, z: 0.0 },
+    ] {
+        let ahead = game.room_towards(box, step)
+        let behind = game.room_towards(box, physics.scale(step, -1.0))
+        // How far it moves away from what is in the way, as a part of the step.
+        let shift = if ahead + behind < 2.0 - SLACK { continue } else { std.f64.min(ahead - 1.0, 0.0) + std.f64.max(1.0 - behind, 0.0) }
+        box = physics.inflated(physics.shifted(box, physics.scale(step, shift)), step)
+    }
+    game.entities.list[me.at].body.position = world.Vec3 {
+        x: (box.min.x + box.max.x) / 2.0, y: box.min.y, z: (box.min.z + box.max.z) / 2.0
+    }
+}
+
+priv const SLACK: f64 = 1.0e-6
+
+/// How many times a box can go this step, up to two.
+priv fn Game.room_towards(game: Game, box: gamedata.Box, step: world.Vec3) -> f64 {
+    let moved = physics.reach(game.chunks, box, physics.scale(step, 2.0), 0.0, false)
+    (moved.x + moved.y + moved.z) / (step.x + step.y + step.z)
+}
