@@ -157,19 +157,44 @@ pub fn Game.go_to(
     close_enough: i32,
     pace: f64,
     determined: bool = false,
+    effort: f64 = 1.0,
 ) -> bool {
     let me = game.walker_of(me)
-    let body = game.entities.list[me.at].body
-    let traits = game.traits(me)
-    let depth = body.depth(game.chunks, 0.0)
-    let in_fluid = depth.water > 0.0 || depth.lava > 0.0
-    if !(body.on_ground || in_fluid || traits.flies) || !game.chunks.is_loaded(target.chunk()) { return false }
-    let is_amphibious = game.entities.list[me.at].kind == gamedata.entity.DROWNED
-    let goal = if is_amphibious || traits.flies { target } else { game.surface_at(target) }
-    if game.entities.mobs[me.slot].legs.path is .Some(path) && !path.is_done() && path.target == goal {
+    if !game.may_set_out(me, target) { return false }
+    if game.entities.mobs[me.slot].legs.path is .Some(path) && !path.is_done() && path.target == game.goal_at(me, target) {
         game.entities.mobs[me.slot].legs.pace = pace
         return true
     }
+    let .Some(path) = game.find_way(me, target, close_enough, determined, effort) else { return false }
+    let is_way = !path.is_done()
+    game.entities.mobs[me.slot].legs.set_out(path, pace, game.entities.list[me.at].body.position)
+    if game.traits(me).climbs { game.entities.mobs[me.slot].legs.beyond = .Some(target) }
+    is_way
+}
+
+/// Whether it has a footing to set out from, and `target` is in the world as it is loaded.
+priv fn Game.may_set_out(game: Game, me: Me, target: world.BlockPos) -> bool {
+    let body = game.entities.list[me.at].body
+    let depth = body.depth(game.chunks, 0.0)
+    (body.on_ground || depth.water > 0.0 || depth.lava > 0.0 || game.traits(me).flies) && game.chunks.is_loaded(target.chunk())
+}
+
+/// The block that a way to `target` leads to.
+priv fn Game.goal_at(game: Game, me: Me, target: world.BlockPos) -> world.BlockPos {
+    if game.entities.list[me.at].kind == gamedata.entity.DROWNED || game.traits(me).flies { target } else { game.surface_at(target) }
+}
+
+/// Looks for a way to `target` without setting out. `effort` is how much longer than usual it looks.
+/// The way may end before the target: see `Path.reached`.
+pub fn Game.find_way(
+    mut game: Game, me: Me, target: world.BlockPos, close_enough: i32, determined: bool = false, effort: f64 = 1.0,
+) -> Option<pathing.Path> {
+    if !game.may_set_out(me, target) { return .None }
+    let body = game.entities.list[me.at].body
+    let traits = game.traits(me)
+    let depth = body.depth(game.chunks, 0.0)
+    let is_amphibious = game.entities.list[me.at].kind == gamedata.entity.DROWNED
+    let goal = game.goal_at(me, target)
     let costs = pathing.Costs.usual()
     if traits.food is .Some(_) {
         costs.set(.NearFire, 16.0)
@@ -179,6 +204,12 @@ pub fn Game.go_to(
         costs.set(.NearFire, -1.0)
         costs.set(.Fire, -1.0)
         costs.set(.AvoidInAir, -1.0)
+    }
+    if is_bee(game.entities.list[me.at].kind) {
+        costs.set(.NearFire, 16.0)
+        costs.set(.Water, -1.0)
+        costs.set(.NearWater, 16.0)
+        costs.set(.Fence, -1.0)
     }
     if determined { costs.set(.Water, 0.0) }
     if is_fox(game.entities.list[me.at].kind) {
@@ -210,16 +241,14 @@ pub fn Game.go_to(
         flies: traits.flies
     }
     let start = pathing.Start { feet: body.position, on_ground: body.on_ground, in_water: depth.water > 0.0 }
+    // Bees find their way farther than they see.
+    let sight = if is_bee(game.entities.list[me.at].kind) { std.f64.max(traits.sight, 48.0) } else { traits.sight }
     let reach = pathing.Reach {
         close_enough
-        longest: std.f64.max(traits.sight, 16.0).to_f32()
-        visits: (traits.sight * 16.0).to_u32()
+        longest: std.f64.max(sight, 16.0).to_f32()
+        visits: (sight * 16.0 * effort).to_u32()
     }
-    let path = game.entities.finder.find(game.chunks, walker, start, goal, reach)
-    let is_way = !path.is_done()
-    game.entities.mobs[me.slot].legs.set_out(path, pace, body.position)
-    if traits.climbs { game.entities.mobs[me.slot].legs.beyond = .Some(target) }
-    is_way
+    .Some(game.entities.finder.find(game.chunks, walker, start, goal, reach))
 }
 
 priv fn Legs.set_out(mut legs: Legs, move path: pathing.Path, pace: f64, from_: world.Vec3) {
@@ -493,7 +522,7 @@ pub fn turned_towards(from_: f32, to: f32, most: f32) -> f32 {
 priv fn kept_near(yaw: f32, middle: f32, most: f32) -> f32 { turned_towards(middle, yaw, most) }
 
 priv fn Game.turn_head(mut game: Game, me: Me) {
-    if game.entities.mobs[me.slot].fox.sleeps { return }
+    if game.entities.mobs[me.slot].fox.sleeps || game.is_mad_bee(me) { return }
     let entity = game.entities.list[me.at]
     let head = entity.head_yaw
     let pitch = if game.holds_head(me) { entity.rotation.pitch } else { 0.0 }
@@ -566,7 +595,7 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     if wants_jump {
         let least = if body.on_ground { wades } else { 0.0 }
         if depth.water > least || depth.lava > least {
-            body.velocity.y += 0.04
+            body.velocity.y += if is_bee(entity.kind) { 0.01 } else { 0.04 }
             jump_delay = 0
         } else if body.on_ground && jump_delay == 0 {
             let leap = game.entities.mobs[me.slot].effects.level(gamedata.effect.JUMP_BOOST)
