@@ -279,6 +279,9 @@ carries it what is new.
 - Finding what a treasure map leads to can take seconds. So `treasure.blood` lets a worker find it and draw the
   map (`Chart.sketch` in `pkg/maps`). Until then the chest, boat or minecart keeps its loot table and takes no items, and
   its window waits. Ask `Game.is_digging` before you move items in or out by some new way.
+- Tables and modifiers of data packs name the structures themselves, so only the roll shows which map is missing.
+  `pkg/drops/charts.blood` stops it there. Once the map is drawn, `treasure.blood` rolls again with the same random
+  numbers. Loot that nobody holds yet waits as a `DigPlace`: roll it with `Game.roll_for`. Commands wait with `Game.await_maps`.
 - The structures that maps lead to already are saved with the world, because a loot table can ask for a new one.
 
 ## Item frames and paintings

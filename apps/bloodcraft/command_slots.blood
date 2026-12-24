@@ -170,11 +170,17 @@ priv fn Game.put_in_animal(mut game: Game, id: u32, place: ItemPlace, stack: Opt
 
 /// Replaces what is in a slot. Answers false if the slot does not take it.
 pub fn Game.put_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
+    let is_done = game.write_at(place, stack)
+    if is_done && place is .Carried { who, .. } { game.notice_items(who) }
+    is_done
+}
+
+/// The same, but no advancement notices yet.
+priv fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
     match place {
         .Carried { who, slot } => {
             if !fits(slot, stack) { return false }
             game.players[who].inventory[slot] = stack.clone()
-            game.notice_items(who)
             if slot >= menus.GRID_START && slot < menus.GRID_END { game.update_result(who) }
         }
         .Ender { who, slot } => game.players[who].ender_chest[slot] = stack.clone(),
@@ -258,24 +264,25 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
     } else {
         for each in game.any_targets(source, stage, "targets")? { targets.push((.Some(each), game.places_of(each, slots))) }
     }
+    let run = game.command_run()
     let stacks: Vec<Option<items.ItemStack>> = if given is .Some(one) {
         [if one.item == gamedata.item.AIR { .None } else { .Some(one.clone()) }]
     } else {
         let found = if how == "modify" { [] } else { game.stacks_from(source, stage)? }
-        if modifier is .Some(change) { [game.modified(source, change, one) for one in found] } else { found }
+        if modifier is .Some(change) { [game.modified(source, change, one, mut run) for one in found] } else { found }
     }
     if targets.all({ each => each.1.is_empty() }) {
         fail Refusal.new("commands.item.target.no_such_slot", [protocol.Text.literal(slots.name)])
     }
+    game.await_maps(run.charts)?
     let total: u64 = 0
+    let modified = ModifiedSlots { before: [], gone: [] }
     let changed: Vec<Target> = []
     for (target, places) in targets {
-        let count: u64 = 0
+        let count = if modifier is .Some(change) && how == "modify" { game.modify_slots(source, change, places, mut run, mut modified) } else { 0 }
         for i in 0..places.len() {
-            if i >= stacks.len() && how == "replace" { break }
-            let stack: Option<items.ItemStack> = if modifier is .Some(change) && how == "modify" {
-                game.modified(source, change, game.stack_at(places[i]))
-            } else if i < stacks.len() || how == "fill" {
+            if i >= stacks.len() && how != "fill" && how != "override" { break }
+            let stack: Option<items.ItemStack> = if i < stacks.len() || how == "fill" {
                 stacks[i % stacks.len()].clone()
             } else {
                 .None
@@ -285,6 +292,13 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
         total += count
         if count > 0 && target is .Some(each) { changed.push(each) }
     }
+    if run.charts.missing is .Some(_) {
+        // It starts over once the map is there, so nothing may have changed.
+        while modified.before.try_pop() is .Some((place, before)) { let _ = game.write_at(place, before) }
+        game.await_maps(run.charts)?
+    }
+    for (place, _) in modified.before { if place is .Carried { who, .. } { game.notice_items(who) } }
+    for place in modified.gone { let _ = game.put_at(place, .None) }
     if total == 0 {
         let .Some(one) = given else { fail Refusal.new("commands.item.target.failed") }
         fail Refusal.new("commands.item.target.failed.known_item", [
@@ -308,6 +322,36 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
     words.append_move(what)
     let key = single_or_multiple("commands.item.entity.$done.success", changed.len())
     game.report(source, protocol.Text.translated("$key$known", words))
+}
+
+/// What a modifier did so far.
+priv struct ModifiedSlots {
+    /// What was in the slots, the last change at the end.
+    before: Vec<(ItemPlace, Option<items.ItemStack>)>
+    /// Items on the ground that it leaves nothing of. They vanish at the end, because that cannot be undone.
+    gone: Vec<ItemPlace>
+}
+
+/// Changes one slot after the other, since a condition may look at those before. Stops where a map is missing.
+/// Answers how many took their new item.
+priv fn Game.modify_slots(
+    mut game: Game, source: Source, change: drops.Modifier, places: [ItemPlace], mut run: drops.Run,
+    mut modified: ModifiedSlots,
+) -> u64 {
+    let count: u64 = 0
+    for place in places {
+        let before = game.stack_at(place)
+        let after = game.modified(source, change, before, mut run)
+        if run.charts.missing is .Some(_) { return count }
+        if place is .Dropped(_) && after is .None {
+            count += 1
+            modified.gone.push(place)
+        } else if game.write_at(place, after) {
+            count += 1
+            modified.before.push((place, before))
+        }
+    }
+    count
 }
 
 /// The slots that `/execute if` names, whether something is in them or not.
