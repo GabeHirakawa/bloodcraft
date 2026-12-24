@@ -161,6 +161,8 @@ pub fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
         .Spit(_) => add_shooter_fields(mut out),
         .Cloud(cloud) => cloud.add_fields(mut out),
         .ItemSpawner(spawner) => spawner.add_fields(mut out),
+        .Marker => (),
+        .Interaction(box) => box.add_fields(mut out),
         .Eye(eye) => out.insert("Item", .Compound(eye.stack.to_nbt())),
         .Crystal(crystal) => crystal.add_fields(mut out),
         .Boat(_) => (),
@@ -223,7 +225,7 @@ priv fn Mob.add_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compoun
     if is_led(kind) { mob.boost.add_fields(mut out) }
     if stays_young(kind) {
         out.insert("IsBaby", nbt.Tag.from_bool(mob.youth > 0))
-    } else if kind.category() is .Creature || is_dolphin(kind) || is_amphibian(kind) || kind == gamedata.entity.HOGLIN || is_trader(kind) {
+    } else if kind.category() is .Creature || is_dolphin(kind) || is_amphibian(kind) || kind == gamedata.entity.HOGLIN || is_trader(kind) || is_sulfur_cube(kind) {
         // There are no young frogs, so vanilla does not say how old they are. Tadpoles count the other way.
         if !is_frog(kind) && kind != gamedata.entity.TADPOLE {
             out.insert("Age", .Int(mob.parent_rest.to_i32() - mob.youth.to_i32()))
@@ -272,7 +274,8 @@ priv fn Mob.add_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compoun
     if kind == gamedata.entity.CHICKEN { out.insert("IsChickenJockey", nbt.Tag.from_bool(mob.bears_jockey)) }
     if mob.haunt.carried is .Some(state) { out.insert("carriedBlockState", anvil.block_state_tag(state.id)) }
     if mob.creak.home is .Some(home) { out.insert("home_pos", .IntArray([home.x, home.y, home.z])) }
-    if is_slime(kind) { out.insert("Size", .Int(mob.gait.size.to_i32() - 1)) }
+    if is_sulfur_cube(kind) { mob.cube.add_fields(mut out) }
+    if is_slime(kind) || is_sulfur_cube(kind) { out.insert("Size", .Int(mob.gait.size.to_i32() - 1)) }
     if kind == gamedata.entity.BAT { out.insert("BatFlags", .Byte(if mob.gait.resting { 1 } else { 0 })) }
     if kind == gamedata.entity.IRON_GOLEM { out.insert("PlayerCreated", nbt.Tag.from_bool(mob.built)) }
     if kind == gamedata.entity.SNOW_GOLEM { out.insert("Pumpkin", nbt.Tag.from_bool(!mob.shorn)) }
@@ -382,7 +385,7 @@ priv fn Game.wake_alone(mut game: Game, saved: nbt.Compound) -> Option<u32> {
     game.entities.list[at].restore(saved)
     game.entities.straighten(at)
     if game.entities.list[at].what is .Mob { slot } {
-        if is_slime(kind) { game.entities.mobs[slot].resize(kind, saved_size(saved)) }
+        if is_slime(kind) || is_sulfur_cube(kind) { game.entities.mobs[slot].resize(kind, saved_size(saved)) }
         game.entities.list[at].leash = Leash.from_nbt(saved)
         game.entities.mobs[slot].restore(kind, saved)
         game.entities.list[at].body.step_height = game.entities.mobs[slot].traits.step_height
@@ -466,7 +469,9 @@ pub fn thing_from(kind: gamedata.EntityType, saved: nbt.Compound) -> Option<What
     if kind == gamedata.entity.SHULKER_BULLET { return .Some(.Bullet(Bullet.from_nbt(saved))) }
     if kind == gamedata.entity.EVOKER_FANGS { return .Some(.Fangs(Fangs.from_nbt(saved))) }
     if kind == gamedata.entity.EYE_OF_ENDER { return .Some(.Eye(Eye.from_nbt(saved))) }
-    if kind == gamedata.entity.OMINOUS_ITEM_SPAWNER { return .Some(.ItemSpawner(ItemSpawner.from_nbt(saved)?)) }
+    if kind == gamedata.entity.OMINOUS_ITEM_SPAWNER { return .Some(.ItemSpawner(ItemSpawner.from_nbt(saved))) }
+    if kind == gamedata.entity.MARKER { return .Some(.Marker) }
+    if kind == gamedata.entity.INTERACTION { return .Some(.Interaction(Interaction.from_nbt(saved))) }
     if kind == gamedata.entity.END_CRYSTAL { return .Some(.Crystal(Crystal.from_nbt(saved))) }
     if is_cart(kind) { return .Some(.Cart(Cart.from_nbt(saved))) }
     if is_boat(kind) { return .Some(.Boat(Boat {})) }
@@ -533,7 +538,7 @@ pub fn Game.reload_entity(mut game: Game, id: u32, saved: nbt.Compound) {
         let life = game.entities.mobs[me.slot].life
         // What its attributes made of it starts over too.
         if game.entities.species[kind.id.to_u64()].traits is .Some(usual) { game.entities.mobs[me.slot].traits = usual }
-        if is_slime(kind) { game.entities.mobs[me.slot].resize(kind, saved_size(saved)) }
+        if is_slime(kind) || is_sulfur_cube(kind) { game.entities.mobs[me.slot].resize(kind, saved_size(saved)) }
         game.entities.mobs[me.slot].life = combat.Life {
             protection: life.protection, last_hit: life.last_hit
             ..combat.Life.new(game.entities.mobs[me.slot].life.most_health)
@@ -576,7 +581,19 @@ priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
         if tag is .String(word) { entity.tags.insert(word.clone()) }
     }
     entity.rest = saved.clone()
+    entity.keep_own_data(saved)
     entity.load_cargo()
+    entity.fit_interaction()
+}
+
+/// Any entity may carry data of a map's maker, which can also come as text.
+priv fn Entity.keep_own_data(mut entity: Entity, saved: nbt.Compound) {
+    let .Some(given) = saved.get_view("data") else { return }
+    if given is .Compound(fields) && !fields.is_empty() { return }
+    let _ = entity.rest.remove("data")
+    let .String(text) = given else { return }
+    let read = nbt.read_snbt(text) catch { nbt.SyntaxError { .. } => return }
+    if read.1 == text.len() && read.0 is .Compound(fields) && !fields.is_empty() { entity.rest.insert("data", read.0) }
 }
 
 priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {
@@ -629,6 +646,7 @@ priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound
     if is_axolotl(kind) { mob.restore_axolotl(saved) }
     if is_nautilus(kind) { mob.restore_nautilus(kind, saved) }
     if fits_in_bucket(kind) { mob.fish = Fish.from_nbt(kind, saved) }
+    if is_sulfur_cube(kind) { mob.cube = SulfurCube.from_nbt(saved) }
     if is_pufferfish(kind) { mob.puff = Puff.from_nbt(saved) }
     mob.persistent = saved.get_bool("PersistenceRequired") ?? false
     mob.is_still = saved.get_bool(if is_mannequin(kind) { "immovable" } else { "NoAI" }) ?? false
