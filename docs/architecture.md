@@ -449,15 +449,27 @@ are. `Me` holds both places for the length of a tick.
   anger of zombified piglins, which outlives a restart (`Mob.grudge`), and what bites and blades pass on.
 - `shulkers.blood` has how shulkers open, hold on and teleport (`Mob.shell`, `Entity.stretch` for the lid).
   `bullets.blood` flies what they shoot. `vermin.blood` has silverfish, which hide in stone, and endermites.
+- `tribes.blood` has what piglins, hoglins and zoglins share. They have no list of goals: each looks around
+  and picks one `Act` (`Mob.mood`), and `Game.follow_mood` stands in for `Game.decide`. `piglins.blood` has gold,
+  barter, crossbows and hunting, and `hoglins.blood` goring and warped fungus. Whoever adds something that
+  piglins mind calls `Game.anger_piglins`.
+- `striders.blood` has striders. `physics.Body.treads_lava` and `pathing.Walker.treads_lava` hold them up.
+- `phantoms.blood` has how phantoms circle, swoop and shy from cats (`Mob.flight`), and when they come for
+  whoever has not slept (`Vitals.awake`). `guardians.blood` has the beam, spikes and curse of guardians (`Mob.ward`).
+- `drowned.blood` has how drowned swim, throw tridents and keep out of the sun, and how zombies turn into them.
+  `pathing.Walker.is_amphibious` finds ways through water.
 - `gear.blood` has what mobs hold and wear (`Mob.gear`): what they come with, pick up, and leave behind.
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
   `cats.blood` has cats and ocelots: whom they fear, where they sit and lie, stalking, morning gifts.
+- `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
   animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
+- `spawners.blood` has monster spawners work. All that one knows stays in the saved data of its block, and
+  `Containers.spawners` says where they are.
 - `riding.blood` says who rides what: `Game.mount`, `Game.dismount` for getting off onto the ground, and
   `Game.leave_seat` for whoever is put somewhere else right after. `Entity.riders` and `Player.vehicle` or
   `Entity.vehicle` always agree, so change them only through these. After something with riders moved,

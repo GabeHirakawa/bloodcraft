@@ -61,5 +61,3 @@ export const caveats = [
 	'Late in the long flight Paper sent no chunks at all. That looks like a fault in the alpha, not its speed.',
 	'The Java servers fill the 4 GB heap they are given, so their memory shows what they take, not what they need.'
 ];
-
-export const source = 'https://github.com/GabeHirakawa/bloodcraft';
