@@ -1,0 +1,263 @@
+/// Illagers and their beasts as a band: patrols with a captain, and how a band goes to war.
+namespace bloodcraft
+
+/// What a raider knows about its patrol.
+@derive(Copy, Eq)
+pub struct Band {
+    /// A captain, which decides where the others go.
+    pub leads: bool
+    /// Whether it is on patrol.
+    pub patrols: bool
+    pub heads_for: Option<world.BlockPos>
+    /// Until this tick it does not look for a way again.
+    rests_until: u64
+}
+
+pub fn Band.new() -> Band { Band { leads: false, patrols: false, heads_for: .None, rests_until: 0 } }
+
+/// How often a raider that comes by itself is a captain.
+priv const CAPTAINS: f64 = 0.06
+/// How far apart a patrol may be, and how far a raider's shout carries.
+priv const PATROL_SPREAD: f64 = 16.0
+priv const SHOUT_REACH: f64 = 8.0
+/// How far off a captain sets a new goal at most, and the square of how near it goes to the old one.
+priv const MARCH: u64 = 1000
+priv const MARCH_ENDS: f64 = 100.0
+/// How far a patrol goes at a time.
+priv const LEG_OF_MARCH: f64 = 10.0
+/// Vanilla means a quarter turn, but gives the degrees to a function that wants radians.
+priv const DRIFT_OF_MARCH: f64 = 90.0
+priv const LOST_FOR: u64 = 200
+
+/// Ticks between two patrols, and how much more it may be.
+priv const PATROL_EVERY: u32 = 12000
+priv const PATROL_LATER: u64 = 1200
+/// Until the world is so old, in ticks of its clock, no patrol comes.
+priv const PEACE_LASTS: u64 = 120000
+/// How far from a player a patrol appears, at least, and how much more it may be.
+priv const PATROL_COMES_FROM: i32 = 24
+/// Within so many sections of a village none does.
+priv const VILLAGERS_WATCH: i32 = 2
+/// The brightest light from blocks in which raiders appear.
+pub const RAIDER_LIGHT: u8 = 8
+
+/// All who fight in raids, which includes witches.
+pub fn is_raider_kind(kind: gamedata.EntityType) -> bool { gamedata.entity_tag.RAIDERS.contains(kind.id) }
+
+/// Ravagers and witches follow, but never lead.
+priv fn may_lead(kind: gamedata.EntityType) -> bool { is_illager(kind) }
+
+pub fn Band.add_fields(band: Band, mut out: nbt.Compound) {
+    if band.heads_for is .Some(pos) { out.insert("patrol_target", .IntArray([pos.x, pos.y, pos.z])) }
+    out.insert("PatrolLeader", nbt.Tag.from_bool(band.leads))
+    out.insert("Patrolling", nbt.Tag.from_bool(band.patrols))
+}
+
+pub fn Band.from_nbt(saved: nbt.Compound) -> Band {
+    Band {
+        leads: saved.get_bool("PatrolLeader") ?? false
+        patrols: saved.get_bool("Patrolling") ?? false
+        heads_for: block_in(saved, "patrol_target")
+        ..Band.new()
+    }
+}
+
+/// The banner that a captain wears on its head.
+pub fn ominous_banner() -> items.ItemStack {
+    let banner = items.ItemStack.new(gamedata.item.WHITE_BANNER)
+    let painted: [(str, items.Dye); 8] = [
+        ("rhombus", .Cyan), ("stripe_bottom", .LightGray), ("stripe_center", .Gray), ("border", .LightGray),
+        ("stripe_middle", .Black), ("half_horizontal", .LightGray), ("circle", .LightGray), ("border", .Black),
+    ]
+    let layers: Vec<items.BannerLayer> = []
+    for (name, dye) in painted {
+        if gamedata.registry.BANNER_PATTERN.id_of("minecraft:$name") is .Some(pattern) { layers.push(items.BannerLayer { pattern, dye }) }
+    }
+    banner.components.set(.BannerLayers(layers))
+    banner.components.set(.Tooltip(items.Tooltip { without: [gamedata.component.BANNER_PATTERNS] }))
+    let name = nbt.Compound.new()
+    name.insert("translate", .String("block.minecraft.ominous_banner"))
+    banner.components.set(.ItemName(.Compound(name)))
+    banner.components.set(.Rarity(.Uncommon))
+    banner
+}
+
+/// Whether it is a captain that still has its banner.
+pub fn Mob.is_captain(mob: Mob) -> bool { mob.band.leads && mob.gear.at(.Head) is .Some(worn) && worn == ominous_banner() }
+
+/// Makes some of the raiders that come into the world by themselves captains.
+pub fn Game.may_promote(mut game: Game, me: Me) {
+    if may_lead(game.entities.list[me.at].kind) && game.entities.random.unit() < CAPTAINS { game.promote(me) }
+}
+
+/// Makes a raider the captain, with a banner that everybody may have who defeats it.
+pub fn Game.promote(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].band.leads = true
+    game.entities.mobs[me.slot].gear.put(.Head, .Some(ominous_banner()))
+    game.entities.mobs[me.slot].gear.keep(.Head)
+}
+
+/// Whether it makes sense to go on with the patrol.
+pub fn Game.is_marching(game: Game, me: Me) -> bool {
+    let Mob { band, target, .. } = game.entities.mobs[me.slot]
+    band.patrols && target is .None && band.heads_for is .Some(_) && game.age >= band.rests_until
+        && game.jockey_of(me.at) is .None && game.driver_of(me.at) is .None
+}
+
+/// The raiders around, apart from this one.
+priv fn Game.band_near(game: Game, me: Me, reach: f64) -> Vec<Me> {
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: reach, y: reach, z: reach })
+    let found: Vec<Me> = []
+    for at in game.entities.touching(around) {
+        if at == me.at || !is_raider_kind(game.entities.list[at].kind) { continue }
+        if game.mob_at(at) is .Some(other) && !game.entities.mobs[other.slot].life.is_dead() { found.push(other) }
+    }
+    found
+}
+
+/// Walks the next leg of a patrol once the last one is over. The captain tells the others where to.
+pub fn Game.march(mut game: Game, me: Me, pace: f64, lead: f64) {
+    if !game.has_arrived(me) { return }
+    let others = game.band_near(me, PATROL_SPREAD)
+    if others.is_empty() {
+        game.entities.mobs[me.slot].band.patrols = false
+        return
+    }
+    let .Some(goal) = game.entities.mobs[me.slot].band.heads_for else { return }
+    let leads = game.entities.mobs[me.slot].band.leads
+    let from_ = game.entities.list[me.at].body.position
+    let heart = physics.add(physics.corner(goal), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    if leads && physics.distance_squared(heart, from_) < MARCH_ENDS {
+        game.set_march(me)
+        return
+    }
+    let place = game.leg_of_march(from_, middle_of(goal))
+    if !game.go_to(me, place, 1, if leads { lead } else { pace }) {
+        let x = game.entities.random.below(16).to_i32() - 8
+        let z = game.entities.random.below(16).to_i32() - 8
+        let aside = game.top_at(world.BlockPos { x: from_.block().x + x, y: 0, z: from_.block().z + z })
+        let _ = game.go_to(me, aside, 1, pace)
+        game.entities.mobs[me.slot].band.rests_until = game.age + LOST_FOR
+        return
+    }
+    if !leads { return }
+    for other in others {
+        game.entities.mobs[other.slot].band.heads_for = .Some(place)
+        game.entities.mobs[other.slot].band.patrols = true
+    }
+}
+
+/// Where a patrol goes next, some way to the side of the straight line to its goal.
+priv fn Game.leg_of_march(game: Game, from_: world.Vec3, goal: world.Vec3) -> world.BlockPos {
+    let back = physics.subtract(from_, goal)
+    let aside = world.Vec3 {
+        x: back.x * DRIFT_OF_MARCH.cos() + back.z * DRIFT_OF_MARCH.sin()
+        y: back.y
+        z: back.z * DRIFT_OF_MARCH.cos() - back.x * DRIFT_OF_MARCH.sin()
+    }
+    let way = physics.subtract(physics.add(physics.scale(aside, 0.4), goal), from_)
+    game.top_at(physics.add(from_, physics.scale(physics.normalize(way), LEG_OF_MARCH)).block())
+}
+
+/// The top of the land there, leaves aside.
+priv fn Game.top_at(game: Game, pos: world.BlockPos) -> world.BlockPos {
+    world.BlockPos { y: game.chunks.surface(pos.x, pos.z, .MotionBlockingNoLeaves) ?? pos.y, ..pos }
+}
+
+/// Has a captain pick a place far away to go to.
+priv fn Game.set_march(mut game: Game, me: Me) {
+    let feet = game.entities.list[me.at].body.position.block()
+    let half = (MARCH / 2).to_i32()
+    let x = game.entities.random.below(MARCH).to_i32() - half
+    let z = game.entities.random.below(MARCH).to_i32() - half
+    game.entities.mobs[me.slot].band.heads_for = .Some(world.BlockPos { x: feet.x + x, y: feet.y, z: feet.z + z })
+    game.entities.mobs[me.slot].band.patrols = true
+}
+
+/// Whether an illager on patrol stops to watch someone before it attacks. Those whom a player hurt do not wait.
+pub fn Game.holds_ground(game: Game, me: Me) -> bool {
+    let Mob { band, target, hurt_by, .. } = game.entities.mobs[me.slot]
+    let is_provoked = hurt_by is .Some((id, at)) && game.age - at <= GRUDGE_LASTS && game.find_player(id) is .Some(_)
+    band.patrols && target is .Some(_) && !game.entities.mobs[me.slot].mind.arms_up && !is_provoked
+}
+
+/// Shows its band whom to fight. Once it `attacks`, they do too.
+pub fn Game.rally(mut game: Game, me: Me, attacks: bool) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    if attacks { game.entities.mobs[me.slot].mind.arms_up = true }
+    for other in game.band_near(me, SHOUT_REACH) {
+        let from_ = game.entities.list[other.at].body.position
+        if physics.distance_squared(from_, game.entities.list[me.at].body.position) > SHOUT_REACH * SHOUT_REACH { continue }
+        game.pick_quarrel(other, target, .Hunt)
+        if attacks { game.entities.mobs[other.slot].mind.arms_up = true }
+    }
+}
+
+/// Watches the target until it comes within `range` blocks.
+pub fn Game.hold_ground(mut game: Game, me: Me, range: f64) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    if physics.distance_squared(being.position, game.entities.list[me.at].body.position) <= range * range {
+        game.entities.mobs[me.slot].mind.arms_up = true
+        return
+    }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, FIGHT_TURN)
+    if game.entities.random.below(50) == 0 { game.mob_sound(me, game.traits(me).idle_sound) }
+}
+
+/// Now and then sends a patrol of pillagers to somebody in the overworld.
+pub fn Game.send_patrols(mut game: Game) {
+    if !(game.here is .Overworld) || !game.rules.on(.SpawnPatrols) || !game.rules.on(.SpawnMobs) || !game.rules.on(.SpawnMonsters) { return }
+    if game.difficulty is .Peaceful { return }
+    if game.entities.patrols_wait > 1 {
+        game.entities.patrols_wait -= 1
+        return
+    }
+    game.entities.patrols_wait = PATROL_EVERY + game.entities.random.below(PATROL_LATER).to_u32()
+    if !game.is_bright_outside() || game.entities.random.below(5) != 0 { return }
+    let around: Vec<u64> = [who for who in 0..game.players.len() if game.players[who].is_here]
+    if around.is_empty() { return }
+    let who = around[game.entities.random.below(around.len())]
+    if game.players[who].mode is .Spectator { return }
+    let _ = game.send_patrol_to(game.players[who].position.block())
+}
+
+/// Puts a patrol somewhere around a place. Answers how many came.
+pub fn Game.send_patrol_to(mut game: Game, place: world.BlockPos) -> u32 {
+    if game.chunks.points.village_near(place) is .Some((away, _)) && away <= VILLAGERS_WATCH { return 0 }
+    let pos = world.BlockPos { x: place.x + game.way_to_patrol(), y: place.y, z: place.z + game.way_to_patrol() }
+    if !game.knows_land_around(pos) || !game.lets_patrols_in(pos) { return 0 }
+    let size = game.harshness().ceil().to_u32() + 1
+    let came: u32 = 0
+    for nth in 0..size {
+        pos.y = game.top_at(pos).y
+        if game.enlist(pos, nth == 0) { came += 1 } else if nth == 0 { break }
+        pos.x += game.stray(5)
+        pos.z += game.stray(5)
+    }
+    came
+}
+
+priv fn Game.way_to_patrol(mut game: Game) -> i32 {
+    let away = PATROL_COMES_FROM + game.entities.random.below(PATROL_COMES_FROM.to_u64()).to_i32()
+    if game.entities.random.below(2) == 0 { away } else { -away }
+}
+
+/// Patrols leave mushroom fields and young worlds alone.
+priv fn Game.lets_patrols_in(game: Game, pos: world.BlockPos) -> bool {
+    game.day_time() >= PEACE_LASTS && game.chunks.biome(pos) != gamedata.biome.MUSHROOM_FIELDS.id
+}
+
+priv fn Game.enlist(mut game: Game, pos: world.BlockPos, leads: bool) -> bool {
+    if !game.is_empty_for_mobs(pos) || !game.is_floor_for(gamedata.entity.PILLAGER, pos.neighbor(.Down)) { return false }
+    if game.chunks.light(.Block, pos) > RAIDER_LIGHT { return false }
+    // Vanilla puts them on the corner of the block.
+    let .Some(id) = game.spawn_mob(gamedata.entity.PILLAGER, physics.corner(pos)) else { return false }
+    let .Some(me) = game.mob_of(id) else { return false }
+    game.entities.mobs[me.slot].band.patrols = true
+    if leads {
+        game.promote(me)
+        game.set_march(me)
+    }
+    true
+}
