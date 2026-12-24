@@ -57,15 +57,10 @@ pub fn Entities.to_save(mut entities: Entities, chunk: world.ChunkPos, is_leavin
     let saved: Vec<nbt.Compound> = []
     for id in entities.in_chunk(chunk) {
         let .Some(at) = entities.find(id) else { continue }
-        // Riders are saved with what they ride, wherever that is.
-        if entities.list[at].vehicle is .Some(_) { continue }
+        // Riders are saved with what they ride, wherever that is, and what carries one player with them.
+        if entities.list[at].vehicle is .Some(_) || entities.players_on(at) == 1 { continue }
         if !(entities.list[at].what is .Bolt(_)) { saved.push(entities.saved(at)) }
-        if is_leaving {
-            entities.list[at].gone = true
-            for rider in entities.list[at].riders.clone() {
-                if entities.find(rider) is .Some(mob) { entities.list[mob].gone = true }
-            }
-        }
+        if is_leaving { entities.take_along(at) }
     }
     if entities.archive.strangers.get_cloned(chunk) is .Some(strangers) {
         for stranger in move strangers { saved.push(stranger) }
@@ -83,6 +78,23 @@ pub fn Entities.to_save(mut entities: Entities, chunk: world.ChunkPos, is_leavin
 /// The disk refused these, and their chunk is not loaded any more. `to_save` gives them out again.
 pub fn Entities.keep_refused(mut entities: Entities, chunk: world.ChunkPos, move saved: Vec<nbt.Compound>) {
     entities.archive.refused.insert(chunk, saved)
+}
+
+/// How many players ride an entity, directly or not.
+pub fn Entities.players_on(entities: Entities, at: u64) -> u64 {
+    let found: u64 = 0
+    for rider in entities.list[at].riders {
+        found += if entities.place_of(rider) is .Some(mob) { entities.players_on(mob) } else { 1 }
+    }
+    found
+}
+
+/// Has an entity leave the world with everyone who rides it.
+pub fn Entities.take_along(mut entities: Entities, at: u64) {
+    entities.list[at].gone = true
+    for rider in entities.list[at].riders.clone() {
+        if entities.place_of(rider) is .Some(mob) { entities.take_along(mob) }
+    }
 }
 
 /// An entity in the form in which it is saved.
@@ -118,6 +130,7 @@ pub fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
             out.insert("PickupDelay", short(item.pickup_delay.to_i64()))
             out.insert("Item", .Compound(item.stack.to_nbt()))
             if item.owner is .Some(owner) { out.insert("Owner", anvil.uuid_tag(owner)) }
+            if item.thrower is .Some(thrower) { out.insert("Thrower", anvil.uuid_tag(thrower)) }
         }
         .Experience(orb) => {
             out.insert("Health", short(entity.health.to_i64()))
@@ -232,22 +245,22 @@ priv fn short(value: i64) -> nbt.Tag { .Short(std.num.clamp(value, -0x8000, 0x7F
 
 priv fn doubles(v: world.Vec3) -> nbt.Tag { .List([.Double(v.x), .Double(v.y), .Double(v.z)]) }
 
-/// Puts a saved entity in the world with everyone who rides it. Answers its id, or `.None` if this server
-/// does not know its kind or the save makes no sense.
-pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound) -> Option<u32> { game.wake_tower(saved, 0) }
-
 /// How many may sit on top of each other in a save.
 priv const TALLEST_TOWER: u32 = 16
 
 /// Puts a saved entity in the world with everyone who rides it, unless this server does not know its
-/// kind or the save makes no sense. `below` counts what it rides itself.
-priv fn Game.wake_tower(mut game: Game, saved: nbt.Compound, below: u32) -> Option<u32> {
+/// kind or the save makes no sense. Answers its id. `below` counts what it rides itself.
+pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound, below: u32 = 0) -> Option<u32> {
     let id = game.wake_alone(saved)?
     let .Some(tags) = saved.get_list_view("Passengers") else { return .Some(id) }
+    // Those that this server does not know go back into the save as they were.
     let strangers: Vec<nbt.Tag> = []
     for i in 0..tags.len {
         let rider: Option<u32> = if tags[i] is .Compound(fields) && below < TALLEST_TOWER {
-            game.wake_tower(fields, below + 1)
+            // Commands leave out where they are, which is in their seat.
+            let whole = fields.clone()
+            if whole.get_view("Pos") is .None && saved.get_view("Pos") is .Some(pos) { whole.insert("Pos", pos.to_owned()) }
+            game.wake_entity(whole, below + 1)
         } else {
             .None
         }
@@ -260,7 +273,7 @@ priv fn Game.wake_tower(mut game: Game, saved: nbt.Compound, below: u32) -> Opti
 }
 
 priv fn Game.wake_alone(mut game: Game, saved: nbt.Compound) -> Option<u32> {
-    let kind = gamedata.EntityType.from_name(saved.get_str_view("id")?)?
+    let kind = gamedata.EntityType.from_name(command.full_name(saved.get_str_view("id")?.to_owned()))?
     let position = vector(saved, "Pos")?
     let far = 3.0e7
     if position.x.abs() > far || position.z.abs() > far || position.y.abs() > far { return .None }
@@ -289,14 +302,26 @@ priv fn Game.wake_alone(mut game: Game, saved: nbt.Compound) -> Option<u32> {
     .Some(id)
 }
 
+priv fn is_for_operators(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.FALLING_BLOCK || kind == gamedata.entity.COMMAND_BLOCK_MINECART
+        || kind == gamedata.entity.SPAWNER_MINECART
+}
+
 /// Changes an entity that an item just put in the world as the item's `entity_data` says. Answers the
-/// entity's id, which is a new one if anything changed.
-pub fn Game.shape_entity(mut game: Game, id: u32, stack: items.ItemStack) -> u32 {
+/// entity's id, which is a new one if anything changed. `who` used the item, if a player did: only
+/// operators may shape what can run commands or make any block or mob.
+pub fn Game.shape_entity(mut game: Game, id: u32, stack: items.ItemStack, who: Option<u64> = .None) -> u32 {
     let .Some(.EntityData { kind, data }) = stack.components.get_view(gamedata.component.ENTITY_DATA) else { return id }
     let .Some(at) = game.entities.find(id) else { return id }
     if game.entities.list[at].kind.id != kind { return id }
+    if is_for_operators(game.entities.list[at].kind) {
+        let .Some(who) = who else { return id }
+        if !game.access.is_operator(game.players[who].profile.id) { return id }
+    }
     let saved = game.entities.saved(at)
     saved.merge(data)
+    // An item brings nobody along to ride its entity.
+    let _ = saved.remove("Passengers")
     // Two entities from one item must not pass for the same.
     saved.insert("UUID", anvil.uuid_tag(game.entities.list[at].uuid))
     let .Some(shaped) = game.wake_entity(saved) else { return id }
@@ -319,6 +344,7 @@ pub fn thing_from(kind: gamedata.EntityType, saved: nbt.Compound) -> Option<What
             pickup_delay: (saved_number(saved, "PickupDelay", 0.0, 32767.0) ?? 0.0).to_u32()
             age: (saved_number(saved, "Age", -32768.0, 32767.0) ?? 0.0).to_i32()
             owner: saved_uuid(saved, "Owner")
+            thrower: saved_uuid(saved, "Thrower")
         }))
     }
     if kind == gamedata.entity.EXPERIENCE_ORB {
@@ -384,11 +410,11 @@ pub fn Game.reload_entity(mut game: Game, id: u32, saved: nbt.Compound) {
     game.entities.list[at].name = .None
     game.entities.list[at].tags = Set.new()
     game.entities.list[at].body.velocity = physics.ZERO
-    // Whoever rides it goes on doing so, whatever the data says.
+    // Those who ride it stay, whatever the data says. The rest are the ones that this server does not know.
     let strangers = game.entities.list[at].rest.remove("Passengers")
     game.entities.list[at].restore(saved)
     let _ = game.entities.list[at].rest.remove("Passengers")
-    if move strangers is .Some(known) { game.entities.list[at].rest.insert("Passengers", known) }
+    if strangers is .Some(them) { game.entities.list[at].rest.insert("Passengers", them) }
     game.entities.list[at].uuid = uuid
     game.entities.straighten(at)
     game.entities.list[at].needs_sync = true

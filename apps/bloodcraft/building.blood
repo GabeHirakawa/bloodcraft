@@ -23,41 +23,56 @@ priv fn Game.use_clicked(mut game: Game, who: u64, use_: protocol.BlockUse) {
         rotation: game.players[who].rotation
         sneaking: game.players[who].posture.sneaking
     }
+    let tool = game.players[who].item_in(use_.hand).to_owned()
     let has_items = game.players[who].item_in(.Main) is .Some(_) || game.players[who].item_in(.Off) is .Some(_)
     if !(click.sneaking && has_items) {
         let outcome = game.use_block(who, use_.hand, click)
         if !(outcome is .Pass) {
             game.settle_use(who, use_.hand, outcome)
+            game.note_block_use(who, use_.pos, tool, outcome.takes_item())
             return
         }
-        if game.use_sign(who, use_) || game.use_display(who, use_) || game.use_vault(who, use_) || game.open_container(who, use_.pos) { return }
+        let by_item = game.use_sign(who, use_)
+        if by_item is .None { by_item = game.use_display(who, use_) }
+        if by_item is .None && game.use_vault(who, use_) { by_item = .Some(true) }
+        if by_item is .Some(by_item) {
+            game.note_block_use(who, use_.pos, tool, by_item)
+            return
+        }
+        if game.open_container(who, use_.pos) {
+            game.note_block_use(who, use_.pos, tool, false)
+            return
+        }
     }
     let .Some(stack) = game.players[who].item_in(use_.hand).to_owned() else { return }
     let item = stack.item
     if !(game.players[who].mode is .Survival | .Creative) { return }
-    if game.hatch_egg(who, use_) || game.set_on_rails(item, use_.pos) {
-        game.settle_use(who, use_.hand, .Spent)
+    if game.hatch_egg(who, use_) || game.set_on_rails(who, stack, use_.pos) || game.place_crystal(who, use_) {
+        game.spend_on_block(who, use_, tool)
         return
     }
-    if game.place_crystal(who, use_) {
-        game.settle_use(who, use_.hand, .Spent)
-        return
-    }
-    if game.hang_item(who, use_, stack) is .Some(hangs) {
-        if hangs { game.settle_use(who, use_.hand, .Spent) }
+    if game.hang_item(who, use_, stack) is .Some(outcome) {
+        game.settle_use(who, use_.hand, outcome)
+        if outcome.takes_item() { game.note_block_use(who, use_.pos, tool, true) }
         return
     }
     if game.set_up_stand(who, use_, stack) is .Some(stands) {
-        if stands { game.settle_use(who, use_.hand, .Spent) }
+        if stands { game.spend_on_block(who, use_, tool) }
         return
     }
-    if game.mark_banner(who, stack, use_.pos) { return }
+    if game.mark_banner(who, stack, use_.pos) is .Some(marks) {
+        if marks { game.note_block_use(who, use_.pos, tool, true) }
+        return
+    }
+    let old = game.chunks.block(use_.pos) ?? world.AIR
     let user = game.user_of(who, use_.hand)
     let rules = game.chunks.lend_rules()
     let outcome = rules.use_item(mut game, click, user)
     game.finish_rules(rules, .Some(who))
     if !(outcome is .Pass) {
+        if makes_over(item) { game.note_makeover(who, use_.pos, old, tool) }
         game.settle_use(who, use_.hand, outcome)
+        game.note_block_use(who, use_.pos, tool, true)
         return
     }
     if item.block() is .None { return }
@@ -66,9 +81,17 @@ priv fn Game.use_clicked(mut game: Game, who: u64, use_: protocol.BlockUse) {
     game.finish_rules(placing, .Some(who))
     let .Some(pos) = placed else { return }
     game.fill_from_item(pos, stack)
+    game.note_block(who, .PlacedBlock, pos, tool)
     game.play_place_sound(.Some(who), pos)
     game.settle_use(who, use_.hand, .Spent)
+    game.note_block_use(who, use_.pos, tool, true)
     game.start_sign(who, pos)
+}
+
+/// The item in hand became something that is no block, such as a mob or a painting.
+priv fn Game.spend_on_block(mut game: Game, who: u64, use_: protocol.BlockUse, tool: Option<items.ItemStack>) {
+    game.settle_use(who, use_.hand, .Spent)
+    game.note_block_use(who, use_.pos, tool, true)
 }
 
 /// What the item says about its block, such as how much honey is in a hive.
@@ -76,6 +99,14 @@ priv fn wanted_properties(stack: items.ItemStack) -> Vec<(str, str)> {
     match stack.components.get_view(gamedata.component.BLOCK_STATE) {
         .Some(.BlockState(properties)) => properties.clone(),
         _ => [],
+    }
+}
+
+/// Whether it is the item in hand that did it, rather than the click alone.
+priv fn blocks.Outcome.takes_item(outcome: blocks.Outcome) -> bool {
+    match outcome {
+        .Kept | .Spent | .Worn | .Becomes { .. } | .FillsBottle => true,
+        _ => false,
     }
 }
 
@@ -107,7 +138,7 @@ priv fn Game.user_of(game: Game, who: u64, hand: protocol.Hand) -> blocks.User {
 /// What the use of a block or an item costs and gives the player.
 priv fn Game.settle_use(mut game: Game, who: u64, hand: protocol.Hand, outcome: blocks.Outcome) {
     match outcome {
-        .Pass | .Done => (),
+        .Pass | .Done | .Kept => (),
         .Spent => game.take_held(who, hand),
         .Worn => game.wear_item(who, if hand is .Main { .Mainhand } else { .Offhand }, 1),
         .Becomes { item } => game.turn_into(who, hand, items.ItemStack.new(item)),
@@ -169,6 +200,8 @@ pub fn Game.use_vessel(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
     let sneaking = player.posture.sneaking
     let .Some(aimed) = blocks.aim(game, eye, rotation, reach, is_empty || floats) else { return true }
     let click = blocks.Click { sneaking, ..aimed }
+    let tool = game.players[who].item_in(hand).to_owned()
+    let clicked = game.chunks.block(click.pos) ?? world.AIR
     let rules = game.chunks.lend_rules()
     let outcome: blocks.Outcome = if !game.border.holds(click.pos) {
         .Pass
@@ -183,10 +216,30 @@ pub fn Game.use_vessel(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
     }
     game.finish_rules(rules, .Some(who))
     game.settle_use(who, hand, outcome)
+    game.note_vessel(who, click, clicked, tool, outcome)
     // The client guessed the same, unless it looked elsewhere a moment ago.
     game.show_real_block(who, click.pos)
     game.show_real_block(who, click.pos.neighbor(click.face))
     true
+}
+
+/// Tells advancements about a bucket or a lily pad. `clicked` and `tool` are the block and what was in the
+/// hand before.
+priv fn Game.note_vessel(
+    mut game: Game, who: u64, click: blocks.Click, clicked: world.BlockState, tool: Option<items.ItemStack>,
+    outcome: blocks.Outcome,
+) {
+    let .Some(stack) = tool else { return }
+    match outcome {
+        .Becomes { item } => if stack.item == gamedata.item.BUCKET {
+            game.note_item(who, .FilledBucket, items.ItemStack.new(item))
+        } else {
+            // Vanilla names this place even if the water had to go next to it.
+            game.note_block(who, .PlacedBlock, blocks.pour_place(clicked, click, stack.item), tool)
+        },
+        .Spent => game.note_block(who, .PlacedBlock, click.pos.neighbor(.Up), tool),
+        _ => (),
+    }
 }
 
 /// Undoes what the client guessed about a block.
