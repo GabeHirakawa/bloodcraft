@@ -1,0 +1,345 @@
+/// How sculk spreads from a catalyst: the experience of the dead wanders over sculk as charges, which turn
+/// what they pass into more of it and grow sensors and shriekers.
+namespace blocks
+
+/// The most charges that a catalyst looks after, and the most that one of them holds.
+pub const MOST_CHARGES: u64 = 32
+pub const FULL_CHARGE: i32 = 1000
+
+/// A charge farther away than this, along any axis, is lost.
+priv const CHARGE_REACH: i32 = 1024
+/// One in this many charges in sculk does something other than move on.
+priv const CHARGE_DECAY: u64 = 10
+/// One in this many of those loses something, where nothing can grow.
+priv const EXTRA_DECAY: u64 = 5
+/// What it costs to grow a sensor or a shrieker.
+priv const GROWTH_COST: i32 = 10
+/// Nothing grows this close to the catalyst.
+priv const BARE_RADIUS: f64 = 4.0
+/// Where charges fade the fastest, that much farther out.
+priv const FADING_REACH: f64 = 20.0
+/// One in this many growths is a shrieker.
+priv const SHRIEKER_RATE: u64 = 11
+/// How long a catalyst blooms.
+priv const BLOOMING: u64 = 8
+
+pub struct Charge {
+    pub pos: world.BlockPos
+    /// The experience in it.
+    pub left: i32
+    /// Steps that it survives outside of sculk, 0 or 1.
+    pub life: i32 = 1
+    /// Ticks until it moves on.
+    pub rest: i32 = 0
+    /// The sides that veins covered where it came to last, one bit for each `Face.index`. `.None` before it
+    /// came to any sculk.
+    pub sides: Option<u8> = .None
+}
+
+/// Splits the experience of someone who died at `pos` into charges, as far as there is room for more.
+pub fn add_charges(mut charges: Vec<Charge>, pos: world.BlockPos, experience: i32) {
+    let left = experience
+    while left > 0 && charges.len() < MOST_CHARGES {
+        charges.push(Charge { pos, left: std.num.min(left, FULL_CHARGE) })
+        left -= FULL_CHARGE
+    }
+}
+
+/// The catalyst at `pos` took in someone's experience, and shows it for a moment.
+pub fn Rules.bloom<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let catalyst = level.get_block(pos)
+    if !(kind_of(catalyst) is .SculkCatalyst) { return }
+    let _ = rules.set_block(mut level, pos, with_on(catalyst, .Bloom, true), CHANGE)
+    rules.schedule(pos, catalyst, BLOOMING)
+    let pitch = 0.6 + rules.random.unit() * 0.4
+    rules.effects.push(.Sound {
+        pos, sound: gamedata.sound.BLOCK_SCULK_CATALYST_BLOOM, volume: 2.0, pitch: pitch.to_f32()
+    })
+}
+
+/// Moves the charges of the catalyst at `origin` on by a tick. Answers those that are left.
+pub fn Rules.spread_sculk<L: Level>(
+    mut rules: Rules, mut level: L, origin: world.BlockPos, move charges: Vec<Charge>,
+) -> Vec<Charge> {
+    let left: Vec<Charge> = []
+    // What each place holds in total, and which of the charges there takes in others.
+    let totals: Map<world.BlockPos, i32> = []
+    let takers: Map<world.BlockPos, u64> = []
+    for before in charges {
+        let charge = before
+        if is_lost(charge.pos, origin) { continue }
+        rules.move_charge(mut level, origin, mut charge)
+        let pos = charge.pos
+        if charge.left <= 0 {
+            rules.effects.push(.Show { event: .SculkCharges, pos, data: 0 })
+            continue
+        }
+        totals.insert(pos, (totals.get(pos) ?? 0) + charge.left)
+        let taker = takers.get(pos) ?? left.len()
+        if taker == left.len() {
+            takers.insert(pos, taker)
+            left.push(charge)
+            continue
+        }
+        if left[taker].left + charge.left <= FULL_CHARGE {
+            left[taker].left += charge.left
+            left[taker].rest = std.num.min(left[taker].rest, charge.rest)
+            continue
+        }
+        if charge.left < left[taker].left { takers.insert(pos, left.len()) }
+        left.push(charge)
+    }
+    for nth in 0..totals.len() {
+        let (pos, total) = (totals.keys_view()[nth], totals.values_view()[nth])
+        let .Some(sides) = left[takers.get(pos) ?? continue].sides else { continue }
+        // The client draws this many particles on each of the sides.
+        let particles = (total.to_f64().log1p() / 2.3).to_i32() + 1
+        rules.effects.push(.Show { event: .SculkCharges, pos, data: (particles << 6) + sides.to_i32() })
+    }
+    left
+}
+
+priv fn is_lost(pos: world.BlockPos, origin: world.BlockPos) -> bool {
+    let away = std.num.max((pos.x - origin.x).abs(), std.num.max((pos.y - origin.y).abs(), (pos.z - origin.z).abs()))
+    away > CHARGE_REACH
+}
+
+priv fn is_sculk(state: world.BlockState) -> bool { kind_of(state) is .Sculk | .SculkVein }
+
+priv fn Rules.move_charge<L: Level>(mut rules: Rules, mut level: L, origin: world.BlockPos, mut charge: Charge) {
+    if charge.left <= 0 { return }
+    if charge.rest > 0 {
+        charge.rest -= 1
+        return
+    }
+    let here = level.get_block(charge.pos)
+    if rules.spread_veins(mut level, charge, here) {
+        if !(kind_of(here) is .Sculk) { here = level.get_block(charge.pos) }
+        rules.sound(charge.pos, gamedata.sound.BLOCK_SCULK_SPREAD)
+    }
+    charge.left = match kind_of(here) {
+        .Sculk => rules.use_in_sculk(mut level, origin, charge),
+        .SculkVein => rules.use_in_vein(mut level, charge),
+        _ => if charge.life > 0 { charge.left } else { 0 },
+    }
+    if charge.left <= 0 {
+        rules.clear_vein(mut level, charge.pos, here)
+        return
+    }
+    if rules.next_place(level, charge.pos) is .Some(to) {
+        rules.clear_vein(mut level, charge.pos, here)
+        charge.pos = to
+    }
+    let there = level.get_block(charge.pos)
+    if is_sculk(there) { charge.sides = .Some(vein_sides(there)) }
+    charge.life = if is_sculk(here) { 1 } else { std.num.max(charge.life - 1, 0) }
+    charge.rest = 1
+}
+
+/// One bit for each side that the vein covers. Sculk itself covers none.
+priv fn vein_sides(state: world.BlockState) -> u8 {
+    let sides: u8 = 0
+    for face in world.FACES { if vein_covers(state, face) { sides |= side_bit(face) } }
+    sides
+}
+
+priv fn side_bit(face: world.Face) -> u8 { (1u64 << face.index()).to_u8() }
+
+priv fn vein_covers(state: world.BlockState, face: world.Face) -> bool {
+    kind_of(state) is .SculkVein && is_on(state, side_prop(face))
+}
+
+/// Lets veins grow from where a charge is.
+priv fn Rules.spread_veins<L: Level>(mut rules: Rules, mut level: L, charge: Charge, here: world.BlockState) -> bool {
+    if is_sculk(here) { return rules.spread_all(mut level, charge.pos, here, false) }
+    let .Some(sides) = charge.sides else { return rules.spread_all(mut level, charge.pos, here, true) }
+    if sides == 0 { return rules.spread_all(mut level, charge.pos, here, false) }
+    rules.regrow_vein(mut level, charge.pos, here, sides)
+}
+
+/// Veins grow in all directions from a block, or only `inside` its own space.
+priv fn Rules.spread_all<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, from: world.BlockState, inside: bool,
+) -> bool {
+    let is_vein = kind_of(from) is .SculkVein
+    let any = false
+    for side in world.FACES {
+        if is_vein && !vein_covers(from, side) { continue }
+        for way in world.FACES {
+            if way.axis() == side.axis() || vein_covers(from, way) { continue }
+            let next = pos.neighbor(way)
+            let spots: [(world.BlockPos, world.Face); 3] = [(pos, way), (next, side), (next.neighbor(side), way.opposite())]
+            for nth in 0u64..if inside { 1 } else { 3 } {
+                let (place, face) = spots[nth]
+                if !vein_fits(level, pos, place, face, nth == 2) { continue }
+                rules.cover_with_vein(mut level, place, face)
+                any = true
+                break
+            }
+        }
+    }
+    any
+}
+
+/// Whether a vein that spreads from `from` can cover one more `side` of the space at `pos`.
+priv fn vein_fits<L: Level>(
+    level: L, from: world.BlockPos, pos: world.BlockPos, side: world.Face, around_corner: bool,
+) -> bool {
+    let old = level.get_block(pos)
+    let wall = level.get_block(pos.neighbor(side))
+    if kind_of(wall) is .Sculk | .SculkCatalyst | .MovingPiston { return false }
+    if around_corner && is_sturdy(level.get_block(from.neighbor(side.opposite())), side) { return false }
+    if fluid_of(old) is .Some(_) && !is_water_source(old) { return false }
+    if has_tag(old, gamedata.block_tag.FIRE) || vein_covers(old, side) { return false }
+    let has_room = gamedata.facts(old).has(.Replaceable) || old.is_air() || kind_of(old) is .SculkVein
+    has_room && covers_side(wall, side.opposite())
+}
+
+priv fn Rules.cover_with_vein<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, side: world.Face) {
+    let old = level.get_block(pos)
+    let vein = if kind_of(old) is .SculkVein { old } else {
+        with_on(gamedata.state.SCULK_VEIN, .Waterlogged, is_water_source(old))
+    }
+    let _ = rules.set_block(mut level, pos, with_on(vein, side_prop(side), true), QUIET)
+}
+
+/// Brings back the vein that a charge came in on, unless something else is there by now.
+priv fn Rules.regrow_vein<L: Level>(
+    mut rules: Rules, mut level: L, pos: world.BlockPos, here: world.BlockState, sides: u8,
+) -> bool {
+    if !here.is_air() && !is_water_source(here) { return false }
+    let vein = with_on(gamedata.state.SCULK_VEIN, .Waterlogged, is_water_source(here))
+    for face in world.FACES {
+        if sides & side_bit(face) == 0 || !covers_side(level.get_block(pos.neighbor(face)), face.opposite()) { continue }
+        vein = with_on(vein, side_prop(face), true)
+    }
+    if vein_sides(vein) == 0 { return false }
+    let _ = rules.set_block(mut level, pos, vein, CHANGE)
+    true
+}
+
+/// Takes away the sides of a vein that lie on sculk, once a charge leaves it.
+priv fn Rules.clear_vein<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos, vein: world.BlockState) {
+    if !(kind_of(vein) is .SculkVein) { return }
+    let new = vein
+    for face in world.FACES {
+        if kind_of(level.get_block(pos.neighbor(face))) is .Sculk { new = with_on(new, side_prop(face), false) }
+    }
+    if vein_sides(new) == 0 {
+        new = if fluid_of(level.get_block(pos)) is .Some(_) { gamedata.state.WATER } else { world.AIR }
+    }
+    let _ = rules.set_block(mut level, pos, new, CHANGE)
+}
+
+/// Turns a block behind the vein into sculk, or loses half of the charge now and then.
+priv fn Rules.use_in_vein<L: Level>(mut rules: Rules, mut level: L, charge: Charge) -> i32 {
+    if rules.place_sculk(mut level, charge.pos) { return charge.left - 1 }
+    if rules.random.below(CHARGE_DECAY) == 0 { charge.left / 2 } else { charge.left }
+}
+
+priv fn Rules.place_sculk<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) -> bool {
+    let vein = level.get_block(pos)
+    let ways = world.FACES
+    rules.random.shuffle(mut ways)
+    for way in ways {
+        let behind = pos.neighbor(way)
+        let old = level.get_block(behind)
+        if !vein_covers(vein, way) || !has_tag(old, gamedata.block_tag.SCULK_REPLACEABLE) { continue }
+        let sculk = gamedata.state.SCULK
+        let _ = rules.set_block(mut level, behind, sculk, CHANGE)
+        if !side_cover(gamedata.facts(old).collision, .Up).is_full() { rules.effects.push(.Rise { pos: behind }) }
+        rules.sound(behind, gamedata.sound.BLOCK_SCULK_SPREAD)
+        let _ = rules.spread_all(mut level, behind, sculk, false)
+        for face in world.FACES {
+            if face == way.opposite() { continue }
+            let beside = behind.neighbor(face)
+            rules.clear_vein(mut level, beside, level.get_block(beside))
+        }
+        return true
+    }
+    false
+}
+
+/// Grows something on the sculk, or loses some of the charge.
+priv fn Rules.use_in_sculk<L: Level>(mut rules: Rules, mut level: L, origin: world.BlockPos, charge: Charge) -> i32 {
+    let Charge { pos, left, .. } = charge
+    if rules.random.below(CHARGE_DECAY) != 0 { return left }
+    let (x, y, z) = ((pos.x - origin.x).to_f64(), (pos.y - origin.y).to_f64(), (pos.z - origin.z).to_f64())
+    let distance = (x * x + y * y + z * z).sqrt()
+    let is_near = distance < BARE_RADIUS
+    if !is_near && has_growth_room(level, pos) {
+        if rules.random.below(GROWTH_COST.to_u64()) < left.to_u64() { rules.grow_on_sculk(mut level, pos) }
+        return std.num.max(0, left - GROWTH_COST)
+    }
+    if rules.random.below(EXTRA_DECAY) != 0 { return left }
+    if is_near { return left - 1 }
+    let beyond = distance - BARE_RADIUS
+    let fading = std.num.min(1.0, beyond * beyond / (FADING_REACH * FADING_REACH))
+    left - std.num.max(1, (left.to_f64() * fading * 0.5).to_i32())
+}
+
+priv fn Rules.grow_on_sculk<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let above = pos.neighbor(.Up)
+    // Shriekers that grew this way never call a warden.
+    let (growth, sound) = if rules.random.below(SHRIEKER_RATE) == 0 {
+        (with_on(gamedata.state.SCULK_SHRIEKER, .CanSummon, false), gamedata.sound.BLOCK_SCULK_SHRIEKER_PLACE)
+    } else {
+        (gamedata.state.SCULK_SENSOR, gamedata.sound.BLOCK_SCULK_SENSOR_PLACE)
+    }
+    let state = with_on(growth, .Waterlogged, fluid_of(level.get_block(above)) is .Some(_))
+    let _ = rules.set_block(mut level, above, state, CHANGE)
+    rules.sound(pos, sound)
+}
+
+/// Whether there is space above, and not too much grows around already.
+priv fn has_growth_room<L: Level>(level: L, pos: world.BlockPos) -> bool {
+    let above = level.get_block(pos.neighbor(.Up))
+    let is_water = is_block(above, gamedata.block.WATER) && is_water_source(above)
+    if !above.is_air() && !is_water { return false }
+    let others: u32 = 0
+    for x in pos.x - 4..pos.x + 5 {
+        for y in pos.y..pos.y + 3 {
+            for z in pos.z - 4..pos.z + 5 {
+                let there = level.get_block(world.BlockPos { x, y, z })
+                if has_tag(there, gamedata.block_tag.SCULK_GROWTH_INHIBITORS) { others += 1 }
+            }
+        }
+    }
+    others <= 2
+}
+
+/// Sculk nearby that a charge can move to: the first vein on something that can still become sculk, or
+/// else the last one tried.
+priv fn Rules.next_place<L: Level>(mut rules: Rules, level: L, pos: world.BlockPos) -> Option<world.BlockPos> {
+    let near: Vec<world.BlockPos> = []
+    for x in -1..2i32 {
+        for y in -1..2i32 {
+            for z in -1..2i32 {
+                let is_corner = x != 0 && y != 0 && z != 0
+                let is_here = x == 0 && y == 0 && z == 0
+                if !is_corner && !is_here { near.push(world.BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }) }
+            }
+        }
+    }
+    rules.random.shuffle(mut near)
+    let found: Option<world.BlockPos> = .None
+    for place in near {
+        let there = level.get_block(place)
+        if !is_sculk(there) || !is_way_free(level, pos, place) { continue }
+        found = .Some(place)
+        let has_work = world.FACES.any { face =>
+            vein_covers(there, face) && has_tag(level.get_block(place.neighbor(face)), gamedata.block_tag.SCULK_REPLACEABLE)
+        }
+        if has_work { break }
+    }
+    found
+}
+
+/// Whether a charge gets around the corner to a place next to it.
+priv fn is_way_free<L: Level>(level: L, from: world.BlockPos, to: world.BlockPos) -> bool {
+    let ways: Vec<world.Face> = []
+    if to.x != from.x { ways.push(if to.x < from.x { .West } else { .East }) }
+    if to.y != from.y { ways.push(if to.y < from.y { .Down } else { .Up }) }
+    if to.z != from.z { ways.push(if to.z < from.z { .North } else { .South }) }
+    ways.len() == 1 || ways.any { way => !is_sturdy(level.get_block(from.neighbor(way)), way.opposite()) }
+}

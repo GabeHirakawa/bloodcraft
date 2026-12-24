@@ -1,0 +1,139 @@
+/// Sculk catalysts, which take the experience of those who die nearby and let sculk grow from it.
+/// `pkg/blocks` knows how it spreads.
+namespace bloodcraft
+
+/// How many of the particles that a catalyst breathes out, and where above its floor.
+priv const SOULS: u32 = 2
+priv const SOULS_RISE: f64 = 1.15
+
+/// Farther from the middle of the world than any charge gets.
+priv const OUTSIDE: i32 = 30_002_000
+priv const LONGEST_REST: i64 = 2_147_483_647
+/// As saves name the faces, in the order of `Face.index`.
+priv const FACE_NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+/// The nearest catalyst that notices a death at `at`.
+pub fn Game.catalyst_near(game: Game, at: world.Vec3) -> Option<world.BlockPos> {
+    if game.chunks.systems.sculk.is_empty() { return .None }
+    let source = at.block()
+    let nearest: Option<world.BlockPos> = .None
+    for (pos, kind) in game.chunks.systems.sculk.near(source) {
+        if !(kind is .Catalyst) || !game.chunks.can_change(pos) { continue }
+        if nearest is .Some(other) && block_distance(source, other) <= block_distance(source, pos) { continue }
+        nearest = .Some(pos)
+    }
+    nearest
+}
+
+/// The catalyst at `pos` takes the experience in someone who died at `at`, which then nobody else gets.
+pub fn Game.feed_catalyst(
+    mut game: Game, pos: world.BlockPos, victim: u32, at: world.Vec3, experience: u32, damage: Damage, killer: Option<u32>,
+) {
+    if experience > 0 {
+        let place = physics.add(at, world.Vec3 { y: 0.5, ..physics.ZERO }).block()
+        let _ = game.chunks.systems.sculk.listeners.modify(pos) { mut listener =>
+            blocks.add_charges(mut listener.charges, place, experience.to_i32())
+        }
+        game.chunks.mark_unsaved(pos.chunk())
+        if killer is .Some(by) && game.find_player(by) is .Some(who) {
+            game.note_death_blow(who, .KillMobNearSculkCatalyst, victim, damage)
+        }
+    }
+    let rules = game.chunks.lend_rules()
+    rules.bloom(mut game, pos)
+    game.finish_rules(rules)
+    game.show_particles(protocol.ParticleCloud {
+        particle: protocol.Particle { kind: gamedata.particle.SCULK_SOUL, options: .Plain }
+        at: physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: SOULS_RISE, z: 0.5 })
+        spread: world.Vec3 { x: 0.2, y: 0.0, z: 0.2 }
+        speed: 0.0, count: SOULS, force: false
+    })
+}
+
+/// Moves the charges of the catalyst at `pos`.
+pub fn Game.tick_catalyst(mut game: Game, pos: world.BlockPos) {
+    let charges: Vec<blocks.Charge> = []
+    let _ = game.chunks.systems.sculk.listeners.modify(pos) { mut listener =>
+        charges = std.mem.replace(mut listener.charges, [])
+    }
+    let rules = game.chunks.lend_rules()
+    let left = rules.spread_sculk(mut game, pos, charges)
+    game.finish_rules(rules)
+    let _ = game.chunks.systems.sculk.listeners.modify(pos) { mut listener => listener.charges = left.clone() }
+    game.chunks.mark_unsaved(pos.chunk())
+}
+
+/// Lifts whoever stands in the uppermost part of a block that became a full one, as mud does.
+pub fn Game.rise(mut game: Game, pos: world.BlockPos) {
+    let corner = physics.corner(pos)
+    let top = corner.y + 1.0
+    let sunken = gamedata.Box {
+        min: world.Vec3 { y: corner.y + 0.8, ..corner }, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    }
+    for at in game.entities.touching(sunken) {
+        if game.entities.list[at].body.position.y < sunken.min.y { continue }
+        game.entities.list[at].body.position.y = top
+        game.entities.list[at].needs_sync = true
+    }
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        let stands = player.is_present() && player.vehicle is .None && player.position.y >= sunken.min.y
+        if stands && physics.overlaps(player.bounds(), sunken) {
+            game.players[who].teleport_to(world.Vec3 { y: top, ..game.players[who].position }, .Look)
+        }
+    }
+}
+
+/// Charges as Minecraft saves them.
+pub fn charges_to_nbt(charges: Vec<blocks.Charge>) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for charge in charges {
+        let saved = nbt.Compound.new()
+        saved.insert("pos", .IntArray([charge.pos.x, charge.pos.y, charge.pos.z]))
+        saved.insert("charge", .Int(charge.left))
+        saved.insert("decay_delay", .Int(charge.life))
+        saved.insert("update_delay", .Int(charge.rest))
+        if charge.sides is .Some(sides) {
+            let names: Vec<nbt.Tag> = []
+            for face in world.FACES { if sides.to_u64() & 1u64 << face.index() != 0 { names.push(.String(FACE_NAMES[face.index()])) } }
+            saved.insert("facings", .List(names))
+        }
+        list.push(.Compound(saved))
+    }
+    .List(list)
+}
+
+/// Leaves out what makes no sense.
+pub fn charges_from_nbt(saved: nbt.Compound) -> Vec<blocks.Charge> {
+    let charges: Vec<blocks.Charge> = []
+    let list = saved.get_list_view("cursors") ?? return charges
+    for i in 0..std.num.min(list.len, blocks.MOST_CHARGES) {
+        if list[i] is .Compound(each) && charge_from_nbt(each) is .Some(charge) { charges.push(charge) }
+    }
+    charges
+}
+
+priv fn charge_from_nbt(saved: nbt.Compound) -> Option<blocks.Charge> {
+    let .IntArray(place) = saved.get_view("pos")? else { return .None }
+    if place.len() != 3 || place.any({ number => number < -OUTSIDE || number > OUTSIDE }) { return .None }
+    let left = saved.get_i64("charge") ?? 0
+    let rest = saved.get_i64("update_delay") ?? 0
+    if left < 0 || left > blocks.FULL_CHARGE.to_i64() || rest < 0 { return .None }
+    let sides: Option<u8> = .None
+    if saved.get_list_view("facings") is .Some(names) {
+        let found: u64 = 0
+        for name in names {
+            for face in world.FACES {
+                if name is .String(text) && text == FACE_NAMES[face.index()] { found |= 1u64 << face.index() }
+            }
+        }
+        sides = .Some(found.to_u8())
+    }
+    .Some(blocks.Charge {
+        pos: world.BlockPos { x: place[0], y: place[1], z: place[2] }
+        left: left.to_i32()
+        life: std.num.clamp(saved.get_i64("decay_delay") ?? 1, 0, 1).to_i32()
+        rest: std.num.min(rest, LONGEST_REST).to_i32()
+        sides
+    })
+}
