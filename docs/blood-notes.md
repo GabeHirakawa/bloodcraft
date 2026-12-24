@@ -38,3 +38,5 @@ entry when the pinned compiler no longer needs it.
 - `std.f64.sin` and `cos` often differ from Java's in the last bit (about 38% of results), which moves
   whole icebergs. `pkg/terrain/exact_trig.blood` rounds correctly, as Java nearly always does. Use it
   where vanilla calls `Math.sin` or `Math.cos` and the result decides a block.
+- Blood says that Clang 16 is enough, but a release build with it fails with "use of undefined value
+  '@llvm.fshl.i32'". Clang 18 and 19 work, and `.github/workflows/release.yml` uses 19.
