@@ -1,0 +1,104 @@
+/// The game events of whatever moves: steps, landings and splashes. Clients do not hear these, so nobody
+/// counts them unless something with ears is loaded.
+namespace bloodcraft
+
+/// How an entity moved lately, for the events of its movement.
+@derive(Copy)
+pub struct Stir {
+    /// Where it was a tick ago, or `.None` if nobody watched.
+    last: Option<world.Vec3> = .None
+    walk: Walk = Walk {}
+    fallen: f64 = 0.0
+}
+
+/// Farther than anything moves by itself in a tick, squared.
+priv const JUMPED_SQUARED: f64 = 100.0
+
+/// A projectile that has just been shot, which vanilla announces when the projectile moves for the first time.
+pub struct Launch { by: Option<u32>, at: world.Vec3 }
+
+/// Notes that `by` shot something.
+pub fn Game.note_launch(mut game: Game, by: Option<u32>, at: world.Vec3) {
+    if game.chunks.systems.sculk.is_empty() { return }
+    game.chunks.systems.sculk.launches.push(Launch { by, at })
+}
+
+/// Tells sculk what moved in this tick, and who stands on it.
+pub fn Game.tick_footfalls(mut game: Game) {
+    let launches = std.mem.replace(mut game.chunks.systems.sculk.launches, [])
+    if game.chunks.systems.sculk.is_empty() { return }
+    for launch in launches { game.emit(gamedata.game_event.PROJECTILE_SHOOT, launch.at, launch.by) }
+    for at in 0..game.entities.list.len() {
+        if game.entities.list[at].gone { continue }
+        if !game.chunks.systems.sculk.hears_around(game.entities.list[at].body.position.block()) {
+            game.entities.list[at].stir = Stir {}
+            continue
+        }
+        game.stir(at)
+    }
+    game.tread_on_sculk()
+}
+
+priv fn Game.stir(mut game: Game, at: u64) {
+    let Entity { id, kind, body, stir, vehicle, .. } = game.entities.list[at]
+    let (falls, walks) = match game.entities.list[at].what {
+        .Item(_) | .Tnt(_) | .Falling(_) | .Stand(_) => (true, false),
+        .Mob(_) => (true, kind != gamedata.entity.SHULKER),
+        .Boat(_) | .Cart(_) => (true, true),
+        _ => return,
+    }
+    let here = body.position
+    let depth = body.depth(game.chunks, 0.0)
+    let is_wet = depth.water > 0.0
+    let was = stir.last
+    stir.last = .Some(here)
+    let way = physics.subtract(here, was ?? here)
+    // Riders go nowhere by themselves.
+    if was is .None || vehicle is .Some(_) || physics.length_squared(way) > JUMPED_SQUARED {
+        stir.walk.wet = is_wet
+        stir.fallen = 0.0
+        game.entities.list[at].stir = stir
+        return
+    }
+    let splashes = is_wet && !stir.walk.wet
+    stir.walk.wet = is_wet
+    let inside = gamedata.block_of(game.chunks.block(here.block()) ?? world.AIR)
+    if is_wet || gamedata.block_tag.FALL_DAMAGE_RESETTING.contains(inside.id) {
+        stir.fallen = 0.0
+    } else {
+        if depth.lava > 0.0 { stir.fallen *= 0.5 }
+        stir.fallen += std.f64.max(-way.y, 0.0)
+    }
+    let lands = falls && body.on_ground && stir.fallen > 0.0
+    if body.on_ground { stir.fallen = 0.0 }
+
+    let under = game.under(here)
+    let climbs = is_climbable(under)
+    let counted = if climbs { way } else { world.Vec3 { y: 0.0, ..way } }
+    stir.walk.done += (physics.length_squared(counted).sqrt() * 0.6).to_f32()
+    let is_due = walks && stir.walk.done > stir.walk.next && !under.is_air()
+    let steps = is_due && (body.on_ground || climbs || game.entities.list[at].what is .Cart(_))
+    let swims = is_due && !steps && is_wet
+    if steps || swims { stir.walk.next = stir.walk.done.floor() + 1.0 }
+    game.entities.list[at].stir = stir
+
+    if splashes { game.emit(gamedata.game_event.SPLASH, here, .Some(id)) }
+    if steps { game.emit(gamedata.game_event.STEP, here, .Some(id), .Some(under)) }
+    if swims { game.emit(gamedata.game_event.SWIM, here, .Some(id)) }
+    if lands { game.emit(gamedata.game_event.HIT_GROUND, here, .Some(id), .Some(under)) }
+}
+
+/// The block right under someone's feet, or around them.
+pub fn Game.under(game: Game, feet: world.Vec3) -> world.BlockState {
+    game.chunks.block(world.Vec3 { y: feet.y - 0.00001, ..feet }.block()) ?? world.AIR
+}
+
+/// A projectile hits something: a block, or else whoever is at `where`.
+pub fn Game.note_hit(mut game: Game, at: u64, where_: world.Vec3, block: Option<world.BlockPos> = .None) {
+    let id: Option<u32> = .Some(game.entities.list[at].id)
+    let event = gamedata.game_event.PROJECTILE_LAND
+    match block {
+        .Some(pos) => game.emit(event, vibrations.middle(pos), id, game.chunks.block(pos)),
+        .None => game.emit(event, where_, id),
+    }
+}
