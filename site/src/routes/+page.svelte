@@ -21,13 +21,15 @@
 	<meta name="description" content={description} />
 	<link rel="canonical" href={url} />
 	<meta property="og:type" content="website" />
+	<meta property="og:site_name" content="Bloodcraft" />
 	<meta property="og:url" content={url} />
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
-	<meta property="og:image" content="{url}og.png" />
+	<meta property="og:image" content="{url}preview.png" />
+	<meta property="og:image:type" content="image/png" />
 	<meta property="og:image:width" content="1200" />
 	<meta property="og:image:height" content="630" />
-	<meta property="og:image:alt" content="The word Bloodcraft in red blocks above a floating island" />
+	<meta property="og:image:alt" content="Bloodcraft, a Minecraft server written in Blood. A river of blood falls off a floating island." />
 	<meta name="twitter:card" content="summary_large_image" />
 </svelte:head>
 
