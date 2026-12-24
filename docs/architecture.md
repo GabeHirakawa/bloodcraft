@@ -382,6 +382,8 @@ says what happened:
   `Game.note_breeding`. Look there first, and add new ones there.
 - `Game.tick_advancements` looks by itself at items, places and blocks that players touch, and then tells
   each client once what is new.
+- Data packs bring advancements of their own, read by `read_advancement`. `/reload` makes a new `Catalog`,
+  so an advancement's id only holds until then; keep its name instead.
 
 `pkg/predicates` answers whether a condition holds for an `Occasion`: who was there, where, with which
 tool. It reads the world through the `Scene` trait, which `scene.blood` implements for the game. Vanilla
