@@ -1,0 +1,136 @@
+namespace bloodcraft
+
+priv fn with_structures() -> Game {
+    let game = operator_and_player()
+    let data = terrain.WorldgenData.new()
+    for name in ["village_plains", "village_desert", "igloo"] { data.add("structure/$name", std.bytes.of_str("{}")) }
+    data.add("tags/structure/village", std.bytes.of_str("{\"values\":[\"minecraft:village_plains\",\"#minecraft:dry\"]}"))
+    data.add("tags/structure/dry", std.bytes.of_str("{\"values\":[\"minecraft:village_desert\"]}"))
+    game.structures = StructureNames.from_data(data) catch { error => { assert false } }
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    game
+}
+
+/// The searches that wait for a worker.
+priv fn searches_of(mut game: Game) -> Vec<Search> {
+    let found: Vec<Search> = []
+    for order in game.work { if order.job is .Search(search) { found.push(search.clone()) } }
+    game.work.clear()
+    found
+}
+
+test "a search waits for a worker and then answers" {
+    let game = with_structures()
+    game.run_command(0, "execute positioned 0 70 0 store result score @s o run locate structure #village")
+    let asked = searches_of(mut game)
+    assert asked.len() == 1 && asked[0].origin == world.BlockPos { x: 0, y: 70, z: 0 }
+    let .Structures { names, .. } = asked[0].wanted else { assert false }
+    assert names == ["minecraft:village_plains", "minecraft:village_desert"]
+    let found = FoundPlace { name: "minecraft:village_plains", position: world.BlockPos { x: 30, y: 0, z: -40 } }
+    game.finish_search(SearchAnswer { search: asked[0].clone(), found: .Some(found) })
+    assert searches_of(mut game).is_empty()
+    assert score_of(game, "o", game.players[0].profile.name) == .Some(50)
+}
+
+test "every search of a command is answered" {
+    let game = with_structures()
+    game.run_command(0, "execute as @a store result score @s o run locate biome desert")
+    let asked = searches_of(mut game)
+    assert asked.len() == 2
+    // They may come back in any order.
+    for (nth, x) in [(1u64, 10i32), (0u64, 20i32)] {
+        let search = asked[nth].clone()
+        let position = world.BlockPos { x: search.origin.x + x, ..search.origin }
+        game.finish_search(SearchAnswer { search, found: .Some(FoundPlace { name: "minecraft:desert", position }) })
+    }
+    assert score_of(game, "o", game.players[0].profile.name) == .Some(20)
+    assert score_of(game, "o", game.players[1].profile.name) == .Some(10)
+    assert searches_of(mut game).is_empty()
+}
+
+test "an answer goes to whoever asked, even if others come or go meanwhile" {
+    let game = with_structures()
+    let _ = types(mut game, "tag @a add asks")
+    game.run_command(0, "execute as @a[tag=asks] store result score @s o run locate biome desert")
+    let asked = searches_of(mut game)
+    assert asked.len() == 2
+    let _ = types(mut game, "tag ${game.players[0].profile.name} remove asks")
+    for (nth, x) in [(0u64, 20i32), (1u64, 10i32)] {
+        let search = asked[nth].clone()
+        let position = world.BlockPos { x: search.origin.x + x, ..search.origin }
+        game.finish_search(SearchAnswer { search, found: .Some(FoundPlace { name: "minecraft:desert", position }) })
+    }
+    assert score_of(game, "o", game.players[0].profile.name) == .None
+    assert score_of(game, "o", game.players[1].profile.name) == .Some(10)
+}
+
+test "one asker gets the answer for each place" {
+    let game = with_structures()
+    game.players[0].position = .{ x: 0.5, y: 70.0, z: 0.5 }
+    game.players[1].position = .{ x: 500.5, y: 70.0, z: 0.5 }
+    game.run_command(0, "execute positioned as @a store result score @s o run locate biome desert")
+    let asked = searches_of(mut game)
+    assert asked.len() == 2
+    for search in asked {
+        let x = if search.origin.x == 0 { 3i32 } else { 508i32 }
+        let place = FoundPlace { name: "minecraft:desert", position: world.BlockPos { x, ..search.origin } }
+        game.finish_search(SearchAnswer { search: search.clone(), found: .Some(place) })
+    }
+    // The later of the two places is what stays in the score.
+    assert score_of(game, "o", game.players[0].profile.name) == .Some(if asked[1].origin.x == 0 { 3 } else { 8 })
+}
+
+test "each dimension gets its own answer" {
+    let game = with_structures()
+    let _ = types(mut game, "tag @s add here")
+    game.run_command(0, "execute in the_nether positioned 0 70 0 if entity @a[tag=here] store result score a o run locate biome desert")
+    let asked = searches_of(mut game)
+    assert asked.len() == 1
+    // The line runs again as it was typed, so the answer has to be known by where it was looked for.
+    assert asked[0].seeker is .Command { dimension, .. } && dimension == .Nether
+    let found = FoundPlace { name: "minecraft:desert", position: world.BlockPos { x: 7, y: 70, z: 0 } }
+    game.finish_search(SearchAnswer { search: asked[0].clone(), found: .Some(found) })
+    assert score_of(game, "o", "a") == .Some(7)
+}
+
+test "a function gets no answer that the line before it waited for" {
+    let (game, _) = with_pack([("far", "execute store success score f o run locate biome desert")])
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    let _ = types(mut game, "scoreboard players set f o 5")
+    game.run_command(0, "execute positioned 0 70 0 store result score a o run locate biome desert")
+    let asked = searches_of(mut game)
+    assert asked.len() == 1
+    let place = FoundPlace { name: "minecraft:desert", position: asked[0].origin }
+    game.searches.answers = [SearchAnswer { search: asked[0].clone(), found: .Some(place) }]
+    game.searches.runs_again = true
+    game.run_command(0, "function t:far")
+    assert score_of(game, "o", "f") == .Some(0)
+}
+
+test "unknown structures are refused at once" {
+    let game = with_structures()
+    game.run_command(0, "locate structure nope")
+    game.run_command(0, "locate structure #nope")
+    assert searches_of(mut game).is_empty()
+    assert game.structures.completions().contains("#minecraft:village")
+}
+
+test "points of interest are found where they are" {
+    let game = operator_and_player()
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    let _ = types(mut game, "setblock 5 -50 0 lodestone")
+    let _ = types(mut game, "setblock 9 -50 0 waxed_lightning_rod")
+    let _ = types(mut game, "execute positioned 2 -40 4 store result score a o run locate poi lodestone")
+    let _ = types(mut game, "execute positioned 2 -40 0 store result score b o run locate poi lightning_rod")
+    let _ = types(mut game, "execute positioned 2 -40 0 store success score c o run locate poi home")
+    assert score_of(game, "o", "a") == .Some(5) && score_of(game, "o", "b") == .Some(7) && score_of(game, "o", "c") == .Some(0)
+}
+
+test "flat land has one biome" {
+    let source = ChunkSource.flat()
+    let maker = source.maker()
+    let origin = world.BlockPos { x: 3, y: 4, z: 5 }
+    let search = Search { seeker: .Command { run: 1, asker: .None, dimension: .Overworld }, wanted: .Biomes([gamedata.biome.PLAINS]), origin }
+    assert source.search(.Overworld, mut maker, search) is .Some(found) && found.position == origin
+    assert source.search(.Nether, mut maker, search) is .None
+}

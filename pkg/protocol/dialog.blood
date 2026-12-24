@@ -1,0 +1,359 @@
+/// Dialogs: windows that the server describes, with text, fields and buttons.
+namespace protocol
+
+/// Why something that was typed is no dialog.
+pub struct NoDialog { pub problem: str }
+
+priv const WIDEST: i64 = 1024
+priv const WIDEST_ITEM: i64 = 256
+priv const TALLEST_FIELD: i64 = 512
+
+/// `saved` with only what clients know, checked as strictly as they do: a client that cannot read a dialog
+/// leaves. `depth` is how far inside other text it is.
+pub fn read_dialog(saved: nbt.Compound, depth: u32 = 0) -> nbt.Compound fails { NoDialog } {
+    if depth > MAX_MARKUP_DEPTH { fail NoDialog { problem: "Too much inside each other" } }
+    let form = Form { saved: saved.clone(), out: nbt.Compound.new(), depth }
+    let kind = form.kind()?
+    form.text("title", true)?
+    form.text("external_title", false)?
+    form.flag("can_close_with_escape")?
+    let pauses = saved.get_bool("pause") ?? true
+    form.flag("pause")?
+    form.words("after_action")?
+    let after = saved.get_str_view("after_action") ?? "close"
+    if !(after is "close" | "none" | "wait_for_response") { fail NoDialog { problem: "Unknown after_action: $after" } }
+    if pauses && after == "none" {
+        fail NoDialog { problem: "A dialog that pauses the game needs another after_action than none" }
+    }
+    form.each("body", .Body)?
+    form.each("inputs", .Input)?
+    match kind {
+        "notice" => form.button("action", false)?,
+        "confirmation" => {
+            form.button("yes", true)?
+            form.button("no", true)?
+        }
+        "multi_action" => {
+            if (saved.get_list_view("actions") ?? []).is_empty() { fail NoDialog { problem: "There have to be actions" } }
+            form.each("actions", .Button)?
+            form.list_of_buttons()?
+        }
+        "server_links" => {
+            form.list_of_buttons()?
+            form.whole("button_width", 1, WIDEST)?
+        }
+        "dialog_list" => {
+            form.dialogs()?
+            form.list_of_buttons()?
+            form.whole("button_width", 1, WIDEST)?
+        }
+        _ => fail NoDialog { problem: "Unknown type of dialog: $kind" },
+    }
+    if depth == 0 && !fits_packets(.Compound(form.out.clone())) { fail NoDialog { problem: "Too much to send" } }
+    form.out
+}
+
+/// A part of a dialog that is being read.
+priv struct Form { saved: nbt.Compound, out: nbt.Compound, depth: u32 }
+
+priv fn Form.new(tag: nbt.Tag, depth: u32) -> Form fails { NoDialog } {
+    let .Compound(saved) = tag else { fail NoDialog { problem: "Not a map" } }
+    Form { saved: saved.clone(), out: nbt.Compound.new(), depth }
+}
+
+/// For a part that is missing or of the wrong kind.
+priv fn missing(name: str) -> NoDialog { NoDialog { problem: "Something in it needs a proper $name" } }
+
+/// What `type` says, without its namespace.
+priv fn Form.kind(mut form: Form) -> str fails { NoDialog } {
+    let name = form.saved.get_str_view("type") ?? { fail missing("type") }
+    form.out.push("type", .String(name.to_owned()))
+    name.strip_prefix("minecraft:") ?? name.clone()
+}
+
+priv fn Form.text(mut form: Form, name: str, needed: bool) fails { NoDialog } {
+    let .Some(tag) = form.saved.get_view(name) else {
+        if needed { fail missing(name) }
+        return
+    }
+    let text = read_part(tag, form.depth + 1, { _ => false }) ?? { fail missing(name) }
+    form.out.push(name.clone(), text)
+}
+
+priv fn Form.flag(mut form: Form, name: str) fails { NoDialog } {
+    if !form.saved.contains(name) { return }
+    form.out.push(name.clone(), nbt.Tag.from_bool(form.saved.get_bool(name) ?? { fail missing(name) }))
+}
+
+priv fn Form.words(mut form: Form, name: str) fails { NoDialog } {
+    if !form.saved.contains(name) { return }
+    form.out.push(name.clone(), .String((form.saved.get_str_view(name) ?? { fail missing(name) }).to_owned()))
+}
+
+priv fn Form.whole(mut form: Form, name: str, least: i64, most: i64) fails { NoDialog } {
+    let .Some(tag) = form.saved.get_view(name) else { return }
+    let value = tag.as_i64() ?? { fail missing(name) }
+    if value < least || value > most { fail NoDialog { problem: "The $name has to be from $least to $most, and not $value" } }
+    form.out.push(name.clone(), .Int(value.to_i32()))
+}
+
+priv fn Form.fraction(mut form: Form, name: str, needed: bool) -> Option<f64> fails { NoDialog } {
+    if !needed && !form.saved.contains(name) { return .None }
+    let value = form.saved.get_f64(name) ?? { fail missing(name) }
+    if !value.is_finite() { fail missing(name) }
+    form.out.push(name.clone(), .Float(value.to_f32()))
+    .Some(value)
+}
+
+priv enum Part { Body, Input, Button, Option }
+
+/// A list, or a single part in its place.
+priv fn Form.each(mut form: Form, name: str, kind: Part) fails { NoDialog } {
+    let .Some(tag) = form.saved.get_view(name) else { return }
+    let parts: Vec<nbt.Tag> = match tag {
+        .List(items) => items.clone(),
+        _ => [tag.to_owned()],
+    }
+    let out: Vec<nbt.Tag> = []
+    for part in parts {
+        out.push(.Compound(match kind {
+            .Body => read_body(part, form.depth + 1)?,
+            .Input => read_input(part, form.depth + 1)?,
+            .Button => read_button(part, form.depth + 1)?,
+            .Option => read_option(part, form.depth + 1)?,
+        }))
+    }
+    form.out.push(name.clone(), .List(out))
+}
+
+priv fn Form.button(mut form: Form, name: str, needed: bool) fails { NoDialog } {
+    let .Some(tag) = form.saved.get_view(name) else {
+        if needed { fail missing(name) }
+        return
+    }
+    form.out.push(name.clone(), .Compound(read_button(tag, form.depth + 1)?))
+}
+
+priv fn Form.list_of_buttons(mut form: Form) fails { NoDialog } {
+    form.button("exit_action", false)?
+    form.whole("columns", 1, std.i32.MAX.to_i64())?
+}
+
+/// The dialogs of a list: one, several, or those with a tag.
+priv fn Form.dialogs(mut form: Form) fails { NoDialog } {
+    let tag = form.saved.get_view("dialogs") ?? { fail missing("dialogs") }
+    if tag is .String(name) && name.starts_with("#") {
+        let tagged = name.strip_prefix("#") ?? ""
+        let registry = gamedata.Registry.from_name("minecraft:dialog") ?? { fail missing("dialogs") }
+        if registry.tag(with_namespace(tagged)) is .None { fail NoDialog { problem: "There is no tag of dialogs called $name" } }
+        form.out.push("dialogs", .String(name.clone()))
+        return
+    }
+    let parts: Vec<nbt.Tag> = match tag {
+        .List(items) => items.clone(),
+        _ => [tag.to_owned()],
+    }
+    let out: Vec<nbt.Tag> = []
+    for part in parts { out.push(dialog_or_name(part, form.depth + 1)?) }
+    form.out.push("dialogs", .List(out))
+}
+
+/// A dialog, or the name of one that clients know.
+priv fn dialog_or_name(tag: nbt.Tag, depth: u32) -> nbt.Tag fails { NoDialog } {
+    match tag {
+        .String(name) => {
+            let full = with_namespace(name)
+            if !is_dialog(full) { fail NoDialog { problem: "There is no dialog called $name" } }
+            .String(full)
+        }
+        .Compound(inner) => .Compound(read_dialog(inner, depth)?),
+        _ => fail missing("dialog"),
+    }
+}
+
+/// Whether clients know a dialog by this full name.
+pub fn is_dialog(name: str) -> bool { dialog_id(name) is .Some(_) }
+
+pub fn dialog_id(name: str) -> Option<u16> { gamedata.Registry.from_name("minecraft:dialog")?.id_of(name) }
+
+priv fn read_body(tag: nbt.Tag, depth: u32) -> nbt.Compound fails { NoDialog } {
+    let form = Form.new(tag, depth)?
+    match form.kind()? {
+        "plain_message" => {
+            form.text("contents", true)?
+            form.whole("width", 1, WIDEST)?
+        }
+        "item" => {
+            let item = form.saved.get_compound_view("item") ?? { fail missing("item") }
+            let stack = items.ItemStack.from_nbt(item) ?? { fail missing("item") }
+            let clean = clean_stack(stack, depth) ?? { fail missing("item") }
+            if !is_known(clean) { fail NoDialog { problem: "The item has components that this server does not know" } }
+            form.out.push("item", .Compound(clean.to_nbt()))
+            if form.saved.get_view("description") is .Some(description) {
+                form.out.push("description", .Compound(read_description(description, depth + 1)?))
+            }
+            form.flag("show_decorations")?
+            form.flag("show_tooltip")?
+            form.whole("width", 1, WIDEST_ITEM)?
+            form.whole("height", 1, WIDEST_ITEM)?
+        }
+        other => fail NoDialog { problem: "Unknown type of body: $other" },
+    }
+    form.out
+}
+
+/// Text alone, or with its width.
+priv fn read_description(tag: nbt.Tag, depth: u32) -> nbt.Compound fails { NoDialog } {
+    if tag is .Compound(saved) && saved.contains("contents") {
+        let form = Form.new(tag, depth)?
+        form.text("contents", true)?
+        form.whole("width", 1, WIDEST)?
+        return form.out
+    }
+    let out = nbt.Compound.new()
+    out.push("contents", read_part(tag, depth, { _ => false }) ?? { fail missing("description") })
+    out
+}
+
+priv fn read_button(tag: nbt.Tag, depth: u32) -> nbt.Compound fails { NoDialog } {
+    let form = Form.new(tag, depth)?
+    form.text("label", true)?
+    form.text("tooltip", false)?
+    form.whole("width", 1, WIDEST)?
+    if form.saved.get_view("action") is .Some(action) {
+        form.out.push("action", .Compound(read_action(action, depth + 1)?))
+    }
+    form.out
+}
+
+priv fn read_action(tag: nbt.Tag, depth: u32) -> nbt.Compound fails { NoDialog } {
+    let form = Form.new(tag, depth)?
+    match form.kind()? {
+        "dynamic/run_command" => {
+            let template = form.saved.get_str_view("template") ?? { fail missing("template") }
+            if !is_template(template) { fail NoDialog { problem: "The template has a variable that is none" } }
+            form.words("template")?
+            form.out
+        }
+        "dynamic/custom" => {
+            if !is_identifier(form.saved.get_str_view("id") ?? ":") { fail missing("id") }
+            form.words("id")?
+            if form.saved.get_compound_view("additions") is .Some(additions) {
+                form.out.push("additions", .Compound(additions.to_owned()))
+            }
+            form.out
+        }
+        kind => {
+            // The rest is what a click on text does, under another name.
+            let click = form.saved.clone()
+            click.insert("action", .String(kind))
+            let read = read_click(click, depth) ?? { fail NoDialog { problem: "The button does nothing that is known" } }
+            let _ = read.remove("action")
+            for entry in read.entries_view() { form.out.push(entry.name.clone(), entry.tag.clone()) }
+            form.out
+        }
+    }
+}
+
+priv fn read_input(tag: nbt.Tag, depth: u32) -> nbt.Compound fails { NoDialog } {
+    let form = Form.new(tag, depth)?
+    if !is_variable(form.saved.get_str_view("key") ?? "") { fail missing("key") }
+    form.words("key")?
+    let kind = form.kind()?
+    form.text("label", true)?
+    match kind {
+        "text" => {
+            form.whole("width", 1, WIDEST)?
+            form.flag("label_visible")?
+            form.whole("max_length", 1, std.i32.MAX.to_i64())?
+            let longest = form.saved.get_i64("max_length") ?? 32
+            let initial = form.saved.get_str_view("initial") ?? ""
+            if wire.utf16_length(initial).to_i64() > longest { fail NoDialog { problem: "The initial text is too long" } }
+            form.words("initial")?
+            if form.saved.get_view("multiline") is .Some(lines) {
+                let inner = Form.new(lines, depth + 1)?
+                inner.whole("max_lines", 1, std.i32.MAX.to_i64())?
+                inner.whole("height", 1, TALLEST_FIELD)?
+                form.out.push("multiline", .Compound(inner.out))
+            }
+        }
+        "boolean" => {
+            form.flag("initial")?
+            form.words("on_true")?
+            form.words("on_false")?
+        }
+        "single_option" => {
+            form.whole("width", 1, WIDEST)?
+            form.flag("label_visible")?
+            let options = form.saved.get_list_view("options") ?? []
+            if options.is_empty() { fail NoDialog { problem: "There have to be options" } }
+            form.each("options", .Option)?
+            let chosen: u32 = 0
+            for option in options {
+                if option is .Compound(saved) && (saved.get_bool("initial") ?? false) { chosen += 1 }
+            }
+            if chosen > 1 { fail NoDialog { problem: "Only one option can be the initial one" } }
+        }
+        "number_range" => {
+            form.whole("width", 1, WIDEST)?
+            form.words("label_format")?
+            let start = form.fraction("start", true)? ?? 0.0
+            let end = form.fraction("end", true)? ?? 0.0
+            let initial = form.fraction("initial", false)? ?? start
+            if initial < std.f64.min(start, end) || initial > std.f64.max(start, end) {
+                fail NoDialog { problem: "The initial value is outside of the range" }
+            }
+            let step = form.fraction("step", false)? ?? 1.0
+            if step <= 0.0 { fail NoDialog { problem: "The step has to be more than 0" } }
+        }
+        _ => fail NoDialog { problem: "Unknown type of input: $kind" },
+    }
+    form.out
+}
+
+/// A choice: its id alone, or with how it looks.
+priv fn read_option(tag: nbt.Tag, depth: u32) -> nbt.Compound fails { NoDialog } {
+    if tag is .String(id) {
+        let out = nbt.Compound.new()
+        out.push("id", .String(id.clone()))
+        return out
+    }
+    let form = Form.new(tag, depth)?
+    if form.saved.get_str_view("id") is .None { fail missing("id") }
+    form.words("id")?
+    form.text("display", false)?
+    form.flag("initial")?
+    form.out
+}
+
+priv fn is_variable(name: str) -> bool {
+    !name.is_empty() && std.bytes.of_str(name).all({ b =>
+        b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+    })
+}
+
+/// Whether each `$$(` in it starts the name of a variable.
+priv fn is_template(text: str) -> bool {
+    let parts = text.split("$$(")
+    for i in 1..parts.len() {
+        let end = parts[i].split(")")
+        if end.len() < 2 || !is_variable(end[0]) { return false }
+    }
+    true
+}
+
+/// Opens a window. `dialog` is the name of one that clients know, or a compound from `read_dialog`.
+pub fn Packets.show_dialog(mut out: Packets, dialog: nbt.Tag) {
+    let known: Option<u16> = if dialog is .String(name) { dialog_id(name) } else { .None }
+    begin(mut out, id.PlayClientbound.ShowDialog.index())
+    if known is .Some(number) { push_var(mut out.body, number.to_u32() + 1) } else {
+        push_var(mut out.body, 0)
+        push_tag(mut out.body, dialog)
+    }
+    end(mut out)
+}
+
+pub fn Packets.clear_dialog(mut out: Packets) {
+    begin(mut out, id.PlayClientbound.ClearDialog.index())
+    end(mut out)
+}
