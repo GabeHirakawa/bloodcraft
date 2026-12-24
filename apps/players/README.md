@@ -41,7 +41,7 @@ goes to the players:
 apps/players/official.sh --accept-eula /tmp/players /tmp/official normal 25570 --only join
 ```
 
-CI does this when the players change, and once a day.
+CI does this when the players change, and once a day, in several jobs with `--part`.
 
 **A new or changed scenario must pass on Mojang's server before it may fail Bloodcraft.** Try both `flat`
 and `normal`, and `flat` with `--survival` if it needs survival mode.
