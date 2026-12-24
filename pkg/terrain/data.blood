@@ -18,7 +18,12 @@ pub struct WorldgenData {
 }
 
 /// A name without `minecraft:`, or another tag with a `#`.
-priv struct TagEntry { name: str, is_required: bool }
+priv struct TagEntry {
+    name: str
+    is_required: bool
+    /// Whether it is from a pack below the game's own files.
+    is_under: bool
+}
 
 /// The directories under `worldgen/` that data packs can add to.
 pub const PACK_DIRECTORIES: [str; 7] = [
@@ -67,11 +72,12 @@ pub fn WorldgenData.add_from_pack(mut d: WorldgenData, directory: str, name: str
 }
 
 /// Adds what a tag's file lists to what the ones before it do, unless it says that it replaces them. `directory` is one
-/// of `TAG_DIRECTORIES`. A file that is `is_under` the game's own cannot replace that.
+/// of `TAG_DIRECTORIES`. A file that is `is_under` the game's own only replaces others that are.
 pub fn WorldgenData.add_tag(mut d: WorldgenData, directory: str, name: str, json: [u8], is_under: bool = false) fails { DataError } {
     let key = "$directory/${local_name(name)}"
-    let (replaces, more) = try { read_tag(std.json.Cursor.new(json))? } catch { std.json.Bad { at, expected, .. } => fail bad_json("tags/$key", at, expected) }
-    let entries = if replaces && !is_under { [] } else { d.tags.get_cloned(key) ?? [] }
+    let (replaces, more) = try { read_tag(std.json.Cursor.new(json), is_under)? } catch { std.json.Bad { at, expected, .. } => fail bad_json("tags/$key", at, expected) }
+    let entries = d.tags.get_cloned(key) ?? []
+    if replaces { entries.retain { entry => is_under && !entry.is_under } }
     for entry in move more { entries.push(move entry) }
     d.tags.insert(key, entries)
 }
@@ -82,16 +88,16 @@ pub fn WorldgenData.add_tag_from_pack(mut d: WorldgenData, directory: str, name:
     d.add_tag(directory, name, json, is_under)?
 }
 
-priv fn read_tag(json: std.json.Cursor) -> (bool, Vec<TagEntry>) fails { std.json.Bad } {
+priv fn read_tag(json: std.json.Cursor, is_under: bool) -> (bool, Vec<TagEntry>) fails { std.json.Bad } {
     let replaces = if json.opt_field("replace")? is .Some(value) { value.as_bool()? } else { false }
     let entries: Vec<TagEntry> = []
     let rest = json.field("values")?
     while rest.next_elem()? is .Some(value) {
         if value.kind()? == .Str {
-            entries.push(TagEntry { name: local_entry(value.as_str()?), is_required: true })
+            entries.push(TagEntry { name: local_entry(value.as_str()?), is_required: true, is_under })
         } else {
             let is_required = if value.opt_field("required")? is .Some(told) { told.as_bool()? } else { true }
-            entries.push(TagEntry { name: local_entry(value.field("id")?.as_str()?), is_required })
+            entries.push(TagEntry { name: local_entry(value.field("id")?.as_str()?), is_required, is_under })
         }
     }
     (replaces, entries)
@@ -182,12 +188,30 @@ priv fn mark_tag(d: WorldgenData, tag: str, mut set: Vec<bool>, mut seen: Set<st
     true
 }
 
+/// Whether a tag has itself among the tags that it lists, or those that they do.
+priv fn has_itself(d: WorldgenData, key: str) -> bool {
+    let directory = if key.starts_with("biome/") { "biome" } else { "structure" }
+    let inside: Vec<str> = ["$key"]
+    let next: u64 = 0
+    while next < inside.len() {
+        for entry in d.tags.get_cloned(inside[next]) ?? [] {
+            if !entry.name.starts_with("#") { continue }
+            let other = "$directory/${entry.name[1..entry.name.len()]}"
+            if other == key { return true }
+            if !inside.contains(other) { inside.push(other) }
+        }
+        next += 1
+    }
+    false
+}
+
 /// What tags list although nothing has the name. Vanilla does not start with such a tag. Here the rest of it counts.
 pub fn WorldgenData.tag_problems(d: WorldgenData) -> Vec<DataError> {
     let problems: Vec<DataError> = []
     let keys = [key.clone() for key in d.tags.keys()]
     keys.sort()
     for key in keys {
+        if has_itself(d, key) { problems.push(.Invalid { file: "tags/$key", reason: "it contains itself" }) }
         let is_biomes = key.starts_with("biome/")
         for entry in d.tags.get_cloned(key) ?? [] {
             let is_known = if entry.name.starts_with("#") {
