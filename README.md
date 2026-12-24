@@ -101,8 +101,8 @@ As in the original, `enable-rcon` with an `rcon.password` lets programs run comm
 `enable-query` lets server lists ask who is playing. Both are off by default. RCON is not encrypted, so
 don't open its port to the internet.
 
-Once the server has an operator, only operators can build within 16 blocks of the spawn point in
-the Overworld, as in the original. `spawn-protection=0` turns that off. `resource-pack` offers a
+Once the server has an operator, only operators can build within 16 blocks of the spawn point, as
+in the original. `spawn-protection=0` turns that off. `resource-pack` offers a
 resource pack to everyone who joins, and `require-resource-pack` insists on it. `bug-report-link` puts a
 link in the game's menu.
 
