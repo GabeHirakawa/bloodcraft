@@ -596,6 +596,8 @@ shriekers. `state` is the block that it happened to, since nobody hears wool.
   arrives. It knows no blocks, so a warden or an allay can have one too.
 - `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` answers whether a
   warden comes, and `Game.darken_around` brings the darkness.
+- `catalysts.blood` gives the experience of the dead to the nearest catalyst, and `pkg/blocks/spread.blood`
+  moves it over sculk as charges. `Game.kill_mob` and `Game.kill_player` ask `Game.catalyst_near` first.
 - Generated sculk has no block entity until it is saved, so `ChunkStore.start_blocks` looks for the blocks.
 
 ## Commands
