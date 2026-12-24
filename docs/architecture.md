@@ -33,7 +33,7 @@ A package may depend only on packages above it in this table.
 | `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot`, `trading` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 | `site` | [The website](../site/README.md), bloodcraft.dev | none | Design the Bloodcraft website |
@@ -464,6 +464,9 @@ are. `Me` holds both places for the length of a tick.
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
   `cats.blood` has cats and ocelots: whom they fear, where they sit and lie, stalking, morning gifts.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
+- `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
+  `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
+  `villagers.blood` has their looks, profession and level (`Mob.trade`).
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
