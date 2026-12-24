@@ -150,12 +150,16 @@ priv fn TickQueue.forget(mut queue: TickQueue, chunk: world.ChunkPos) {
 priv fn TickQueue.saved(
     queue: TickQueue, chunk: world.ChunkPos, now: u64, registry: gamedata.Registry,
 ) -> Vec<SavedTick> {
-    [SavedTick {
+    [tick.to_saved(now, registry) for tick in queue.in_chunk(chunk)]
+}
+
+priv fn ScheduledTick.to_saved(tick: ScheduledTick, now: u64, registry: gamedata.Registry) -> SavedTick {
+    SavedTick {
         pos: tick.pos
         name: registry.entry_name(tick.id)
         delay: std.num.clamp(tick.due.to_i64() - now.to_i64(), -1_000_000, 1_000_000).to_i32()
         priority: tick.priority.to_i32() - HIGHEST_RANK.to_i32()
-    } for tick in queue.in_chunk(chunk)]
+    }
 }
 
 priv fn TickQueue.restore(mut queue: TickQueue, saved: [SavedTick], now: u64, registry: gamedata.Registry) {
@@ -174,6 +178,21 @@ pub fn Rules.saved_ticks(rules: Rules, chunk: world.ChunkPos) -> (Vec<SavedTick>
         rules.block_ticks.saved(chunk, rules.time, gamedata.registry.BLOCK),
         rules.fluid_ticks.saved(chunk, rules.time, gamedata.registry.FLUID),
     )
+}
+
+/// The turns of the blocks between two corners, for a copy of them: those that they wait for and, while
+/// blocks have their turns, all of this tick, as in the original.
+pub fn Rules.turns_between(rules: Rules, low: world.BlockPos, high: world.BlockPos) -> Vec<SavedTick> {
+    let found = rules.ran.clone()
+    for i in 0..rules.due.len() { if rules.due.get(i) is .Some(tick) { found.push(tick.to_owned()) } }
+    for z in low.z >> 4..(high.z >> 4) + 1 {
+        for x in low.x >> 4..(high.x >> 4) + 1 { found.append_copy(rules.block_ticks.in_chunk(world.ChunkPos { x, z })) }
+    }
+    [tick.to_saved(rules.time, gamedata.registry.BLOCK) for tick in found if is_between(tick.pos, low, high)]
+}
+
+priv fn is_between(at: world.BlockPos, low: world.BlockPos, high: world.BlockPos) -> bool {
+    at.x >= low.x && at.x <= high.x && at.y >= low.y && at.y <= high.y && at.z >= low.z && at.z <= high.z
 }
 
 /// Takes back what `saved_ticks` gave when the chunk was saved.
@@ -230,12 +249,26 @@ pub fn Rules.start_block<L: Level>(mut rules: Rules, mut level: L, pos: world.Bl
     if settled != state { let _ = rules.set_block(mut level, pos, settled, SILENT) }
 }
 
-pub fn Rules.run_block_ticks<L: Level>(mut rules: Rules, mut level: L) {
-    for tick in rules.block_ticks.take_due(rules.time, level, .Itself) {
+/// Begins a tick with finding out which blocks have a turn in it.
+pub fn Rules.start_tick<L: Level>(mut rules: Rules, level: L) {
+    rules.time += 1
+    rules.is_ticking = true
+    rules.due = std.VecDeque.new()
+    for tick in rules.block_ticks.take_due(rules.time, level, .Itself) { rules.due.push_back(tick) }
+}
+
+/// Gives blocks their turns until a command block has one. The caller runs its command, for which it can
+/// give the rules back, and calls this again.
+pub fn Rules.next_command<L: Level>(mut rules: Rules, mut level: L) -> Option<world.BlockPos> {
+    while rules.due.pop_front() is .Some(tick) {
         rules.block_ticks.running.remove(TickKey { pos: tick.pos, id: tick.id })
+        rules.ran.push(tick)
         let state = level.get_block(tick.pos)
-        if gamedata.block_of(state).id == tick.id { on_tick(mut rules, mut level, tick.pos, state) }
+        if gamedata.block_of(state).id != tick.id { continue }
+        if kind_of(state) is .Command { return .Some(tick.pos) }
+        on_tick(mut rules, mut level, tick.pos, state)
     }
+    .None
 }
 
 pub fn Rules.run_fluid_ticks<L: Level>(mut rules: Rules, mut level: L) {
