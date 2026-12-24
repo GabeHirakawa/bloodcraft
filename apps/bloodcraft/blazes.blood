@@ -1,0 +1,212 @@
+/// Blazes and ghasts, which shoot fireballs at players.
+namespace bloodcraft
+
+/// What they remember between shots.
+@derive(Copy)
+pub struct Embers {
+    /// It glows, or opens its mouth, because a shot comes soon.
+    pub lit: bool
+    /// How many shots of a volley are done, and ticks until the next or until the next blow.
+    volley: u32
+    wait: i32
+    /// Ticks since a blaze saw its target.
+    lost: u32
+    /// How far above its eyes a target has to be for a blaze to rise, and ticks until that changes.
+    lift: f64
+    lift_left: u32
+    /// How long a ghast has been about to shoot. Below zero while it rests.
+    charge: i32
+}
+
+pub fn Embers.new() -> Embers {
+    Embers { lit: false, volley: 0, wait: 0, lost: 0, lift: 0.5, lift_left: 0, charge: 0 }
+}
+
+/// The square of how near a blaze strikes instead of shooting.
+priv const BLAZE_STRIKES: f64 = 4.0
+/// Ticks without a sight of its target before a blaze stops going there.
+priv const BLAZE_FORGETS: u32 = 5
+priv const BLAZE_TURN: f32 = 10.0
+priv const BLAZE_SHOOTS: i32 = 1018
+/// The square of the range of ghasts.
+priv const GHAST_RANGE: f64 = 4096.0
+priv const GHAST_WARNS: i32 = 1015
+priv const GHAST_SHOOTS: i32 = 1016
+/// Ticks of its warning, and of the whole time that it takes to shoot, and between shots.
+priv const GHAST_WARNING: i32 = 10
+priv const GHAST_CHARGE: i32 = 20
+priv const GHAST_PAUSE: i32 = -40
+/// How far in front of the middle of a ghast its mouth is.
+priv const GHAST_MOUTH: f64 = 4.0
+/// How far ghasts go at a time, in each direction, and how far off that they turn back.
+priv const GHAST_ROAMS: f64 = 16.0
+priv const GHAST_ASTRAY: f64 = 3600.0
+/// The air slows a ghast down as much as it does everybody else.
+priv const GHAST_DRAG: f64 = 0.91
+
+/// Rises towards a target that is far above.
+pub fn Game.hover(mut game: Game, me: Me) {
+    let embers = game.entities.mobs[me.slot].embers
+    embers.lift_left = std.u32.saturating_sub(embers.lift_left, 1)
+    if embers.lift_left == 0 {
+        embers.lift_left = 100
+        embers.lift = game.entities.triangle(0.5, 6.891)
+    }
+    game.entities.mobs[me.slot].embers = embers
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let entity = game.entities.list[me.at]
+    if being.eyes.y <= entity.body.position.y + entity.eye_height() + embers.lift { return }
+    game.entities.list[me.at].body.velocity.y += (0.3 - entity.body.velocity.y) * 0.3
+    game.entities.list[me.at].needs_sync = true
+}
+
+/// A tick of a blaze's fight: a volley of three fireballs from afar, blows from near.
+pub fn Game.blaze_away(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let embers = game.entities.mobs[me.slot].embers
+    embers.wait -= 1
+    let body = game.entities.list[me.at].body
+    let sees = game.sees_being(me, being)
+    embers.lost = if sees { 0 } else { embers.lost + 1 }
+    let gap = physics.distance_squared(being.position, body.position)
+    let sight = game.traits(me).sight
+    if gap < BLAZE_STRIKES {
+        if sees {
+            if embers.wait <= 0 {
+                embers.wait = 20
+                game.strike(me, target)
+            }
+            game.entities.mobs[me.slot].legs.go_straight(being.position, 1.0)
+        }
+    } else if gap < sight * sight && sees {
+        if embers.wait <= 0 {
+            embers.volley += 1
+            embers.wait = match embers.volley {
+                1 => 60,
+                2 | 3 | 4 => 6,
+                _ => 100,
+            }
+            if embers.volley == 1 { embers.lit = true }
+            if embers.volley > 4 {
+                embers.volley = 0
+                embers.lit = false
+            }
+            if embers.volley > 1 { game.spit_fire(me, being, gap) }
+        }
+        game.entities.mobs[me.slot].legs.look_at(being.eyes, BLAZE_TURN)
+    } else if embers.lost < BLAZE_FORGETS {
+        game.entities.mobs[me.slot].legs.go_straight(being.position, 1.0)
+    }
+    game.entities.mobs[me.slot].embers = embers
+}
+
+/// A small fireball, which strays more the farther away the target is.
+priv fn Game.spit_fire(mut game: Game, me: Me, target: Being, gap: f64) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    game.show_event(body.position.block(), BLAZE_SHOOTS)
+    let middle = body.position.y + body.height / 2.0
+    let spread = 2.297 * gap.sqrt().sqrt() * 0.5
+    let way = world.Vec3 {
+        x: game.entities.triangle(target.position.x - body.position.x, spread)
+        y: (target.box.min.y + target.box.max.y) / 2.0 - middle
+        z: game.entities.triangle(target.position.z - body.position.z, spread)
+    }
+    let mouth = world.Vec3 { y: middle + 0.5, ..body.position }
+    game.shoot_fireball(gamedata.entity.SMALL_FIREBALL, mouth, way, .Some(id))
+}
+
+/// A tick of a ghast's life: it drifts from place to place, whether it has a target or not.
+pub fn Game.hover_about(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.looks_now(me) {
+        game.choose_target(me)
+        game.choose_sky(me)
+    }
+    let body = game.entities.list[me.at].body
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let left = game.entities.mobs[me.slot].gait.wish_left
+        game.entities.mobs[me.slot].gait.wish_left = std.u32.saturating_sub(left, 1)
+        if left == 0 {
+            game.entities.mobs[me.slot].gait.wish_left = game.entities.random.below(5).to_u32() + 1
+            let way = physics.subtract(goal, body.position)
+            if game.is_open_way(body, way) {
+                let flying = 0.06 * 5.0 / 3.0
+                body.velocity = physics.add(body.velocity, physics.scale(physics.normalize(way), flying))
+            } else {
+                game.entities.mobs[me.slot].gait.wish = .None
+            }
+        }
+    }
+    body.advance(game.chunks)
+    let drag = if depth.water > 0.0 { 0.8 } else if depth.lava > 0.0 { 0.5 } else { GHAST_DRAG }
+    body.velocity = physics.scale(body.velocity, drag)
+    game.entities.list[me.at].body = body
+
+    let target: Option<Being> = match game.entities.mobs[me.slot].target {
+        .Some(id) => game.being(id),
+        .None => .None,
+    }
+    let ahead = body.velocity
+    if target is .Some(being) {
+        ahead = physics.subtract(being.position, body.position)
+        // It does not turn towards those out of its range.
+        if physics.length_squared(ahead) >= GHAST_RANGE { ahead = physics.ZERO }
+    }
+    if ahead.x * ahead.x + ahead.z * ahead.z > physics.EPSILON {
+        game.entities.list[me.at].rotation.yaw = yaw_of(ahead)
+        game.entities.list[me.at].head_yaw = yaw_of(ahead)
+    }
+    game.charge_up(me, target)
+}
+
+/// Picks another place in the air once it is where it wanted to go.
+priv fn Game.choose_sky(mut game: Game, me: Me) {
+    let position = game.entities.list[me.at].body.position
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let gap = physics.distance_squared(goal, position)
+        if gap >= 1.0 && gap <= GHAST_ASTRAY { return }
+    }
+    game.entities.mobs[me.slot].gait.wish = .Some(physics.add(position, world.Vec3 {
+        x: game.entities.random.range_f64(-GHAST_ROAMS, GHAST_ROAMS)
+        y: game.entities.random.range_f64(-GHAST_ROAMS, GHAST_ROAMS)
+        z: game.entities.random.range_f64(-GHAST_ROAMS, GHAST_ROAMS)
+    }))
+}
+
+/// Whether a body fits all the way along `way`.
+priv fn Game.is_open_way(game: Game, body: physics.Body, way: world.Vec3) -> bool {
+    // Steps no longer than the body is wide leave no gaps.
+    let steps = (physics.length_squared(way).sqrt() / body.width).ceil().to_u32()
+    for step in 1..steps + 1 {
+        let part = physics.scale(way, step.to_f64() / steps.to_f64())
+        if !physics.is_free(game.chunks, physics.shifted(body.bounds(), part)) { return false }
+    }
+    true
+}
+
+priv fn Game.charge_up(mut game: Game, me: Me, target: Option<Being>) {
+    let .Some(being) = target else {
+        game.entities.mobs[me.slot].embers.charge = 0
+        game.entities.mobs[me.slot].embers.lit = false
+        return
+    }
+    let Entity { id, body, rotation, .. } = game.entities.list[me.at]
+    let charge = game.entities.mobs[me.slot].embers.charge
+    if physics.distance_squared(being.position, body.position) < GHAST_RANGE && game.sees_being(me, being) {
+        charge += 1
+        if charge == GHAST_WARNING { game.show_event(body.position.block(), GHAST_WARNS) }
+        if charge == GHAST_CHARGE {
+            charge = GHAST_PAUSE
+            game.show_event(body.position.block(), GHAST_SHOOTS)
+            let mouth = physics.add(body.position, physics.scale(look_along(world.Rotation { pitch: 0.0, ..rotation }), GHAST_MOUTH))
+            mouth.y = body.position.y + body.height / 2.0 + 0.5
+            let belly = world.Vec3 { y: (being.box.min.y + being.box.max.y) / 2.0, ..being.position }
+            game.shoot_fireball(gamedata.entity.FIREBALL, mouth, physics.subtract(belly, mouth), .Some(id))
+        }
+    } else if charge > 0 {
+        charge -= 1
+    }
+    game.entities.mobs[me.slot].embers.charge = charge
+    game.entities.mobs[me.slot].embers.lit = charge > GHAST_WARNING
+}
