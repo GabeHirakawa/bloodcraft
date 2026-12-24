@@ -357,6 +357,8 @@ says what happened:
   right after the event, from the system where it happens. Triggers that nobody calls yet are harmless:
   their advancements can only be granted by command.
 - Working out the facts may take time. If so, ask `game.awaits(who, kind)` first, which is quick.
+- `feats.blood` puts together the facts for triggers that need more than one, such as `Game.note_blow` or
+  `Game.note_breeding`. Look there first, and add new ones there.
 - `Game.tick_advancements` looks by itself at items, places and blocks that players touch, and then tells
   each client once what is new.
 
@@ -420,6 +422,11 @@ are. `Me` holds both places for the length of a tick.
   out what comes from eggs, spawn, dried ghasts and portals. `pkg/blocks` asks for both in `rules.effects`.
 - `endermen.blood` has whom endermen notice, how they teleport and the blocks that they carry (`Mob.haunt`).
   `witches.blood` has the potions that witches throw and drink (`Mob.brew`).
+- `blazes.blood` has how blazes and ghasts hover, aim and shoot (`Mob.embers`). `grudges.blood` has the
+  anger of zombified piglins, which outlives a restart (`Mob.grudge`), and what bites and blades pass on.
+- `shulkers.blood` has how shulkers open, hold on and teleport (`Mob.shell`, `Entity.stretch` for the lid).
+  `bullets.blood` flies what they shoot. `vermin.blood` has silverfish, which hide in stone, and endermites.
+- `gear.blood` has what mobs hold and wear (`Mob.gear`): what they come with, pick up, and leave behind.
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
@@ -428,8 +435,14 @@ are. `Me` holds both places for the length of a tick.
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
   animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
+- `riding.blood` says who rides what: `Game.mount`, `Game.dismount` for getting off onto the ground, and
+  `Game.leave_seat` for whoever is put somewhere else right after. `Entity.riders` and `Player.vehicle` or
+  `Entity.vehicle` always agree, so change them only through these. After something with riders moved,
+  `Game.seat_riders` takes them along; `Game.tick_entities` does so by itself. Seats come from
+  `EntityType.seat`.
 - `entity_saves.blood` saves entities of every kind with their chunk, in vanilla's format, and wakes them
-  when the chunk loads. Kinds and fields that this server does not know stay in the save as they were.
+  when the chunk loads. Kinds and fields that this server does not know stay in the save as they were. Riders
+  are saved with what they ride, and what one player alone rides is saved with that player.
   Whoever adds state to an entity adds it there: `Entities.saved` writes it and `Game.wake_entity` reads it.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
@@ -446,6 +459,8 @@ are. `Me` holds both places for the length of a tick.
 - `projectiles.blood` has what they share: how a shot starts and strays, whom it meets on its way, and
   when it may hit whoever shot it. `pkg/physics` finds the block that it hits.
 - `arrows.blood` and `thrown.blood` fly them. `bows.blood` and `archers.blood` shoot for players and mobs.
+- `fireballs.blood` flies what ghasts, blazes, dispensers and the Ender Dragon shoot. Nothing pulls it down, and a blow turns
+  it around.
 - What a hit does to a block is up to `Rules.take_shot` in `pkg/blocks`.
 - A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
   someone and may come back.
@@ -470,7 +485,7 @@ are. `Me` holds both places for the length of a tick.
 `lightning.blood` picks what a thunderstorm strikes, and hurts or changes the beings there. Fire, rods
 and copper are up to `Rules.strike` and `Rules.scorch` in `pkg/blocks`.
 
-### Game events
+## Game events
 
 `Game.emit(event, at, by, state)` in `sculk.blood` tells sculk that something happened, with an id of
 `gamedata.game_event`. Call it wherever vanilla calls `gameEvent`; it costs nothing while no sculk is

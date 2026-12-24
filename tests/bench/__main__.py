@@ -1,6 +1,6 @@
 """The same players on each server. See README.md.
 
-    python3 -m tests.bench DIR --accept-eula --server vanilla --server paper
+    python3 -m tests.bench DIR --accept-eula --out results.json
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .lands import prepare
+from .scenarios import SCENARIOS, VIEW, Scenario
 from .servers import PORT, SERVERS, Server, Settings
 
 TICK_QUERY_EVERY = 5.0
@@ -92,47 +94,24 @@ def watch(server: Server, seconds: float) -> dict[str, Any]:
     }
 
 
-def bench(kind: str, options: argparse.Namespace, settings: Settings) -> dict[str, Any]:
+def bench(kind: str, scenario_name: str, options: argparse.Namespace) -> dict[str, Any]:
+    scenario = SCENARIOS[scenario_name]
+    saved = prepare(options.directory, scenario.land) if scenario.land else None
+    settings = Settings(scenario.world, VIEW, options.compression, scenario.matched, cpus=options.server_cpus, saved=saved)
     server = SERVERS[kind](options.directory / kind, settings)
     server.start()
-    result: dict[str, Any] = {"server": server.name, "version": server.version, "startup_s": server.startup, "steps": []}
+    result: dict[str, Any] = {
+        "scenario": scenario_name, "server": server.name, "version": server.version, "startup_s": server.startup, "steps": [],
+    }
     workers = Workers(options.workers, options.load_cpus)
     try:
-        print(f"{server.name}: started in {server.startup:.1f} s", file=sys.stderr)
+        print(f"{scenario_name}, {server.name}: started in {server.startup:.1f} s", file=sys.stderr)
         time.sleep(options.warmup)
         result["idle"] = watch(server, options.seconds)
         online = 0
-        for target in options.players:
-            workers.tell([{"do": "join", "count": n, "roam": options.roam, "speed": options.speed, "height": options.fly} for n in workers.share(target - online)])
-            joins = workers.hear()
-            step: dict[str, Any] = {
-                "players": target,
-                "new": target - online,
-                "joined_s": {"p50": percentile(_merge(joins, "joined"), 0.5), "max": max(_merge(joins, "joined"), default=None)} if not _merge(joins, "ended") else None,
-                "loaded_s": {"p50": percentile(_merge(joins, "loaded"), 0.5), "max": max(_merge(joins, "loaded"))},
-                "chunks_each": statistics.median(_merge(joins, "chunks")),
-            }
+        for target in options.players or scenario.players:
+            step = take_step(server, workers, scenario, options, online, target)
             online = target
-            time.sleep(options.warmup)
-            workers.tell([{"do": "measure", "seconds": options.seconds}] * options.workers)
-            step.update(watch(server, options.seconds - 1))
-            loads = workers.hear()
-            span = loads[0]["seconds"]
-            responses = _merge(loads, "responses")
-            step.update(
-                online=sum(l["players"] for l in loads),
-                tick_rate=statistics.median(rates) if (rates := _merge(loads, "tick_rates")) else None,
-                response_ms={k: None if (v := percentile(responses, s)) is None else v * 1000 for k, s in (("p50", 0.5), ("p95", 0.95), ("p99", 0.99))},
-                unanswered=sum(l["unanswered"] for l in loads),
-                packets_per_s=sum(l["packets"] for l in loads) / span,
-                mbit_per_s=sum(l["bytes"] for l in loads) * 8e-6 / span,
-                chunks_per_s=sum(l["chunks"] for l in loads) / span,
-                corrections=sum(l["corrections"] for l in loads),
-                # Above about 0.8 the bots, not the server, may be the limit.
-                load_cores=[round(l["own_cpu"], 2) for l in loads],
-                load_late_ms=(percentile(_merge(loads, "late"), 0.99) or 0) * 1000,
-                ended=_merge(loads, "ended"),
-            )
             result["steps"].append(step)
             print(json.dumps(step), file=sys.stderr)
             if step["ended"]:
@@ -143,6 +122,46 @@ def bench(kind: str, options: argparse.Namespace, settings: Settings) -> dict[st
         server.stop()
 
 
+def take_step(
+    server: Server, workers: Workers, scenario: Scenario, options: argparse.Namespace, online: int, target: int
+) -> dict[str, Any]:
+    """Brings the number of players from `online` to `target`, and measures."""
+    walk = {"roam": scenario.roam, "speed": scenario.speed, "height": scenario.height}
+    workers.tell([{"do": "join", "count": n, **walk} for n in workers.share(target - online)])
+    joins = workers.hear()
+    joined, loaded = _merge(joins, "joined"), _merge(joins, "loaded")
+    step: dict[str, Any] = {
+        "players": target,
+        "new": target - online,
+        "joined_s": {"p50": percentile(joined, 0.5), "max": max(joined)} if not _merge(joins, "ended") else None,
+        "loaded_s": {"p50": percentile(loaded, 0.5), "max": max(loaded)},
+        "chunks_each": statistics.median(_merge(joins, "chunks")),
+    }
+    time.sleep(options.warmup)
+    workers.tell([{"do": "measure", "seconds": options.seconds}] * options.workers)
+    step.update(watch(server, options.seconds - 1))
+    loads = workers.hear()
+    span = loads[0]["seconds"]
+    responses = _merge(loads, "responses")
+    step.update(
+        online=sum(l["players"] for l in loads),
+        tick_rate=statistics.median(rates) if (rates := _merge(loads, "tick_rates")) else None,
+        response_ms={k: None if (v := percentile(responses, s)) is None else v * 1000 for k, s in (("p50", 0.5), ("p95", 0.95), ("p99", 0.99))},
+        unanswered=sum(l["unanswered"] for l in loads),
+        packets_per_s=sum(l["packets"] for l in loads) / span,
+        mbit_per_s=sum(l["bytes"] for l in loads) * 8e-6 / span,
+        chunks_per_s=sum(l["chunks"] for l in loads) / span,
+        corrections=sum(l["corrections"] for l in loads),
+        # Above about 0.8 the bots, not the server, may be the limit.
+        load_cores=[round(l["own_cpu"], 2) for l in loads],
+        load_late_ms=(percentile(_merge(loads, "late"), 0.99) or 0) * 1000,
+        # Counted after the measurement, which it would disturb.
+        entities=server.entities(),
+        ended=_merge(loads, "ended"),
+    )
+    return step
+
+
 def machine() -> dict[str, Any]:
     model = next((l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")), "unknown")
     return {"cpu": model, "cores": os.cpu_count(), "memory_gb": round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1e9)}
@@ -151,17 +170,12 @@ def machine() -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python3 -m tests.bench")
     parser.add_argument("directory", type=Path, help="where servers and worlds go; keep it outside the repository")
-    parser.add_argument("--server", action="append", choices=list(SERVERS), required=True)
+    parser.add_argument("--scenario", action="append", choices=list(SCENARIOS), help="all of them if you name none")
+    parser.add_argument("--server", action="append", choices=list(SERVERS), help="those of the scenario if you name none")
     parser.add_argument("--accept-eula", action="store_true", help="you accept https://aka.ms/MinecraftEULA")
-    parser.add_argument("--players", type=lambda text: [int(n) for n in text.split(",")], default=[10, 25, 50, 100])
-    parser.add_argument("--roam", type=float, default=32, help="how far bots go from where they spawn, in blocks")
-    parser.add_argument("--speed", type=float, default=0.2, help="blocks per tick; 0.2 is a little under walking speed")
-    parser.add_argument("--fly", type=float, metavar="Y", help="fly at this height, for terrain that bots would walk into")
+    parser.add_argument("--players", type=lambda text: [int(n) for n in text.split(",")], help="instead of the scenario's own")
     parser.add_argument("--seconds", type=float, default=60, help="how long each step is measured")
     parser.add_argument("--warmup", type=float, default=30, help="seconds before each measurement, for Java to compile")
-    parser.add_argument("--world", choices=("flat", "normal"), default="flat")
-    parser.add_argument("--stock", action="store_true", help="keep each server's own game rules: mobs, random ticks, weather")
-    parser.add_argument("--view", type=int, default=10)
     parser.add_argument("--compression", type=int, default=256, help="threshold in bytes, or -1 for none")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--server-cpus", default="", help="as for taskset, such as 0-2")
@@ -171,12 +185,9 @@ def main() -> None:
     options = parser.parse_args()
     if not options.accept_eula:
         parser.error("the servers need --accept-eula")
-    if options.players != sorted(set(options.players)):
+    if options.players and options.players != sorted(set(options.players)):
         parser.error("--players must rise")
-    if options.speed <= 0:
-        parser.error("--speed must be above 0; use --roam 0 to stand still")
     options.directory = options.directory.resolve()
-    settings = Settings(options.world, options.view, options.compression, not options.stock, cpus=options.server_cpus)
     report = {
         "when": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "machine": machine(),
@@ -185,9 +196,10 @@ def main() -> None:
     }
     # Rounds alternate servers, so that a slow spell of the machine hits them all.
     for _ in range(options.rounds):
-        for kind in options.server:
-            report["runs"].append(bench(kind, options, settings))
-            options.out.write_text(json.dumps(report, indent=1) + "\n")
+        for scenario in options.scenario or SCENARIOS:
+            for kind in options.server or SCENARIOS[scenario].servers:
+                report["runs"].append(bench(kind, scenario, options))
+                options.out.write_text(json.dumps(report, indent=1) + "\n")
 
 
 if __name__ == "__main__":

@@ -1,56 +1,127 @@
-/// The fireballs of the Ender Dragon, which burst into a cloud of its breath.
+/// The fireballs of blazes, ghasts, dispensers and the Ender Dragon: they fly straight on and speed up
+/// until they hit something.
 namespace bloodcraft
 
-@derive(Copy)
-pub struct Fireball { pub shooter: Shooter }
+pub struct Fireball {
+    pub shooter: Shooter
+    /// The power of its explosion. Small ones only light a fire.
+    pub power: u8 = 1
+    /// How much faster it wants to get in every tick.
+    pub thrust: f64 = FIREBALL_THRUST
+}
 
-/// How much faster it gets each tick, in blocks per tick.
-pub const FIREBALL_POWER: f64 = 0.1
+pub const FIREBALL_THRUST: f64 = 0.1
 priv const FIREBALL_DRAG: f64 = 0.95
 priv const FIREBALL_DRAG_IN_WATER: f64 = 0.8
-/// How far above the top of the world it vanishes.
-priv const FIREBALL_CEILING: i32 = 29
+/// Nothing pulls it down, so it ends this far above the world.
+priv const FIREBALL_CEILING: f64 = 30.0
+priv const SMALL_FIREBALL_HARM: f32 = 5.0
+priv const LARGE_FIREBALL_HARM: f32 = 6.0
+priv const SMALL_FIREBALL_BURNS: i32 = 100
+/// The world event for the burst of a dragon's fireball.
 priv const FIREBALL_BURSTS: i32 = 2006
-/// The breath spreads from the first over the time that it lasts to the second.
+/// The dragon's breath spreads from the first over the time that it lasts to the second.
 priv const BURST_RADIUS: f32 = 3.0
 priv const BURST_SPREADS_TO: f32 = 7.0
 priv const BURST_LASTS: u32 = 600
+/// How far a dispenser's fireball may stray.
+priv const DISPENSED_SPREAD: f64 = 0.11485
+/// The world event for the sound of a small fireball.
+priv const SMALL_FIREBALL_SHOT: i32 = 1018
 
-pub fn Game.tick_fireball(mut game: Game, at: u64, ball: Fireball) {
-    let body = game.entities.list[at].body
-    if ball.shooter.id is .Some(id) && game.entities.place_of(id) is .None
-        || body.position.block().y > game.here.height().end_y() + FIREBALL_CEILING
-    {
+pub fn is_fireball(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.FIREBALL || kind == gamedata.entity.SMALL_FIREBALL
+        || kind == gamedata.entity.DRAGON_FIREBALL
+}
+
+/// Sends a fireball off in the direction `way`.
+pub fn Game.shoot_fireball(
+    mut game: Game, kind: gamedata.EntityType, from_: world.Vec3, way: world.Vec3, shooter: Option<u32>,
+) {
+    let velocity = physics.scale(physics.normalize(way), FIREBALL_THRUST)
+    let _ = game.launch(kind, from_, velocity, .Fireball(Fireball {
+        shooter: Shooter { id: shooter, is_past: shooter is .None }
+    }))
+}
+
+/// Has a dispenser shoot a fire charge.
+pub fn Game.dispense_fireball(mut game: Game, pos: world.BlockPos, face: world.Face) {
+    let way = world.Vec3 { x: face.dx().to_f64(), y: face.dy().to_f64(), z: face.dz().to_f64() }
+    let astray = world.Vec3 {
+        x: game.entities.triangle(way.x, DISPENSED_SPREAD)
+        y: game.entities.triangle(way.y, DISPENSED_SPREAD)
+        z: game.entities.triangle(way.z, DISPENSED_SPREAD)
+    }
+    let muzzle = physics.add(in_block(pos, 0.5, 0.5, 0.5), way)
+    game.shoot_fireball(gamedata.entity.SMALL_FIREBALL, muzzle, astray, .None)
+    game.show_event(pos, SMALL_FIREBALL_SHOT)
+}
+
+/// A number near `middle`, at most `spread` away and rarely so far.
+pub fn Entities.triangle(mut entities: Entities, middle: f64, spread: f64) -> f64 {
+    middle + spread * (entities.random.unit() - entities.random.unit())
+}
+
+pub fn Game.tick_fireball(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Fireball(ball) {
+        game.fly_faster(at, mut ball)
+        game.entities.list[at].what = .Fireball(ball)
+    }
+}
+
+priv fn Game.fly_faster(mut game: Game, at: u64, mut ball: Fireball) {
+    let Entity { kind, body, .. } = game.entities.list[at]
+    if !game.chunks.is_loaded(body.position.block().chunk()) {
         game.entities.list[at].gone = true
         return
     }
-    let drag = if body.depth(game.chunks, 0.0).water > 0.0 { FIREBALL_DRAG_IN_WATER } else { FIREBALL_DRAG }
-    let faster = physics.add(body.velocity, physics.scale(physics.normalize(body.velocity), FIREBALL_POWER))
-    let way = physics.scale(faster, drag)
-    game.entities.list[at].body.velocity = way
+    if body.position.y > game.here.height().end_y().to_f64() + FIREBALL_CEILING {
+        if kind == gamedata.entity.DRAGON_FIREBALL { game.entities.list[at].gone = true } else { game.burst_fireball(at, ball) }
+        return
+    }
+    let is_wet = body.depth(game.chunks, 0.0).water > 0.0
+    let faster = physics.add(body.velocity, physics.scale(physics.normalize(body.velocity), ball.thrust))
+    let way = physics.scale(faster, if is_wet { FIREBALL_DRAG_IN_WATER } else { FIREBALL_DRAG })
     let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
     let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
-    let shooter = ball.shooter
-    game.leave_shooter(at, mut shooter)
-    game.entities.list[at].what = .Fireball(Fireball { shooter })
-    let victims = [
-        met for met in game.in_the_way(at, shooter, physics.subtract(end, body.position))
-        // Its own side is safe.
-        if game.entities.dragon_part(met.id) is .None
+    let met = [
+        each for each in game.in_the_way(at, ball.shooter, physics.subtract(end, body.position))
+        // The dragon's own side is safe.
+        if kind != gamedata.entity.DRAGON_FIREBALL || game.entities.dragon_part(each.id) is .None
     ]
-    if !victims.is_empty() { end = victims[0].at }
-    game.entities.list[at].turn_along(way)
+    let victim: Option<InTheWay> = if met.is_empty() { .None } else { .Some(met[0]) }
+    if victim is .Some(being) { end = being.at }
+    game.entities.list[at].body.velocity = way
     game.entities.list[at].body.position = end
-    if victims.is_empty() && hit is .None { return }
-    if victims.is_empty() {
-        if hit is .Some(block) {
-            game.shoot_block(block, shooter, false, false)
-            game.note_hit(at, end, .Some(block.pos))
-        }
+    game.entities.list[at].turn_along(way)
+    game.leave_shooter(at, mut ball.shooter)
+    if victim is .Some(being) {
+        game.note_hit(at, being.at)
+        if kind != gamedata.entity.DRAGON_FIREBALL { game.scorch(at, ball, being.id) }
+    } else if hit is .Some(block) {
+        game.shoot_block(block, at, ball.shooter, false, true)
+        if kind == gamedata.entity.SMALL_FIREBALL { game.light_beside(block, ball) }
     } else {
-        game.note_hit(at, end)
+        return
     }
-    game.burst_into_breath(at, shooter.id ?? 0)
+    game.burst_fireball(at, ball)
+}
+
+/// The end of a fireball. Large ones blow up, and a dragon's leaves its breath.
+priv fn Game.burst_fireball(mut game: Game, at: u64, ball: Fireball) {
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    game.entities.list[at].gone = true
+    if kind == gamedata.entity.DRAGON_FIREBALL { game.burst_into_breath(at, ball.shooter.id ?? 0) }
+    if kind != gamedata.entity.FIREBALL { return }
+    game.explode(Blast {
+        at: body.position
+        power: ball.power.to_f32()
+        kind: .Mob
+        source: .Some(id)
+        cause: ball.shooter.id
+        sets_fire: game.rules.on(.MobGriefing)
+    })
 }
 
 /// Leaves its cloud at the feet of someone near, or else where it is.
@@ -73,7 +144,61 @@ priv fn Game.burst_into_breath(mut game: Game, at: u64, owner: u32) {
     game.entities.list[at].gone = true
 }
 
-pub fn Fireball.add_fields(_: Fireball, mut out: nbt.Compound) {
-    out.insert("acceleration_power", .Double(FIREBALL_POWER))
+priv fn Game.scorch(mut game: Game, at: u64, ball: Fireball, victim: u32) {
+    let Entity { id, kind, body, .. } = game.entities.list[at]
+    let is_small = kind == gamedata.entity.SMALL_FIREBALL
+    let hit = Damage {
+        kind: if ball.shooter.id is .Some(_) { gamedata.damage.FIREBALL } else { gamedata.damage.UNATTRIBUTED_FIREBALL }
+        amount: if is_small { SMALL_FIREBALL_HARM } else { LARGE_FIREBALL_HARM }
+        cause: ball.shooter.id
+        direct: .Some(id)
+        from_: .Some(body.position)
+    }
+    if !game.hurt(victim, hit) { return }
+    if is_small { game.set_alight(victim, SMALL_FIREBALL_BURNS) }
+    game.after_blow(victim, hit)
+}
+
+/// A small fireball that hits a block lights a fire on that side of it.
+priv fn Game.light_beside(mut game: Game, hit: physics.Hit, ball: Fireball) {
+    let by_mob = ball.shooter.id is .Some(id) && game.find_player(id) is .None
+    if by_mob && !game.rules.on(.MobGriefing) { return }
+    let pos = hit.pos.neighbor(hit.face)
+    if !(game.chunks.block(pos) is .Some(state) && state.is_air()) { return }
+    let _ = game.place_state(pos, blocks.fire_at(game, pos), true)
+}
+
+/// A blow with anything turns a fireball or a wind charge around, to where the player looks. Answers
+/// whether `target` is one.
+pub fn Game.bat_away(mut game: Game, who: u64, target: u32) -> bool {
+    let .Some(at) = game.entities.find(target) else { return false }
+    let kind = game.entities.list[at].kind
+    if !gamedata.entity_tag.REDIRECTABLE_PROJECTILE.contains(kind.id) { return false }
+    if !game.players[who].can_hit(game.entities.list[at].body.bounds()) { return true }
+    // Whoever turns it around is to blame from then on.
+    let shooter = Shooter { id: .Some(game.players[who].entity), is_past: false }
+    let turned: What = match game.entities.list[at].what {
+        .Fireball(ball) => .Fireball(Fireball { shooter, power: ball.power, thrust: FIREBALL_THRUST }),
+        .Thrown(thrown) => .Thrown(Thrown { shooter, stack: thrown.stack.clone() }),
+        _ => return false,
+    }
+    game.entities.list[at].what = turned
+    game.entities.list[at].body.velocity = look_along(game.players[who].rotation)
+    game.entities.list[at].needs_sync = true
+    game.attack_sound(who, gamedata.sound.ENTITY_PLAYER_ATTACK_NODAMAGE)
+    true
+}
+
+pub fn Fireball.add_fields(ball: Fireball, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    out.insert("acceleration_power", .Double(ball.thrust))
+    if kind == gamedata.entity.FIREBALL { out.insert("ExplosionPower", .Byte(ball.power.to_i8())) }
     add_shooter_fields(mut out)
+}
+
+pub fn Fireball.from_nbt(saved: nbt.Compound) -> Fireball {
+    Fireball {
+        shooter: Shooter { id: .None, is_past: true }
+        power: (saved_number(saved, "ExplosionPower", 0.0, 127.0) ?? 1.0).to_u8()
+        thrust: saved_number(saved, "acceleration_power", 0.0, 1.0) ?? FIREBALL_THRUST
+    }
 }

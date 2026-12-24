@@ -11,6 +11,8 @@ pub struct Mob {
     pub parent_rest: u32
     /// Ticks for which it looks for a partner.
     pub love: u32
+    /// The player who fed it last, as an entity id. Saves do not keep this.
+    pub fed_by: Option<u32>
     /// By how many ticks food made it grow up earlier.
     pub fed: u32
     /// Ticks until a chicken lays an egg, or 0 if that is not settled yet.
@@ -47,6 +49,11 @@ pub struct Mob {
     pub fuse: Fuse
     pub haunt: Haunt
     pub brew: Option<Brew>
+    pub embers: Embers
+    pub grudge: Grudge
+    pub shell: Shell
+    pub vermin: Vermin
+    pub gear: Gear
     pub effects: combat.Effects
     pub pet: Pet
     /// Only villagers have use for it.
@@ -60,7 +67,7 @@ pub struct Mob {
 
 /// The parts of a mob that its data for clients comes from, as last sent.
 @derive(Copy, Eq)
-priv struct MobSeen { carried: Option<world.BlockState>, stared_at: bool, drinking: bool, resting: bool, size: u8, health: f32, burning: bool, fighting: bool, climbing: bool, is_baby: bool, fuse: Fuse, drawing: bool, wool: u8, pet: PetSeen, trade: Trade }
+priv struct MobSeen { shell: (world.Face, u8, u8), carried: Option<world.BlockState>, stared_at: bool, lit: bool, drinking: bool, resting: bool, size: u8, health: f32, burning: bool, fighting: bool, climbing: bool, is_baby: bool, fuse: Fuse, drawing: bool, wool: u8, pet: PetSeen, trade: Trade }
 
 /// The places of one mob in `Entities.list` and `Entities.mobs`. They hold until the end of a tick.
 @derive(Copy)
@@ -97,6 +104,7 @@ pub fn Game.spawn_mob(mut game: Game, kind: gamedata.EntityType, at: world.Vec3,
         youth: if is_baby { CHILDHOOD } else { 0 }
         parent_rest: 0
         love: 0
+        fed_by: .None
         fed: 0
         laying: 0
         shorn: false
@@ -118,12 +126,17 @@ pub fn Game.spawn_mob(mut game: Game, kind: gamedata.EntityType, at: world.Vec3,
         fuse: Fuse.new()
         haunt: Haunt.new()
         brew: .None
+        embers: Embers.new()
+        grudge: Grudge.new()
+        shell: Shell.new()
+        vermin: Vermin.new()
+        gear: Gear.new()
         effects: combat.Effects.new()
         pet: Pet.new()
         trade: Trade.none()
         attributes: combat.Attributes.new()
         icon: protocol.WaypointIcon.new()
-        told: MobSeen { carried: .None, stared_at: false, drinking: false, resting: true, size: 1, health: 0.0, burning: false, fighting: false, climbing: false, is_baby, fuse: Fuse.new(), drawing: false, wool: 0, pet: Pet.new().seen(), trade: Trade.none() }
+        told: MobSeen { shell: (.Down, 0, UNDYED), carried: .None, stared_at: false, lit: false, drinking: false, resting: true, size: 1, health: 0.0, burning: false, fighting: false, climbing: false, is_baby, fuse: Fuse.new(), drawing: false, wool: 0, pet: Pet.new().seen(), trade: Trade.none() }
     }
     if slot == game.entities.mobs.len() { game.entities.mobs.push(mob) } else { game.entities.mobs[slot] = mob }
     if is_hunted(kind) { game.entities.hunted.push(id) }
@@ -138,6 +151,7 @@ pub fn Game.spawn_mob(mut game: Game, kind: gamedata.EntityType, at: world.Vec3,
     if kind == gamedata.entity.CAT { game.dress_cat(Me { at: place, slot }) }
     if is_villager(kind) { game.dress_villager(Me { at: place, slot }) }
     game.fit_body(Me { at: place, slot })
+    game.equip(Me { at: place, slot })
     if kind == gamedata.entity.ENDER_DRAGON {
         game.entities.dragons.push(Dragon.new(id, at))
         game.next_entity += part_ids()
@@ -198,6 +212,10 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     if game.entities.list[at].kind == gamedata.entity.SNOW_GOLEM { game.tick_snow_golem(me) }
     if game.entities.list[at].kind == gamedata.entity.ENDERMAN { game.shun_day(me) }
     if game.entities.list[at].kind == gamedata.entity.WITCH { game.tick_witch(me) }
+    if game.entities.list[at].kind == gamedata.entity.BLAZE { game.hover(me) }
+    if bears_grudges(game.entities.list[at].kind) { game.nurse_grudge(me) }
+    let is_small = is_silverfish(game.entities.list[at].kind) || game.entities.list[at].kind == gamedata.entity.ENDERMITE
+    if is_small && game.tick_vermin(me) { return }
     game.speak(me)
     let eyes = game.entities.list[at].eye_height()
     let depth = game.entities.list[at].body.depth(game.chunks, eyes)
@@ -206,18 +224,20 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     if is_feline(game.entities.list[at].kind) { game.tick_feline(me) }
     game.tick_effects(.Mob(me))
     if game.entities.mobs[me.slot].life.is_dead() { return }
+    game.gather(me)
     // Monsters lose interest faster in the light.
     game.entities.mobs[me.slot].idle += if game.traits(me).is_monster && game.is_bright(me) { 3 } else { 1 }
     if game.entities.list[at].boarding_pause > 0 { game.entities.list[at].boarding_pause -= 1 }
     let before = game.entities.list[at].body.position
     let way = game.traits(me).way
     if game.entities.mobs[me.slot].is_still { return game.note_changes(me) }
-    if game.entities.list[at].vehicle is .Some(_) {
+    if game.entities.list[at].vehicle is .Some(vehicle) {
         // Riders look around and fight, but go nowhere by themselves.
-        if way is .Walks { game.think(me, depth) }
+        if way is .Walks { game.think(me, depth) } else if way is .Clings { game.cling(me, depth) }
         game.entities.mobs[me.slot].legs.rest()
         game.entities.list[at].body.velocity = physics.ZERO
         game.entities.mobs[me.slot].life.fallen = 0.0
+        if depth.eyes_in_water && game.floats_off(vehicle) { game.dismount(game.entities.list[at].id) }
         game.note_changes(me)
         return
     }
@@ -227,9 +247,9 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     } else {
         game.get_about(me, way, depth)
     }
-    // Bats have nothing to do with the ground, or with whoever bumps into them.
-    if !(way is .Flits) {
-        game.mob_falls(me, before, depth)
+    // Bats and shulkers have nothing to do with the ground, or with whoever bumps into them.
+    if !(way is .Flits | .Clings) {
+        if !(way is .Hovers) { game.mob_falls(me, before, depth) }
         game.make_room(me)
     }
     game.note_changes(me)
@@ -286,9 +306,12 @@ priv fn Game.speak(mut game: Game, me: Me) {
     if game.entities.random.below(1000).to_i32() >= voice { return }
     let traits = game.traits(me)
     game.entities.mobs[me.slot].voice = -traits.silence
+    if game.is_shut(me) { return }
     let kind = game.entities.list[me.at].kind
     let sound: Option<u16> = if kind == gamedata.entity.ENDERMAN && game.entities.mobs[me.slot].target is .Some(_) {
         .Some(gamedata.sound.ENTITY_ENDERMAN_SCREAM)
+    } else if game.bears_grudge(me) {
+        .Some(gamedata.sound.ENTITY_ZOMBIFIED_PIGLIN_ANGRY)
     } else if kind == gamedata.entity.WOLF {
         game.wolf_sound(me)
     } else if kind == gamedata.entity.CAT {
@@ -342,7 +365,7 @@ priv fn Game.suffer(mut game: Game, me: Me, depth: physics.Depth) {
             harms.push(Damage { kind: gamedata.damage.ON_FIRE, amount: 1.0 })
         }
         if touched.in_flames { game.entities.mobs[me.slot].life.touch_fire(FLAMES_BURN) }
-        if game.is_sunburnt(me, depth) { game.entities.mobs[me.slot].life.ignite(FLAMES_BURN) }
+        if game.is_sunburnt(me, depth) && !game.has_shade(me) { game.entities.mobs[me.slot].life.ignite(FLAMES_BURN) }
     }
     let is_wet = depth.water > 0.0 || game.is_rained_on(body)
     if is_wet || !touched.in_flames && game.entities.mobs[me.slot].life.burning <= 0 {
@@ -431,6 +454,7 @@ priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physic
         game.finish_rules(rules)
     }
     if gamedata.entity_tag.FALL_DAMAGE_IMMUNE.contains(kind.id) { return }
+    game.jolt_riders(me.at, fallen)
     let landing = game.landing(body.position, fallen, game.mob_attribute(me, gamedata.attribute.SAFE_FALL_DISTANCE, 3.0))
     if landing.amount == 0.0 { return }
     let sound = if landing.amount > 4.0 {
@@ -446,16 +470,18 @@ priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physic
 priv fn Game.make_room(mut game: Game, me: Me) {
     let body = game.entities.list[me.at].body
     let box = body.bounds()
-    // Those on ladders push others but are not pushed.
-    let yields = game.gives_way(me.at)
+    let root = game.root_of(game.entities.list[me.at].id)
+    // What carries someone is not pushed around, and those on ladders push others but are not pushed.
+    let yields = game.gives_way(me.at) && game.entities.list[me.at].riders.is_empty()
     let name = game.member_name(me.at)
     let others = 0u64
     for other in game.entities.touching(box) {
         if other == me.at || !game.gives_way(other) || !game.pushes(name, game.member_name(other)) { continue }
+        if game.root_of(game.entities.list[other].id) == root { continue }
         if game.entities.list[other].vehicle is .None { others += 1 }
         let push = push_between(body.position, game.entities.list[other].body.position)
         if yields { game.nudge(me.at, physics.scale(push, -1.0)) }
-        game.nudge(other, push)
+        if game.entities.list[other].riders.is_empty() { game.nudge(other, push) }
     }
     for who in 0..game.players.len() {
         if !game.players[who].is_present() { continue }
@@ -494,6 +520,12 @@ pub fn Game.hurt_mob(mut game: Game, me: Me, damage: Damage) -> bool {
 /// Hurts a mob that is alive like any other.
 pub fn Game.wound_mob(mut game: Game, me: Me, damage: Damage) -> bool {
     let kind = game.entities.list[me.at].kind
+    let is_turned = kind == gamedata.entity.GHAST && damage.kind == gamedata.damage.FIREBALL
+        && damage.cause is .Some(id) && game.find_player(id) is .Some(_)
+    if is_turned && !(game.entities.list[me.at].rest.get_bool("Invulnerable") ?? false) {
+        // Its own fireball, which does more than fire can.
+        return game.take_health(me, Damage { amount: 1000.0, ..damage })
+    }
     if gamedata.damage_tag.IS_FIRE.contains(damage.kind) && kind.has(.FireImmune) { return false }
     let is_fire = gamedata.damage_tag.IS_FIRE.contains(damage.kind)
     if is_fire && game.entities.mobs[me.slot].effects.has(gamedata.effect.FIRE_RESISTANCE) { return false }
@@ -505,6 +537,14 @@ pub fn Game.wound_mob(mut game: Game, me: Me, damage: Damage) -> bool {
         if !by_creator && !gamedata.damage_tag.BYPASSES_INVULNERABILITY.contains(damage.kind) { return false }
     }
     game.entities.mobs[me.slot].idle = 0
+    if is_silverfish(kind) { game.alarm_silverfish(me, damage) }
+    if kind == gamedata.entity.SHULKER {
+        // Arrows bounce off a closed one.
+        let is_arrow = damage.direct is .Some(id) && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Arrow(_)
+        if is_arrow && game.is_shut(me) || !game.take_health(me, damage) { return false }
+        game.stir_shulker(me, damage)
+        return true
+    }
     if kind == gamedata.entity.ENDERMAN {
         let is_potion = damage.direct is .Some(id) && game.kind_of(id) is .Some(theirs) && is_potion(theirs)
         // Nothing that flies hits an enderman, apart from splashes of water.
@@ -535,9 +575,10 @@ priv fn Game.take_health(mut game: Game, me: Me, damage: Damage) -> bool {
     }
     let traits = game.traits(me)
     if !gamedata.damage_tag.BYPASSES_ARMOR.contains(damage.kind) {
-        dealt = combat.after_armor(dealt, traits.armor.to_f32(), traits.toughness.to_f32(), damage.breach)
+        dealt = combat.after_armor(dealt, (game.mob_attribute(me, gamedata.attribute.ARMOR, traits.armor) + game.cover_of(me)).to_f32(), game.mob_attribute(me, gamedata.attribute.ARMOR_TOUGHNESS, traits.toughness).to_f32(), damage.breach)
     }
     dealt = game.entities.mobs[me.slot].effects.after_resistance(damage.kind, dealt)
+    dealt = combat.after_protection(dealt, game.entities.mobs[me.slot].gear.protection(damage.kind), damage.kind)
     if kind == gamedata.entity.WITCH { dealt = game.after_witchcraft(me, damage, dealt) }
     let cracked = cracks(game.entities.mobs[me.slot].life)
     if game.entities.mobs[me.slot].life.lose(dealt) > 0.0 {
@@ -569,22 +610,34 @@ priv fn Game.take_health(mut game: Game, me: Me, damage: Damage) -> bool {
             let toward = physics.subtract(from_, game.entities.list[me.at].body.position)
             game.knock_mob_back(me, MOB_KNOCKBACK, toward)
         }
-        game.mob_sound(me, if is_dead { traits.death_sound } else { traits.hurt_sound })
+        game.mob_sound(me, if is_dead { traits.death_sound } else if game.is_shut(me) {
+            .Some(gamedata.sound.ENTITY_SHULKER_HURT_CLOSED)
+        } else {
+            traits.hurt_sound
+        })
     }
     if is_dead { game.kill_mob(me, damage) }
     game.note_changes(me)
+    let blow = predicates.Hurt { dealt: damage.amount, taken: damage.amount, blocked: false }
+    game.note_blow(game.entities.list[me.at].id, damage, blow)
     true
 }
 
 /// Pushes a mob away from `toward`, of which only the horizontal direction counts.
 pub fn Game.knock_mob_back(mut game: Game, me: Me, power: f64, toward: world.Vec3) {
     if game.entities.dragon(game.entities.list[me.at].id) is .Some(nth) && game.entities.dragons[nth].phase.is_sitting() { return }
-    let force = power * (1.0 - game.traits(me).steadiness)
+    let force = power * (1.0 - game.steadiness(me))
     if force <= 0.0 { return }
     let Entity { body, .. } = game.entities.list[me.at]
     let pushed = game.pushed(body.velocity, body.on_ground, force, toward)
     game.entities.list[me.at].body.velocity = pushed
     game.entities.list[me.at].needs_sync = true
+}
+
+/// Who gets a mob's kill: a player that hit it a moment ago, even if a fall finished it.
+pub fn Game.killer_of(game: Game, me: Me, damage: Damage) -> Option<u32> {
+    let mob = game.entities.mobs[me.slot]
+    if mob.player_hit_at is .Some(at) && game.age - at <= CREDIT_LASTS { mob.player_hit_by } else { damage.cause }
 }
 
 /// Throws a player or a mob up, on top of how it moves already.
@@ -594,7 +647,7 @@ pub fn Game.lift(mut game: Game, target: u32, speed: f64) {
         let push = game.players[who].vitals.push ?? world.Vec3 { x: 0.0, y: game.players[who].vitals.rise, z: 0.0 }
         game.players[who].vitals.push = .Some(world.Vec3 { y: push.y + rise, ..push })
     } else if game.entities.find(target) is .Some(at) && game.mob_at(at) is .Some(me) {
-        game.entities.list[at].body.velocity.y += speed * (1.0 - game.traits(me).steadiness)
+        game.entities.list[at].body.velocity.y += speed * (1.0 - game.steadiness(me))
         game.entities.list[at].needs_sync = true
     }
 }
@@ -622,38 +675,21 @@ priv fn Game.kill_mob(mut game: Game, me: Me, damage: Damage) {
             let stack = items.ItemStack.new(gamedata.block_of(state).item())
             let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
         }
-        if by_player && game.traits(me).weapon is .Some(weapon) && game.entities.random.unit() < WEAPON_DROPS {
-            let velocity = game.scatter()
-            let _ = game.drop_item(position, velocity, game.entities.used_weapon(weapon), USUAL_PICKUP_DELAY)
-        }
+        game.drop_gear(me, damage, by_player)
         if by_player { game.spawn_experience(position, if is_slime(kind) {
             game.entities.mobs[me.slot].gait.size.to_u32()
         } else {
-            game.entities.worth(kind, is_monster, is_baby)
+            game.entities.worth(kind, is_monster, is_baby) + game.worth_of_gear(me)
         }) }
     }
-    // Whoever hit it a moment ago gets the kill, even if a fall finished it.
-    let credited = if by_player { game.entities.mobs[me.slot].player_hit_by } else { damage.cause }
+    let credited = game.killer_of(me, damage)
     game.count_kill(credited, "${game.entities.list[me.at].uuid}", false)
+    game.note_kill(credited, id, damage)
     let packets = game.packets()
     packets.entity_event(id, .Death)
     game.send_to_watchers(id, packets)
     game.entities.mobs[me.slot].target = .None
     game.mourn(me, damage)
-}
-
-/// How often mobs leave what they came into the world with.
-priv const WEAPON_DROPS: f64 = 0.085
-
-/// A weapon that has seen better days.
-priv fn Entities.used_weapon(mut entities: Entities, weapon: gamedata.Item) -> items.ItemStack {
-    let stack = items.ItemStack.new(weapon)
-    let most = (stack.max_damage() ?? 0).to_u64()
-    if most > 0 {
-        let good = entities.random.below(1 + entities.random.below(std.num.max(most, 4) - 3))
-        stack.set_damage((most - good).to_u32())
-    }
-    stack
 }
 
 /// The experience in a mob.
@@ -717,10 +753,9 @@ pub fn Game.loot_mob(game: Game, me: Me) -> loot.Entity {
     }
 }
 
-/// What a player holds to fight with. Mobs fight with bare hands so far.
+/// What somebody holds to fight with, for loot.
 priv fn Game.weapon_of(game: Game, id: u32) -> Option<loot.Tool> {
-    let .Some(who) = game.find_player(id) else { return .None }
-    tool_for_loot(game.players[who].item_in(.Main))
+    tool_for_loot(game.weapon_against(id))
 }
 
 /// The kind of an entity or a player.
@@ -737,8 +772,10 @@ pub fn Game.kind_of(game: Game, id: u32) -> Option<gamedata.EntityType> {
 pub fn Game.note_changes(mut game: Game, me: Me) {
     let mob = game.entities.mobs[me.slot]
     let now = MobSeen {
+        shell: (mob.shell.face, mob.shell.gape, mob.shell.color)
         carried: mob.haunt.carried
         stared_at: mob.haunt.stared_at
+        lit: mob.embers.lit
         drinking: mob.brew is .Some(_)
         resting: mob.gait.resting
         size: mob.gait.size
@@ -798,11 +835,20 @@ pub fn Game.mob_data(game: Game, me: Me) -> Vec<protocol.EntityData> {
     if kind == gamedata.entity.BAT {
         data.push(protocol.EntityData { index: 16, value: .Byte(if mob.gait.resting { 1 } else { 0 }) })
     }
+    if kind == gamedata.entity.BLAZE {
+        data.push(protocol.EntityData { index: 16, value: .Byte(if mob.embers.lit { 1 } else { 0 }) })
+    }
+    if kind == gamedata.entity.GHAST { data.push(protocol.EntityData { index: 16, value: .Bool(mob.embers.lit) }) }
     if is_slime(kind) { data.push(protocol.EntityData { index: 18, value: .Int(mob.gait.size.to_u32()) }) }
     if kind == gamedata.entity.ENDERMAN {
         data.push(protocol.EntityData { index: 16, value: .OptionalBlockState(mob.haunt.carried) })
         data.push(protocol.EntityData { index: 17, value: .Bool(mob.target is .Some(_)) })
         data.push(protocol.EntityData { index: 18, value: .Bool(mob.haunt.stared_at) })
+    }
+    if kind == gamedata.entity.SHULKER {
+        data.push(protocol.EntityData { index: 16, value: .Face(mob.shell.face) })
+        data.push(protocol.EntityData { index: 17, value: .Byte(mob.shell.gape) })
+        data.push(protocol.EntityData { index: 18, value: .Byte(mob.shell.color) })
     }
     if kind == gamedata.entity.WITCH { data.push(protocol.EntityData { index: 17, value: .Bool(mob.brew is .Some(_)) }) }
     // Clients take the ones that are missing here for ordinary.

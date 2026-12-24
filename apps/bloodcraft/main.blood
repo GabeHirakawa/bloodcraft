@@ -203,6 +203,13 @@ priv fn run_server(
     let disk_results: std.sync.Channel<DiskResult> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move disk_results)
 
+    let remote_calls: std.sync.Channel<RemoteCall> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move remote_calls)
+    let remote_answers: std.sync.Channel<RemoteAnswer> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move remote_answers)
+    let player_names: std.sync.Channel<Vec<str>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move player_names)
+
     let claims: std.sync.Channel<Claim> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move claims)
 
@@ -221,6 +228,10 @@ priv fn run_server(
     if !config.online_mode {
         std.sys.Stdio.eprintln("bloodcraft: offline mode: anyone can join under any name")
     }
+    let rcon_address: Option<std.sys.SocketAddr> = if config.rcon { rcon_address(config, bind_to) } else { .None }
+    let rcon_password = config.rcon_password.clone()
+    let query_address: Option<std.sys.SocketAddr> = if config.query { port_of("query.port", config.query_port, bind_to) } else { .None }
+    let query = new_query(config, bind_to)
     let Files { properties, access } = move files
     let OpenedWorld { state, regions, .. } = move opened
     let world_dir = config.world.clone()
@@ -239,6 +250,9 @@ priv fn run_server(
         let lookups = fork { run_lookups(names, found.sink(), profile_server) }
         let storage = fork { run_storage(file_jobs, whitelists.sink()) }
         let disk = fork { run_disk(world_dir, regions, disk_jobs, disk_results.sink()) }
+        let remotes: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        remotes.push_linear(fork { run_rcon(rcon_address, rcon_password, remote_calls.sink(), remote_answers) })
+        remotes.push_linear(fork { run_query(query_address, query, player_names) })
         match (try ready.recv()) {
             .Ok(waker) => {
                 scope {
@@ -250,8 +264,10 @@ priv fn run_server(
                     }
                     run_game(
                         mut game, to_game, to_network, waker, jobs, results, disk_jobs, disk_results, signals,
-                        file_jobs, whitelists, names, found, typed, shown,
+                        file_jobs, whitelists, names, found, typed, shown, remote_calls, remote_answers, player_names,
                     )
+                    remote_answers.close()
+                    player_names.close()
                     to_network.close()
                     claims.close()
                     waker.wake()
@@ -263,6 +279,9 @@ priv fn run_server(
             // The network task could not start; joining it says why.
             .Err(_) => (),
         }
+        remote_answers.close()
+        player_names.close()
+        remotes.drain_with { move remote => std.tasks.Task.join_ok(move remote) }
         jobs.close()
         disk_jobs.close()
         std.tasks.Task.join_ok(move disk)
@@ -299,6 +318,9 @@ priv fn run_game(
     found: std.sync.Channel<Found>,
     typed: std.sync.Channel<str>,
     shown: std.sync.Channel<str>,
+    remote_calls: std.sync.Channel<RemoteCall>,
+    remote_answers: std.sync.Channel<RemoteAnswer>,
+    player_names: std.sync.Channel<Vec<str>>,
 ) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     let next = std.sys.Clock.now() + game.pace.tick_ns()
     while !to_game.is_closed() && !game.stopping {
@@ -329,12 +351,16 @@ priv fn run_game(
         let lines: Vec<str> = []
         let _ = typed.drain(mut lines)
         for line in lines { game.run_console(line) }
+        let calls: Vec<RemoteCall> = []
+        let _ = remote_calls.drain(mut calls)
+        for call in calls { game.run_remote(call.client, call.line) }
         let messages: Vec<ToGame> = []
         let _ = to_game.drain(mut messages)
         game.tick(move messages, std.sys.Clock.now() / 1_000_000)
 
         game.finish_tick(std.sys.Clock.now() - began)
         for job in move std.mem.replace(mut game.work, []) { let _ = jobs.try_send(move job) }
+        send_remote(mut game, remote_answers, player_names)
         send_orders(mut game, to_network, waker, disk_jobs)
         for name in move std.mem.replace(mut game.lookups.asked, []) { let _ = names.try_send(move name) }
         send_news(mut game, file_jobs, shown)
@@ -350,6 +376,60 @@ priv fn run_game(
 priv fn send_news(mut game: Game, file_jobs: std.sync.Channel<FileJob>, shown: std.sync.Channel<str>) {
     for line in move std.mem.replace(mut game.console, []) { let _ = shown.try_send(move line) }
     for job in move std.mem.replace(mut game.files, []) { let _ = file_jobs.try_send(move job) }
+}
+
+/// Passes on what the game has for RCON and the query protocol. Must come before `send_orders`, which takes
+/// the news about players away.
+priv fn send_remote(
+    mut game: Game,
+    answers: std.sync.Channel<RemoteAnswer>,
+    names: std.sync.Channel<Vec<str>>,
+) {
+    for answer in move std.mem.replace(mut game.remote.answers, []) { let _ = answers.try_send(move answer) }
+    if game.config.query && game.outbox.any({ order => order is .Online(_) }) {
+        let _ = names.try_send([player.profile.name.clone() for player in game.players])
+    }
+}
+
+/// Where RCON listens, or `.None`, with a word to the owner, if the settings do not allow it.
+priv fn rcon_address(config: Config, bind_to: std.sys.SocketAddr) -> Option<std.sys.SocketAddr>
+    needs { std.sys.Stdio }
+{
+    if config.rcon_password.is_empty() {
+        std.sys.Stdio.eprintln("bloodcraft: no RCON: rcon.password in $PROPERTIES is empty")
+        return .None
+    }
+    port_of("rcon.port", config.rcon_port, bind_to)
+}
+
+/// The address for players, with another port.
+priv fn port_of(name: str, port: u32, bind_to: std.sys.SocketAddr) -> Option<std.sys.SocketAddr>
+    needs { std.sys.Stdio }
+{
+    if port == 0 || port > 0xFFFF {
+        std.sys.Stdio.eprintln("bloodcraft: $name in $PROPERTIES cannot be $port, so it is off")
+        return .None
+    }
+    .Some(bind_to.with_port(port.to_u16()))
+}
+
+priv fn new_query(config: Config, bind_to: std.sys.SocketAddr) -> Query needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let secret = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => {
+            let seed: Vec<u8> = []
+            seed.append_copy(std.bytes.of_str("${random_seed()}"))
+            seed
+        }
+    }
+    Query {
+        description: config.description.clone()
+        world: std.path.file_name(config.world) ?? config.world.clone()
+        max_players: config.max_players
+        address: own_address(bind_to)
+        port: bind_to.port()
+        players: []
+        secret
+    }
 }
 
 /// Passes on what the game has for the network and disk tasks.
