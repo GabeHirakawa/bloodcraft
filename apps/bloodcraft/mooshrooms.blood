@@ -1,0 +1,140 @@
+/// Mooshrooms, which give stew and mushrooms, and the mushrooms on the heads of bogged skeletons.
+namespace bloodcraft
+
+/// The two colors, as clients count them.
+priv const RED_MOOSHROOM: u8 = 0
+priv const BROWN_MOOSHROOM: u8 = 1
+/// How seldom a calf has another color than its parents, if these have the same.
+priv const ODD_CALVES: u64 = 1024
+
+/// The name of a color in saves and loot tables.
+pub fn mooshroom_type(color: u8) -> str { if color == BROWN_MOOSHROOM { "brown" } else { "red" } }
+
+pub fn Entities.color_of_calf(mut entities: Entities, mine: u8, theirs: u8) -> u8 {
+    if mine == theirs && entities.random.below(ODD_CALVES) == 0 { return BROWN_MOOSHROOM - mine }
+    if entities.random.below(2) == 0 { mine } else { theirs }
+}
+
+/// What lightning does to a mooshroom.
+pub fn Game.recolor(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].color = BROWN_MOOSHROOM - game.entities.mobs[me.slot].color
+    let at = game.entities.list[me.at].body.position
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_MOOSHROOM_CONVERT, source: .Neutral, at, volume: 2.0 })
+    game.note_changes(me)
+}
+
+/// The effects of a stew with this flower. Nothing else has any.
+priv fn effects_in(flower: gamedata.Item) -> Vec<items.StewEffect> {
+    if !gamedata.item_tag.SMALL_FLOWERS.contains(flower.id) && flower != gamedata.item.TORCHFLOWER { return [] }
+    let grid = [gamedata.item.BOWL, gamedata.item.RED_MUSHROOM, gamedata.item.BROWN_MUSHROOM, flower]
+    let slots = [Option.Some(items.ItemStack.new(item)) for item in grid]
+    let .Some(made) = menus.craft(slots, 2, []) else { return [] }
+    if made.result.components.get_view(gamedata.component.SUSPICIOUS_STEW_EFFECTS) is .Some(.StewEffects(effects)) {
+        return effects.clone()
+    }
+    []
+}
+
+/// Fills a bowl with stew, or feeds a brown mooshroom a flower that changes the next one. False if the item
+/// is for neither.
+pub fn Game.use_on_mooshroom(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    let item = held.item
+    if game.entities.mobs[me.slot].youth > 0 { return false }
+    if item == gamedata.item.BOWL {
+        let effects = std.mem.replace(mut game.entities.mobs[me.slot].stew, [])
+        let is_odd = !effects.is_empty()
+        let stew = items.ItemStack.new(if is_odd { gamedata.item.SUSPICIOUS_STEW } else { gamedata.item.MUSHROOM_STEW })
+        if is_odd { stew.components.set(.StewEffects(effects)) }
+        game.take_held(who, hand)
+        game.leave_over(who, hand, stew)
+        game.sound_at(me, if is_odd {
+            gamedata.sound.ENTITY_MOOSHROOM_SUSPICIOUS_MILK
+        } else {
+            gamedata.sound.ENTITY_MOOSHROOM_MILK
+        }, .Some(who))
+        return true
+    }
+    if game.entities.mobs[me.slot].color != BROWN_MOOSHROOM { return false }
+    let effects = effects_in(item)
+    if effects.is_empty() { return false }
+    let Entity { body, .. } = game.entities.list[me.at]
+    let is_full = !game.entities.mobs[me.slot].stew.is_empty()
+    let particle = if is_full {
+        protocol.Particle { kind: gamedata.particle.SMOKE, options: .Plain }
+    } else {
+        protocol.Particle { kind: gamedata.particle.EFFECT, options: .Spell { color: 0xFFFFFFFF, power: 1.0 } }
+    }
+    let packets = game.packets()
+    packets.particles(protocol.ParticleCloud {
+        particle, at: world.Vec3 { y: body.position.y + body.height / 2.0, ..body.position }
+        spread: world.Vec3 { x: 0.5, y: 0.0, z: 0.5 }, speed: 0.2, count: if is_full { 2 } else { 4 }, force: false
+    })
+    game.send_to_viewers(body.position.block().chunk(), packets)
+    if is_full { return true }
+    game.take_held(who, hand)
+    game.entities.mobs[me.slot].stew = effects
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_MOOSHROOM_EAT, source: .Neutral, at: body.position, volume: 2.0 }, .Some(who))
+    true
+}
+
+/// Cuts the mushrooms off a mooshroom, which leaves a cow. False if this version knows no cows.
+pub fn Game.shear_mooshroom(mut game: Game, me: Me, source: protocol.SoundSource) -> bool {
+    let body = game.entities.list[me.at].body
+    let mushrooms = game.gifts(me, "minecraft:shearing/mooshroom")
+    let .Some(cow) = game.become(me, gamedata.entity.COW) else { return false }
+    // No biome decides about this one.
+    game.entities.mobs[cow.slot].take_looks(gamedata.entity.COW, "minecraft:temperate")
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_MOOSHROOM_SHEAR, source, at: body.position })
+    let packets = game.packets()
+    packets.particles(protocol.ParticleCloud {
+        particle: protocol.Particle { kind: gamedata.particle.EXPLOSION, options: .Plain }
+        at: world.Vec3 { y: body.position.y + body.height / 2.0, ..body.position }
+        spread: physics.ZERO, speed: 0.0, count: 1, force: false
+    })
+    game.send_to_viewers(body.position.block().chunk(), packets)
+    let top = world.Vec3 { y: body.position.y + body.height, ..body.position }
+    for stack in move mushrooms {
+        for _ in 0..stack.count {
+            let velocity = game.scatter()
+            let _ = game.drop_item(top, velocity, items.ItemStack { count: 1, ..stack.clone() }, USUAL_PICKUP_DELAY)
+        }
+    }
+    true
+}
+
+pub fn Game.shear_bogged(mut game: Game, me: Me, source: protocol.SoundSource) {
+    let body = game.entities.list[me.at].body
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_BOGGED_SHEAR, source, at: body.position })
+    let top = world.Vec3 { y: body.position.y + body.height, ..body.position }
+    for stack in move game.gifts(me, "minecraft:shearing/bogged") {
+        let velocity = game.scatter()
+        let _ = game.drop_item(top, velocity, stack, USUAL_PICKUP_DELAY)
+    }
+    game.entities.mobs[me.slot].shorn = true
+}
+
+pub fn Mob.add_mooshroom_fields(mob: Mob, mut out: nbt.Compound) {
+    out.insert("Type", .String(mooshroom_type(mob.color)))
+    let _ = out.remove("stew_effects")
+    if mob.stew.is_empty() { return }
+    let stack = items.ItemStack.new(gamedata.item.SUSPICIOUS_STEW)
+    stack.components.set(.StewEffects(mob.stew.clone()))
+    let saved = stack.to_nbt()
+    let .Some(parts) = saved.get_compound_view("components") else { return }
+    if parts.get_view("minecraft:suspicious_stew_effects") is .Some(effects) { out.insert("stew_effects", effects.to_owned()) }
+}
+
+pub fn Mob.restore_mooshroom(mut mob: Mob, saved: nbt.Compound) {
+    mob.color = if saved.get_str_view("Type") == .Some("brown") { BROWN_MOOSHROOM } else { RED_MOOSHROOM }
+    mob.stew = []
+    let .Some(effects) = saved.get_view("stew_effects") else { return }
+    // Read as part of the stew, which checks it.
+    let parts = nbt.Compound.new()
+    parts.insert("minecraft:suspicious_stew_effects", effects.to_owned())
+    let stew = nbt.Compound.new()
+    stew.insert("id", .String("minecraft:suspicious_stew"))
+    stew.insert("components", .Compound(parts))
+    let .Some(stack) = items.ItemStack.from_nbt(stew) else { return }
+    if stack.components.get_view(gamedata.component.SUSPICIOUS_STEW_EFFECTS) is .Some(.StewEffects(known)) { mob.stew = known.clone() }
+}

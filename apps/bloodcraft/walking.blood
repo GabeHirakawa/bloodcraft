@@ -250,6 +250,9 @@ priv fn Game.find_way(
         for ground in [pathing.Ground.ForeignRail, .NearFire, .Fire] { costs.set(ground, 0.0) }
     }
     if body.treads_lava { cost_like_strider(mut costs) }
+    if game.entities.list[me.at].kind == gamedata.entity.FROSTBITE {
+        for ground in [pathing.Ground.PowderSnow, .OnPowderSnow] { costs.set(ground, 0.0) }
+    }
     if is_amphibious {
         // The way through water is the better one.
         costs.set(.Water, 0.0)
@@ -622,7 +625,7 @@ pub fn Game.turn_chest(mut game: Game, me: Me, moved: world.Vec3) {
 /// How deep the water must be before a mob swims rather than wades.
 pub fn Entity.wading_depth(entity: Entity) -> f64 {
     let eyes = entity.eye_height()
-    if is_breeze(entity.kind) { eyes } else if eyes < 0.4 { 0.0 } else { 0.4 }
+    if is_sulfur_cube(entity.kind) { entity.body.height * 0.2 } else if is_breeze(entity.kind) { eyes } else if eyes < 0.4 { 0.0 } else { 0.4 }
 }
 
 /// Moves a mob by its legs, its weight and what carries it along.
@@ -674,7 +677,8 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     let push = world.Vec3 { x: sideways * 0.98, y: rise * 0.98, z: forward * 0.98 }
     if physics.length_squared(push) > 1.0 { push = physics.normalize(push) }
     let is_swimming = depth.water > 0.0 || depth.lava > 0.0 && !body.treads_lava
-    let friction = if body.on_ground { gamedata.block_of(floor).friction().to_f64() } else { 1.0 }
+    let grip = game.mob_attribute(me, gamedata.attribute.FRICTION_MODIFIER, 1.0)
+    let friction = if body.on_ground { slowed_by(gamedata.block_of(floor).friction().to_f64(), grip) } else { 1.0 }
     let strength = if is_swimming || !body.on_ground {
         0.02
     } else if friction > 0.6 {
@@ -695,7 +699,15 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
         game.entities.mobs[me.slot].life.fallen = 0.0
     }
     let falls = body.velocity.y <= 0.0
+    let drag = game.mob_attribute(me, gamedata.attribute.AIR_DRAG_MODIFIER, 1.0)
+    let glide = slowed_by(0.91, drag)
+    let is_toy = game.is_toy(me)
+    let (wanted, is_held) = (body.velocity, body.held is .Some(_))
     game.move_body(me.at, mut body)
+    if !is_held && (body.hit_side || body.hit_vertically) {
+        let gravity = if hovers { 0.0 } else { traits.gravity }
+        game.rebound(me, mut body, Fling { start, wanted, gravity, glide: if is_toy || is_light { glide } else { slowed_by(0.98, drag) } })
+    }
     if holds_on && (body.hit_side || wants_jump) { body.velocity.y = 0.2 }
     let gravity = if hovers { 0.0 } else { game.entities.list[me.at].weight(traits.gravity) }
     if depth.water > 0.0 {
@@ -713,10 +725,16 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
         body.velocity.y = game.sinks_or_floats(me, body.velocity.y, gravity)
     } else {
         body.velocity = world.Vec3 {
-            x: body.velocity.x * friction * 0.91
-            y: game.sinks_or_floats(me, body.velocity.y, gravity) * (if is_light { 0.91 } else { 0.98 })
-            z: body.velocity.z * friction * 0.91
+            x: body.velocity.x * friction * glide
+            y: game.sinks_or_floats(me, body.velocity.y, gravity) * (if is_light || is_toy { glide } else { slowed_by(0.98, drag) })
+            z: body.velocity.z * friction * glide
         }
+    }
+    if is_swimming && is_toy && game.is_buoyant(me) {
+        // It bobs up and down where it floats.
+        let sway = 0.2 * (game.entities.list[me.at].ticks.to_f64() * 0.4).sin()
+        let under = (if depth.water > 0.0 { depth.water } else { depth.lava }) - wades + sway
+        if under > 0.0 { body.velocity.y += std.f64.min(under, 1.0) * 0.04 }
     }
     if is_swimming && wants_jump && body.hit_side {
         // Out of the water and onto the bank.
@@ -731,6 +749,54 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     game.entities.mobs[me.slot].legs.climbing = traits.climbs && body.hit_side
     game.turn_chest(me, physics.subtract(body.position, start))
     if body.treads_lava { game.lift_strider(me, depth) }
+}
+
+/// What is left of a speed after a tick, if usually a `share` is left. `much` is how many times as much as usual
+/// slows it down.
+priv fn slowed_by(share: f64, much: f64) -> f64 {
+    if much == 1.0 { share } else { std.f64.clamp(1.0 - (1.0 - share) * much, 0.0, 1.0) }
+}
+
+/// A move that ran into something: where it began, where it should have gone, and how fast its speed changes.
+@derive(Copy)
+priv struct Fling { start: world.Vec3, wanted: world.Vec3, gravity: f64, glide: f64 }
+
+/// Throws a body back from what it ran into, as far as the mob or the ground is bouncy.
+priv fn Game.rebound(mut game: Game, me: Me, mut body: physics.Body, fling: Fling) {
+    let bounce = game.mob_attribute(me, gamedata.attribute.BOUNCINESS, 0.0)
+    let before = body.velocity
+    if bounce > 0.0 && body.hit_side {
+        let slow = body.speed_factor(game.chunks)
+        if body.velocity.x == 0.0 { body.velocity.x = -fling.wanted.x * bounce * slow }
+        if body.velocity.z == 0.0 { body.velocity.z = -fling.wanted.z * bounce * slow }
+    }
+    let rise = fling.wanted.y
+    if body.hit_vertically && rise != 0.0 {
+        if rise < 0.0 { bounce = if -rise <= fling.gravity { 0.0 } else { game.bounce_of_landing(body, bounce) } }
+        if bounce > 0.0 {
+            // The rest of the tick after the hit already goes the other way.
+            let portion = (body.position.y - fling.start.y) / rise
+            body.velocity.y = (portion * fling.gravity - rise) * (1.0 + (fling.glide - 1.0) * portion) * bounce
+        }
+    }
+    if body.velocity == before { return }
+    game.entities.list[me.at].needs_sync = true
+    game.emit_at(gamedata.game_event.BOUNCE, me.at, .Some(game.entities.list[me.at].id))
+}
+
+/// How much of its speed a body keeps that lands with a bounciness of `own`. Some floors throw up everybody, and
+/// honey nobody.
+priv fn Game.bounce_of_landing(game: Game, body: physics.Body, own: f64) -> f64 {
+    let floor = gamedata.block_of(game.chunks.block(below(body.position)) ?? world.AIR)
+    if gamedata.block_tag.SUPPRESSES_BOUNCE.contains(floor.id) { return 0.0 }
+    let given = if floor == gamedata.block.SLIME_BLOCK {
+        1.0
+    } else if gamedata.block_tag.BEDS.contains(floor.id) || floor == gamedata.block.SHELF_MUSHROOM {
+        0.75
+    } else {
+        0.0
+    }
+    std.f64.max(own, given)
 }
 
 /// How fast a mob rises in the air after a tick, before the drag.
@@ -755,3 +821,6 @@ pub fn Game.is_climbable(game: Game, pos: world.BlockPos) -> bool {
     let state = game.chunks.block(pos) ?? world.AIR
     gamedata.block_tag.CLIMBABLE.contains(gamedata.block_of(state).id)
 }
+
+/// Whether its path only leads toward its target, but not there.
+pub fn Legs.is_cut_off(legs: Legs) -> bool { legs.path is .Some(path) && !path.reached }

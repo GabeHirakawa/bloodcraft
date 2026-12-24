@@ -82,6 +82,7 @@ priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand
         return true
     }
     if game.use_lead(who, at, hand) { return true }
+    if is_sulfur_cube(kind) { return game.use_on_cube(who, me, hand) }
     if game.visit_shop(who, me, hand) || game.give_cure(who, me, hand) { return true }
     if game.players[who].item_in(hand) is .Some(tool) && tool.item == gamedata.item.SHEARS && game.unsaddle(who, me, hand) {
         game.swing_hand(who, hand)
@@ -96,6 +97,7 @@ priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand
     if game.use_on_happy(who, me, hand) || game.use_on_steed(who, me, hand) || game.befriend_ocelot(who, me, hand) { return true }
     let has_brush = game.players[who].item_in(hand) is .Some(brush) && brush.item == gamedata.item.BRUSH
     if kind == gamedata.entity.ARMADILLO && has_brush && game.brush_armadillo(who, me, hand) { return true }
+    if kind == gamedata.entity.MOOSHROOM && game.use_on_mooshroom(who, me, hand) { return true }
     let .Some(held) = game.players[who].item_in(hand) else { return false }
     let item = held.item
     if kind == gamedata.entity.PIGLIN {
@@ -132,7 +134,7 @@ priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand
     true
 }
 
-pub fn can_have_young(kind: gamedata.EntityType) -> bool { kind.category() is .Creature && !is_frog(kind) && !is_allay(kind) || stays_young(kind) || kind == gamedata.entity.HOGLIN || is_dolphin(kind) || is_axolotl(kind) || kind == gamedata.entity.NAUTILUS }
+pub fn can_have_young(kind: gamedata.EntityType) -> bool { kind.category() is .Creature && !is_frog(kind) && !is_allay(kind) || stays_young(kind) || kind == gamedata.entity.HOGLIN || is_dolphin(kind) || is_axolotl(kind) || kind == gamedata.entity.NAUTILUS || is_sulfur_cube(kind) }
 
 /// The color of a dye, as the data of sheep has it.
 priv fn dye_in(item: gamedata.Item) -> Option<u8> {
@@ -177,14 +179,22 @@ priv fn Game.milk(mut game: Game, who: u64, me: Me, hand: protocol.Hand) {
 }
 
 priv fn can_be_shorn(kind: gamedata.EntityType) -> bool {
-    kind == gamedata.entity.SHEEP || kind == gamedata.entity.SNOW_GOLEM || is_porter(kind)
+    kind == gamedata.entity.SHEEP || kind == gamedata.entity.SNOW_GOLEM || kind == gamedata.entity.BOGGED
+        || kind == gamedata.entity.MOOSHROOM || is_porter(kind)
 }
 
-/// Takes the wool off a sheep, or what a golem has on its head. False if there is none.
+/// Takes the wool off a sheep, the mushrooms off a mooshroom or a bogged, or what a golem has on its head. False if
+/// there is nothing.
 priv fn Game.shear(mut game: Game, me: Me, source: protocol.SoundSource) -> bool {
     if is_porter(game.entities.list[me.at].kind) { return game.shear_porter(me, source) }
     if game.entities.mobs[me.slot].shorn || game.entities.mobs[me.slot].youth > 0 { return false }
-    let is_golem = game.entities.list[me.at].kind == gamedata.entity.SNOW_GOLEM
+    let kind = game.entities.list[me.at].kind
+    if kind == gamedata.entity.MOOSHROOM { return game.shear_mooshroom(me, source) }
+    if kind == gamedata.entity.BOGGED {
+        game.shear_bogged(me, source)
+        return true
+    }
+    let is_golem = kind == gamedata.entity.SNOW_GOLEM
     let body = game.entities.list[me.at].body
     let sound = if is_golem { gamedata.sound.ENTITY_SNOW_GOLEM_SHEAR } else { gamedata.sound.ENTITY_SHEEP_SHEAR }
     game.play_sound(protocol.Sound { sound, source, at: body.position })
@@ -227,7 +237,7 @@ pub fn Game.shear_in(mut game: Game, pos: world.BlockPos, space: gamedata.Box) -
 /// What a living mob gives, by a loot table.
 pub fn Game.gifts(mut game: Game, me: Me, name: str) -> Vec<items.ItemStack> {
     let kind = game.entities.list[me.at].kind
-    let variant = if kind == gamedata.entity.SHEEP { DYES[game.entities.mobs[me.slot].color.to_u64()] } else { "minecraft:temperate" }
+    let variant = game.entities.mobs[me.slot].variant_name(kind)
     let Entity { id, body, .. } = game.entities.list[me.at]
     let event = loot.Event { this: .Some(loot.Entity { kind, variant }) }
     game.roll_for(name, Cause { own: event, this: .Some(id), origin: .Some(body.position) }, .Air(around(body.position)))
@@ -241,8 +251,7 @@ pub fn Game.feed(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool 
     if youth > 0 && is_dead_horse { return false }
     if youth > 0 {
         game.take_food(who, hand)
-        // A tenth of the time that is left, in whole seconds.
-        game.grow(me, ((youth / 20).to_f32() * 0.1).to_u32() * 20, true)
+        game.grow(me, growth_by_food(youth), true)
         return true
     }
     // Happy ghasts come from dried ones, not from each other.
@@ -255,6 +264,9 @@ pub fn Game.feed(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool 
     }
     false
 }
+
+/// By how many ticks food makes an animal older that stays young for `youth` more: a tenth, in whole seconds.
+pub fn growth_by_food(youth: u32) -> u32 { ((youth / 20).to_f32() * 0.1).to_u32() * 20 }
 
 /// Takes food from a hand. Of a bucket with a fish in it, the water is left.
 pub fn Game.take_food(mut game: Game, who: u64, hand: protocol.Hand) {
@@ -285,7 +297,7 @@ pub fn Game.grow(mut game: Game, me: Me, ticks: u32, by_food: bool) {
     if by_food { game.entities.mobs[me.slot].fed += grown }
     if youth == grown {
         game.entities.mobs[me.slot].parent_rest = game.entities.mobs[me.slot].fed
-        game.fit_body(me)
+        game.come_of_age(me)
     }
 }
 
@@ -397,7 +409,13 @@ priv fn Game.bear(mut game: Game, me: Me, partner: Me) -> Option<u32> {
         let theirs = game.entities.mobs[partner.slot].color
         game.entities.mobs[child.slot].color = game.entities.mixed_wool(mine, theirs)
     }
+    if kind == gamedata.entity.MOOSHROOM {
+        let mine = game.entities.mobs[me.slot].color
+        let theirs = game.entities.mobs[partner.slot].color
+        game.entities.mobs[child.slot].color = game.entities.color_of_calf(mine, theirs)
+    }
     game.inherit(child, me, partner)
+    if is_livestock(kind) { game.raise_livestock(child, me, partner) }
     game.raise_fox(child, me, partner)
     if is_goat(kind) { game.raise_goat(child, me, partner) }
     if is_axolotl(kind) { game.color_axolotl(child, me, partner) }
