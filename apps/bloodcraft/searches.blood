@@ -17,6 +17,7 @@ pub struct StructureNames {
     tags: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
 }
 
+@derive(Eq)
 pub enum Wanted {
     /// The nearest of these. `steps` says how far to look; each is as long as structures of a kind are apart.
     Structures { names: Vec<str>, steps: i32 }
@@ -26,8 +27,8 @@ pub enum Wanted {
 /// Who wants to know, so that the answer finds them.
 @derive(Copy, Eq, Show)
 pub enum Seeker {
-    /// A command: which run of one, and which of its searches this is.
-    Command { run: u64, nth: u64 }
+    /// A command: which run of one, and the entity that `@s` was in this part of it.
+    Command { run: u64, asker: Option<u32> }
 }
 
 /// A search for a worker.
@@ -42,15 +43,11 @@ priv struct Searching { run: u64, line: str, typist: Option<ConnectionId>, left:
 
 pub struct Searches {
     waiting: Vec<Searching> = []
-    /// What the command that runs now asked for when it ran before, by `nth`.
+    /// What the command that runs now asked for when it ran before.
     answers: Vec<SearchAnswer> = []
-    /// Whether that is so, and how many searches it came to until now.
+    /// Whether that is so.
     runs_again: bool = false
-    count: u64 = 0
 }
-
-/// Forgets the searches of the command before.
-pub fn Searches.begin(mut searches: Searches) { searches.count = 0 }
 
 /// Reads the names from Mojang's files.
 pub fn StructureNames.from_data(data: terrain.WorldgenData) -> StructureNames fails { terrain.DataError } {
@@ -153,11 +150,13 @@ pub fn Game.command_locate(mut game: Game, source: Source, stage: command.Stage)
 /// Blocks between two places, without the height unless it `counts_height`. In vanilla's precision.
 priv fn way(a: world.BlockPos, b: world.BlockPos, counts_height: bool) -> i32 {
     let (x, y, z) = (b.x.wrapping_sub(a.x), b.y.wrapping_sub(a.y), b.z.wrapping_sub(a.z))
-    if counts_height {
-        let sum = x.to_f64() * x.to_f64() + y.to_f64() * y.to_f64() + z.to_f64() * z.to_f64()
-        return sum.to_f32().sqrt().floor().to_i32()
-    }
+    if counts_height { return squared(a, b).to_f32().sqrt().floor().to_i32() }
     x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z)).to_f32().sqrt().floor().to_i32()
+}
+
+priv fn squared(a: world.BlockPos, b: world.BlockPos) -> f64 {
+    let (x, y, z) = (b.x.wrapping_sub(a.x).to_f64(), b.y.wrapping_sub(a.y).to_f64(), b.z.wrapping_sub(a.z).to_f64())
+    x * x + y * y + z * z
 }
 
 /// What an argument that names an entry or a tag says, and the ids that it stands for.
@@ -192,14 +191,23 @@ priv fn unknown_structure(key: str, name: str, end: u64) -> Refusal {
 priv fn Game.searched(mut game: Game, source: Source, move wanted: Wanted, origin: world.BlockPos)
     -> (world.BlockPos, Option<FoundPlace>) fails { Refusal }
 {
-    let nth = game.searches.count
-    game.searches.count += 1
+    let asker: Option<u32> = if source.who is .Some(target) { .Some(game.entity_id(target)) } else { .None }
     if game.searches.runs_again {
-        // Whoever it is for may have moved, so what counts is where they were.
-        for answer in game.searches.answers {
-            if answer.search.seeker is .Command { nth: asked, .. } && asked == nth { return (answer.search.origin, answer.found.clone()) }
+        // Selectors may find others now than before, so an answer is known by who asked for what. They may
+        // have moved, so what counts is where they were: of several places, the nearest to this one.
+        let best: Option<(f64, u64)> = .None
+        for i in 0..game.searches.answers.len() {
+            let search = game.searches.answers[i].search
+            if !(search.seeker is .Command { asker: before, .. } && before == asker) || search.wanted != wanted { continue }
+            let away = squared(search.origin, origin)
+            if best is .Some((least, _)) && least <= away { continue }
+            best = .Some((away, i))
         }
-        return (origin, .None)
+        let .Some((_, i)) = best else {
+            fail Refusal { reason: protocol.Text.literal("This was not searched for yet. Try again.") }
+        }
+        let answer = game.searches.answers[i]
+        return (answer.search.origin, answer.found.clone())
     }
     // A function cannot wait for a worker, and searching right here could stop the game for seconds.
     if source.frame is .Some(_) || source.silent {
@@ -217,7 +225,7 @@ priv fn Game.searched(mut game: Game, source: Source, move wanted: Wanted, origi
         fail Refusal { reason: protocol.Text.literal("Too many searches are going on. Try again later.") }
     }
     game.searches.waiting[at].left += 1
-    let search = Search { seeker: .Command { run, nth }, wanted, origin }
+    let search = Search { seeker: .Command { run, asker }, wanted, origin }
     game.work.push(ChunkOrder { dimension: game.here, job: .Search { search } })
     fail Refusal { reason: protocol.Text.literal(""), is_waiting: true }
 }
