@@ -1,0 +1,177 @@
+/// How mobs with wings get about, and where they like to go.
+namespace bloodcraft
+
+/// The speed in the air of those that do not say otherwise.
+priv const FLYING_SPEED: f64 = 0.4
+/// How far they turn in a tick, in degrees.
+priv const FLYING_TURN: f32 = 90.0
+/// Looks between two searches for a way to the mob that they follow.
+priv const COMPANY_EVERY: u32 = 5
+/// How far and how high they wander off.
+priv const FLIES_ABOUT: i32 = 8
+priv const ROAMS_UP: i32 = 7
+/// How far above the ground they like to end up at most.
+priv const HOVERS_UP_TO: u64 = 3
+/// The same with nothing below them, where they come down a little.
+priv const ROAMS_IN_AIR: i32 = 4
+priv const COMES_DOWN: i32 = 2
+/// How far around it a bird sees a tree.
+priv const TREE_NEAR: i32 = 3
+priv const TREE_UP: i32 = 6
+/// How rarely it does not look for a tree at all.
+priv const NO_TREE: f32 = 0.001
+
+/// Beats its wings toward where the mob wants to go, or lets it sink.
+pub fn Game.fly_toward(mut game: Game, me: Me) {
+    let body = game.entities.list[me.at].body
+    let is_going = game.entities.mobs[me.slot].legs.heading is .To
+    game.entities.mobs[me.slot].legs.heading = .Wait
+    game.entities.mobs[me.slot].legs.sideways = 0.0
+    game.entities.mobs[me.slot].legs.forward = 0.0
+    game.entities.mobs[me.slot].legs.rise = 0.0
+    game.entities.mobs[me.slot].legs.hovers = is_going
+    if !is_going { return }
+    let way = physics.subtract(game.entities.mobs[me.slot].legs.wanted, body.position)
+    if physics.length_squared(way) < 0.00000025 { return }
+    let yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), FLYING_TURN)
+    game.entities.list[me.at].rotation.yaw = yaw
+    let own = if body.on_ground { game.walking_speed(me) } else { game.flying_speed(me) }
+    let speed = game.entities.mobs[me.slot].legs.pace * own
+    game.entities.mobs[me.slot].legs.set_speed(speed)
+    game.entities.mobs[me.slot].legs.rise = if way.y > 0.0 { speed } else { -speed }
+}
+
+priv fn Game.flying_speed(game: Game, me: Me) -> f64 {
+    let kind = game.entities.list[me.at].kind
+    let what = gamedata.attribute.FLYING_SPEED
+    game.mob_attribute(me, what, kind.attribute(what) ?? FLYING_SPEED)
+}
+
+/// Whether nothing, not even water, lies between the mob and a stop on its path.
+pub fn Game.flies_straight_to(game: Game, me: Me, stop: world.Vec3) -> bool {
+    let body = game.entities.list[me.at].body
+    if physics.distance_squared(body.position, stop) >= 4.0 { return false }
+    if physics.fluid_at(game.chunks, body.position.block()) is .Some(_) || physics.fluid_at(game.chunks, stop.block()) is .Some(_) {
+        return false
+    }
+    physics.is_clear(game.chunks, body.position, world.Vec3 { y: stop.y + body.height / 2.0, ..stop })
+}
+
+/// Where a bird would like to go: up a tree, or else to a place ahead of it, over the ground if it can.
+pub fn Game.place_to_fly(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    if game.entities.random.unit_f32() >= NO_TREE && game.tree_near(me) is .Some(tree) { return .Some(tree) }
+    let yaw = radians(game.entities.list[me.at].rotation.yaw)
+    let ahead = world.Vec3 { x: -yaw.sin(), y: 0.0, z: yaw.cos() }
+    let over_ground = game.best_of_ten(me, ahead, true)
+    if over_ground is .Some(_) { over_ground } else { game.best_of_ten(me, ahead, false) }
+}
+
+/// The first place on leaves or a log with room for a bird.
+priv fn Game.tree_near(game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    for z in feet.z - TREE_NEAR..feet.z + TREE_NEAR + 1 {
+        for y in feet.y - TREE_UP..feet.y + TREE_UP + 1 {
+            for x in feet.x - TREE_NEAR..feet.x + TREE_NEAR + 1 {
+                let pos = world.BlockPos { x, y, z }
+                if pos == feet { continue }
+                let under = gamedata.block_of(game.chunks.block(pos.neighbor(.Down)) ?? world.AIR)
+                let is_tree = gamedata.block_tag.LEAVES.contains(under.id) || gamedata.block_tag.LOGS.contains(under.id)
+                if is_tree && game.is_open_air(pos) && game.is_open_air(pos.neighbor(.Up)) { return .Some(pos) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Game.is_open_air(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos) is .Some(state) && state.is_air()
+}
+
+/// The place that the mob likes best of ten that it thinks of.
+priv fn Game.best_of_ten(mut game: Game, me: Me, ahead: world.Vec3, over_ground: bool) -> Option<world.BlockPos> {
+    let best = -std.f32.INFINITY
+    let found: Option<world.BlockPos> = .None
+    for _ in 0..10 {
+        let pos = (if over_ground { game.place_over_ground(me, ahead) } else { game.place_in_air(me, ahead) }) ?? continue
+        let value = game.liking(me, pos)
+        if value > best {
+            best = value
+            found = .Some(pos)
+        }
+    }
+    found
+}
+
+/// One to three blocks above a solid one.
+priv fn Game.place_over_ground(mut game: Game, me: Me, ahead: world.Vec3) -> Option<world.BlockPos> {
+    let pos = game.step_ahead(me, ahead, ROAMS_UP, 0)?
+    let ground = game.chunks.block(pos)?
+    if !gamedata.facts(ground).has(.SturdyUp) { return .None }
+    let higher = 1 + game.entities.random.below(HOVERS_UP_TO).to_i32()
+    if game.is_solid(pos) {
+        pos = game.out_of_solid(pos)
+        let lowest = pos.y
+        let top = game.here.height().end_y()
+        while pos.y < top && pos.y - lowest < higher && !game.is_solid(pos.neighbor(.Up)) { pos.y += 1 }
+    }
+    if physics.fluid_at(game.chunks, pos) is .Some(_) || !game.is_pleasant(pos) { .None } else { .Some(pos) }
+}
+
+priv fn Game.place_in_air(mut game: Game, me: Me, ahead: world.Vec3) -> Option<world.BlockPos> {
+    let pos = game.out_of_solid(game.step_ahead(me, ahead, ROAMS_IN_AIR, COMES_DOWN)?)
+    if game.is_pleasant(pos) { .Some(pos) } else { .None }
+}
+
+priv fn Game.step_ahead(mut game: Game, me: Me, ahead: world.Vec3, up: i32, down: i32) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    let (dx, dz) = game.entities.random_step(FLIES_ABOUT, ahead)?
+    let dy = game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up - down
+    let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+    if game.chunks.is_loaded(pos.chunk()) { .Some(pos) } else { .None }
+}
+
+/// The first place above a solid one that is not.
+priv fn Game.out_of_solid(game: Game, from_: world.BlockPos) -> world.BlockPos {
+    let pos = from_
+    while pos.y < game.here.height().end_y() && game.is_solid(pos) { pos.y += 1 }
+    pos
+}
+
+priv fn Game.is_pleasant(mut game: Game, pos: world.BlockPos) -> bool {
+    pathing.Costs.usual().of(game.entities.finder.ground_at(game.chunks, pos)) == 0.0
+}
+
+/// A visible mob of another kind nearby.
+pub fn Game.company_near(game: Game, me: Me, range: f64) -> Option<u32> {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: range, y: range, z: range })) {
+        if at == me.at || game.entities.list[at].kind == kind { continue }
+        let .Some(them) = game.mob_at(at) else { continue }
+        if game.entities.mobs[them.slot].effects.has(gamedata.effect.INVISIBILITY) { continue }
+        return .Some(game.entities.list[at].id)
+    }
+    .None
+}
+
+/// Flies after another mob, and makes room when it comes too close.
+pub fn Game.keep_company(mut game: Game, me: Me, pace: f64, stop: f64) {
+    let .Some(id) = game.entities.mobs[me.slot].mind.friend else { return }
+    let .Some(being) = game.being(id) else { return }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes)
+    if game.entities.mobs[me.slot].mind.friend_wait > 1 {
+        game.entities.mobs[me.slot].mind.friend_wait -= 1
+        return
+    }
+    game.entities.mobs[me.slot].mind.friend_wait = COMPANY_EVERY
+    let at = game.entities.list[me.at].body.position
+    let gap = physics.distance_squared(at, being.position)
+    if gap > stop * stop {
+        let _ = game.go_to(me, being.position.block(), 1, pace, true)
+        return
+    }
+    game.entities.mobs[me.slot].legs.rest()
+    // Vanilla compares a square with a length here.
+    if gap > stop { return }
+    let away = world.Vec3 { x: 2.0 * at.x - being.position.x, y: at.y, z: 2.0 * at.z - being.position.z }
+    let _ = game.go_to(me, away.block(), 1, pace, true)
+}

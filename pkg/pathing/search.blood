@@ -15,6 +15,8 @@ pub struct Walker {
     pub passes_doors: bool
     /// How many blocks it is ready to fall.
     pub brave: i32
+    /// It goes through the air in all directions instead of over the ground.
+    pub flies: bool = false
 }
 
 /// Where a search begins.
@@ -66,11 +68,13 @@ pub struct Finder {
     priv places: Map<world.BlockPos, u32>
     /// What the walker of this search thinks of places.
     priv seen: Map<world.BlockPos, Ground>
+    /// The block that the walker of this search starts in.
+    priv origin: world.BlockPos
     priv candidates: std.BinaryHeap<Candidate>
 }
 
 pub fn Finder.new() -> Finder {
-    Finder { grounds: Grounds.new(), nodes: [], places: [], seen: [], candidates: std.BinaryHeap.new() }
+    Finder { grounds: Grounds.new(), nodes: [], places: [], seen: [], origin: world.BlockPos { x: 0, y: 0, z: 0 }, candidates: std.BinaryHeap.new() }
 }
 
 /// The way to `target`, or to the nearest place to it that the search came across.
@@ -86,7 +90,12 @@ pub fn Finder.find<B: physics.Blocks>(
     finder.places.clear()
     finder.seen.clear()
     finder.candidates.clear()
-    let first = finder.start_node(blocks, walker, start)
+    finder.origin = start.feet.block()
+    let first = if walker.flies {
+        finder.start_in_air(blocks, walker, start)
+    } else {
+        finder.start_node(blocks, walker, start)
+    }
     let from_ = finder.nodes[first.to_u64()].pos
     finder.nodes[first.to_u64()].ahead = distance(from_, target)
     finder.offer(first)
@@ -109,7 +118,12 @@ pub fn Finder.find<B: physics.Blocks>(
             break
         }
         if distance(node.pos, from_) >= reach.longest { continue }
-        for next in finder.neighbors(blocks, walker, candidate.node) {
+        let around = if walker.flies {
+            finder.airways(blocks, walker, node.pos)
+        } else {
+            finder.neighbors(blocks, walker, candidate.node)
+        }
+        for next in around {
             let i = next.to_u64()
             let step = distance(node.pos, finder.nodes[i].pos)
             let walked = node.walked + step
@@ -451,7 +465,7 @@ priv fn Finder.look<B: physics.Blocks>(finder: Finder, blocks: B, walker: Walker
         for y in 0..high {
             for z in 0..wide {
                 let at = world.BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
-                let raw = finder.standing(blocks, at)
+                let raw = if walker.flies { finder.hovering(blocks, at) } else { finder.standing(blocks, at) }
                 if x == 0 && y == 0 && z == 0 { here = raw }
                 let ground = match raw {
                     .WoodenDoor if walker.opens_doors && walker.passes_doors => Ground.WalkableDoor,
@@ -501,12 +515,17 @@ priv fn Finder.standing<B: physics.Blocks>(finder: Finder, blocks: B, pos: world
         .PowderSnow => .OnPowderSnow,
         .DamageCautious => .DamageCautious,
         .DropDown => .OnDropDown,
-        _ => finder.beside(blocks, pos),
+        _ => finder.beside(blocks, pos, .Walkable),
     }
 }
 
-/// Solid ground, unless something bad is next to it.
-priv fn Finder.beside<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.BlockPos) -> Ground {
+/// `otherwise`, unless something bad is next to it.
+priv fn Finder.beside<B: physics.Blocks>(
+    finder: Finder,
+    blocks: B,
+    pos: world.BlockPos,
+    otherwise: Ground,
+) -> Ground {
     for x in -1..2i32 {
         for y in -1..2i32 {
             for z in -1..2i32 {
@@ -521,7 +540,117 @@ priv fn Finder.beside<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.B
             }
         }
     }
-    .Walkable
+    otherwise
+}
+
+/// The ways out of a block in vanilla's order, which decides between ways of the same length.
+priv const AIRWAYS: [(i32, i32, i32); 26] = [
+    (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 1, 0), (0, -1, 0),
+    (0, 1, 1), (-1, 1, 0), (1, 1, 0), (0, 1, -1),
+    (0, -1, 1), (-1, -1, 0), (1, -1, 0), (0, -1, -1),
+    (1, 0, -1), (1, 0, 1), (-1, 0, -1), (-1, 0, 1),
+    (1, 1, -1), (1, 1, 1), (-1, 1, -1), (-1, 1, 1),
+    (1, -1, -1), (1, -1, 1), (-1, -1, -1), (-1, -1, 1),
+]
+
+/// Where a flier starts: where it is, or in water at its surface.
+priv fn Finder.start_in_air<B: physics.Blocks>(mut finder: Finder, blocks: B, walker: Walker, start: Start) -> u32 {
+    let pos = start.feet.block()
+    if walker.floats && start.in_water {
+        while finder.block_ground(blocks, pos) == .Water { pos.y += 1 }
+    } else {
+        pos.y = (start.feet.y + 0.5).floor().to_i32()
+    }
+    if !finder.can_fly_at(blocks, walker, pos) {
+        // It may touch a block that it cannot be in. Vanilla tries ten random places around it, and this all.
+        let near = finder.free_place_near(blocks, walker, start.feet)
+        if near is .Some(free) { pos = free }
+    }
+    let ground = finder.ground_for(blocks, walker, pos)
+    finder.accept(pos, ground, walker.costs.of(ground))
+}
+
+priv fn Finder.free_place_near<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    feet: world.Vec3,
+) -> Option<world.BlockPos> {
+    let aside = std.f64.max(walker.width / 2.0, 0.55)
+    let low = world.Vec3 { x: feet.x - aside, y: feet.y - std.f64.max(1.1 - walker.height, 0.0), z: feet.z - aside }.block()
+    let high = world.Vec3 { x: feet.x + aside, y: feet.y + std.f64.max(walker.height, 1.1), z: feet.z + aside }.block()
+    for y in low.y..high.y + 1 {
+        for x in low.x..high.x + 1 {
+            for z in low.z..high.z + 1 {
+                let pos = world.BlockPos { x, y, z }
+                if finder.can_fly_at(blocks, walker, pos) { return .Some(pos) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Finder.can_fly_at<B: physics.Blocks>(mut finder: Finder, blocks: B, walker: Walker, pos: world.BlockPos) -> bool {
+    walker.costs.of(finder.ground_for(blocks, walker, pos)) >= 0.0
+}
+
+/// The places that one move through the air leads to. Nobody flies through a corner: going aslant takes
+/// room in all blocks that it touches.
+priv fn Finder.airways<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    here: world.BlockPos,
+) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for i in 0..AIRWAYS.len {
+        let (x, y, z) = AIRWAYS[i]
+        let to = world.BlockPos { x: here.x + x, y: here.y + y, z: here.z + z }
+        let ground = finder.ground_for(blocks, walker, to)
+        let cost = walker.costs.of(ground)
+        if cost < 0.0 { continue }
+        let node = finder.accept(to, ground, cost)
+        // As in vanilla, places right above the ground cost more each time that the search comes by, so
+        // that fliers rise from it.
+        if ground == .Walkable { finder.nodes[node.to_u64()].cost += 1.0 }
+        if !finder.nodes[node.to_u64()].is_closed && finder.has_room_aslant(blocks, walker, here, AIRWAYS[i]) {
+            found.push(node)
+        }
+    }
+    found
+}
+
+/// Whether a flier fits into all blocks between two that touch at an edge or a corner.
+priv fn Finder.has_room_aslant<B: physics.Blocks>(
+    mut finder: Finder,
+    blocks: B,
+    walker: Walker,
+    here: world.BlockPos,
+    way: (i32, i32, i32),
+) -> bool {
+    let (x, y, z) = way
+    for part in 1..7u32 {
+        let (dx, dy, dz) = (if part & 1 != 0 { x } else { 0 }, if part & 2 != 0 { y } else { 0 }, if part & 4 != 0 { z } else { 0 })
+        if (dx, dy, dz) == way || (dx, dy, dz) == (0, 0, 0) { continue }
+        if !finder.can_fly_at(blocks, walker, world.BlockPos { x: here.x + dx, y: here.y + dy, z: here.z + dz }) { return false }
+    }
+    true
+}
+
+/// What flying through the block at `pos` is like, with regard to the blocks below and around it.
+priv fn Finder.hovering<B: physics.Blocks>(finder: Finder, blocks: B, pos: world.BlockPos) -> Ground {
+    let ground = finder.block_ground(blocks, pos)
+    if ground != .Open { return ground }
+    if pos.y <= world.OVERWORLD_HEIGHT.min_y() { return finder.beside(blocks, pos, .Open) }
+    let below = world.BlockPos { y: pos.y - 1, ..pos }
+    match finder.block_ground(blocks, below) {
+        .Fire | .Lava => .Fire,
+        .Damaging => .Damaging,
+        .AvoidInAir => .AvoidInAir,
+        .Fence => if below == finder.origin { finder.beside(blocks, pos, .Open) } else { .Fence },
+        .Walkable | .Open | .Water => finder.beside(blocks, pos, .Open),
+        _ => finder.beside(blocks, pos, .Walkable),
+    }
 }
 
 /// Mobs do not walk into chunks that are not there.

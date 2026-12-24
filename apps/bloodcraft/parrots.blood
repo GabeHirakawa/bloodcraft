@@ -1,0 +1,201 @@
+/// Parrots: their food, what they imitate, and how they sit on shoulders.
+namespace bloodcraft
+
+/// How many colors parrots come in.
+pub const PARROT_LOOKS: u64 = 5
+/// One seed in so many tames a parrot.
+priv const TAMED_IN: u64 = 10
+/// Ticks for which a cookie would poison one that survives it.
+priv const COOKIE_POISON: i32 = 900
+/// One tick in so many, a parrot thinks of imitating someone.
+priv const IMITATES_IN: u64 = 400
+priv const IMITATION_RANGE: f64 = 20.0
+priv const IMITATION_VOLUME: f32 = 0.7
+/// One call in so many is an imitation of some monster that need not be there.
+priv const FEIGNS_IN: u64 = 1000
+/// Ticks that a parrot must have been around before it sits on a shoulder.
+priv const SETTLES_AFTER: u32 = 100
+/// Ticks that it stays there at least.
+priv const PERCHES_FOR: u64 = 20
+/// One tick in so many, a parrot on a shoulder makes a sound.
+priv const CHATTERS_IN: u64 = 200
+/// The longest fall that parrots on shoulders put up with.
+priv const SHAKY_FALL: f64 = 0.5
+/// Where they come off, above the feet.
+priv const SHOULDER_HEIGHT: f64 = 0.7
+
+/// What a player's save calls their shoulders.
+priv const SHOULDERS: [str; 2] = ["ShoulderEntityLeft", "ShoulderEntityRight"]
+
+/// A click on a parrot. Answers whether it did something. Clients swing by themselves here.
+pub fn Game.use_on_parrot(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let item: gamedata.Item = match game.players[who].item_in(hand) {
+        .Some(stack) => stack.item,
+        .None => gamedata.item.AIR,
+    }
+    if game.entities.mobs[me.slot].pet.owner is .None && gamedata.item_tag.PARROT_FOOD.contains(item.id) {
+        game.take_held(who, hand)
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_PARROT_EAT))
+        let is_won = game.entities.random.below(TAMED_IN) == 0
+        if is_won { game.entities.mobs[me.slot].belong_to(gamedata.entity.PARROT, .Some(game.players[who].profile.id)) }
+        let id = game.entities.list[me.at].id
+        let packets = game.packets()
+        packets.entity_event(id, if is_won { .Tamed } else { .NotTamed })
+        game.send_to_watchers(id, packets)
+        if is_won { game.note_taming(who, id) }
+        return true
+    }
+    if gamedata.item_tag.PARROT_POISONOUS_FOOD.contains(item.id) {
+        game.take_held(who, hand)
+        let _ = game.add_effect(.Mob(me), items.Effect { id: gamedata.effect.POISON, amplifier: 0, ticks: COOKIE_POISON })
+        let _ = game.hurt_mob(me, Damage {
+            kind: gamedata.damage.PLAYER_ATTACK
+            amount: std.f32.MAX
+            cause: .Some(game.players[who].entity)
+            from_: .Some(game.players[who].position)
+        })
+        return true
+    }
+    if !game.entities.list[me.at].body.on_ground || !game.belongs_to(me, who) { return false }
+    game.entities.mobs[me.slot].pet.stays = !game.entities.mobs[me.slot].pet.stays
+    true
+}
+
+pub fn Game.tick_parrot(mut game: Game, me: Me) {
+    if game.entities.random.below(IMITATES_IN) != 0 { return }
+    let body = game.entities.list[me.at].body
+    let _ = game.imitate_near(body.bounds(), body.position, .Neutral)
+}
+
+/// Every other time, sounds like some mob that is near `box`. Answers whether it did.
+priv fn Game.imitate_near(mut game: Game, box: gamedata.Box, at: world.Vec3, source: protocol.SoundSource) -> bool {
+    if game.entities.random.below(2) != 0 { return false }
+    let far = IMITATION_RANGE
+    let known: Vec<u16> = []
+    for other in game.entities.touching(physics.inflated(box, world.Vec3 { x: far, y: far, z: far })) {
+        if game.mob_at(other) is .None { continue }
+        if imitation_of(game.entities.list[other].kind) is .Some(sound) { known.push(sound) }
+    }
+    if known.is_empty() { return false }
+    let sound = known[game.entities.random.below(known.len())]
+    let pitch = game.entities.chirp()
+    game.play_sound(protocol.Sound { sound, source, at, volume: IMITATION_VOLUME, pitch })
+    true
+}
+
+priv fn imitation_of(kind: gamedata.EntityType) -> Option<u16> { sound_of("parrot", "imitate.${voice_of(kind)}") }
+
+/// What a parrot says when it calls. Now and then that is a monster, unless the game is peaceful.
+pub fn Game.parrot_sound(mut game: Game) -> u16 {
+    if game.difficulty is .Peaceful || game.entities.random.below(FEIGNS_IN) != 0 { return gamedata.sound.ENTITY_PARROT_AMBIENT }
+    let all: Vec<u16> = []
+    for id in 0..gamedata.registry.ENTITY_TYPE.len() {
+        if imitation_of(gamedata.EntityType { id }) is .Some(sound) { all.push(sound) }
+    }
+    all[game.entities.random.below(all.len())]
+}
+
+/// A pitch near 1.
+priv fn Entities.chirp(mut entities: Entities) -> f32 { 1.0 + (entities.random.unit_f32() - entities.random.unit_f32()) * 0.2 }
+
+/// Whether a parrot would sit on its owner's shoulder now.
+pub fn Game.wants_shoulder(game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].pet.stays || game.entities.list[me.at].ticks <= SETTLES_AFTER { return false }
+    let .Some(who) = game.owner_around(me) else { return false }
+    !(game.players[who].mode is .Spectator) && !game.players[who].flying && !game.is_wading(who)
+}
+
+/// Whether a player is in water, even if only with their feet, or in powder snow.
+priv fn Game.is_wading(game: Game, who: u64) -> bool {
+    let box = game.players[who].bounds()
+    let body = physics.Body.at(game.players[who].position, box.max.x - box.min.x, box.max.y - box.min.y)
+    if body.depth(game.chunks, EYE_HEIGHT).water > 0.0 { return true }
+    let low = box.min.block()
+    let high = box.max.block()
+    for y in low.y..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let state = game.chunks.block(world.BlockPos { x, y, z }) ?? world.AIR
+                if gamedata.block_of(state) == gamedata.block.POWDER_SNOW { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Has a parrot that touches its owner sit on a free shoulder of theirs. From then on it is a part of
+/// the player, and no longer in the world.
+pub fn Game.land_on_shoulder(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].pet.sits { return }
+    let .Some(who) = game.owner_around(me) else { return }
+    if !physics.overlaps(game.entities.list[me.at].body.bounds(), game.players[who].bounds()) { return }
+    if game.players[who].vehicle is .Some(_) || !game.players[who].on_ground || game.is_wading(who) { return }
+    if game.players[who].vitals.life.is_dead() { return }
+    let free = SHOULDERS.find_index({ side => game.players[who].on_shoulder(side) is .None }) ?? return
+    game.players[who].rest.insert(SHOULDERS[free].clone(), .Compound(game.entities.saved(me.at)))
+    game.players[who].vitals.perched_at = .Some(game.age)
+    game.entities.list[me.at].gone = true
+}
+
+priv fn Player.on_shoulder(player: Player, side: str) -> Option<view nbt.Compound> from { player } {
+    let saved = player.rest.get_compound_view(side)?
+    if saved.is_empty() { .None } else { .Some(saved) }
+}
+
+/// The looks of the parrots on a player's shoulders, the left one first.
+pub fn Player.parrots(player: Player) -> (Option<u32>, Option<u32>) {
+    (player.parrot_on(SHOULDERS[0]), player.parrot_on(SHOULDERS[1]))
+}
+
+priv fn Player.parrot_on(player: Player, side: str) -> Option<u32> {
+    let saved = player.on_shoulder(side)?
+    if saved.get_str_view("id") != .Some(gamedata.entity.PARROT.name()) { return .None }
+    .Some((saved_number(saved, "Variant", 0.0, (PARROT_LOOKS - 1).to_f64()) ?? 0.0).to_u32())
+}
+
+/// How clients draw the shoulders of a player.
+pub fn shoulder_data(parrots: (Option<u32>, Option<u32>)) -> [protocol.EntityData; 2] {
+    [
+        protocol.EntityData { index: protocol.LEFT_SHOULDER, value: .OptionalInt(parrots.0) },
+        protocol.EntityData { index: protocol.RIGHT_SHOULDER, value: .OptionalInt(parrots.1) },
+    ]
+}
+
+/// A tick of carrying parrots, which chatter, and leave when it gets rough.
+pub fn Game.carry_parrots(mut game: Game, who: u64) {
+    let carries = false
+    for side in SHOULDERS {
+        if game.players[who].on_shoulder(side) is .None { continue }
+        carries = true
+        if game.entities.random.below(CHATTERS_IN) == 0 { game.chatter(who) }
+    }
+    if !carries { return }
+    let is_rough = game.players[who].vitals.life.fallen > SHAKY_FALL || game.players[who].flying
+        || game.players[who].posture.bed is .Some(_) || game.is_wading(who)
+    if is_rough { game.shake_off_parrots(who) }
+}
+
+priv fn Game.chatter(mut game: Game, who: u64) {
+    let at = game.players[who].position
+    if game.imitate_near(game.players[who].bounds(), at, .Players) { return }
+    let sound = game.parrot_sound()
+    let pitch = game.entities.chirp()
+    game.play_sound(protocol.Sound { sound, source: .Players, at, pitch })
+}
+
+/// Puts whoever sits on a player's shoulders back in the world, unless they only just sat down.
+pub fn Game.shake_off_parrots(mut game: Game, who: u64) {
+    if game.players[who].vitals.perched_at is .Some(at) && game.age <= at + PERCHES_FOR { return }
+    for side in SHOULDERS {
+        let .Some(.Compound(saved)) = game.players[who].rest.remove(side) else { continue }
+        if saved.is_empty() { continue }
+        let at = game.players[who].position
+        saved.insert("Pos", .List([.Double(at.x), .Double(at.y + SHOULDER_HEIGHT), .Double(at.z)]))
+        let .Some(id) = game.wake_entity(saved) else { continue }
+        let .Some(place) = game.entities.find(id) else { continue }
+        let .Some(me) = game.mob_at(place) else { continue }
+        if is_tamable(game.entities.list[place].kind) {
+            game.entities.mobs[me.slot].pet.owner = .Some(game.players[who].profile.id)
+        }
+    }
+}
