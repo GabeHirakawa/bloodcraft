@@ -524,6 +524,8 @@ are. `Me` holds both places for the length of a tick.
   says what fits whom.
 - `leads.blood` has leads (`Entity.leash`): who holds them, how they pull, and knots on fences. It works for
   boats too. An animal from a save finds its holder again after a while.
+- `cushions.blood` has cushions (`What.Cushion`): what they can lie on, who sits on them, what breaks them. Like
+  knots, they hang on a block, and `Game.dislodge` ends both when something pushes them.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
 - `breezes.blood`, `allays.blood` and `porters.blood` (copper golems that carry items) each have a mind of their
   own instead of goals of the usual engine: `Game.live_as_…` in the thinking of a mob, with the state in
