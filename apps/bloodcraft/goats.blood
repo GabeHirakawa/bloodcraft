@@ -1,0 +1,604 @@
+/// Goats: they ram whoever stands still for too long, lose their horns on hard blocks, and leap where they
+/// cannot walk.
+namespace bloodcraft
+
+/// What only goats keep.
+@derive(Copy)
+pub struct Goat {
+    pub look: GoatLook
+    /// Ticks until it rams somebody again, and until it leaps.
+    ram_wait: u32
+    leap_wait: u32
+    ram: Ram
+    /// Where it stood when it began to look for a place to leap to, and for how many ticks it still looks.
+    leaps_from: world.Vec3
+    leap_tries: u32
+    /// How it will leap, and for how long it has been about to.
+    leap: Option<world.Vec3>
+    crouched: u32
+    /// Ticks for which it has been flying.
+    flown: u32
+}
+
+/// The parts of a goat that clients see.
+@derive(Copy, Eq)
+pub struct GoatLook {
+    /// One of the few that scream instead of bleating.
+    pub screams: bool
+    pub left_horn: bool
+    pub right_horn: bool
+    /// It is in the air after a leap.
+    pub leaps: bool
+}
+
+/// How far it is with ramming somebody.
+@derive(Copy)
+priv enum Ram {
+    None
+    /// It goes to where it can take a run at its victim, and lowers its head there.
+    Aim { victim: u32, victim_at: world.BlockPos, start: world.BlockPos, ticks: u32, lowered: u32 }
+    /// It runs to `goal`, `back` being where it comes from. `is_there` once it got to that block.
+    Run { goal: world.BlockPos, back: world.Vec3, is_there: bool }
+}
+
+/// Seconds between two rams, and between two leaps.
+priv const RAM_PAUSE: (u64, u64) = (30, 300)
+priv const SCREAMER_RAM_PAUSE: (u64, u64) = (5, 15)
+priv const LEAP_PAUSE: (u64, u64) = (30, 60)
+priv const RUN_UP_LEAST: i32 = 4
+priv const RUN_UP_MOST: i32 = 7
+/// Ticks for which it lowers its head, and after which it gives up on a victim.
+priv const LOWERS_FOR: u32 = 20
+priv const GIVES_UP_AFTER: u32 = 160
+priv const AIMING_PACE: f64 = 1.25
+priv const RAMMING_PACE: f64 = 3.0
+/// Blocks that it leaps at most, to the side and up.
+priv const LEAPS_FAR: i32 = 5
+/// Ticks for which it looks for a place, prepares, and flies at most.
+priv const LEAP_TRIES: u32 = 20
+priv const CROUCHES_FOR: u32 = 40
+priv const FLIES_FOR: u32 = 100
+/// Places in a tick to which it looks for a way on foot, which takes long.
+priv const WAYS_PER_TICK: u32 = 6
+/// Times its strength to jump.
+priv const LEAP_STRENGTH: f64 = 3.5714288
+priv const SLIM: f64 = 0.7
+priv const SCREAMERS: f64 = 0.02
+priv const UNIHORNS: f32 = 0.1
+/// How much less a fall hurts it.
+priv const FALLS_WELL: f32 = 10.0
+
+pub fn Goat.new() -> Goat {
+    Goat {
+        look: GoatLook { screams: false, left_horn: true, right_horn: true, leaps: false }
+        ram_wait: 0
+        leap_wait: 0
+        ram: .None
+        leaps_from: physics.ZERO
+        leap_tries: 0
+        leap: .None
+        crouched: 0
+        flown: 0
+    }
+}
+
+pub fn is_goat(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.GOAT }
+
+pub fn GoatLook.data(look: GoatLook) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: protocol.POSE, value: .LeapsFar(look.leaps) },
+        protocol.EntityData { index: 18, value: .Bool(look.screams) },
+        protocol.EntityData { index: 19, value: .Bool(look.left_horn) },
+        protocol.EntityData { index: 20, value: .Bool(look.right_horn) },
+    ]
+}
+
+/// It makes itself small in the air.
+pub fn Goat.scale(goat: Goat) -> f64 { if goat.look.leaps { SLIM } else { 1.0 } }
+
+/// Goats get up from most falls.
+pub fn Goat.softens(goat: Goat, amount: f32) -> f32 { std.f32.max(amount - FALLS_WELL, 0.0) }
+
+pub fn Goat.add_fields(goat: Goat, mut out: nbt.Compound) {
+    out.insert("IsScreamingGoat", nbt.Tag.from_bool(goat.look.screams))
+    out.insert("HasLeftHorn", nbt.Tag.from_bool(goat.look.left_horn))
+    out.insert("HasRightHorn", nbt.Tag.from_bool(goat.look.right_horn))
+    let memories = nbt.Compound.new()
+    for (name, ticks) in [(RAM_MEMORY, goat.ram_wait), (LEAP_MEMORY, goat.leap_wait)] {
+        if ticks == 0 { continue }
+        let memory = nbt.Compound.new()
+        memory.insert("value", .Int(ticks.to_i32()))
+        memories.insert(name.clone(), .Compound(memory))
+    }
+    let brain = nbt.Compound.new()
+    brain.insert("memories", .Compound(memories))
+    out.insert("Brain", .Compound(brain))
+}
+
+priv const RAM_MEMORY: str = "minecraft:ram_cooldown_ticks"
+priv const LEAP_MEMORY: str = "minecraft:long_jump_cooling_down"
+
+pub fn Goat.from_nbt(saved: nbt.Compound) -> Goat {
+    let goat = Goat.new()
+    goat.look.screams = saved.get_bool("IsScreamingGoat") ?? false
+    goat.look.left_horn = saved.get_bool("HasLeftHorn") ?? true
+    goat.look.right_horn = saved.get_bool("HasRightHorn") ?? true
+    goat.ram_wait = remembered(saved, RAM_MEMORY)
+    goat.leap_wait = remembered(saved, LEAP_MEMORY)
+    goat
+}
+
+priv fn remembered(saved: nbt.Compound, name: str) -> u32 {
+    let .Some(brain) = saved.get_compound_view("Brain") else { return 0 }
+    let .Some(memories) = brain.get_compound_view("memories") else { return 0 }
+    let .Some(memory) = memories.get_compound_view(name) else { return 0 }
+    (saved_number(memory, "value", 0.0, 2147483647.0) ?? 0.0).to_u32()
+}
+
+/// Settles what is left to chance when a goat comes into the world.
+pub fn Game.dress_goat(mut game: Game, me: Me) {
+    let ram_wait = game.some_seconds(RAM_PAUSE.0, RAM_PAUSE.1)
+    let leap_wait = game.some_seconds(LEAP_PAUSE.0, LEAP_PAUSE.1)
+    game.entities.mobs[me.slot].goat.ram_wait = ram_wait
+    game.entities.mobs[me.slot].goat.leap_wait = leap_wait
+    game.entities.mobs[me.slot].goat.look.screams = game.entities.random.unit() < SCREAMERS
+    if !game.is_grown(me) || game.entities.random.unit_f32() >= UNIHORNS { return }
+    if game.entities.random.below(2) == 0 {
+        game.entities.mobs[me.slot].goat.look.left_horn = false
+    } else {
+        game.entities.mobs[me.slot].goat.look.right_horn = false
+    }
+}
+
+/// A kid takes after one of its parents.
+pub fn Game.raise_goat(mut game: Game, child: Me, me: Me, partner: Me) {
+    let parent = if game.entities.random.below(2) == 0 { me } else { partner }
+    let screams = game.entities.mobs[parent.slot].goat.look.screams || game.entities.random.unit() < SCREAMERS
+    game.entities.mobs[child.slot].goat.look = GoatLook { screams, ..Goat.new().look }
+}
+
+/// The sound of a goat for `what`, which may be a scream.
+pub fn Game.bleat(game: Game, me: Me, what: str) -> Option<u16> {
+    sound_of(if game.entities.mobs[me.slot].goat.look.screams { "goat.screaming" } else { "goat" }, what)
+}
+
+/// The passing of time, and the end of a leap.
+pub fn Game.tick_goat(mut game: Game, me: Me) {
+    let goat = game.entities.mobs[me.slot].goat
+    game.entities.mobs[me.slot].goat.ram_wait = std.u32.saturating_sub(goat.ram_wait, 1)
+    game.entities.mobs[me.slot].goat.leap_wait = std.u32.saturating_sub(goat.leap_wait, 1)
+    if !goat.look.leaps { return }
+    game.entities.mobs[me.slot].goat.flown = goat.flown + 1
+    let has_landed = game.entities.list[me.at].body.on_ground
+    if !has_landed && goat.flown < FLIES_FOR { return }
+    if has_landed {
+        let velocity = game.entities.list[me.at].body.velocity
+        game.entities.list[me.at].body.velocity = world.Vec3 { x: velocity.x * 0.1, y: velocity.y, z: velocity.z * 0.1 }
+        let at = game.entities.list[me.at].body.position
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_GOAT_STEP, source: .Neutral, at, volume: 2.0 })
+    }
+    game.entities.mobs[me.slot].goat.look.leaps = false
+    game.entities.mobs[me.slot].goat.leap_wait = game.some_seconds(LEAP_PAUSE.0, LEAP_PAUSE.1)
+    game.fit_body(me)
+}
+
+/// Whether nothing better keeps it from ramming and leaping.
+priv fn Game.is_bored(mut game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].mind.partner is .None && !game.smells_food(me)
+}
+
+/// Whether it finds somebody to ram, and a place to take a run from.
+pub fn Game.wants_to_ram(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].goat.ram_wait > 0 || !game.is_bored(me) { return false }
+    // In the air it finds no way anywhere. Vanilla gives up then, but its goats first look around some ticks
+    // after they came into the world, when they stand.
+    if !game.entities.list[me.at].body.on_ground { return false }
+    if game.victim_near(me) is .Some(victim) && game.aim_at(me, victim, 0) { return true }
+    game.give_up_ram(me)
+    false
+}
+
+pub fn Game.goes_on_ramming(mut game: Game, me: Me) -> bool {
+    match game.entities.mobs[me.slot].goat.ram {
+        .None => false,
+        .Aim { victim, ticks, .. } => ticks < GIVES_UP_AFTER && game.being(victim) is .Some(_) && game.is_bored(me),
+        .Run { .. } => game.is_bored(me),
+    }
+}
+
+pub fn Game.stop_ramming(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].legs.rest()
+    // Something came between.
+    if !(game.entities.mobs[me.slot].goat.ram is .None) { game.give_up_ram(me) }
+}
+
+priv fn Game.give_up_ram(mut game: Game, me: Me) {
+    game.tell_goat(me, .RaisesHead)
+    game.entities.mobs[me.slot].goat.ram = .None
+    let (least, _) = game.ram_pause(me)
+    game.entities.mobs[me.slot].goat.ram_wait = least.to_u32() * 20
+}
+
+priv fn Game.finish_ram(mut game: Game, me: Me) {
+    game.tell_goat(me, .RaisesHead)
+    game.entities.mobs[me.slot].goat.ram = .None
+    let (least, most) = game.ram_pause(me)
+    game.entities.mobs[me.slot].goat.ram_wait = game.some_seconds(least, most)
+}
+
+priv fn Game.ram_pause(game: Game, me: Me) -> (u64, u64) {
+    if game.entities.mobs[me.slot].goat.look.screams { SCREAMER_RAM_PAUSE } else { RAM_PAUSE }
+}
+
+priv fn Game.tell_goat(mut game: Game, me: Me, event: protocol.EntityEvent) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, event)
+    game.send_to_watchers(id, packets)
+}
+
+/// Goats ram whatever lives, apart from each other.
+priv fn Game.may_ram(game: Game, id: u32) -> bool {
+    if !game.is_fair_game(id) { return false }
+    if game.entities.find(id) is .Some(at) {
+        let kind = game.entities.list[at].kind
+        if is_goat(kind) || kind == gamedata.entity.ARMOR_STAND && !game.rules.on(.MobGriefing) { return false }
+        if game.entities.list[at].rest.get_bool("Invulnerable") ?? false { return false }
+    }
+    game.being(id) is .Some(being) && game.border.holds(being.position.block())
+}
+
+/// The ids of all who live in a part of the world.
+priv fn Game.living_in(game: Game, box: gamedata.Box) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for player in game.players { if player.is_present() && physics.overlaps(box, player.bounds()) { found.push(player.entity) } }
+    for at in game.entities.touching(box) { if game.entities.list[at].what is .Mob(_) | .Stand(_) { found.push(game.entities.list[at].id) } }
+    found
+}
+
+/// The nearest whom it sees and may ram.
+priv fn Game.victim_near(game: Game, me: Me) -> Option<u32> {
+    let sight = game.traits(me).sight
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for other in game.living_in(physics.inflated(body.bounds(), world.Vec3 { x: sight, y: sight, z: sight })) {
+        if other == id || !game.may_ram(other) { continue }
+        let .Some(being) = game.being(other) else { continue }
+        let gap = physics.distance_squared(being.position, body.position)
+        if gap >= nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(other)
+    }
+    found
+}
+
+/// Looks for a place to take a run at a victim from: straight ahead of it on level ground. Answers whether
+/// there is one, after `ticks` of trying.
+priv fn Game.aim_at(mut game: Game, me: Me, victim: u32, ticks: u32) -> bool {
+    game.entities.mobs[me.slot].goat.ram = .None
+    let .Some(being) = game.being(victim) else { return false }
+    let victim_at = being.position.block()
+    if !game.is_level(victim_at) { return false }
+    let feet = game.entities.list[me.at].body.position.block()
+    let starts: Vec<(i32, world.BlockPos)> = []
+    for face in [world.Face.North, .East, .South, .West] {
+        let pos = victim_at
+        let far: i32 = 0
+        while far < RUN_UP_MOST && game.is_level(pos.neighbor(face)) {
+            pos = pos.neighbor(face)
+            far += 1
+        }
+        if far < RUN_UP_LEAST { continue }
+        let (x, y, z) = (pos.x - feet.x, pos.y - feet.y, pos.z - feet.z)
+        starts.push((x * x + y * y + z * z, pos))
+    }
+    starts.sort_by_key { each => each.0 }
+    for (_, start) in starts {
+        if start != feet && !game.finds_way(me, start, AIMING_PACE) { continue }
+        game.entities.mobs[me.slot].goat.ram = .Aim { victim, victim_at, start, ticks, lowered: 0 }
+        return true
+    }
+    false
+}
+
+/// Whether a goat can stand there safely.
+priv fn Game.is_level(game: Game, pos: world.BlockPos) -> bool {
+    let under = game.chunks.block(below_block(pos)) ?? world.AIR
+    gamedata.facts(under).has(.FullCube) && pathing.Costs.usual().of(game.entities.finder.ground_at(game.chunks, pos)) == 0.0
+}
+
+priv fn below_block(pos: world.BlockPos) -> world.BlockPos { world.BlockPos { y: pos.y - 1, ..pos } }
+
+/// Sets out for a place. Answers whether it can walk all the way.
+priv fn Game.finds_way(mut game: Game, me: Me, to: world.BlockPos, pace: f64) -> bool {
+    let _ = game.go_to(me, to, 0, pace)
+    let gets_there = game.entities.mobs[me.slot].legs.reaches()
+    if !gets_there { game.entities.mobs[me.slot].legs.rest() }
+    gets_there
+}
+
+/// A tick of ramming.
+pub fn Game.ram(mut game: Game, me: Me) {
+    match game.entities.mobs[me.slot].goat.ram {
+        .None => (),
+        .Run { goal, back, is_there } => game.run_down(me, goal, back, is_there),
+        .Aim { victim, victim_at, start, ticks, lowered } => {
+            let .Some(being) = game.being(victim) else { return }
+            game.entities.mobs[me.slot].legs.look_at(being.eyes, FIGHT_TURN)
+            if being.position.block() != victim_at {
+                game.tell_goat(me, .RaisesHead)
+                game.entities.mobs[me.slot].legs.rest()
+                if !game.aim_at(me, victim, ticks + 1) { game.give_up_ram(me) }
+                return
+            }
+            let feet = game.entities.list[me.at].body.position.block()
+            if feet != start {
+                let _ = game.go_to(me, start, 0, AIMING_PACE)
+                game.entities.mobs[me.slot].goat.ram = .Aim { victim, victim_at, start, ticks: ticks + 1, lowered }
+                return
+            }
+            // It stops at the edge of the block, and does not go on to the middle.
+            game.entities.mobs[me.slot].legs.rest()
+            if lowered == 0 { game.tell_goat(me, .LowersHead) }
+            if lowered < LOWERS_FOR {
+                game.entities.mobs[me.slot].goat.ram = .Aim { victim, victim_at, start, ticks: ticks + 1, lowered: lowered + 1 }
+                return
+            }
+            game.mob_sound(me, game.bleat(me, "prepare_ram"))
+            // Vanilla measures from the corner of the goat's block to the far edge of the victim's.
+            let far = middle_of(victim_at)
+            let edge = world.Vec3 {
+                x: far.x + 0.5 * std.num.clamp(victim_at.x - feet.x, -1, 1).to_f64()
+                y: 0.0
+                z: far.z + 0.5 * std.num.clamp(victim_at.z - feet.z, -1, 1).to_f64()
+            }
+            let back = physics.normalize(world.Vec3 { x: feet.x.to_f64() - edge.x, y: 0.0, z: feet.z.to_f64() - edge.z })
+            // So it runs one block farther to the east and south.
+            let goal = world.Vec3 { y: victim_at.y.to_f64(), ..edge }.block()
+            game.entities.mobs[me.slot].goat.ram = .Run { goal, back, is_there: false }
+            let _ = game.go_to(me, goal, 0, RAMMING_PACE)
+        }
+    }
+}
+
+/// Runs until it hits somebody or something, or gets where its victim was.
+priv fn Game.run_down(mut game: Game, me: Me, goal: world.BlockPos, back: world.Vec3, is_there: bool) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    for other in game.living_in(body.bounds()) {
+        if other == id || !game.may_ram(other) { continue }
+        if !(game.being(other) is .Some(being) && game.sees_being(me, being)) { continue }
+        game.butt(me, other, back)
+        game.finish_ram(me)
+        game.goat_sound(me, game.bleat(me, "ram_impact"))
+        return
+    }
+    if game.hits_hard_block(body) {
+        game.goat_sound(me, game.bleat(me, "ram_impact"))
+        if game.drop_horn(me) { game.goat_sound(me, .Some(gamedata.sound.ENTITY_GOAT_HORN_BREAK)) }
+        game.finish_ram(me)
+    } else if is_there || game.entities.mobs[me.slot].legs.has_arrived() {
+        game.entities.mobs[me.slot].legs.rest()
+        game.finish_ram(me)
+    } else if body.position.block() == goal {
+        // Vanilla notices only in the next tick, in which it may still hit something.
+        game.entities.mobs[me.slot].goat.ram = .Run { goal, back, is_there: true }
+    }
+}
+
+priv fn Game.goat_sound(mut game: Game, me: Me, sound: Option<u16>) {
+    let .Some(sound) = sound else { return }
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[me.at].body.position })
+}
+
+/// Hits somebody with the head, which hurts little but throws them far.
+priv fn Game.butt(mut game: Game, me: Me, victim: u32, back: world.Vec3) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let is_grown = game.is_grown(me)
+    let strength = game.mob_attribute(me, gamedata.attribute.ATTACK_DAMAGE, if is_grown { game.traits(me).damage } else { 1.0 })
+    let hit = Damage {
+        kind: gamedata.damage.MOB_ATTACK_NO_AGGRO, amount: strength.to_f32(), cause: .Some(id), from_: .Some(body.position)
+    }
+    if game.hurt(victim, hit) { game.after_blow(victim, hit) }
+    // Vanilla asks the shield a second time.
+    let is_held = game.find_player(victim) is .Some(who)
+        && game.block_blow(who, Damage { kind: gamedata.damage.MOB_ATTACK, ..hit }, hit.amount)
+    let effects = game.entities.mobs[me.slot].effects
+    let haste = effects.level(gamedata.effect.SPEED).to_f64() - effects.level(gamedata.effect.SLOWNESS).to_f64()
+    let speed = game.walking_speed(me) * RAMMING_PACE
+    let power = std.f64.clamp(speed * 1.65, 0.2, 3.0) + 0.25 * haste
+    game.knock(victim, power * (if is_held { 0.5 } else { 1.0 }) * (if is_grown { 2.5 } else { 1.0 }), back)
+}
+
+/// Whether a block that breaks horns is right in front of it, at its feet or its head.
+priv fn Game.hits_hard_block(game: Game, body: physics.Body) -> bool {
+    let way = physics.normalize(world.Vec3 { y: 0.0, ..body.velocity })
+    let pos = physics.add(body.position, way).block()
+    for at in [pos, world.BlockPos { y: pos.y + 1, ..pos }] {
+        if gamedata.block_tag.SNAPS_GOAT_HORN.contains(gamedata.block_of(game.chunks.block(at) ?? world.AIR).id) { return true }
+    }
+    false
+}
+
+/// Breaks off a horn, if a grown goat has one left.
+priv fn Game.drop_horn(mut game: Game, me: Me) -> bool {
+    let GoatLook { left_horn, right_horn, .. } = game.entities.mobs[me.slot].goat.look
+    if !game.is_grown(me) || !left_horn && !right_horn { return false }
+    let is_left = if left_horn && right_horn { game.entities.random.below(2) == 0 } else { left_horn }
+    if is_left {
+        game.entities.mobs[me.slot].goat.look.left_horn = false
+    } else {
+        game.entities.mobs[me.slot].goat.look.right_horn = false
+    }
+    let Entity { uuid, body, .. } = game.entities.list[me.at]
+    let horn = items.ItemStack.new(gamedata.item.GOAT_HORN)
+    horn.components.set(.Instrument(instrument_of(uuid, game.entities.mobs[me.slot].goat.look.screams)))
+    let velocity = world.Vec3 {
+        x: game.entities.random.range_f64(-0.2, 0.2)
+        y: game.entities.random.range_f64(0.3, 0.7)
+        z: game.entities.random.range_f64(-0.2, 0.2)
+    }
+    let _ = game.drop_item(body.position, velocity, horn, 0)
+    true
+}
+
+/// Which of the horns a goat has. Vanilla draws it from the goat's id, so both of its horns sound the same.
+priv fn instrument_of(uuid: std.Uuid, screams: bool) -> u16 {
+    let names = if screams { ["admire", "call", "yearn", "dream"] } else { ["ponder", "sing", "seek", "feel"] }
+    let mixed = uuid.hi ^ uuid.lo
+    let hash = ((mixed >> 32) ^ (mixed & 0xFFFF_FFFF)).to_u32().cast_signed().to_i64()
+    let dice = items.JavaDice.new(hash)
+    gamedata.registry.INSTRUMENT.id_of("minecraft:${names[dice.below(4)]}_goat_horn") ?? 0
+}
+
+/// Whether it starts to look for a place to leap to.
+pub fn Game.wants_to_leap(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    if game.entities.mobs[me.slot].goat.leap_wait > 0 || game.entities.mobs[me.slot].goat.look.leaps { return false }
+    if !game.entities.mobs[me.slot].legs.has_arrived() || !game.is_bored(me) { return false }
+    let body = game.entities.list[me.at].body
+    let is_stuck = gamedata.block_of(game.chunks.block(body.position.block()) ?? world.AIR) == gamedata.block.HONEY_BLOCK
+    if !body.on_ground || depth.water > 0.0 || depth.lava > 0.0 || is_stuck {
+        game.put_leap_off(me)
+        return false
+    }
+    game.entities.mobs[me.slot].goat.leaps_from = body.position
+    game.entities.mobs[me.slot].goat.leap_tries = LEAP_TRIES
+    game.entities.mobs[me.slot].goat.leap = .None
+    true
+}
+
+priv fn Game.put_leap_off(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].goat.leap_wait = game.some_seconds(LEAP_PAUSE.0, LEAP_PAUSE.1) / 2
+}
+
+pub fn Game.goes_on_to_leap(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let Goat { leaps_from, leap_tries, look, .. } = game.entities.mobs[me.slot].goat
+    if look.leaps { return false }
+    leap_tries > 0 && depth.water == 0.0 && game.entities.list[me.at].body.position == leaps_from && game.is_bored(me)
+}
+
+pub fn Game.stop_leaping(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].goat.look.leaps { game.put_leap_off(me) }
+}
+
+/// A tick of looking for a place to leap to, or of preparing for it.
+pub fn Game.prepare_leap(mut game: Game, me: Me) {
+    let Goat { leap, crouched, .. } = game.entities.mobs[me.slot].goat
+    let .Some(push) = leap else {
+        game.entities.mobs[me.slot].goat.leap_tries = std.u32.saturating_sub(game.entities.mobs[me.slot].goat.leap_tries, 1)
+        game.find_leap(me)
+        return
+    }
+    game.entities.mobs[me.slot].goat.crouched = crouched + 1
+    if crouched < CROUCHES_FOR { return }
+    let boost = game.entities.mobs[me.slot].effects.level(gamedata.effect.JUMP_BOOST).to_f64() * 0.1
+    let speed = physics.length_squared(push).sqrt()
+    game.entities.list[me.at].body.velocity = physics.scale(push, (speed + boost) / speed)
+    game.entities.list[me.at].needs_sync = true
+    game.entities.mobs[me.slot].goat.look.leaps = true
+    game.entities.mobs[me.slot].goat.flown = 0
+    game.fit_body(me)
+    game.goat_sound(me, game.bleat(me, "long_jump"))
+}
+
+/// Picks a place around that it can leap to but not walk to, rather far than near.
+priv fn Game.find_leap(mut game: Game, me: Me) {
+    let feet = game.entities.list[me.at].body.position.block()
+    let places: Vec<(world.BlockPos, u64)> = []
+    let total: u64 = 0
+    for dx in -LEAPS_FAR..LEAPS_FAR + 1 {
+        for dz in -LEAPS_FAR..LEAPS_FAR + 1 {
+            if dx == 0 && dz == 0 { continue }
+            for dy in -LEAPS_FAR..LEAPS_FAR + 1 {
+                let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+                if !game.is_level(pos) { continue }
+                let weight = (dx * dx + dy * dy + dz * dz).to_u64()
+                places.push((pos, weight))
+                total += weight
+            }
+        }
+    }
+    for _ in 0..WAYS_PER_TICK {
+        if total == 0 { return }
+        let drawn = game.entities.random.below(total)
+        let at: u64 = 0
+        while drawn >= places[at].1 {
+            drawn -= places[at].1
+            at += 1
+        }
+        let (pos, weight) = places.swap_remove(at) ?? { return }
+        total -= weight
+        let .Some(push) = game.leap_to(me, pos) else { continue }
+        if game.finds_way(me, pos, 1.0) {
+            game.entities.mobs[me.slot].legs.rest()
+            continue
+        }
+        game.entities.mobs[me.slot].goat.leap = .Some(push)
+        game.entities.mobs[me.slot].goat.crouched = 0
+        // It turns there while it gets ready.
+        let place = middle_of(pos)
+        game.entities.mobs[me.slot].legs.look_at(place, FIGHT_TURN)
+        return
+    }
+}
+
+/// How it has to jump off to land on a place, as steeply as it likes, or `.None` if it is too weak for that
+/// or something is in the way.
+priv fn Game.leap_to(mut game: Game, me: Me, pos: world.BlockPos) -> Option<world.Vec3> {
+    let body = game.entities.list[me.at].body
+    let traits = game.traits(me)
+    let strongest = game.mob_attribute(me, gamedata.attribute.JUMP_STRENGTH, traits.jump) * LEAP_STRENGTH
+    let gravity = game.entities.list[me.at].weight(traits.gravity)
+    let place = middle_of(pos)
+    let to = physics.subtract(world.Vec3 { y: pos.y.to_f64() + 0.5, ..place }, body.position)
+    let angles: [f64; 4] = [65.0, 70.0, 75.0, 80.0]
+    for i in 0..4u64 {
+        let other = i + game.entities.random.below(4 - i)
+        let angle = angles[other]
+        angles[other] = angles[i]
+        if thrust_at(to, angle * std.f64.PI / 180.0, gravity, strongest) is .Some(speed) {
+            if game.is_arc_clear(body, to, angle * std.f64.PI / 180.0, speed, gravity) {
+                let way = physics.normalize(world.Vec3 { y: 0.0, ..to })
+                let flat = speed * (angle * std.f64.PI / 180.0).cos()
+                let up = speed * (angle * std.f64.PI / 180.0).sin()
+                return .Some(physics.scale(world.Vec3 { x: way.x * flat, y: up, z: way.z * flat }, 0.95))
+            }
+        }
+    }
+    .None
+}
+
+/// How fast something has to fly off at an angle to come down half a block short of `to`.
+priv fn thrust_at(to: world.Vec3, angle: f64, gravity: f64, strongest: f64) -> Option<f64> {
+    let far = (to.x * to.x + to.z * to.z).sqrt() - 0.5
+    let square = far * far * gravity / (far * (2.0 * angle).sin() - 2.0 * to.y * angle.cos() * angle.cos())
+    if square < 0.0 || square.is_nan() { return .None }
+    let speed = square.sqrt()
+    if speed > strongest { .None } else { .Some(speed) }
+}
+
+/// Whether nothing is in the way of a leap.
+priv fn Game.is_arc_clear(game: Game, body: physics.Body, to: world.Vec3, angle: f64, speed: f64, gravity: f64) -> bool {
+    let far = (to.x * to.x + to.z * to.z).sqrt() - 0.5
+    let way = physics.normalize(world.Vec3 { y: 0.0, ..to })
+    let steps = (far / (speed * angle.cos())).ceil().to_u32() * 2
+    let slim = physics.Body { width: body.width * SLIM, height: body.height * SLIM, ..body }
+    let least = std.f64.min(slim.width, slim.height)
+    let before: Option<world.Vec3> = .None
+    for step in 1..steps {
+        let gone = far * step.to_f64() / steps.to_f64()
+        let flat = speed * angle.cos()
+        let up = angle.tan() * gone - gone * gone * gravity / (2.0 * flat * flat)
+        let now = physics.add(body.position, world.Vec3 { x: way.x * gone, y: up, z: way.z * gone })
+        if before is .Some(last) {
+            let between = physics.subtract(now, last)
+            let checks = (physics.length_squared(between).sqrt() / least).ceil().to_u32()
+            for nth in 1..checks + 1 {
+                slim.position = physics.add(last, physics.scale(between, nth.to_f64() / checks.to_f64()))
+                if !physics.is_free(game.chunks, slim.bounds()) { return false }
+            }
+        }
+        before = .Some(now)
+    }
+    true
+}
