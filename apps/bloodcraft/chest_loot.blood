@@ -6,27 +6,52 @@ pub fn Game.unpack_loot(mut game: Game, pos: world.BlockPos, who: Option<u64> = 
     if game.roll_loot(pos, who) { game.slots_changed(pos) }
 }
 
-/// Like `unpack_loot`, but tells nobody. Returns whether the block had a loot table.
+/// Like `unpack_loot`, but tells nobody. Returns whether the block has new items. If there are maps among them that a
+/// worker has to find first, it keeps its loot table until then.
 pub fn Game.roll_loot(mut game: Game, pos: world.BlockPos, who: Option<u64>) -> bool {
     let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return false }
-    if !storage.rest.contains("LootTable") { return false }
-    let .Some(roll) = game.roll_chest(storage.rest.clone(), who) else { return false }
-    let Roll { stacks, random } = move roll
+    if !storage.rest.contains("LootTable") || game.is_digging(.Block(pos)) { return false }
+    let .Some(roll) = game.roll_chest(storage.rest.clone(), pos, who) else { return false }
+    if !roll.maps.is_empty() {
+        game.dig(.Block(pos), pos, roll)
+        return false
+    }
+    game.fill_block(pos, roll)
+    true
+}
+
+/// Whether the block at `pos` is loaded and still has a loot table.
+pub fn Game.has_loot_table(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.systems.containers.blocks.get_view(pos) is .Some(storage) && storage.rest.contains("LootTable")
+}
+
+/// Puts what the loot table gave into the block.
+pub fn Game.fill_block(mut game: Game, pos: world.BlockPos, move roll: Roll) {
+    let Roll { stacks, random, .. } = move roll
     let _ = game.chunks.systems.containers.blocks.modify(pos) { mut each =>
         forget_table(mut each.rest)
         fill_slots(mut each.slots, stacks, mut random)
     }
-    true
 }
 
 /// What a loot table gave, and the generator that goes on to spread it over the slots.
 pub struct Roll {
     pub stacks: Vec<items.ItemStack>
+    /// Those among them that still have to lead somewhere.
+    pub maps: Vec<UnfinishedMap>
     pub random: std.rand.Rng
 }
 
-/// Rolls the loot table that the save of a chest names, or answers `.None` if it names none.
-pub fn Game.roll_chest(mut game: Game, saved: nbt.Compound, who: Option<u64>) -> Option<Roll> {
+pub struct UnfinishedMap {
+    /// Its place in `Roll.stacks`.
+    pub stack: u64
+    pub target: loot.MapTarget
+    /// Whether the item only makes sense as a map.
+    pub is_needed: bool
+}
+
+/// Rolls the loot table that the save of a chest at `pos` names, or answers `.None` if it names none.
+pub fn Game.roll_chest(mut game: Game, saved: nbt.Compound, pos: world.BlockPos, who: Option<u64>) -> Option<Roll> {
     let name = saved.get_str_view("LootTable")?
     if who is .Some(opener) { game.note_loot(opener, name) }
     let found = loot.Table.from_name(name)
@@ -34,13 +59,24 @@ pub fn Game.roll_chest(mut game: Game, saved: nbt.Compound, who: Option<u64>) ->
     let seed = (saved.get_i64("LootTableSeed") ?? 0).to_u64()
     let random = std.rand.seeded(if seed == 0 { game.entities.random.next() } else { seed })
     let stacks: Vec<items.ItemStack> = []
+    let unfinished: Vec<UnfinishedMap> = []
     if found is .Some(table) {
         let opener: Option<loot.Entity> =
             if who is .Some(_) { .Some(loot.Entity { kind: gamedata.entity.PLAYER }) } else { .None }
-        let rolled = table.roll(loot.Event { this: opener }, mut random)
-        for drop in rolled.drops { stacks.push(finished(drop, .None, .None, mut random)) }
+        let rolled = table.roll(loot.Event { this: opener, biome: .Some(world.Biome { id: game.chunks.biome(pos) }) }, mut random)
+        for drop in rolled.drops {
+            for finish in drop.finishes {
+                let .Map(target) = finish else { continue }
+                let is_needed = drop.finishes.any({ each => each is .DiscardWithoutMap })
+                unfinished.push(UnfinishedMap { stack: stacks.len(), target: target.clone(), is_needed })
+            }
+            stacks.push(finished(drop, .None, .None, mut random))
+        }
     }
-    .Some(Roll { stacks, random })
+    let roll = Roll { stacks, maps: unfinished, random }
+    // Worlds without Mojang's files have no structures, so there is nothing to wait for.
+    if game.structures.is_empty() { game.write_maps(mut roll, MapsFound { ticket: 0, found: [], claimed: [] }) }
+    .Some(roll)
 }
 
 pub fn forget_table(mut saved: nbt.Compound) {
