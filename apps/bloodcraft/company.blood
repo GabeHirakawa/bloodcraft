@@ -1,0 +1,506 @@
+/// What villagers do together: they talk, share food, have children and call golems. And what they do for
+/// players, and when a bell rings.
+namespace bloodcraft
+
+/// Whom a villager is with.
+pub struct Company {
+    /// The villager that it talks to, and for how many more ticks.
+    partner: Option<u32>
+    partner_left: u32
+    /// Whom it has a child with, and when that comes.
+    mate: Option<u32>
+    birth_at: u64
+    /// When it last told someone what it knows.
+    gossiped_at: u64
+    /// Until when it counts on a golem that it saw.
+    trusts_golem_until: u64
+    /// Points of food in its stomach.
+    pub food: i32
+    showcase: Option<Showcase>
+    /// A hero of the village in sight, how many ticks until the next gift, and since when it has been about to give one.
+    hero: Option<u32>
+    gift_wait: u32
+    gift_since: Option<u64>
+    /// When it heard a bell, where it hides from what that means, and for how many ticks it has been there.
+    heard_bell: Option<u64>
+    hideout: Option<world.BlockPos>
+    hidden: u32
+}
+
+/// What a villager holds up for a player who holds the price of it.
+priv struct Showcase { to: u32, price: Option<gamedata.Item>, goods: Vec<items.ItemStack>, nth: u64, turn: u32, left: u32 }
+
+/// Two who are nearer than this, squared, can talk and hand each other things.
+priv const BESIDE_SQUARED: f64 = 5.0
+priv const TALKS_FOR: u32 = 60
+priv const GOSSIPS_AGAIN: u64 = 1200
+/// What it takes to have a child, and what a villager eats until it is full.
+priv const FULL_STOMACH: i32 = 12
+/// From here on, a villager has food to give away.
+priv const PLENTY: u32 = 24
+/// How long both rest after a child.
+priv const PARENTS_REST: u32 = 6000
+/// How many beds they try for a child.
+priv const TRIES_BEDS: u64 = 20
+/// How long a villager counts on a golem that it saw, and how long ago it may have slept to call one.
+priv const TRUSTS_GOLEM: u64 = 599
+priv const SLEPT_WITHIN: u64 = 24000
+priv const GOLEM_CALLERS: f64 = 10.0
+priv const GOLEM_TRIES: u32 = 10
+priv const GOLEM_SIDE: i32 = 8
+priv const GOLEM_UP: i32 = 6
+/// How near a customer has to be to be shown something, and how near to go on.
+priv const SHOWS_WITHIN: f64 = 4.0
+priv const SHOWS_WITHIN_SQUARED: f64 = 17.0
+priv const SHOWS_FOR: u32 = 900
+priv const WAITS_FOR_CUSTOMER: u32 = 40
+priv const NEXT_GOOD: u32 = 40
+priv const GIFT_WAIT: u32 = 600
+/// How far a bell sends villagers into hiding, how far they go for that, and how long they stay.
+priv const BELL_REACH: f64 = 32.0
+priv const HIDES_WITHIN: i32 = 32
+priv const HIDES_FOR: u64 = 300
+priv const HIDE_PACE: f64 = 0.625
+/// How fast villagers throw things to each other.
+priv const HAND_OVER: f64 = 0.3
+
+/// Floors that iron golems never appear on.
+priv const NO_GOLEM_FLOOR: [gamedata.Block; 14] = [
+    gamedata.block.COBWEB, gamedata.block.CACTUS, gamedata.block.GLASS_PANE, gamedata.block.CONDUIT, gamedata.block.ICE,
+    gamedata.block.TNT, gamedata.block.GLOWSTONE, gamedata.block.BEACON, gamedata.block.SEA_LANTERN,
+    gamedata.block.FROSTED_ICE, gamedata.block.TINTED_GLASS, gamedata.block.GLASS, gamedata.block.BRITTLE_ICE,
+    gamedata.block.AIR,
+]
+
+pub fn Company.new() -> Company {
+    Company {
+        partner: .None, partner_left: 0, mate: .None, birth_at: 0, gossiped_at: 0, trusts_golem_until: 0, food: 0
+        showcase: .None, hero: .None, gift_wait: GIFT_WAIT, gift_since: .None, heard_bell: .None, hideout: .None, hidden: 0
+    }
+}
+
+/// A living villager in sight, by its entity id.
+priv fn Game.fellow(game: Game, me: Me, id: u32) -> Option<Me> {
+    let other = game.mob_at(game.entities.find(id)?)?
+    if game.entities.list[other.at].kind != gamedata.entity.VILLAGER || game.entities.mobs[other.slot].life.is_dead() { return .None }
+    if game.sees_mob(me, other) { .Some(other) } else { .None }
+}
+
+/// Starts to talk to another villager.
+pub fn Game.talk_to(mut game: Game, me: Me, id: u32) {
+    game.entities.mobs[me.slot].company.partner = .Some(id)
+    if game.entities.mobs[me.slot].company.partner_left == 0 { game.entities.mobs[me.slot].company.partner_left = TALKS_FOR }
+}
+
+/// Forgets whom it was with, because something else matters now.
+pub fn Game.leave_company(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].company.partner = .None
+    game.entities.mobs[me.slot].company.partner_left = 0
+    game.entities.mobs[me.slot].company.mate = .None
+    game.entities.mobs[me.slot].company.gift_since = .None
+    game.put_goods_away(me)
+}
+
+priv fn Game.meet_halfway(mut game: Game, me: Me, other: Me) {
+    let (mine, theirs) = (game.entities.list[me.at].id, game.entities.list[other.at].id)
+    game.go_up_to(me, theirs, 0.5, 2)
+    game.go_up_to(other, mine, 0.5, 2)
+}
+
+/// Talks to its partner, and hands over what the other lacks.
+pub fn Game.mingle(mut game: Game, me: Me) {
+    let .Some(id) = game.entities.mobs[me.slot].company.partner else { return }
+    let left = game.entities.mobs[me.slot].company.partner_left
+    let found: Option<Me> = if left > 0 { game.fellow(me, id) } else { .None }
+    let .Some(other) = found else {
+        game.entities.mobs[me.slot].company.partner = .None
+        game.entities.mobs[me.slot].company.partner_left = 0
+        return
+    }
+    game.entities.mobs[me.slot].company.partner_left = left - 1
+    if !(game.gap(me, id) is .Some(gap) && gap <= BESIDE_SQUARED) { return }
+    game.meet_halfway(me, other)
+    game.swap_gossip(me, other)
+    let farms = is_farmer(game.entities.mobs[me.slot])
+    let is_hungry = game.entities.mobs[other.slot].food_in_pouch() < FULL_STOMACH.to_u32()
+    if game.entities.mobs[me.slot].food_in_pouch() >= PLENTY && (farms || is_hungry) {
+        game.share_with(me, other) { item => villager_food(item) > 0 }
+    }
+    if farms && game.entities.mobs[me.slot].count_in_pouch(gamedata.item.WHEAT) > 32 {
+        game.share_with(me, other) { item => item == gamedata.item.WHEAT }
+    }
+    if !farms && is_farmer(game.entities.mobs[other.slot]) {
+        game.share_with(me, other) { item => is_farm_good(item) }
+    }
+}
+
+/// Throws part of the first large stack that fits to someone else.
+priv fn Game.share_with(mut game: Game, me: Me, other: Me, fits: gamedata.Item -> bool) {
+    let given: Option<items.ItemStack> = .None
+    for held in mut game.entities.mobs[me.slot].pouch {
+        if !fits(held.item) { continue }
+        let count = if held.count > held.max_stack() / 2 {
+            held.count / 2
+        } else if held.count > 24 {
+            held.count - 24
+        } else {
+            continue
+        }
+        held.count -= count
+        given = .Some(items.ItemStack { count, ..held.clone() })
+        break
+    }
+    if move given is .Some(stack) { game.throw_to(me, game.entities.list[other.at].body.position, stack) }
+}
+
+priv fn Game.throw_to(mut game: Game, me: Me, to: world.Vec3, move stack: items.ItemStack) {
+    let position = game.entities.list[me.at].body.position
+    let hands = world.Vec3 { y: position.y + game.entities.list[me.at].eye_height() - 0.3, ..position }
+    let velocity = physics.scale(physics.normalize(physics.subtract(to, position)), HAND_OVER)
+    let _ = game.drop_item(hands, velocity, stack, USUAL_PICKUP_DELAY)
+}
+
+priv fn Game.swap_gossip(mut game: Game, me: Me, other: Me) {
+    let now = game.age
+    for each in [me, other] {
+        let last = game.entities.mobs[each.slot].company.gossiped_at
+        if now >= last && now < last + GOSSIPS_AGAIN { return }
+    }
+    let rumors = std.mem.replace(mut game.entities.mobs[me.slot].shop.rumors, trading.Rumors.new())
+    let heard = rumors.hear(game.entities.mobs[other.slot].shop.rumors, mut game.entities.random)
+    game.entities.mobs[me.slot].shop.rumors = rumors
+    game.entities.mobs[me.slot].company.gossiped_at = now
+    game.entities.mobs[other.slot].company.gossiped_at = now
+    game.call_golem(me, 5)
+    if heard { game.update_prices(me) }
+}
+
+priv fn Mob.food_in_pouch(villager: Mob) -> u32 {
+    let points: u32 = 0
+    for held in villager.pouch { points += villager_food(held.item) * held.count.to_u32() }
+    points
+}
+
+/// Whether a villager could have a child now.
+pub fn Mob.is_ready_for_child(villager: Mob) -> bool {
+    villager.youth == 0 && villager.parent_rest == 0 && villager.routine.bed is .None
+        && villager.company.food + villager.food_in_pouch().to_i32() >= FULL_STOMACH
+}
+
+/// Finds someone to have a child with. False if nobody in sight could.
+pub fn Game.courts(mut game: Game, me: Me) -> bool {
+    if !game.entities.mobs[me.slot].is_ready_for_child() { return false }
+    let nearest = std.f64.INFINITY
+    let found: Option<Me> = .None
+    for other in game.villagers_near(me) {
+        let gap = game.distance_to(me, game.entities.list[other.at].body.position)
+        if gap >= nearest || !game.entities.mobs[other.slot].is_ready_for_child() || !game.sees_mob(me, other) { continue }
+        nearest = gap
+        found = .Some(other)
+    }
+    let .Some(mate) = found else { return false }
+    if nearest <= 8.0 {
+        if game.entities.mobs[me.slot].company.mate is .None {
+            game.entities.mobs[me.slot].company.birth_at = game.age + 275 + game.entities.random.below(50)
+            game.show_both(me, mate, .Hearts)
+        }
+        game.entities.mobs[me.slot].company.mate = .Some(game.entities.list[mate.at].id)
+        game.meet_halfway(me, mate)
+    }
+    true
+}
+
+priv fn Game.show_both(mut game: Game, me: Me, other: Me, event: protocol.EntityEvent) {
+    for each in [other, me] { game.show_feeling(each, event) }
+}
+
+priv fn Game.show_feeling(mut game: Game, me: Me, event: protocol.EntityEvent) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, event)
+    game.send_to_watchers(id, packets)
+}
+
+/// Stays with its mate until their child comes.
+pub fn Game.love(mut game: Game, me: Me) {
+    let .Some(id) = game.entities.mobs[me.slot].company.mate else { return }
+    let birth_at = game.entities.mobs[me.slot].company.birth_at
+    let found = game.fellow(me, id)
+    let is_on = game.age <= birth_at && game.entities.mobs[me.slot].is_ready_for_child()
+        && found is .Some(mate) && game.entities.mobs[mate.slot].is_ready_for_child()
+    let partner: Option<Me> = if is_on { found } else { .None }
+    let .Some(mate) = partner else {
+        game.entities.mobs[me.slot].company.mate = .None
+        return
+    }
+    if !(game.gap(me, id) is .Some(gap) && gap <= BESIDE_SQUARED) { return }
+    game.meet_halfway(me, mate)
+    if game.age < birth_at {
+        if game.entities.random.below(35) == 0 { game.show_both(me, mate, .VillagerLoves) }
+        return
+    }
+    for parent in [me, mate] {
+        game.entities.mobs[parent.slot].eat()
+        game.entities.mobs[parent.slot].company.food -= FULL_STOMACH
+    }
+    game.entities.mobs[me.slot].company.mate = .None
+    game.have_child(me, mate)
+}
+
+/// Eats until it is full or nothing is left.
+priv fn Mob.eat(mut villager: Mob) {
+    for held in mut villager.pouch {
+        let worth = villager_food(held.item).to_i32()
+        if worth == 0 { continue }
+        while held.count > 0 && villager.company.food < FULL_STOMACH {
+            villager.company.food += worth
+            held.count -= 1
+        }
+    }
+    villager.pouch.retain { held => held.count > 0 }
+}
+
+/// A child needs a bed that nobody has.
+priv fn Game.have_child(mut game: Game, me: Me, mate: Me) {
+    let .Some(bed) = game.bed_for_child(me) else { return game.show_both(me, mate, .VillagerAngry) }
+    let .Some(child) = game.let_out(gamedata.entity.VILLAGER, game.entities.list[me.at].body.position, 0.0, true) else { return }
+    let mine = game.entities.mobs[me.slot].trade.clothes
+    let theirs = game.entities.mobs[mate.slot].trade.clothes
+    match game.entities.random.below(4) {
+        // Half of them dress like people do where they were born.
+        0 | 1 => {}
+        2 => game.entities.mobs[child.slot].trade.clothes = mine,
+        _ => game.entities.mobs[child.slot].trade.clothes = theirs,
+    }
+    for parent in [me, mate] { game.entities.mobs[parent.slot].parent_rest = PARENTS_REST }
+    game.chunks.points.hold(bed, game.entities.list[child.at].uuid)
+    game.entities.mobs[child.slot].routine.own.home = .Some(Site { dimension: game.here, pos: bed })
+    game.show_feeling(child, .VillagerLoves)
+}
+
+priv fn Game.bed_for_child(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let tries: u64 = 0
+    for point in game.chunks.points.near(game.entities.list[me.at].body.position.block(), 48, .Home) {
+        if !game.chunks.points.is_free(point) { continue }
+        if tries == TRIES_BEDS { break }
+        tries += 1
+        if game.has_way_to(me, point.pos, 1) { return .Some(point.pos) }
+    }
+    .None
+}
+
+/// Notes golems around, which villagers do every ten seconds.
+pub fn Game.look_for_golem(mut game: Game, me: Me) {
+    for other in game.neighbors_of(me) {
+        if game.entities.list[other.at].kind == gamedata.entity.IRON_GOLEM { return game.entities.mobs[me.slot].trust_golem(game.age) }
+    }
+}
+
+priv fn Mob.trust_golem(mut villager: Mob, now: u64) { villager.company.trusts_golem_until = now + TRUSTS_GOLEM }
+
+priv fn Game.wants_golem(game: Game, me: Me) -> bool {
+    let mob = game.entities.mobs[me.slot]
+    mob.routine.slept_at is .Some(at) && game.clock() < at + SLEPT_WITHIN && game.age >= mob.company.trusts_golem_until
+}
+
+/// Brings an iron golem if `needed` villagers around want one.
+pub fn Game.call_golem(mut game: Game, me: Me, needed: u64) {
+    if !game.wants_golem(me) { return }
+    let around = world.Vec3 { x: GOLEM_CALLERS, y: GOLEM_CALLERS, z: GOLEM_CALLERS }
+    let space = physics.inflated(game.entities.list[me.at].body.bounds(), around)
+    let callers: Vec<Me> = [other for other in game.villagers_near(me) if physics.overlaps(game.entities.list[other.at].body.bounds(), space)]
+    callers.push(me)
+    let willing = callers.count { each => game.wants_golem(each) }
+    if willing < needed || !game.bring_golem(me) { return }
+    for each in callers { game.entities.mobs[each.slot].trust_golem(game.age) }
+}
+
+priv fn Game.bring_golem(mut game: Game, me: Me) -> bool {
+    let feet = game.entities.list[me.at].body.position.block()
+    let width = 2 * GOLEM_SIDE + 1
+    for _ in 0..GOLEM_TRIES {
+        let x = feet.x + game.entities.random.below(width.to_u64()).to_i32() - GOLEM_SIDE
+        let z = feet.z + game.entities.random.below(width.to_u64()).to_i32() - GOLEM_SIDE
+        let .Some(pos) = game.golem_floor(world.BlockPos { x, y: feet.y + GOLEM_UP, z }) else { continue }
+        let is_open = [pos, pos.neighbor(.Up), pos.neighbor(.Up).neighbor(.Up)].all { each => game.is_empty_for_mobs(each) }
+        let place = in_block(pos, 0.5, 0.0, 0.5)
+        if !is_open || !game.has_space(gamedata.entity.IRON_GOLEM, place) { continue }
+        return game.let_out(gamedata.entity.IRON_GOLEM, place, 0.0, false) is .Some(_)
+    }
+    false
+}
+
+/// The first place on solid ground from here down.
+priv fn Game.golem_floor(game: Game, from_: world.BlockPos) -> Option<world.BlockPos> {
+    let above = game.chunks.block(from_) ?? return .None
+    for down in 1..2 * GOLEM_UP + 2 {
+        let pos = world.BlockPos { y: from_.y - down, ..from_ }
+        let state = game.chunks.block(pos) ?? return .None
+        let block = gamedata.block_of(state)
+        let is_open = above.is_air() || gamedata.facts(above).has(.Liquid)
+        let holds = gamedata.facts(state).has(.Solid) || block == gamedata.block.POWDER_SNOW
+        let is_odd = NO_GOLEM_FLOOR.any({ each => each == block }) || gamedata.block_tag.LEAVES.contains(block.id)
+            || block.name().contains("stained_glass")
+        if is_open && holds && !is_odd { return .Some(pos.neighbor(.Up)) }
+        above = state
+    }
+    .None
+}
+
+/// Holds up what a player could buy with what they hold.
+pub fn Game.show_goods(mut game: Game, me: Me, looks: bool) {
+    let taken = game.entities.mobs[me.slot].showcase_of()
+    let .Some((to, left)) = taken else {
+        if !looks || !game.is_grown(me) || game.entities.mobs[me.slot].company.partner is .Some(_) { return }
+        let .Some(who) = game.nearest_player(game.entities.list[me.at].body.position, SHOWS_WITHIN) else { return }
+        let id = game.players[who].entity
+        if !(game.being(id) is .Some(being) && game.sees_being(me, being)) { return }
+        game.entities.mobs[me.slot].company.showcase = .Some(Showcase {
+            to: id, price: .None, goods: [], nth: 0, turn: 0, left: WAITS_FOR_CUSTOMER
+        })
+        return
+    }
+    let stays = left > 0 && game.is_grown(me) && game.gap(me, to) is .Some(gap) && gap <= SHOWS_WITHIN_SQUARED
+    let customer: Option<u64> = if stays { game.find_player(to) } else { .None }
+    let .Some(who) = customer else { return game.put_goods_away(me) }
+    game.watch(me, to)
+    let price: Option<gamedata.Item> = if game.players[who].item_in(.Main) is .Some(held) { .Some(held.item) } else { .None }
+    let .Some(showcase) = game.entities.mobs[me.slot].company.showcase.take() else { return }
+    let shown: Option<items.ItemStack> = .None
+    if price != showcase.price {
+        showcase.price = price
+        showcase.goods = if price is .Some(item) { game.goods_for(me, item) } else { [] }
+        if !showcase.goods.is_empty() {
+            showcase.left = SHOWS_FOR
+            shown = .Some(showcase.goods[0].clone())
+        }
+    }
+    if showcase.goods.is_empty() {
+        if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_) { game.put_on_mob(me, .Mainhand, .None) }
+        showcase.left = std.num.min(showcase.left, WAITS_FOR_CUSTOMER)
+    } else if showcase.goods.len() >= 2 {
+        showcase.turn += 1
+        if showcase.turn >= NEXT_GOOD {
+            showcase.turn = 0
+            showcase.nth = (showcase.nth + 1) % showcase.goods.len()
+            shown = .Some(showcase.goods[showcase.nth].clone())
+        }
+    }
+    showcase.left -= 1
+    game.entities.mobs[me.slot].company.showcase = .Some(showcase)
+    if move shown is .Some(stack) {
+        game.put_on_mob(me, .Mainhand, .Some(stack))
+        // It is only for show.
+        game.entities.mobs[me.slot].gear.hold_on_to(.Mainhand)
+    }
+}
+
+/// To whom it shows something, and for how many more ticks.
+priv fn Mob.showcase_of(villager: Mob) -> Option<(u32, u32)> {
+    if villager.company.showcase is .Some(showcase) { .Some((showcase.to, showcase.left)) } else { .None }
+}
+
+/// What it sells for an item, as far as there is some left.
+priv fn Game.goods_for(mut game: Game, me: Me, price: gamedata.Item) -> Vec<items.ItemStack> {
+    game.stock_shop(me)
+    let goods: Vec<items.ItemStack> = []
+    if game.entities.mobs[me.slot].shop.offers is .Some(offers) {
+        for offer in offers { if !offer.is_sold_out() && offer.takes(price) { goods.push(offer.gives.clone()) } }
+    }
+    goods
+}
+
+priv fn Game.put_goods_away(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].company.showcase.take() is .Some(_) { game.put_on_mob(me, .Mainhand, .None) }
+}
+
+/// Notes whether a hero of the village is the nearest player in sight.
+pub fn Game.look_for_hero(mut game: Game, me: Me) {
+    let hero: Option<u32> = .None
+    if game.nearest_player(game.entities.list[me.at].body.position, TRIBE_SIGHT) is .Some(who) {
+        let id = game.players[who].entity
+        let is_hero = game.players[who].vitals.effects.find(gamedata.effect.HERO_OF_THE_VILLAGE) is .Some(_)
+        if is_hero && game.being(id) is .Some(being) && game.sees_being(me, being) { hero = .Some(id) }
+    }
+    game.entities.mobs[me.slot].company.hero = hero
+}
+
+/// Gives something to a hero of the village now and then.
+pub fn Game.thank_hero(mut game: Game, me: Me) {
+    let Company { hero, gift_wait, gift_since, .. } = game.entities.mobs[me.slot].company
+    let since = gift_since
+    let .Some(id) = hero else {
+        if since is .Some(_) { game.wait_to_give(me) }
+        return
+    }
+    if gift_wait > 0 {
+        game.entities.mobs[me.slot].company.gift_wait = gift_wait - 1
+        return
+    }
+    let .Some(being) = game.being(id) else { return }
+    let begun = since ?? game.age
+    if since is .None { game.entities.mobs[me.slot].company.gift_since = .Some(begun) }
+    game.watch(me, id)
+    if gap_squared(being.position.block(), game.entities.list[me.at].body.position.block()) >= 25 {
+        game.set_way(me, being.position.block(), 0.5, 5, .Some(id))
+        if game.age - begun > 100 { game.wait_to_give(me) }
+        return
+    }
+    if game.age - begun <= 20 { return }
+    let profession = gamedata.registry.VILLAGER_PROFESSION.entry_name(game.entities.mobs[me.slot].trade.profession)
+    let from_ = if !game.is_grown(me) {
+        "baby"
+    } else if profession == "minecraft:none" || profession == "minecraft:nitwit" {
+        "unemployed"
+    } else {
+        profession.replace("minecraft:", "")
+    }
+    for stack in move game.gifts(me, "minecraft:gameplay/hero_of_the_village/${from_}_gift") { game.throw_to(me, being.position, stack) }
+    game.wait_to_give(me)
+}
+
+priv fn Game.wait_to_give(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].company.gift_since = .None
+    game.entities.mobs[me.slot].company.gift_wait = GIFT_WAIT + game.entities.random.below(6001).to_u32()
+}
+
+/// Everyone around hears a bell.
+pub fn Game.hear_bell(mut game: Game, bell: world.BlockPos) {
+    let around = world.Vec3 { x: BELL_REACH, y: BELL_REACH, z: BELL_REACH }
+    let now = game.age
+    for at in game.entities.touching(physics.inflated(physics.box_at(middle_of(bell), 1.0, 1.0), around)) {
+        if game.entities.list[at].kind != gamedata.entity.VILLAGER { continue }
+        let .Some(me) = game.mob_at(at) else { continue }
+        if game.away_from(me, bell) < BELL_REACH { game.entities.mobs[me.slot].company.heard_bell = .Some(now) }
+    }
+}
+
+/// Whether a bell has told it to hide.
+pub fn Mob.is_alarmed(villager: Mob) -> bool { villager.company.heard_bell is .Some(_) }
+
+/// Goes to a bed and stays there until it is safe. In vanilla, those who find no bed at all never get over
+/// a bell; here they do after the same time as the others.
+pub fn Game.hide_away(mut game: Game, me: Me) {
+    let Company { heard_bell, hideout, hidden, .. } = game.entities.mobs[me.slot].company
+    let .Some(heard) = heard_bell else { return }
+    let feet = game.entities.list[me.at].body.position.block()
+    if hidden.to_u64() > HIDES_FOR || game.age >= heard + HIDES_FOR {
+        game.entities.mobs[me.slot].company.heard_bell = .None
+        game.entities.mobs[me.slot].company.hideout = .None
+        game.entities.mobs[me.slot].company.hidden = 0
+        return
+    }
+    if hideout is .Some(pos) && gap_squared(pos, feet) < 9 { game.entities.mobs[me.slot].company.hidden = hidden + 1 }
+    if game.is_going(me) { return }
+    let beds = game.chunks.points.near(feet, HIDES_WITHIN, .Home)
+    let place: Option<world.BlockPos> = if beds.is_empty() {
+        game.own_place(me, .Home)
+    } else if game.away_from(me, beds[0].pos) < 2.0 {
+        .Some(beds[0].pos)
+    } else {
+        .Some(beds[game.entities.random.below(beds.len())].pos)
+    }
+    let .Some(pos) = place else { return }
+    game.entities.mobs[me.slot].company.hideout = place
+    if game.away_from(me, pos) >= 2.0 { game.set_way(me, pos, HIDE_PACE, 2) }
+}
