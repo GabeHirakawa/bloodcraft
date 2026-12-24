@@ -1,0 +1,231 @@
+/// Players on their feet: where they may go, how it tires them and what others hear of it.
+namespace bloodcraft
+
+/// The farthest a player may be from the middle of the world, as in vanilla.
+pub const MAX_HORIZONTAL: f64 = 30_000_000.0
+pub const MAX_VERTICAL: f64 = 20_000_000.0
+/// The square of the most blocks that one move may cover. Vanilla's limit, for the fastest honest way
+/// to travel.
+priv const MAX_MOVE_SQUARED: f64 = 300.0
+/// A move may be shorter than this while a player only stands around.
+priv const STANDS_STILL_SQUARED: f64 = 0.00001
+
+/// How far from where the blocks let them go players may claim to be, squared and seen from above.
+priv const WRONG_MOVE_SQUARED: f64 = 0.0625
+priv const CROUCHING_HEIGHT: f64 = 1.5
+/// Of those who swim, glide or spin with a trident.
+priv const LYING_HEIGHT: f64 = 0.6
+priv const STEP_HEIGHT: f64 = 0.6
+
+/// How far a player walked, for the sound of their steps.
+@derive(Copy)
+pub struct Walk {
+    /// In vanilla's measure, where a block is 0.6.
+    pub done: f32 = 0.0
+    /// The next step sounds when `done` gets past this.
+    pub next: f32 = 1.0
+}
+
+/// Clients move themselves, so this only refuses what no honest client does: to go too far at once, and
+/// to go through blocks.
+pub fn Game.move_player(mut game: Game, who: u64, move_: protocol.Movement) {
+    // What it sent before it heard of the teleport.
+    if game.players[who].teleport is .Some(_) || game.players[who].vitals.life.is_dead() || game.players[who].in_credits { return }
+    if game.players[who].posture.bed is .Some(_) { return }
+    if game.players[who].vehicle is .Some(_) {
+        // What they ride says where they are.
+        if move_.rotation is .Some(rotation) { game.players[who].rotation = rotation }
+        return
+    }
+    let was_on_ground = game.players[who].on_ground
+    let moved = physics.ZERO
+    if move_.position is .Some(asked) {
+        let to = world.Vec3 {
+            x: std.num.clamp(asked.x, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+            y: std.num.clamp(asked.y, -MAX_VERTICAL, MAX_VERTICAL)
+            z: std.num.clamp(asked.z, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+        }
+        let from_ = game.players[who].position
+        let x = to.x - from_.x
+        let y = to.y - from_.y
+        let z = to.z - from_.z
+        moved = world.Vec3 { x, y, z }
+        let is_far = physics.length_squared(moved) > MAX_MOVE_SQUARED && game.rules.on(.PlayerMovementCheck)
+        if is_far || !game.is_way_free(who, moved) {
+            game.players[who].teleport_to(from_)
+            return
+        }
+        game.players[who].position = to
+        if physics.length_squared(moved) > STANDS_STILL_SQUARED { game.players[who].acted_ms = game.clock_ms }
+        game.players[who].moved = moved
+        game.players[who].moved_at = game.age
+    }
+    game.players[who].on_ground = move_.on_ground
+    if move_.position is .Some(_) {
+        game.tire(who, was_on_ground)
+        game.take_steps(who, moved)
+    }
+    // A client that lands without moving any further only says that it is on the ground.
+    game.fall(who, moved)
+    if move_.rotation is .Some(rotation) { game.players[who].rotation = rotation }
+    game.update_view(who)
+}
+
+/// The hunger that the last move costs.
+priv fn Game.tire(mut game: Game, who: u64, was_on_ground: bool) {
+    let moved = game.players[who].moved
+    let sprints = game.players[who].posture.sprinting
+    if was_on_ground && !game.players[who].on_ground && moved.y > 0.0 {
+        // A jump.
+        game.players[who].vitals.rise = 0.42
+        game.players[who].exhaust(if sprints { 0.2 } else { 0.05 })
+        game.award_custom(who, gamedata.custom_stat.JUMP)
+    }
+    let kind = gamedata.entity.PLAYER
+    let depth = physics.Body.at(game.players[who].position, kind.width().to_f64(), kind.height().to_f64())
+        .depth(game.chunks, EYE_HEIGHT)
+    game.count_way(who, depth)
+    // Divers tire from going up and down too.
+    let way = if depth.eyes_in_water { moved } else { world.Vec3 { y: 0.0, ..moved } }
+    let distance = physics.length_squared(way).sqrt().to_f32()
+    if depth.water > 0.0 {
+        game.players[who].exhaust(distance * 0.01)
+    } else if game.players[who].on_ground && sprints {
+        game.players[who].exhaust(distance * 0.1)
+    }
+}
+
+/// Whether nothing solid keeps the player from going `by`. These are vanilla's two checks: the way there
+/// must be free, and the place itself may not be inside a block that they were not in already.
+priv fn Game.is_way_free(game: Game, who: u64, by: world.Vec3) -> bool {
+    let player = game.players[who]
+    if player.mode is .Spectator { return true }
+    let before = game.room_of(who)
+    let after = physics.shifted(before, by)
+    // Those who sneak climb down through scaffolding.
+    let sinks = player.posture.sneaking
+    if physics.enters_more(game.chunks, before, after, sinks) { return false }
+    if player.mode is .Creative || by.x == 0.0 && by.z == 0.0 { return true }
+    let step = player.attribute(gamedata.attribute.STEP_HEIGHT, STEP_HEIGHT)
+    let gets = physics.reach(game.chunks, before, by, step, player.on_ground, sinks)
+    let x = by.x - gets.x
+    let z = by.z - gets.z
+    x * x + z * z <= WRONG_MOVE_SQUARED || !physics.is_free(game.chunks, before)
+}
+
+/// The room that the player takes up in their present pose.
+pub fn Game.room_of(game: Game, who: u64) -> gamedata.Box {
+    let scale = game.players[who].attribute(gamedata.attribute.SCALE, 1.0)
+    let width = gamedata.entity.PLAYER.width().to_f64() * scale
+    physics.box_at(game.players[who].position, width, game.height_of(who, scale))
+}
+
+/// How high the player is right now. Clients duck by themselves where there is no room to stand.
+priv fn Game.height_of(game: Game, who: u64, scale: f64) -> f64 {
+    let player = game.players[who]
+    let standing = gamedata.entity.PLAYER.height().to_f64() * scale
+    if player.vitals.spin is .Some(_) { return LYING_HEIGHT * scale }
+    // Nothing here knows yet who really glides, and it is worse to stop those who do.
+    let glides = !player.on_ground && player.worn(.Chest) is .Some(worn) && worn.item == gamedata.item.ELYTRA
+    if glides { return LYING_HEIGHT * scale }
+    if player.posture.sprinting {
+        let body = physics.Body.at(player.position, gamedata.entity.PLAYER.width().to_f64() * scale, standing)
+        if body.depth(game.chunks, EYE_HEIGHT * scale).water > 0.0 { return LYING_HEIGHT * scale }
+    }
+    let width = gamedata.entity.PLAYER.width().to_f64() * scale
+    if !player.is_crouching() && physics.is_free(game.chunks, physics.box_at(player.position, width, standing)) {
+        return standing
+    }
+    let crouching = CROUCHING_HEIGHT * scale
+    if physics.is_free(game.chunks, physics.box_at(player.position, width, crouching)) { return crouching }
+    LYING_HEIGHT * scale
+}
+
+/// Lets others hear the player walk.
+priv fn Game.take_steps(mut game: Game, who: u64, moved: world.Vec3) {
+    let player = game.players[who]
+    if player.flying || player.mode is .Spectator || player.on_ground && player.posture.sneaking { return }
+    let feet = player.position
+    let under = game.chunks.block(world.Vec3 { y: feet.y - 0.00001, ..feet }.block()) ?? world.AIR
+    let climbs = is_climbable(under)
+    let way = if climbs { moved } else { world.Vec3 { y: 0.0, ..moved } }
+    let walk = player.walk
+    walk.done += (physics.length_squared(way).sqrt() * 0.6).to_f32()
+    game.players[who].walk = walk
+    if walk.done <= walk.next { return }
+
+    let holder = physics.support(game.chunks, game.players[who].bounds())
+    let pos = game.sounding_block(feet, holder)
+    let state = game.chunks.block(pos) ?? world.AIR
+    let kind = gamedata.entity.PLAYER
+    let depth = physics.Body.at(feet, kind.width().to_f64(), kind.height().to_f64()).depth(game.chunks, EYE_HEIGHT)
+    let on_ground = game.players[who].on_ground
+    let ducks = game.players[who].is_crouching() && moved.y == 0.0
+    let swims = game.players[who].posture.sprinting && depth.eyes_in_water
+    let steps = !state.is_air() && (on_ground || is_climbable(state) || ducks) && !swims
+    if !steps && depth.water == 0.0 { return }
+    game.players[who].walk.next = walk.done.floor() + 1.0
+    if !steps { return }
+    if depth.water > 0.0 {
+        game.sound_step(who, state, true)
+        return
+    }
+    let above = game.chunks.block(pos.neighbor(.Up)) ?? world.AIR
+    let cover = gamedata.block_of(above).id
+    // Carpets and the like sound instead of what they lie on, or together with it.
+    let is_combined = gamedata.block_tag.COMBINATION_STEP_SOUND_BLOCKS.contains(cover)
+    if is_combined || gamedata.block_tag.INSIDE_STEP_SOUND_BLOCKS.contains(cover) {
+        game.sound_step(who, above, false)
+        if is_combined { game.sound_step(who, state, true) }
+    } else {
+        game.sound_step(who, state, false)
+    }
+}
+
+/// The block whose steps are heard: a little below the feet, so that thin blocks count for less than what
+/// is under them.
+priv fn Game.sounding_block(game: Game, feet: world.Vec3, holder: Option<world.BlockPos>) -> world.BlockPos {
+    let below = world.Vec3 { y: feet.y - 0.2, ..feet }.block()
+    let .Some(pos) = holder else { return below }
+    let block = gamedata.block_of(game.chunks.block(pos) ?? world.AIR).id
+    // These are higher than their own block, so there is nothing right below the feet.
+    let is_high = gamedata.block_tag.FENCES.contains(block) || gamedata.block_tag.WALLS.contains(block)
+        || gamedata.block_tag.FENCE_GATES.contains(block)
+    if is_high { pos } else { world.BlockPos { y: below.y, ..pos } }
+}
+
+priv fn is_climbable(state: world.BlockState) -> bool {
+    let block = gamedata.block_of(state)
+    gamedata.block_tag.CLIMBABLE.contains(block.id) || block == gamedata.block.POWDER_SNOW
+}
+
+priv fn Game.sound_step(mut game: Game, who: u64, state: world.BlockState, muffled: bool) {
+    let .Some(set) = gamedata.block_of(state).sounds() else { return }
+    let name = gamedata.registry.BLOCK_SOUND_SET.entry_name(set).strip_prefix("minecraft:") ?? return
+    let .Some(sound) = gamedata.registry.SOUND_EVENT.id_of("minecraft:block.${step_name(name)}.step") else { return }
+    let volume: f32 = if name == "anvil" { 0.3 } else { 1.0 }
+    let pitch: f32 = if name == "metal" { 1.5 } else { 1.0 }
+    game.play_sound(protocol.Sound {
+        sound
+        source: .Players
+        at: game.players[who].position
+        volume: volume * (if muffled { 0.05 } else { 0.15 })
+        pitch: pitch * (if muffled { 0.8 } else { 1.0 })
+    }, .Some(who))
+}
+
+/// Most sets of sounds have steps of their own. Those that borrow them are listed here.
+priv fn step_name(set: str) -> str {
+    match set {
+        "bamboo_sapling" => "bamboo",
+        "crop" | "sweet_berry_bush" => "grass",
+        "decorated_pot_cracked" => "decorated_pot",
+        "fire" => "wool",
+        "glow_lichen" => "vine",
+        "hard_crop" => "wood",
+        "small_amethyst_bud" | "medium_amethyst_bud" | "large_amethyst_bud" => "amethyst_cluster",
+        "lily_pad" => "big_dripleaf",
+        "nether_wart" => "stone",
+        _ => set.clone(),
+    }
+}

@@ -4,7 +4,7 @@
 	import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/svelte/collapsible';
 	import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/svelte/tabs';
 	import Layer from '#lib/Layer.svelte';
-	import { caveats, lines, measured, results } from '#lib/numbers.ts';
+	import { caveats, lines, measured, results, source } from '#lib/numbers.ts';
 
 	const worlds = [
 		['Flat', './bloodcraft 0.0.0.0:25565'],
@@ -28,8 +28,8 @@
 	<div class="intro">
 		<h2>Run it</h2>
 		<p class="soft">
-			It needs 64-bit Linux, or macOS 15 on Apple silicon. For vanilla’s terrain it reads the numbers from your own copy of
-			Mojang’s server.jar, and never runs it.
+			The code and how to build it are <a href={source}>on GitHub</a>. It needs 64-bit Linux, or macOS 15 on Apple
+			silicon. For vanilla’s terrain it reads the numbers from your own copy of Mojang’s server.jar, and never runs it.
 		</p>
 	</div>
 	<Tabs defaultValue={worlds[0][0]} class="worlds">
@@ -46,7 +46,7 @@
 		{/each}
 	</Tabs>
 	<p class="then">
-		Then add <b>localhost</b> as a server in the game. <span class="soft">The source isn’t public yet.</span>
+		Then add <b>localhost</b> as a server in the game.
 	</p>
 
 	<div class="method">
@@ -78,7 +78,10 @@
 	<footer>
 		<p class="pixel">You hit bedrock.</p>
 		<p class="soft">{lines} lines of Blood, tests included. No garbage collector.</p>
-		<p><a class="button plain" href="#top">Back to the surface</a></p>
+		<p class="ways">
+			<a class="button" href={source}>See the code</a>
+			<a class="button plain" href="#top">Back to the surface</a>
+		</p>
 		<p class="soft legal">
 			NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 		</p>
@@ -159,6 +162,13 @@
 	}
 	footer p + p {
 		margin-top: 12px;
+	}
+	footer .ways {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 12px;
+		margin-top: 20px;
 	}
 	footer .legal {
 		margin-top: 40px;
