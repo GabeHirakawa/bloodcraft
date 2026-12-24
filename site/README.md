@@ -15,7 +15,7 @@ npm run build && npm run preview
 - **The island** at the top runs the server's own `blocks` and `physics` packages. They are compiled from
   [`pkg/island`](../pkg/island) to `src/lib/island/rules.wasm`, which is committed so that the site builds
   without Blood. Run `./build-rules.sh` after a change to `pkg/island`, or to pick up newer rules.
-- **`static/og.png`**, the picture in link previews, and `src/lib/island/poster.png`, which shows until the
+- **`static/preview.png`**, the picture in link previews (apps keep it by its address, so rename it when it changes), and `src/lib/island/poster.png`, which shows until the
   island runs, are screenshots of the page.
 
 ## Publishing
