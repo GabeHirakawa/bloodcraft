@@ -1,0 +1,282 @@
+/// Structure blocks: they save part of the world as a building, load one, and mark its corners.
+namespace bloodcraft
+
+/// How far away corners may be to count for the size of a building.
+priv const CORNER_REACH: i32 = 80
+/// What saves call the settings that are numbers here.
+priv const MIRRORS: [str; 3] = ["NONE", "LEFT_RIGHT", "FRONT_BACK"]
+priv const TURNS: [str; 4] = ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"]
+priv const MODES: [str; 4] = ["save", "load", "corner", "data"]
+
+/// What a structure block keeps.
+pub struct StructureBlock {
+    /// The name is an id in full here, or empty.
+    pub settings: protocol.StructureSettings = protocol.StructureSettings {}
+    /// Who placed the block, or saved the building that it has loaded.
+    pub author: str = ""
+    pub is_powered: bool = false
+}
+
+priv fn saved_text(saved: nbt.Compound, name: str) -> str {
+    if saved.get_str_view(name) is .Some(text) { text.to_owned() } else { "" }
+}
+
+/// Three numbers in fields that end with X, Y and Z.
+priv fn saved_place(saved: nbt.Compound, name: str, usual: world.BlockPos, least: i32) -> world.BlockPos {
+    world.BlockPos {
+        x: within_reach(saved.get_i64("${name}X"), usual.x, least)
+        y: within_reach(saved.get_i64("${name}Y"), usual.y, least)
+        z: within_reach(saved.get_i64("${name}Z"), usual.z, least)
+    }
+}
+
+priv fn within_reach(value: Option<i64>, usual: i32, least: i32) -> i32 {
+    std.num.clamp(value ?? usual.to_i64(), least.to_i64(), protocol.MOST_STRUCTURE.to_i64()).to_i32()
+}
+
+/// The full id that a player typed, or nothing if it is none.
+priv fn structure_name(typed: str) -> str {
+    if typed.is_empty() || !command.is_identifier(typed) { "" } else { command.full_name(typed) }
+}
+
+pub fn StructureBlock.from_nbt(saved: nbt.Compound) -> StructureBlock {
+    let usual = protocol.StructureSettings {}
+    let mode = std.text.ascii_lower_str(saved_text(saved, "mode"))
+    let mirror = saved_text(saved, "mirror")
+    let turn = saved_text(saved, "rotation")
+    let integrity = if saved.get_view("integrity") is .Some(tag) { tag.as_f64() ?? 1.0 } else { 1.0 }
+    StructureBlock {
+        settings: protocol.StructureSettings {
+            mode: std.arena.Ordinal.of(MODES.find_index({ name => name == mode }) ?? 3)
+            name: structure_name(saved_text(saved, "name"))
+            offset: saved_place(saved, "pos", usual.offset, -protocol.MOST_STRUCTURE)
+            size: saved_place(saved, "size", usual.size, 0)
+            mirror: (MIRRORS.find_index({ name => name == mirror }) ?? 0).to_u8()
+            turns: (TURNS.find_index({ name => name == turn }) ?? 0).to_u8()
+            metadata: saved_text(saved, "metadata")
+            ignores_entities: saved.get_bool("ignoreEntities") ?? true
+            strict: saved.get_bool("strict") ?? false
+            shows_air: saved.get_bool("showair") ?? false
+            shows_box: saved.get_bool("showboundingbox") ?? true
+            integrity: if integrity.is_finite() { integrity.to_f32() } else { 1.0 }
+            seed: saved.get_i64("seed") ?? 0
+        }
+        author: saved_text(saved, "author")
+        is_powered: saved.get_bool("powered") ?? false
+    }
+}
+
+pub fn StructureBlock.add_fields(block: StructureBlock, mut out: nbt.Compound) {
+    let s = block.settings
+    out.insert("name", .String(s.name.clone()))
+    out.insert("author", .String(block.author.clone()))
+    out.insert("metadata", .String(s.metadata.clone()))
+    out.insert("posX", .Int(s.offset.x))
+    out.insert("posY", .Int(s.offset.y))
+    out.insert("posZ", .Int(s.offset.z))
+    out.insert("sizeX", .Int(s.size.x))
+    out.insert("sizeY", .Int(s.size.y))
+    out.insert("sizeZ", .Int(s.size.z))
+    out.insert("rotation", .String(TURNS[s.turns.to_u64()].clone()))
+    out.insert("mirror", .String(MIRRORS[s.mirror.to_u64()].clone()))
+    out.insert("mode", .String(std.text.ascii_upper_str(mode_name(s.mode))))
+    out.insert("ignoreEntities", nbt.Tag.from_bool(s.ignores_entities))
+    out.insert("strict", nbt.Tag.from_bool(s.strict))
+    out.insert("powered", nbt.Tag.from_bool(block.is_powered))
+    out.insert("showair", nbt.Tag.from_bool(s.shows_air))
+    out.insert("showboundingbox", nbt.Tag.from_bool(s.shows_box))
+    out.insert("integrity", .Float(s.integrity))
+    out.insert("seed", .Long(s.seed))
+}
+
+priv fn mode_name(mode: protocol.StructureMode) -> str { MODES[std.arena.Ordinal.index(mode)].clone() }
+
+/// How the building of a block goes down.
+priv fn StructureBlock.layout(block: StructureBlock) -> Layout {
+    let mirrors: [terrain.Mirror; 3] = [.None, .LeftRight, .FrontBack]
+    let turns: [terrain.QuarterTurn; 4] = [.None, .Right, .Around, .Left]
+    Layout {
+        stance: terrain.Stance { turn: turns[block.settings.turns.to_u64()], mirror: mirrors[block.settings.mirror.to_u64()] }
+        integrity: block.settings.integrity, seed: block.settings.seed, strict: block.settings.strict
+        entities: !block.settings.ignores_entities
+    }
+}
+
+/// What the structure block at `pos` keeps. `.None` if there is none.
+pub fn Game.structure_block_at(game: Game, pos: world.BlockPos) -> Option<StructureBlock> {
+    let state = game.chunks.block(pos)?
+    if gamedata.block_of(state) != gamedata.block.STRUCTURE_BLOCK { return .None }
+    if game.chunks.systems.containers.data_at(pos) is .Some(saved) { return .Some(StructureBlock.from_nbt(saved)) }
+    let mode = gamedata.property(state, "mode") ?? "data"
+    .Some(StructureBlock { settings: protocol.StructureSettings {
+        mode: std.arena.Ordinal.of(MODES.find_index({ name => name == mode }) ?? 3)
+    } })
+}
+
+priv fn Game.put_structure_block(mut game: Game, pos: world.BlockPos, block: StructureBlock) {
+    let data = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    block.add_fields(mut data)
+    game.chunks.systems.containers.put_data(pos, gamedata.block_entity.STRUCTURE_BLOCK, data)
+    game.chunks.mark_unsaved(pos.chunk())
+}
+
+/// Makes a structure block that got new data look like its mode.
+pub fn Game.show_structure_mode(mut game: Game, pos: world.BlockPos) {
+    let .Some(block) = game.structure_block_at(pos) else { return }
+    let state = game.chunks.block(pos) ?? return
+    let new = gamedata.with_property(state, "mode", mode_name(block.settings.mode)) ?? return
+    if new == state { return }
+    let rules = game.chunks.lend_rules()
+    let _ = rules.set_block(mut game, pos, new, blocks.QUIET)
+    game.finish_rules(rules)
+}
+
+/// A structure block that a player just placed keeps their name.
+pub fn Game.sign_structure_block(mut game: Game, who: u64, pos: world.BlockPos) {
+    let .Some(block) = game.structure_block_at(pos) else { return }
+    block.author = game.players[who].profile.name.clone()
+    game.put_structure_block(pos, block)
+}
+
+/// Whether a click opens the screen of a structure block, which their client does by itself.
+pub fn Game.opens_structure_block(game: Game, who: u64, pos: world.BlockPos) -> bool {
+    game.players[who].is_game_master() && game.structure_block_at(pos) is .Some(_)
+}
+
+/// A player is done with the screen of a structure block.
+pub fn Game.set_structure_block(
+    mut game: Game, who: u64, pos: world.BlockPos, settings: protocol.StructureSettings, wants: protocol.StructureWish,
+) {
+    if !game.players[who].is_game_master() || !game.chunks.can_change(pos) { return }
+    let .Some(block) = game.structure_block_at(pos) else { return }
+    let typed = settings.name.clone()
+    block.settings = settings.clone()
+    block.settings.name = structure_name(typed)
+    game.put_structure_block(pos, block)
+    game.show_structure_mode(pos)
+    let name = block.settings.name.clone()
+    if name.is_empty() {
+        game.tell_structure(who, "invalid_structure_name", [protocol.Text.literal(typed)])
+        return
+    }
+    match wants {
+        .Keep => ()
+        .Save => {
+            // The disk task says whether it worked.
+            if settings.mode is .Save && game.save_structure(pos, block) && game.buildings.find(name) is .Some(held) {
+                game.disk.push(.SaveStructure { who: game.players[who].connection, name, root: held.root.clone() })
+            } else {
+                game.tell_structure(who, "save_failure", [protocol.Text.literal(name)])
+            }
+        }
+        .Load => {
+            let answer = if !(settings.mode is .Load) { "load_not_found" } else { game.load_structure(pos, block, true) }
+            if answer.is_empty() {
+                // Vanilla would load the chunks, so it has no words for this. These come from `/place template`.
+                game.players[who].out.message(protocol.Text.translated("commands.place.template.failed"))
+            } else {
+                game.tell_structure(who, answer, [protocol.Text.literal(name)])
+            }
+        }
+        .Detect => {
+            let works = settings.mode is .Save && game.detect_size(pos, block)
+            game.tell_structure(who, if works { "size_success" } else { "size_failure" }, if works { [protocol.Text.literal(name)] } else { [] })
+        }
+    }
+}
+
+priv fn Game.tell_structure(mut game: Game, who: u64, what: str, move names: Vec<protocol.Text>) {
+    game.players[who].out.message(protocol.Text.translated("structure_block.$what", names))
+}
+
+/// The disk task has saved a building, or not.
+pub fn Game.finish_structure(mut game: Game, who: ConnectionId, name: str, packed: Option<Vec<u8>>) {
+    if packed is .Some(file) { game.buildings.note_saved(name, file) }
+    let .Some(at) = game.players.find_index({ player => player.connection == who }) else { return }
+    game.tell_structure(at, if packed is .Some(_) { "save_success" } else { "save_failure" }, [protocol.Text.literal(name)])
+}
+
+/// Keeps what is in the box of a structure block as a building, but not on the disk. False if it has no name
+/// or part of the box is not loaded, for which vanilla would stop the world.
+priv fn Game.save_structure(mut game: Game, pos: world.BlockPos, block: StructureBlock) -> bool {
+    let s = block.settings
+    if s.name.is_empty() { return false }
+    let low = moved_by(pos, s.offset)
+    let last = world.BlockPos { x: std.num.max(s.size.x, 1) - 1, y: 0, z: std.num.max(s.size.z, 1) - 1 }
+    if !game.is_loaded(low, moved_by(low, last)) { return false }
+    let root = game.copy_building(low, s.size, !s.ignores_entities)
+    game.buildings.hold(s.name, Held { root, author: block.author.clone() })
+    true
+}
+
+/// Puts down the building of a structure block, and answers how that went. If `careful`, only takes over the
+/// size of a building with another one, so that the player sees first where it goes. The answer is empty if not all of the place is loaded.
+priv fn Game.load_structure(mut game: Game, pos: world.BlockPos, move block: StructureBlock, careful: bool) -> str {
+    let .Some(held) = game.buildings.find(block.settings.name) else { return "load_not_found" }
+    let .Ok(building) = (try terrain.read_building(held.root)) else { return "load_not_found" }
+    let size = world.BlockPos { x: building.width, y: building.height, z: building.depth }
+    let fits = size == block.settings.size
+    block.settings.size = size
+    block.author = held.author.clone()
+    game.put_structure_block(pos, block)
+    if careful && !fits { return "load_prepare" }
+    let at = moved_by(pos, block.settings.offset)
+    let how = block.layout()
+    if !game.has_room_for(building, how.stance, at) { return "" }
+    let _ = game.place_building(building, how, at)
+    "load_success"
+}
+
+/// Whether all chunks that a building reaches can change.
+pub fn Game.has_room_for(game: Game, building: terrain.Template, stance: terrain.Stance, at: world.BlockPos) -> bool {
+    let far = stance.move_place(world.BlockPos { x: building.width - 1, y: building.height - 1, z: building.depth - 1 })
+    let near = stance.move_place(world.BlockPos { x: 0, y: 0, z: 0 })
+    let low = world.BlockPos { x: std.num.min(near.x, far.x), y: 0, z: std.num.min(near.z, far.z) }
+    let high = world.BlockPos { x: std.num.max(near.x, far.x), y: 0, z: std.num.max(near.z, far.z) }
+    game.is_loaded(moved_by(at, low), moved_by(at, high))
+}
+
+/// Finds the box between the corner blocks with the same name around a structure block, which can be one of
+/// the two corners itself. False if there is no room in it.
+priv fn Game.detect_size(mut game: Game, pos: world.BlockPos, move block: StructureBlock) -> bool {
+    let corners: Vec<world.BlockPos> = []
+    let near = world.BlockPos { x: pos.x - CORNER_REACH, y: pos.y, z: pos.z - CORNER_REACH }
+    let far = world.BlockPos { x: pos.x + CORNER_REACH, y: pos.y, z: pos.z + CORNER_REACH }
+    for x in near.x >> 4..(far.x >> 4) + 1 {
+        for z in near.z >> 4..(far.z >> 4) + 1 {
+            for at in game.chunks.systems.containers.places_of(world.ChunkPos { x, z }, gamedata.block_entity.STRUCTURE_BLOCK) {
+                if at.x < near.x || at.x > far.x || at.z < near.z || at.z > far.z { continue }
+                let .Some(other) = game.structure_block_at(at) else { continue }
+                if other.settings.mode is .Corner && other.settings.name == block.settings.name { corners.push(at) }
+            }
+        }
+    }
+    if corners.is_empty() { return false }
+    if corners.len() == 1 { corners.push(pos) }
+    let (low, high) = (corners[0], corners[0])
+    for at in corners {
+        low = world.BlockPos { x: std.num.min(low.x, at.x), y: std.num.min(low.y, at.y), z: std.num.min(low.z, at.z) }
+        high = world.BlockPos { x: std.num.max(high.x, at.x), y: std.num.max(high.y, at.y), z: std.num.max(high.z, at.z) }
+    }
+    if high.x - low.x <= 1 || high.y - low.y <= 1 || high.z - low.z <= 1 { return false }
+    // The corners themselves are not part of it.
+    block.settings.offset = world.BlockPos { x: low.x - pos.x + 1, y: low.y - pos.y + 1, z: low.z - pos.z + 1 }
+    block.settings.size = world.BlockPos { x: high.x - low.x - 1, y: high.y - low.y - 1, z: high.z - low.z - 1 }
+    game.put_structure_block(pos, block)
+    true
+}
+
+/// Tells a structure block whether it has power. It acts each time that goes on.
+pub fn Game.power_structure_block(mut game: Game, pos: world.BlockPos, on: bool) {
+    let .Some(block) = game.structure_block_at(pos) else { return }
+    if block.is_powered == on { return }
+    block.is_powered = on
+    game.put_structure_block(pos, block)
+    if !on { return }
+    match block.settings.mode {
+        .Save => { let _ = game.save_structure(pos, block) }
+        .Load => { let _ = game.load_structure(pos, block, false) }
+        .Corner => game.buildings.release(block.settings.name)
+        .Data => ()
+    }
+}
