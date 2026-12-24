@@ -1,0 +1,124 @@
+/// RCON: a password and then commands over TCP, for tools that run the server from elsewhere. Nothing is
+/// encrypted, the password neither.
+namespace bloodcraft
+
+/// The longest packet that vanilla reads, with its length in front.
+priv const MAX_RCON_PACKET: u64 = 1460
+/// Its length, request number and kind, and two bytes of zero at the end.
+priv const RCON_FRAME: u64 = 14
+/// Clients take a longer answer in several packets. Counted as Java does, in units of UTF-16.
+priv const MAX_RCON_ANSWER: u64 = 4096
+/// Commands that pile up behind a slow one.
+priv const MAX_RCON_BACKLOG: u64 = 0x1_0000
+
+priv const RCON_ANSWER: i32 = 0
+priv const RCON_COMMAND: i32 = 2
+priv const RCON_LOGIN_ANSWER: i32 = 2
+priv const RCON_LOGIN: i32 = 3
+/// Instead of the request's number, for whoever is not logged in.
+priv const RCON_REFUSED: i32 = -1
+
+/// One client of RCON, from bytes to commands and back.
+pub struct RconSession {
+    priv password: str
+    priv is_trusted: bool
+    priv is_broken: bool
+    priv input: std.bytes.Bytes
+    /// The number of the request whose command runs now.
+    priv running: Option<i32>
+    /// Bytes for the client. The network side takes them after every call.
+    pub out: std.bytes.Bytes
+}
+
+pub fn RconSession.new(password: str) -> RconSession {
+    RconSession {
+        password: password.clone(), is_trusted: false, is_broken: false, input: std.bytes.Bytes.new()
+        running: .None, out: std.bytes.Bytes.new()
+    }
+}
+
+/// Whether the client gave the password.
+pub fn RconSession.is_trusted(session: RconSession) -> bool { session.is_trusted }
+
+/// Whether the client sent what no client may, so that the connection has to close.
+pub fn RconSession.is_broken(session: RconSession) -> bool { session.is_broken }
+
+/// Whether a command waits for its answer.
+pub fn RconSession.is_busy(session: RconSession) -> bool { session.running is .Some(_) }
+
+/// Takes bytes from the client. Unlike vanilla, this accepts packets that arrive in pieces or together.
+pub fn RconSession.receive(mut session: RconSession, bytes: [u8]) {
+    session.input.push_bytes(bytes)
+    if session.input.len() > MAX_RCON_BACKLOG { session.is_broken = true }
+}
+
+/// Handles packets up to the next command, which `answer` has to follow. `.None` if there is no other yet.
+pub fn RconSession.next_command(mut session: RconSession) -> Option<str> {
+    while !session.is_broken && !session.is_busy() && session.input.len() >= 4 {
+        let length = std.bytes.load_i32_le(session.input.view_of(), 0)
+        if length < (RCON_FRAME - 4).to_i32() || length > (MAX_RCON_PACKET - 4).to_i32() {
+            session.is_broken = true
+            break
+        }
+        let end = length.to_u64() + 4
+        if session.input.len() < end { break }
+        let request = std.bytes.load_i32_le(session.input.view_of(), 4)
+        let kind = std.bytes.load_i32_le(session.input.view_of(), 8)
+        let text = until_zero(session.input.view_range(12, end))
+        session.input.consume(end)
+        match kind {
+            RCON_LOGIN => {
+                session.is_trusted = !session.password.is_empty()
+                    && std.crypto.ct_eq(std.bytes.of_str(text), std.bytes.of_str(session.password))
+                session.send(if session.is_trusted { request } else { RCON_REFUSED }, RCON_LOGIN_ANSWER, "")
+            }
+            RCON_COMMAND if session.is_trusted => {
+                session.running = .Some(request)
+                return .Some(text)
+            }
+            RCON_COMMAND => session.send(RCON_REFUSED, RCON_LOGIN_ANSWER, ""),
+            // Clients send a packet that means nothing after a command, to learn where its answer ends.
+            _ => session.send(request, RCON_ANSWER, "Unknown request ${hex_number(kind.cast_unsigned())}"),
+        }
+    }
+    .None
+}
+
+/// Answers the command that runs.
+pub fn RconSession.answer(mut session: RconSession, text: str) {
+    let .Some(request) = session.running.take() else { return }
+    let part = ""
+    let units: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c > 0xFFFF { 2 } else { 1 }
+        if units + width > MAX_RCON_ANSWER {
+            session.send(request, RCON_ANSWER, part)
+            part = ""
+            units = 0
+        }
+        std.text.push_scalar(mut part, c)
+        units += width
+    }
+    if units > 0 || text.is_empty() { session.send(request, RCON_ANSWER, part) }
+}
+
+priv fn RconSession.send(mut session: RconSession, request: i32, kind: i32, text: str) {
+    session.out.push_u32_le((text.len() + RCON_FRAME - 4).to_u32())
+    session.out.push_u32_le(request.cast_unsigned())
+    session.out.push_u32_le(kind.cast_unsigned())
+    session.out.push_str(text)
+    session.out.push_u16_le(0)
+}
+
+priv fn hex_number(number: u32) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(number.to_u64(), 0, .Lower)
+    std.text.from_utf8_lossy(digits.view_of())
+}
+
+/// The text up to the first zero. There is one, since clients end the packet with two, but nothing makes them.
+priv fn until_zero(bytes: [u8]) -> str {
+    let end: u64 = 0
+    while end < bytes.len && bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(bytes[0..end])
+}

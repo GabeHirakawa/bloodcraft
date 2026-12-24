@@ -6,6 +6,20 @@ Target: Minecraft 26.4.1 (protocol 779, data version 5141). Work in progress.
 
 Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.
 
+## Download
+
+Each change that passes the tests is published as a program for Linux on x86-64 and arm64:
+
+```sh
+curl -fsSL -o bloodcraft https://github.com/GabeHirakawa/bloodcraft/releases/latest/download/bloodcraft-linux-$(uname -m)
+chmod +x bloodcraft
+./bloodcraft 0.0.0.0:25565
+```
+
+It needs glibc 2.36 or later, such as in Debian 12 or Ubuntu 24.04, the package `ca-certificates`, and a
+processor with AVX2 (x86-64-v3) or ARMv8.2. `SHA256SUMS` in each
+[release](https://github.com/GabeHirakawa/bloodcraft/releases) has the checksums.
+
 ## Build and run
 
 You need Linux x86-64 or arm64, or macOS 15+ on Apple Silicon, with Clang 16 or later.
@@ -65,6 +79,10 @@ missing. It understands the names and values of the original. `ops.json`, `white
 Type commands in the server's terminal, without the slash. `op NAME` makes a player an operator, who
 can then use commands in the game. `stop` saves the world and ends the server. To copy a world in use,
 type `save-off` and `save-all` first and `save-on` afterwards.
+
+As in the original, `enable-rcon` with an `rcon.password` lets programs run commands from outside, and
+`enable-query` lets server lists ask who is playing. Both are off by default. RCON is not encrypted, so
+don't open its port to the internet.
 
 Without `--seed`, the server picks one and prints it. A world keeps the seed it began with, and a flat
 world stays flat.
