@@ -497,8 +497,9 @@ are. `Me` holds both places for the length of a tick.
   rearing. `llamas.blood`, `camels.blood` and `dead_horses.blood` have what sets those apart, the last one with the
   skeleton trap. `bags.blood` has their chests and windows, `caravans.blood` llamas that walk in a row.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
-- `barding.blood` puts saddles, armor, carpets and harnesses on animals and takes them off, for players and
-  dispensers. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot` says what fits whom.
+- `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
+  players take them off with shears. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot`
+  says what fits whom.
 - `leads.blood` has leads (`Entity.leash`): who holds them, how they pull, and knots on fences. It works for
   boats too. An animal from a save finds its holder again after a while.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
