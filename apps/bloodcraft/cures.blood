@@ -1,0 +1,148 @@
+/// Villagers that zombies turn into their like, and how players cure them.
+namespace bloodcraft
+
+/// A zombie villager on its way back.
+@derive(Copy)
+pub struct Cure {
+    /// The ticks until it is healed, or `.None` if nobody cured it.
+    pub left: Option<i32>
+    pub by: Option<std.Uuid>
+}
+
+pub fn Cure.new() -> Cure { Cure { left: .None, by: .None } }
+
+/// How long it takes, and how much longer at most.
+priv const HEALS_FOR: i32 = 3600
+priv const HEALS_LONGER: u64 = 2401
+/// Beds and iron bars nearby help, but only so many of them, and not in most ticks.
+priv const HELP_CHANCE: f32 = 0.01
+priv const HELPS_WITH: f32 = 0.3
+priv const HELP_RANGE: i32 = 4
+priv const MOST_HELP: u32 = 14
+priv const HEALED_FEELS_SICK: i32 = 200
+/// What the healed one thinks of whoever did it: for good, and for a while.
+priv const GRATEFUL: u8 = 20
+priv const PLEASED_WITH: u8 = 25
+/// Level events with the sounds of the changes.
+priv const VILLAGER_TURNS: i32 = 1026
+priv const VILLAGER_HEALS: i32 = 1027
+
+/// Gives another mob the profession, the offers and the memories of a villager.
+priv fn Game.pass_on(mut game: Game, from_: Me, to: Me) {
+    game.entities.mobs[to.slot].trade = game.entities.mobs[from_.slot].trade
+    let shop = std.mem.replace(mut game.entities.mobs[from_.slot].shop, Shop.new())
+    game.entities.mobs[to.slot].shop.offers = move shop.offers
+    game.entities.mobs[to.slot].shop.xp = shop.xp
+    game.entities.mobs[to.slot].shop.rumors = move shop.rumors
+    game.dig_for_heir(game.entities.list[from_.at].id, game.entities.list[to.at].id)
+}
+
+/// Has a villager that a zombie kills rise as one of them, by the difficulty. Answers whether it does.
+pub fn Game.turn_undead(mut game: Game, me: Me, damage: Damage) -> bool {
+    let .Some(killer) = damage.cause else { return false }
+    if !(game.kind_of(killer) is .Some(kind) && is_zombie(kind)) { return false }
+    let is_sure = game.difficulty is .Hard
+    if !is_sure && !(game.difficulty is .Normal && game.entities.random.below(2) == 0) { return false }
+    let stays = game.entities.mobs[me.slot].persistent
+    let .Some(other) = game.become(me, gamedata.entity.ZOMBIE_VILLAGER) else { return false }
+    game.entities.mobs[other.slot].persistent = stays
+    game.pass_on(me, other)
+    let place = match game.entities.find(killer) { .Some(at) => game.entities.list[at].body.position, .None => game.entities.list[other.at].body.position }
+    game.show_event(place.block(), VILLAGER_TURNS)
+    true
+}
+
+/// A golden apple for a weakened zombie villager starts to heal it. False if the click means something else.
+pub fn Game.give_cure(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if game.entities.list[me.at].kind != gamedata.entity.ZOMBIE_VILLAGER { return false }
+    if !(game.players[who].item_in(hand) is .Some(held) && held.item == gamedata.item.GOLDEN_APPLE) { return false }
+    // Without weakness it does nothing, but nobody eats the apple by accident either.
+    if !game.has_effect(.Mob(me), gamedata.effect.WEAKNESS) { return true }
+    game.take_held(who, hand)
+    let time = HEALS_FOR + game.entities.random.below(HEALS_LONGER).to_i32()
+    game.entities.mobs[me.slot].cure = Cure { left: .Some(time), by: .Some(game.players[who].profile.id) }
+    let _ = game.end_effect(.Mob(me), gamedata.effect.WEAKNESS)
+    let _ = game.add_effect(.Mob(me), items.Effect { id: gamedata.effect.STRENGTH, amplifier: 0, ticks: time })
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .CureStarts)
+    game.send_to_watchers(id, packets)
+    game.swing_hand(who, hand)
+    game.note_changes(me)
+    true
+}
+
+/// A tick of a zombie villager. Answers whether it is a villager again.
+pub fn Game.heal_villager(mut game: Game, me: Me) -> bool {
+    let .Some(left) = game.entities.mobs[me.slot].cure.left else { return false }
+    let rest = left - game.healing(game.entities.list[me.at].body.position)
+    game.entities.mobs[me.slot].cure.left = .Some(rest)
+    rest <= 0 && game.finish_cure(me)
+}
+
+/// How many ticks of healing pass in this one.
+priv fn Game.healing(mut game: Game, at: world.Vec3) -> i32 {
+    let amount: i32 = 1
+    if game.entities.random.unit_f32() >= HELP_CHANCE { return amount }
+    let seen: u32 = 0
+    // Vanilla rounds toward zero here, and leaves out the far ends.
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    for bx in x - HELP_RANGE..x + HELP_RANGE {
+        for by in y - HELP_RANGE..y + HELP_RANGE {
+            for bz in z - HELP_RANGE..z + HELP_RANGE {
+                if seen >= MOST_HELP { return amount }
+                let .Some(state) = game.chunks.block(world.BlockPos { x: bx, y: by, z: bz }) else { continue }
+                if !gamedata.block_tag.SPEEDS_UP_ZOMBIE_VILLAGER_CURING.contains(gamedata.block_of(state).id) { continue }
+                if game.entities.random.unit_f32() < HELPS_WITH { amount += 1 }
+                seen += 1
+            }
+        }
+    }
+    amount
+}
+
+priv fn Game.finish_cure(mut game: Game, me: Me) -> bool {
+    let healer: Option<u64> = match game.entities.mobs[me.slot].cure.by {
+        .Some(by) => game.players.find_index { player => player.is_here && player.profile.id == by },
+        .None => .None,
+    }
+    let story: Vec<advancements.Fact> = match healer {
+        .Some(who) => game.patient_facts(who, game.entities.list[me.at].id),
+        .None => [],
+    }
+    let stays = game.entities.mobs[me.slot].persistent
+    let .Some(other) = game.become(me, gamedata.entity.VILLAGER) else { return false }
+    game.drop_kept_gear(me)
+    game.entities.mobs[other.slot].persistent = stays
+    game.pass_on(me, other)
+    if healer is .Some(who) {
+        game.note_cure(who, move story, game.entities.list[other.at].id)
+        let by = game.players[who].profile.id
+        game.entities.mobs[other.slot].shop.rumors.add(by, .MajorPositive, GRATEFUL)
+        game.entities.mobs[other.slot].shop.rumors.add(by, .MinorPositive, PLEASED_WITH)
+    }
+    let _ = game.add_effect(.Mob(other), items.Effect { id: gamedata.effect.NAUSEA, amplifier: 0, ticks: HEALED_FEELS_SICK })
+    game.show_event(game.entities.list[other.at].body.position.block(), VILLAGER_HEALS)
+    true
+}
+
+/// Lightning makes a witch of a villager. Answers whether it did.
+pub fn Game.bewitch(mut game: Game, me: Me) -> bool {
+    if game.difficulty is .Peaceful { return false }
+    let stays = game.entities.mobs[me.slot].persistent
+    let .Some(other) = game.become(me, gamedata.entity.WITCH) else { return false }
+    game.entities.mobs[other.slot].persistent = stays
+    game.give_up_all(me)
+    true
+}
+
+pub fn Cure.add_fields(cure: Cure, mut out: nbt.Compound) {
+    out.insert("ConversionTime", .Int(cure.left ?? -1))
+    if cure.by is .Some(by) { out.insert("ConversionPlayer", anvil.uuid_tag(by)) }
+}
+
+pub fn Cure.from_nbt(saved: nbt.Compound) -> Cure {
+    let left = (saved_number(saved, "ConversionTime", -1.0, 1.0e6) ?? -1.0).to_i32()
+    if left == -1 { return Cure.new() }
+    Cure { left: .Some(left), by: saved_uuid(saved, "ConversionPlayer") }
+}

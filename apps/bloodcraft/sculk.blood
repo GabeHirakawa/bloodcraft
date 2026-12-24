@@ -1,11 +1,12 @@
-/// Sculk sensors and shriekers, and the game events that they hear. `pkg/vibrations` knows how an event
+/// Sculk sensors and shriekers, and the game events that they hear. Catalysts are here too, but only hear
+/// someone die; see `catalysts.blood`. `pkg/vibrations` knows how an event
 /// travels, and `pkg/blocks` what the blocks do then.
 namespace bloodcraft
 
 /// The farthest that any of these blocks hears, in blocks.
 priv const FARTHEST_EAR: i32 = 16
 
-/// The blocks of loaded chunks that hear.
+/// The blocks of loaded chunks that hear, and wardens.
 pub struct Sculk {
     priv listeners: Map<world.BlockPos, Listener>
     /// Where they are, for whatever happens nearby.
@@ -14,7 +15,12 @@ pub struct Sculk {
     now: i64
     /// The shots of this tick.
     pub launches: Vec<Launch>
+    /// The wardens that hear, and where their ears are.
+    ears: Vec<MovingEar>
 }
+
+@derive(Copy)
+priv struct MovingEar { id: u32, at: world.Vec3 }
 
 pub struct Listener {
     kind: ListenerKind
@@ -23,20 +29,31 @@ pub struct Listener {
     frequency: u8
     /// How close the warden is that a shrieker calls, from 0 to 4.
     warning: u8
+    /// The experience that a catalyst spreads.
+    charges: Vec<blocks.Charge>
 }
 
 @derive(Copy, Eq)
-pub enum ListenerKind { Sensor, CalibratedSensor, Shrieker }
+pub enum ListenerKind { Sensor, CalibratedSensor, Shrieker, Catalyst }
 
-pub fn Sculk.new() -> Sculk { Sculk { listeners: [], by_chunk: [], now: 0, launches: [] } }
+pub fn Sculk.new() -> Sculk { Sculk { listeners: [], by_chunk: [], now: 0, launches: [], ears: [] } }
 
-pub fn Sculk.is_empty(sculk: Sculk) -> bool { sculk.listeners.is_empty() }
+pub fn Sculk.is_empty(sculk: Sculk) -> bool { sculk.listeners.is_empty() && sculk.ears.is_empty() }
+
+/// Notes where a warden is, for whatever happens near it.
+pub fn Sculk.follow_ear(mut sculk: Sculk, id: u32, at: world.Vec3) {
+    if sculk.ears.find_index({ ear => ear.id == id }) is .Some(nth) { sculk.ears[nth].at = at } else { sculk.ears.push(MovingEar { id, at }) }
+}
 
 /// Whether anything that hears is in the chunks around a place.
 pub fn Sculk.hears_around(sculk: Sculk, pos: world.BlockPos) -> bool {
     let middle = pos.chunk()
     for x in middle.x - 1..middle.x + 2 {
         for z in middle.z - 1..middle.z + 2 { if sculk.by_chunk.contains(world.ChunkPos { x, z }) { return true } }
+    }
+    for ear in sculk.ears {
+        let near = ear.at.block().chunk()
+        if (near.x - middle.x).abs() <= 1 && (near.z - middle.z).abs() <= 1 { return true }
     }
     false
 }
@@ -46,11 +63,12 @@ pub fn listener_kind(state: world.BlockState) -> Option<ListenerKind> {
     if block == gamedata.block.SCULK_SENSOR { return .Some(.Sensor) }
     if block == gamedata.block.CALIBRATED_SCULK_SENSOR { return .Some(.CalibratedSensor) }
     if block == gamedata.block.SCULK_SHRIEKER { return .Some(.Shrieker) }
+    if block == gamedata.block.SCULK_CATALYST { return .Some(.Catalyst) }
     .None
 }
 
 pub fn Listener.new(kind: ListenerKind) -> Listener {
-    Listener { kind, ear: vibrations.Ear.new(), frequency: 0, warning: 0 }
+    Listener { kind, ear: vibrations.Ear.new(), frequency: 0, warning: 0, charges: [] }
 }
 
 priv fn ListenerKind.radius(kind: ListenerKind) -> u32 { if kind is .CalibratedSensor { 16 } else { 8 } }
@@ -78,7 +96,7 @@ pub fn Sculk.in_chunk(sculk: Sculk, chunk: world.ChunkPos) -> Vec<world.BlockPos
 pub fn Sculk.at(sculk: Sculk, pos: world.BlockPos) -> Option<view Listener> from { sculk } { sculk.listeners.get_view(pos) }
 
 /// Those that an event at `source` reaches.
-priv fn Sculk.near(sculk: Sculk, source: world.BlockPos) -> Vec<(world.BlockPos, ListenerKind)> {
+pub fn Sculk.near(sculk: Sculk, source: world.BlockPos) -> Vec<(world.BlockPos, ListenerKind)> {
     let found: Vec<(world.BlockPos, ListenerKind)> = []
     for x in (source.x - FARTHEST_EAR) >> 4..((source.x + FARTHEST_EAR) >> 4) + 1 {
         for z in (source.z - FARTHEST_EAR) >> 4..((source.z + FARTHEST_EAR) >> 4) + 1 {
@@ -95,7 +113,7 @@ priv fn Sculk.near(sculk: Sculk, source: world.BlockPos) -> Vec<(world.BlockPos,
 }
 
 /// From the middle of one block to that of another.
-priv fn block_distance(a: world.BlockPos, b: world.BlockPos) -> f64 {
+pub fn block_distance(a: world.BlockPos, b: world.BlockPos) -> f64 {
     let x = (a.x - b.x).to_f64()
     let y = (a.y - b.y).to_f64()
     let z = (a.z - b.z).to_f64()
@@ -131,6 +149,22 @@ priv fn Game.suspect(game: Game, id: u32) -> Suspect {
     suspect
 }
 
+/// Something happens to the entity in this place of the list, right where it is. `by` is who does it.
+pub fn Game.emit_at(mut game: Game, event: u16, at: u64, by: Option<u32>) {
+    game.emit(event, game.entities.list[at].body.position, by)
+}
+
+/// A player does something where they stand.
+pub fn Game.emit_by_player(mut game: Game, event: u16, who: u64) {
+    game.emit(event, game.players[who].position, .Some(game.players[who].entity))
+}
+
+/// A player is done with an item that they used. Spears make no noise.
+pub fn Game.emit_use(mut game: Game, who: u64, item: gamedata.Item) {
+    if gamedata.item_tag.SPEARS.contains(item.id) { return }
+    game.emit_by_player(gamedata.game_event.ITEM_INTERACT_FINISH, who)
+}
+
 /// Something happens that sculk may hear. `event` is an id in `minecraft:game_event`, `by` the entity or
 /// player who does it, and `state` the block that it happens to, if any.
 pub fn Game.emit(
@@ -143,13 +177,15 @@ pub fn Game.emit(
     if frequency == 0 && !is_click { return }
     let source = at.block()
     let near = game.chunks.systems.sculk.near(source)
-    if near.is_empty() { return }
+    let ears = [ear for ear in game.chunks.systems.sculk.ears if block_distance(source, ear.at.block()) <= WARDEN_HEARS]
+    if near.is_empty() && ears.is_empty() { return }
     if state is .Some(on) && gamedata.block_tag.DAMPENS_VIBRATIONS.contains(gamedata.block_of(on).id) { return }
     let suspect: Option<Suspect> = match by { .Some(id) => .Some(game.suspect(id)), .None => .None }
     if suspect is .Some(who) && who.is_silent { return }
     let is_soft = suspect is .Some(who) && who.treads_softly
         && gamedata.game_event_tag.IGNORE_VIBRATIONS_SNEAKING.contains(event)
     for (pos, kind) in near {
+        if kind is .Catalyst { continue }
         let hears = game.chunks.systems.sculk.at(pos) is .Some(listener) && listener.ear.is_free()
         if !hears || is_click != (kind is .Shrieker) { continue }
         if is_soft {
@@ -163,12 +199,33 @@ pub fn Game.emit(
             game.sensor_wants(pos, kind, source, event, frequency)
         }
         if !listens { continue }
-        let is_muffled = vibrations.is_muffled(at, vibrations.middle(pos)) { place =>
-            let block = gamedata.block_of(game.chunks.block(place) ?? world.AIR)
-            gamedata.block_tag.OCCLUDES_VIBRATION_SIGNALS.contains(block.id)
-        }
-        if is_muffled { continue }
+        if game.is_muffled_by_wool(at, vibrations.middle(pos)) { continue }
         game.send_vibration(pos, event, at, suspect)
+    }
+    if ears.is_empty() || !gamedata.game_event_tag.WARDEN_CAN_LISTEN.contains(event) { return }
+    for ear in ears { game.tell_warden(ear, event, at, by, suspect, is_soft) }
+}
+
+/// Lets a warden hear an event, if it listens and nothing is in the way.
+priv fn Game.tell_warden(
+    mut game: Game, ear: MovingEar, event: u16, at: world.Vec3, by: Option<u32>, suspect: Option<Suspect>, is_soft: bool,
+) {
+    let .Some(place) = game.entities.find(ear.id) else { return }
+    let .Some(me) = game.mob_at(place) else { return }
+    if !game.entities.mobs[me.slot].wrath.ear.is_free() { return }
+    if is_soft {
+        if by is .Some(id) && game.find_player(id) is .Some(who) { game.trigger(who, .AvoidVibration, []) }
+        return
+    }
+    if !game.is_heard_by_warden(ear.id, by) || game.is_muffled_by_wool(at, ear.at) { return }
+    let vibration = vibration_of(event, at, ear.at, suspect)
+    game.entities.mobs[me.slot].wrath.ear.hear(vibration, game.chunks.systems.sculk.now)
+}
+
+priv fn Game.is_muffled_by_wool(game: Game, from_: world.Vec3, to: world.Vec3) -> bool {
+    vibrations.is_muffled(from_, to) { place =>
+        let block = gamedata.block_of(game.chunks.block(place) ?? world.AIR)
+        gamedata.block_tag.OCCLUDES_VIBRATION_SIGNALS.contains(block.id)
     }
 }
 
@@ -185,14 +242,18 @@ priv fn Game.sensor_wants(
     tuned == 0 || tuned == frequency.to_i32()
 }
 
-priv fn Game.send_vibration(mut game: Game, to: world.BlockPos, event: u16, at: world.Vec3, suspect: Option<Suspect>) {
-    let vibration = vibrations.Vibration {
+priv fn vibration_of(event: u16, at: world.Vec3, ear: world.Vec3, suspect: Option<Suspect>) -> vibrations.Vibration {
+    vibrations.Vibration {
         event
-        distance: physics.distance_squared(at, vibrations.middle(to)).sqrt().to_f32()
+        distance: physics.distance_squared(at, ear).sqrt().to_f32()
         pos: at
         source: match suspect { .Some(who) => who.uuid, .None => .None }
         owner: match suspect { .Some(who) => who.owner, .None => .None }
     }
+}
+
+priv fn Game.send_vibration(mut game: Game, to: world.BlockPos, event: u16, at: world.Vec3, suspect: Option<Suspect>) {
+    let vibration = vibration_of(event, at, vibrations.middle(to), suspect)
     let now = game.chunks.systems.sculk.now
     let _ = game.chunks.systems.sculk.listeners.modify(to) { mut listener => listener.ear.hear(vibration.clone(), now) }
 }
@@ -213,12 +274,21 @@ priv fn Game.player_behind(game: Game, id: u32) -> Option<u64> {
 
 /// Lets what sculk heard arrive.
 pub fn Game.tick_sculk(mut game: Game) {
+    // Those that left or died do not listen any more.
+    if !game.chunks.systems.sculk.ears.is_empty() {
+        let ears = [ear for ear in game.chunks.systems.sculk.ears if game.being(ear.id) is .Some(_)]
+        game.chunks.systems.sculk.ears = ears
+    }
     let busy: Vec<world.BlockPos> = []
     let listeners = game.chunks.systems.sculk.listeners
     for at in 0..listeners.len() {
-        if !listeners.values_view()[at].ear.is_idle() { busy.push(listeners.keys_view()[at]) }
+        if !listeners.values_view()[at].ear.is_idle() || !listeners.values_view()[at].charges.is_empty() { busy.push(listeners.keys_view()[at]) }
     }
-    for pos in busy { if game.chunks.can_change(pos) { game.tick_listener(pos) } }
+    for pos in busy {
+        if !game.chunks.can_change(pos) { continue }
+        let is_catalyst = game.chunks.systems.sculk.at(pos) is .Some(listener) && listener.kind is .Catalyst
+        if is_catalyst { game.tick_catalyst(pos) } else { game.tick_listener(pos) }
+    }
 }
 
 priv fn Game.tick_listener(mut game: Game, pos: world.BlockPos) {
@@ -290,6 +360,7 @@ pub fn Game.tread_on_sculk(mut game: Game) {
     for (id, at) in feet {
         let pos = below(at)
         let kind = match game.chunks.systems.sculk.at(pos) { .Some(listener) => listener.kind, .None => continue }
+        if kind is .Catalyst { continue }
         if kind is .Shrieker {
             if game.player_behind(id) is .Some(who) { game.try_shriek(pos, who) }
             continue

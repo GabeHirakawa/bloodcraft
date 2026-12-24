@@ -23,7 +23,13 @@ priv const LAYING_TIME: u32 = 6000
 pub fn Game.use_on_entity(mut game: Game, who: u64, target: u32, hand: protocol.Hand, clicked: world.Vec3) {
     if !game.players[who].is_active() { return }
     let held = game.players[who].item_in(hand).to_owned()
-    if game.interact(who, target, hand, clicked) { game.note_interaction(who, target, held) }
+    if !game.interact(who, target, hand, clicked) { return }
+    game.note_interaction(who, target, held)
+    // Naming a stand counts too, but not dressing it.
+    let .Some(at) = game.entities.place_of(target) else { return }
+    let is_named = held is .Some(stack) && stack.item == gamedata.item.NAME_TAG && game.entities.list[at].what is .Stand(_)
+    if !is_named && !(game.entities.list[at].what is .Mob(_)) { return }
+    game.emit_at(gamedata.game_event.ENTITY_INTERACT, at, .Some(game.players[who].entity))
 }
 
 /// Answers whether the click did something.
@@ -69,7 +75,7 @@ priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand
         return true
     }
     if game.use_lead(who, at, hand) { return true }
-    if game.visit_shop(who, me, hand) { return true }
+    if game.visit_shop(who, me, hand) || game.give_cure(who, me, hand) { return true }
     if game.players[who].item_in(hand) is .Some(tool) && tool.item == gamedata.item.SHEARS && game.unsaddle(who, me, hand) {
         game.swing_hand(who, hand)
         return true
@@ -90,6 +96,7 @@ priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand
         return game.mend_golem(who, me, hand)
     } else if can_be_shorn(kind) && item == gamedata.item.SHEARS {
         if !game.shear(me, .Players) { return false }
+        game.emit_at(gamedata.game_event.SHEAR, me.at, .Some(game.players[who].entity))
         game.wear_item(who, worn_slot(hand), 1)
         game.swing_hand(who, hand)
     } else if kind == gamedata.entity.SHEEP && dye_in(item) is .Some(color) && !game.entities.mobs[me.slot].shorn {
@@ -97,12 +104,13 @@ priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand
         game.entities.mobs[me.slot].color = color
         game.sound_at(me, gamedata.sound.ITEM_DYE_USE, .Some(who))
         game.take_held(who, hand)
-    } else if is_cow(kind) && item == gamedata.item.BUCKET && game.entities.mobs[me.slot].youth == 0 {
+    } else if (is_cow(kind) || is_goat(kind)) && item == gamedata.item.BUCKET && game.entities.mobs[me.slot].youth == 0 {
         game.milk(who, me, hand)
     } else if game.traits(me).food is .Some(food) && food.contains(item.id) {
         if !game.feed(who, me, hand) { return false }
         if kind == gamedata.entity.STRIDER { game.mob_sound(me, .Some(gamedata.sound.ENTITY_STRIDER_EAT)) }
         if is_fox(kind) { game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_EAT)) }
+        if is_goat(kind) { game.mob_sound(me, game.bleat(me, "eat")) }
     } else {
         return false
     }
@@ -141,7 +149,8 @@ priv fn Game.light_creeper(mut game: Game, who: u64, me: Me, hand: protocol.Hand
 }
 
 priv fn Game.milk(mut game: Game, who: u64, me: Me, hand: protocol.Hand) {
-    game.sound_at(me, gamedata.sound.ENTITY_COW_MILK, .Some(who))
+    let bleat = game.bleat(me, "milk") ?? gamedata.sound.ENTITY_GOAT_MILK
+    game.sound_at(me, if is_goat(game.entities.list[me.at].kind) { bleat } else { gamedata.sound.ENTITY_COW_MILK }, .Some(who))
     let milk = items.ItemStack.new(gamedata.item.MILK_BUCKET)
     if game.players[who].mode is .Creative {
         // Those who have everything get one bucket, not one for every click.
@@ -179,19 +188,20 @@ priv fn Game.shear(mut game: Game, me: Me, source: protocol.SoundSource) -> bool
 }
 
 /// Has a dispenser use shears on whoever is here: on their leads, their wool or their pumpkin. Answers whether they had any.
-pub fn Game.shear_in(mut game: Game, space: gamedata.Box) -> bool {
+pub fn Game.shear_in(mut game: Game, pos: world.BlockPos, space: gamedata.Box) -> bool {
     for who in 0..game.players.len() {
         let player = game.players[who]
         if !player.is_present() || player.mode is .Spectator || !physics.overlaps(player.bounds(), space) { continue }
         let holder = player.entity
         let bounds = player.bounds()
-        if game.cut_leads_held(holder, bounds, .Players) { return true }
+        if game.cut_leads_held(holder, bounds, .Players, .None) { return true }
     }
     for at in game.entities.touching(space) {
-        if game.cut_leads_of(at, .Neutral) { return true }
+        if game.cut_leads_of(at, .Neutral, .None) { return true }
         let .Some(me) = game.mob_at(at) else { continue }
         if !can_be_shorn(game.entities.list[at].kind) || game.entities.mobs[me.slot].life.is_dead() { continue }
         if !game.shear(me, .Blocks) { continue }
+        game.emit(gamedata.game_event.SHEAR, vibrations.middle(pos), .None)
         game.note_changes(me)
         return true
     }
@@ -274,6 +284,7 @@ pub fn Game.tick_animal(mut game: Game, me: Me) {
             let velocity = game.scatter()
             let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
             game.mob_sound(me, .Some(gamedata.sound.ENTITY_CHICKEN_EGG))
+            game.emit_at(gamedata.game_event.ENTITY_PLACE, me.at, .Some(game.entities.list[me.at].id))
         }
     }
     game.entities.mobs[me.slot].laying = LAYING_TIME + game.entities.random.below(LAYING_TIME.to_u64()).to_u32()
@@ -356,6 +367,7 @@ priv fn Game.bear(mut game: Game, me: Me, partner: Me) -> Option<u32> {
     }
     game.inherit(child, me, partner)
     game.raise_fox(child, me, partner)
+    if is_goat(kind) { game.raise_goat(child, me, partner) }
     .Some(id)
 }
 
@@ -411,5 +423,6 @@ pub fn Game.graze(mut game: Game, me: Me) {
         }
     }
     game.entities.mobs[me.slot].shorn = false
+    game.emit_at(gamedata.game_event.EAT, me.at, .Some(game.entities.list[me.at].id))
     if game.entities.mobs[me.slot].youth > 0 { game.grow(me, GROWTH_FROM_GRASS, false) }
 }
