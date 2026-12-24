@@ -1,0 +1,180 @@
+/// Vaults, which give every player a reward once, for a key.
+namespace bloodcraft
+
+/// Sounds and particles that clients know by number. They want a 1 with it for an ominous vault.
+priv const VAULT_OPENS_EYES: i32 = 3015
+priv const VAULT_CLOSES_EYES: i32 = 3016
+priv const VAULT_GIVES: i32 = 3017
+/// How often a vault looks for players, shows another item and gives one away.
+priv const VAULT_PAUSE: i64 = 20
+/// How long a key turns.
+priv const KEY_TURNS: i64 = 14
+
+/// What clients hear of a vault: never whom it rewarded, or with what.
+pub fn shown_vault(saved: nbt.Compound) -> Option<nbt.Compound> {
+    let shown = nbt.Compound.new()
+    shown.insert("shared_data", .Compound(saved.get_compound_view("shared_data")?.to_owned()))
+    .Some(shown)
+}
+
+/// Takes out what the vault at `pos` remembers. Give it back with `put_vault`.
+priv fn Game.take_vault(mut game: Game, pos: world.BlockPos) -> Option<trials.Vault> {
+    let found: Option<trials.Vault> = .None
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        let machine = std.mem.replace(mut storage.machine, .None)
+        match move machine {
+            .Vault(vault) => { found = .Some(vault) }
+            other => { storage.machine = other }
+        }
+    }
+    found
+}
+
+priv fn Game.put_vault(mut game: Game, pos: world.BlockPos, move vault: trials.Vault) {
+    let kept: Option<trials.Vault> = .Some(vault)
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if kept.take() is .Some(back) { storage.machine = .Vault(back) }
+    }
+}
+
+/// Has a vault saved, and shown to everyone near.
+priv fn Game.show_vault(mut game: Game, pos: world.BlockPos) {
+    game.chunks.mark_unsaved(pos.chunk())
+    game.chunks.systems.containers.news.push(pos)
+}
+
+priv fn vault_state(state: world.BlockState) -> trials.VaultState {
+    trials.VaultState.from_name(gamedata.property(state, "vault_state") ?? "")
+}
+
+pub fn Game.tick_vault(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let now = game.time()
+    let was = vault_state(state)
+    let shows_another = was is .Active && now % VAULT_PAUSE == 0
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return }
+    let .Vault(seen) = storage.machine else { return }
+    if !shows_another && now < seen.resumes_at { return }
+
+    let .Some(vault) = game.take_vault(pos) else { return }
+    let (shown, guests) = (vault.shown.clone(), vault.guests.clone())
+    if shows_another { game.show_another(pos, mut vault) }
+    if now >= vault.resumes_at {
+        let next: trials.VaultState = match was {
+            .Inactive => game.look_around(pos, mut vault, vault.config.near),
+            .Active => game.look_around(pos, mut vault, vault.config.far),
+            .Unlocking => .Ejecting,
+            .Ejecting => if vault.take_next() is .Some((stack, pitch)) {
+                game.throw_up(pos, stack)
+                game.show_event(pos, VAULT_GIVES)
+                game.play_block_sound(pos, gamedata.sound.BLOCK_VAULT_EJECT_ITEM, 1.0, pitch, .None)
+                .Ejecting
+            } else {
+                game.look_around(pos, mut vault, vault.config.far)
+            },
+        }
+        vault.resumes_at = now + VAULT_PAUSE
+        if next != was { game.turn_vault(pos, state, was, next, mut vault) }
+    }
+    // That it looked around once more is not worth a save.
+    let is_news = was is .Ejecting || vault.guests != guests || !is_same_slot(vault.shown, shown)
+    game.put_vault(pos, vault)
+    if is_news { game.show_vault(pos) }
+}
+
+priv fn is_same_slot(a: Option<items.ItemStack>, b: Option<items.ItemStack>) -> bool {
+    let .Some(one) = a else { return b is .None }
+    b is .Some(other) && one.count == other.count && items.can_stack(one, other)
+}
+
+/// Finds the players near who had no reward yet. Its eyes are open while there are any.
+priv fn Game.look_around(game: Game, pos: world.BlockPos, mut vault: trials.Vault, reach: f64) -> trials.VaultState {
+    vault.guests = []
+    for who in game.players_near(pos, reach) {
+        let id = game.players[who].profile.id
+        if !vault.rewarded.contains(id) { vault.guests.push(id) }
+    }
+    if vault.guests.is_empty() { .Inactive } else { .Active }
+}
+
+/// Changes the state of a vault, with what everyone near hears of it.
+priv fn Game.turn_vault(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState,
+    was: trials.VaultState, next: trials.VaultState, mut vault: trials.Vault,
+) {
+    let .Some(turned) = gamedata.with_property(state, "vault_state", next.name()) else { return }
+    let _ = game.change_block(pos, turned)
+    let omen: i32 = if has_flag(state, "ominous") { 1 } else { 0 }
+    if was is .Ejecting { game.play_block_sound(pos, gamedata.sound.BLOCK_VAULT_CLOSE_SHUTTER, 1.0, 1.0, .None) }
+    match next {
+        .Inactive => {
+            vault.shown = .None
+            game.show_event(pos, VAULT_CLOSES_EYES, omen)
+        }
+        .Active => {
+            if vault.shown is .None { game.show_another(pos, mut vault) }
+            game.show_event(pos, VAULT_OPENS_EYES, omen)
+        }
+        .Unlocking => game.play_block_sound(pos, gamedata.sound.BLOCK_VAULT_INSERT_ITEM, 1.0, 1.0, .None),
+        .Ejecting => game.play_block_sound(pos, gamedata.sound.BLOCK_VAULT_OPEN_SHUTTER, 1.0, 1.0, .None),
+    }
+}
+
+/// Shows any of the items that it might give.
+priv fn Game.show_another(mut game: Game, pos: world.BlockPos, mut vault: trials.Vault) {
+    vault.shown = .None
+    if vault.config.key is .None { return }
+    let stacks = game.roll_table(vault.config.display(), loot.Event { biome: .Some(world.Biome { id: game.chunks.biome(pos) }) }, .None)
+    if stacks.is_empty() { return }
+    vault.shown = .Some(stacks[game.entities.random.below(stacks.len())].clone())
+}
+
+/// A click with an item on a vault with open eyes. False if this is something else.
+pub fn Game.use_vault(mut game: Game, who: u64, use_: protocol.BlockUse) -> bool {
+    let pos = use_.pos
+    let .Some(state) = game.chunks.block(pos) else { return false }
+    if gamedata.block_of(state) != gamedata.block.VAULT || !(vault_state(state) is .Active) { return false }
+    if game.players[who].mode is .Spectator { return false }
+    let .Some(stack) = game.players[who].item_in(use_.hand).to_owned() else { return false }
+    let .Some(vault) = game.take_vault(pos) else { return false }
+    if vault.config.key is .Some(_) { game.try_key(who, use_.hand, pos, state, stack, mut vault) }
+    game.put_vault(pos, vault)
+    game.show_vault(pos)
+    // The client leaves this swing to the server.
+    let entity = game.players[who].entity
+    let packets = game.packets()
+    packets.swing(entity, use_.hand)
+    game.players[who].out.append(packets)
+    game.send_to_watchers(entity, packets)
+    true
+}
+
+priv fn Game.try_key(
+    mut game: Game, who: u64, hand: protocol.Hand, pos: world.BlockPos, state: world.BlockState,
+    stack: items.ItemStack, mut vault: trials.Vault,
+) {
+    let now = game.time()
+    let id = game.players[who].profile.id
+    let fits = vault.config.opens_with(stack)
+    if !fits || vault.rewarded.contains(id) {
+        let sound = if fits {
+            gamedata.sound.BLOCK_VAULT_REJECT_REWARDED_PLAYER
+        } else {
+            gamedata.sound.BLOCK_VAULT_INSERT_ITEM_FAIL
+        }
+        if vault.refuse(now) { game.play_block_sound(pos, sound, 1.0, 1.0, .None) }
+        return
+    }
+    let rewards = game.roll_table(vault.config.reward, loot.Event {
+        biome: .Some(world.Biome { id: game.chunks.biome(pos) })
+        tool: tool_for_loot(.Some(stack.clone()))
+        this: .Some(loot.Entity { kind: gamedata.entity.PLAYER })
+        luck: game.players[who].attribute(gamedata.attribute.LUCK, 0.0).to_f32()
+    }, .None)
+    if rewards.is_empty() { return }
+    game.take_held(who, hand, if vault.config.key is .Some(key) { key.count } else { 1 })
+    vault.load(rewards)
+    vault.resumes_at = now + KEY_TURNS
+    game.turn_vault(pos, state, .Active, .Unlocking, mut vault)
+    vault.note_rewarded(id)
+    let _ = game.look_around(pos, mut vault, vault.config.far)
+}
