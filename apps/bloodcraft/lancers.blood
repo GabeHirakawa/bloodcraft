@@ -1,0 +1,180 @@
+/// Mobs with spears. They run at their target with the spear lowered, turn aside and come back, until
+/// their arm tires.
+namespace bloodcraft
+
+/// How near a mob comes before it lowers its spear.
+priv const CHARGES_WITHIN: f64 = 10.0
+/// The spear is of no use so close to someone.
+priv const TURNS_WITHIN: f64 = 2.0
+/// How far from its target it goes between two charges, and to rest after the last one.
+priv const TAKES_A_RUN: (f64, f64) = (6.0, 7.0)
+priv const RESTS_AT: (f64, f64) = (9.0, 11.0)
+/// Riders need more room.
+priv const MOUNTED_ROOM: f64 = 2.0
+priv const ARM_RESTS_FOR: u32 = 100
+
+@derive(Copy, Eq, Show)
+priv enum Attack { Nears, Charges, Rests }
+
+/// How a mob uses its spear.
+pub struct Lance {
+    attack: Attack
+    /// Looks at its target until its arm tires, or until it has rested.
+    left: u32
+    /// Where it goes to take another run.
+    aside: Option<world.BlockPos>
+    /// For how many ticks the spear has pointed ahead.
+    pub lowered: Option<u32>
+    /// Whom it hit since then, and when.
+    struck: Vec<(u32, u64)>
+}
+
+pub fn Lance.new() -> Lance { Lance { attack: .Nears, left: 0, aside: .None, lowered: .None, struck: [] } }
+
+/// The spear in the main hand of a mob.
+pub fn Mob.spear(mob: Mob) -> Option<combat.Spear> {
+    let held = mob.gear.at(.Mainhand)?
+    combat.spear_of(held.item)
+}
+
+pub fn Game.has_lance_ready(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].target is .Some(_) && game.entities.mobs[me.slot].spear() is .Some(_)
+}
+
+/// Forgets about an attack.
+pub fn Game.drop_lance(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].lance.attack is .Nears && game.entities.mobs[me.slot].lance.lowered is .None { return }
+    game.entities.mobs[me.slot].lance = Lance.new()
+    game.stop_walking(me)
+}
+
+/// One look at the target of a mob with a spear, once in `every` ticks. Answers whether this attack is over.
+pub fn Game.joust(mut game: Game, me: Me, every: u32) -> bool {
+    let .Some(spear) = game.entities.mobs[me.slot].spear() else { return true }
+    let .Some(target) = game.entities.mobs[me.slot].target else { return true }
+    let .Some(being) = game.being(target) else { return true }
+    let gap = game.distance_to(me, being.position)
+    let (pace, room): (f64, f64) = match game.entities.list[me.at].vehicle {
+        .Some(vehicle) => (game.charging_pace(vehicle), MOUNTED_ROOM),
+        .None => (1.0, 0.0),
+    }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, 30.0)
+    let way = physics.subtract(being.position, game.entities.list[me.at].body.position)
+    game.entities.list[me.at].rotation.yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), 30.0)
+    match game.entities.mobs[me.slot].lance.attack {
+        .Nears => {
+            if gap > CHARGES_WITHIN {
+                let _ = game.go_to(me, being.position.block(), 1, pace)
+                return false
+            }
+            game.entities.mobs[me.slot].lance = Lance {
+                attack: .Charges, left: (spear.tires_after() + every - 1) / every, aside: .None, lowered: .Some(0), struck: []
+            }
+        }
+        .Charges => {
+            game.entities.mobs[me.slot].lance.left -= 1
+            if game.entities.mobs[me.slot].lance.left == 0 {
+                let aside = game.step_back(me, being.position, RESTS_AT, room)
+                game.entities.mobs[me.slot].lance = Lance {
+                    attack: .Rests, left: ARM_RESTS_FOR / every, aside, ..Lance.new()
+                }
+            }
+        }
+        .Rests => {
+            game.entities.mobs[me.slot].lance.left -= 1
+            if game.entities.mobs[me.slot].lance.left == 0 { return true }
+        }
+    }
+    if game.entities.mobs[me.slot].lance.aside is .Some(pos) {
+        let _ = game.go_to(me, pos, 0, pace)
+        if !game.has_arrived(me) { return false }
+        if game.entities.mobs[me.slot].lance.attack is .Rests { return true }
+        game.entities.mobs[me.slot].lance.aside = .None
+    } else {
+        let _ = game.go_to(me, being.position.block(), 1, pace)
+        if gap < TURNS_WITHIN || game.has_arrived(me) {
+            let aside = game.step_back(me, being.position, TAKES_A_RUN, room)
+            game.entities.mobs[me.slot].lance.aside = aside
+        }
+    }
+    false
+}
+
+/// How much faster what a mob rides runs when its rider charges.
+priv fn Game.charging_pace(game: Game, vehicle: u32) -> f64 {
+    let kind = game.kind_of(game.root_of(vehicle))
+    if kind == .Some(gamedata.entity.CAMEL_HUSK) { 4.0 } else if kind == .Some(gamedata.entity.ZOMBIE_HORSE) { 1.4 } else { 1.0 }
+}
+
+/// A place so far from the target, on the side where the mob is.
+priv fn Game.step_back(mut game: Game, me: Me, target: world.Vec3, far: (f64, f64), room: f64) -> Option<world.BlockPos> {
+    let gap = game.distance_to(me, target)
+    let least = std.f64.max(far.0 + room - gap, 0.0)
+    let most = far.1 + room - gap
+    if far == RESTS_AT { most = std.f64.max(most, 1.0) }
+    if most <= 0.0 { return .None }
+    let way = physics.subtract(game.entities.list[me.at].body.position, target)
+    if way == physics.ZERO { way = world.Vec3 { x: game.entities.random.unit() - 0.5, y: 0.0, z: game.entities.random.unit() - 0.5 } }
+    game.random_place(me, most.ceil().to_i32(), 7, .Some(way), .Some((least, most)))
+}
+
+/// A tick with a lowered spear, which hits whoever gets in its way.
+pub fn Game.press_lance(mut game: Game, me: Me) {
+    let .Some(ticks) = game.entities.mobs[me.slot].lance.lowered else { return }
+    let .Some(spear) = game.entities.mobs[me.slot].spear() else {
+        game.entities.mobs[me.slot].lance.lowered = .None
+        return
+    }
+    game.entities.mobs[me.slot].lance.lowered = .Some(ticks + 1)
+    if !spear.is_lowered(ticks) { return }
+    let entity = game.entities.list[me.at]
+    let id = entity.id
+    let eyes = world.Vec3 { y: entity.body.position.y + entity.eye_height(), ..entity.body.position }
+    let look = look_along(entity.rotation)
+    let gaze = look_along(world.Rotation { yaw: entity.head_yaw, pitch: entity.rotation.pitch })
+    let speed = along(look, game.motion_of(id)) * 20.0
+    let base = game.entities.mobs[me.slot].attributes.base(gamedata.attribute.ATTACK_DAMAGE) ?? game.traits(me).damage
+    let hits = false
+    for part in game.along_shaft(Shaft { id, eyes, look: gaze, reach: combat.SPEAR_REACH_MOBS }) {
+        let target = game.whole_of(part)
+        let closing = std.f64.max(speed - along(look, game.motion_of(target)) * 20.0, 0.0)
+        let impact = spear.impact(ticks, speed, closing, combat.MOBS_NEED)
+        if !may_strike_again(mut game.entities.mobs[me.slot].lance.struck, target, game.age) { continue }
+        if !impact.dismounts && !impact.knocks && !impact.hurts { continue }
+        if game.spear_someone(me, target, impact, spear.charge_damage(base, closing)) { hits = true }
+    }
+    if !hits { return }
+    let packets = game.packets()
+    packets.entity_event(id, .ChargeHits)
+    game.send_to_watchers(id, packets)
+}
+
+/// The spear of a mob reaches someone. Answers whether it did anything to them.
+priv fn Game.spear_someone(mut game: Game, me: Me, target: u32, impact: combat.Impact, amount: f32) -> bool {
+    let .Some(weapon) = game.entities.mobs[me.slot].gear.copy_of(.Mainhand) else { return false }
+    let extra: f32 = match game.kind_of(target) {
+        .Some(kind) => combat.extra_damage(weapon, kind),
+        .None => 0.0,
+    }
+    let hit = Damage {
+        kind: gamedata.damage.SPEAR
+        amount: amount + extra
+        cause: .Some(game.entities.list[me.at].id)
+        from_: .Some(game.entities.list[me.at].body.position)
+        breach: combat.breach(weapon)
+    }
+    let is_hurt = impact.hurts && game.hurt(target, hit)
+    if impact.knocks {
+        let yaw = radians(game.entities.list[me.at].rotation.yaw)
+        let toward = world.Vec3 { x: yaw.sin(), y: 0.0, z: -yaw.cos() }
+        game.knock(target, KNOCKBACK, toward)
+        let more = weapon.enchantment_level(gamedata.enchantment.KNOCKBACK)
+        if more > 0 { game.knock(target, more.to_f64() / 2.0, toward) }
+        let speed = game.entities.list[me.at].body.velocity
+        game.entities.list[me.at].body.velocity = world.Vec3 { x: speed.x * 0.6, y: speed.y, z: speed.z * 0.6 }
+    }
+    let falls_off = impact.dismounts && game.vehicle_of(target) is .Some(_)
+    if falls_off { game.dismount(target) }
+    if is_hurt { game.after_blow(target, hit) }
+    is_hurt || impact.knocks || falls_off
+}
