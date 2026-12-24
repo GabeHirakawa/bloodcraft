@@ -501,6 +501,10 @@ are. `Me` holds both places for the length of a tick.
   `wolf_armor.blood` has how armor takes the blows for a wolf, cracks and is mended.
 - `flight.blood` has how animals with wings get about (`Traits.flies`, and `flies` in `pathing.Walker`).
   `parrots.blood` has parrots: taming, what they imitate, and the shoulders that they sit on.
+- `bees.blood` has what bees do outside (`Mob.bee`): flowers, nectar, crops and their one sting. `hives.blood` has nests
+  and hives: who is inside, when they come out, honey, and what makes all come out at once (`Game.raid_hive`).
+- `creaking.blood` has creakings, which freeze while somebody looks. `hearts.blood` has the hearts that send them
+  at night and take their blows.
 - `horses.blood` has everything that people ride like a horse (`is_steed`, `Pet.steed`): temper, looks, food,
   rearing. `llamas.blood`, `camels.blood` and `dead_horses.blood` have what sets those apart, the last one with the
   skeleton trap. `bags.blood` has their chests and windows, `caravans.blood` llamas that walk in a row.
@@ -746,13 +750,15 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Item frames, paintings | `hanging.blood` | `What.Hanging` in the entities; `Game.hang_item` in `building.blood`, `Game.use_on_entity` and `Game.attack` for clicks |
 | Names from tags and eggs | `names.blood` | `Entity.name`; `Game.use_on_entity`, and `Entity.name_data` in `tracking.blood` |
+| Fishing | `fishing.blood`, `pkg/loot` | `What.Bobber` in the entities and `Player.hook`; `Game.use_rod` in `using.blood` |
+| Cobwebs, bushes, powder snow, honey, bubbles | `clingy.blood`, `hazards.blood` | `Game.feel_blocks` after every move of an entity; `Body.held` slows the next one. Players' own clients do this for them, so the server only ends their falls and lets thorns prick |
 | Armor stands | `stands.blood` | `What.Stand` in the entities; `Game.set_up_stand` in `building.blood`, `Game.use_on_entity`, `Game.hurt` and `Game.dress` for dispensers |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Arrows, bows, thrown items, tridents | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood`, `tridents.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
 | Brushes, horns, spyglasses, compasses, debug sticks | `brushes.blood`, `horns.blood`, `compasses.blood`, `debug_sticks.blood` | `Game.use_item` in `using.blood` and what goes on while an item is in use, clicks on blocks in `building.blood` and `mining.blood`, and suspicious blocks in `container_saves.blood` |
 | Lightning | `lightning.blood` | `What.Bolt` in the entities; `Game.tick_thunder` in step 2 after the blocks |
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
-| Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
+| Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` also changes the body's size, and is the only attribute of a player that others hear of |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `breezes.blood`, `allays.blood`, `porters.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
