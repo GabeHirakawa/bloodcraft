@@ -5,6 +5,10 @@ namespace bloodcraft
 
 /// How far away a structure may be, each step as long as structures of its kind are apart.
 priv const TREASURE_STEPS: i32 = 50
+/// Cartographers know more of the world.
+priv const CARTOGRAPHER_STEPS: i32 = 100
+/// How much land the maps of cartographers show: 512 blocks along each side.
+priv const CARTOGRAPHER_ZOOM: u8 = 2
 
 /// One map that a worker makes.
 pub struct MapWish {
@@ -12,6 +16,8 @@ pub struct MapWish {
     names: Vec<str>
     zoom: u8
     skips_known: bool
+    /// How far away it may be, like `TREASURE_STEPS`.
+    steps: i32
 }
 
 pub struct MapHunt {
@@ -30,7 +36,7 @@ pub struct MapsFound {
     claimed: Vec<terrain.StructureId>
 }
 
-pub struct FoundMap { place: world.BlockPos, chart: maps.Chart }
+pub struct FoundMap { place: world.BlockPos, chart: maps.Chart, leads_to: terrain.StructureId }
 
 /// Where the items go once the maps are there.
 @derive(Copy, Eq)
@@ -38,6 +44,8 @@ pub enum DigPlace {
     Block { pos: world.BlockPos }
     /// By its entity id.
     Vehicle { id: u32 }
+    /// The offers of a villager at this level, by its entity id.
+    Shop { id: u32, level: u32 }
     /// What held them is gone, so they fall there.
     Air { corner: world.Vec3 }
 }
@@ -104,9 +112,9 @@ pub fn ChunkSource.draw_maps(source: ChunkSource, dimension: world.Dimension, mu
             if known.insert(home.clone()) { done.claimed.push(home) }
         }
         let place = if wish.skips_known {
-            generator.locate_structure(mut scratch, wish.names, hunt.origin, TREASURE_STEPS, known)
+            generator.locate_structure(mut scratch, wish.names, hunt.origin, wish.steps, known)
         } else {
-            generator.locate_structure(mut scratch, wish.names, hunt.origin, TREASURE_STEPS)
+            generator.locate_structure(mut scratch, wish.names, hunt.origin, wish.steps)
         }
         let .Some(found) = place else {
             done.found.push(.None)
@@ -122,7 +130,7 @@ pub fn ChunkSource.draw_maps(source: ChunkSource, dimension: world.Dimension, mu
             let biome = generator.biome_of_block(mut scratch, mut survey, world.BlockPos { x, y: height, z })
             gamedata.biome_tag.WATER_ON_MAP_OUTLINES.contains(biome.id)
         }
-        done.found.push(.Some(FoundMap { place: at, chart }))
+        done.found.push(.Some(FoundMap { place: at, chart, leads_to: found.id.clone() }))
     }
     maker.scratches[nth] = .Some(scratch)
     done
@@ -161,8 +169,11 @@ pub fn Game.dig(mut game: Game, place: DigPlace, origin: world.BlockPos, move ro
 priv fn Game.search_for_first(mut game: Game) {
     if game.treasures.digs.is_empty() { return }
     let dig = game.treasures.digs[0]
+    let steps = if dig.place is .Shop { .. } { CARTOGRAPHER_STEPS } else { TREASURE_STEPS }
     let wishes = [
-        MapWish { names: game.structures.under(map.target.structures), zoom: map.target.zoom, skips_known: map.target.skip_known_chunks }
+        MapWish {
+            names: game.structures.under(map.target.structures), zoom: map.target.zoom, skips_known: map.target.skip_known_chunks, steps
+        }
         for map in dig.roll.maps
     ]
     let hunt = MapHunt { ticket: dig.ticket, origin: dig.origin, wishes, known: game.treasures.known.clone() }
@@ -197,6 +208,14 @@ pub fn Game.finish_dig(mut game: Game, move answer: MapsFound) {
                 }
             }
         }
+        .Shop { id, level } => {
+            game.add_maps_for_sale(id, level, answer)
+            for who in watchers {
+                let .Some(i) = game.find(who) else { continue }
+                if !game.may_look(i) { continue }
+                if game.entities.find(id) is .Some(at) && game.mob_at(at) is .Some(me) { let _ = game.visit_shop(i, me, .Main) }
+            }
+        }
         .Air(corner) => {
             game.write_maps(mut roll, answer)
             for stack in move roll.stacks { game.spill_over(corner, stack) }
@@ -211,13 +230,55 @@ priv fn Game.may_look(game: Game, who: u64) -> bool {
     player.is_here && !player.leaving && !player.vitals.life.is_dead() && player.window.source is .Player
 }
 
+/// Looks for what the maps of a cartographer could show, before it is clear which of them it sells.
+pub fn Game.dig_for_shop(mut game: Game, me: Me, wanted: Vec<trading.MapWanted>) {
+    let unfinished = [
+        UnfinishedMap {
+            stack: 0, is_needed: true, target: loot.MapTarget {
+                structures: map.structures.clone(), decoration: map.decoration, zoom: CARTOGRAPHER_ZOOM, skip_known_chunks: true
+            }
+        }
+        for map in wanted
+    ]
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let place = DigPlace.Shop { id, level: game.entities.mobs[me.slot].trade.level }
+    if game.is_digging(place) { return }
+    let random = std.rand.seeded(game.entities.random.next())
+    game.dig(place, body.position.block(), Roll { stacks: [], maps: unfinished, random })
+}
+
+/// Which of the wishes a map was, if it leads somewhere.
+priv fn MapsFound.nth_of(answer: MapsFound, wanted: Vec<trading.MapWanted>, map: trading.MapWanted) -> Option<u32> {
+    let nth = wanted.find_index({ each => each == map })?
+    if nth < answer.found.len() && answer.found[nth] is .Some(_) { .Some(nth.to_u32()) } else { .None }
+}
+
+priv fn Game.add_maps_for_sale(mut game: Game, id: u32, level: u32, answer: MapsFound) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    let wanted = trading.maps_in(game.set_of_offers(me, level), game.entities.mobs[me.slot].trade.clothes)
+    let offers = game.pick_offers(me, level, { map => answer.nth_of(wanted, map) })
+    // Only those for sale get a number, and only what they show is known from now on.
+    for offer in mut offers {
+        let .Some(nth) = map_number(offer.gives) else { continue }
+        let .Some(FoundMap { place, chart, leads_to }) = answer.found[nth.to_u64()].clone() else { continue }
+        game.treasures.known.insert(leads_to)
+        offer.gives.components.set(.MapId(game.atlas.add(chart)))
+        offer.gives.components.set(.MapMarks([items.MapMark {
+            key: "+", kind: wanted[nth.to_u64()].decoration, x: place.x.to_f64(), z: place.z.to_f64(), turn: 180.0,
+        }]))
+    }
+    game.add_to_shop(me, offers)
+    game.update_prices(me)
+}
+
 /// Gives the maps their numbers and marks, and takes out those that lead nowhere if the loot table says so.
 pub fn Game.write_maps(mut game: Game, mut roll: Roll, answer: MapsFound) {
     for id in answer.claimed { game.treasures.known.insert(id.clone()) }
     let useless: Vec<u64> = []
     for i in 0..roll.maps.len() {
         let UnfinishedMap { stack, target, is_needed } = roll.maps[i].clone()
-        if i < answer.found.len() && answer.found[i] is .Some(FoundMap { place, chart }) {
+        if i < answer.found.len() && answer.found[i] is .Some(FoundMap { place, chart, .. }) {
             roll.stacks[stack].components.set(.MapId(game.atlas.add(chart.clone())))
             roll.stacks[stack].components.set(.MapMarks([items.MapMark {
                 key: "+", kind: target.decoration, x: place.x.to_f64(), z: place.z.to_f64(), turn: 180.0,
