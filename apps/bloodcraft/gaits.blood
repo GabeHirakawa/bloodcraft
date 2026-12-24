@@ -78,7 +78,7 @@ pub fn way_of(kind: gamedata.EntityType) -> Manner {
         .Drifts
     } else if kind == gamedata.entity.BAT {
         .Flits
-    } else if is_slime(kind) {
+    } else if is_slime(kind) || is_sulfur_cube(kind) {
         .Hops
     } else if kind == gamedata.entity.GHAST {
         .Hovers
@@ -441,11 +441,20 @@ pub fn Game.wake_bat(mut game: Game, me: Me) {
 
 priv fn Game.hop(mut game: Game, me: Me, depth: physics.Depth) {
     let kind = game.entities.list[me.at].kind
+    if game.is_toy(me) {
+        let yaw = squared_up(game.entities.list[me.at].rotation.yaw)
+        game.entities.list[me.at].rotation.yaw = yaw
+        game.entities.list[me.at].head_yaw = yaw
+        game.entities.mobs[me.slot].legs.rest()
+        game.walk(me, depth)
+        game.squish(me)
+        return
+    }
     let is_magma = kind == gamedata.entity.MAGMA_CUBE
-    let size = game.entities.mobs[me.slot].gait.size
     // The smallest slimes are harmless.
-    let hurts = is_magma || size > 1
-    if game.looks_now(me) { game.choose_target(me) }
+    let hurts = is_magma || is_slime(kind) && game.entities.mobs[me.slot].gait.size > 1
+    let looks = game.looks_now(me)
+    if looks { game.choose_target(me) }
     let on_ground = game.entities.list[me.at].body.on_ground
     let is_afloat = depth.water > 0.0 || depth.lava > 0.0
     let target: Option<Being> = match game.entities.mobs[me.slot].target {
@@ -453,9 +462,25 @@ priv fn Game.hop(mut game: Game, me: Me, depth: physics.Depth) {
         .None => .None,
     }
     let yaw = game.entities.list[me.at].rotation.yaw
-    if target is .Some(being) {
-        let way = physics.subtract(being.position, game.entities.list[me.at].body.position)
-        game.entities.mobs[me.slot].gait.course = turned_towards(yaw, yaw_of(way), CALM_TURN)
+    let goal: Option<world.Vec3> = if target is .Some(being) { .Some(being.position) } else { .None }
+    let is_eager = goal is .Some(_) && hurts
+    let is_there = false
+    if is_sulfur_cube(kind) {
+        if !looks {
+            // It goes on as it did in the last tick, when it looked.
+            goal = game.entities.mobs[me.slot].gait.wish
+        } else if game.lure_of_cube(me) is .Some((place, arrived)) {
+            goal = .Some(place)
+            is_there = arrived
+        }
+        is_eager = goal is .Some(_)
+        game.entities.mobs[me.slot].gait.wish = goal
+    }
+    if goal is .Some(place) {
+        if looks || !is_sulfur_cube(kind) {
+            let way = physics.subtract(place, game.entities.list[me.at].body.position)
+            game.entities.mobs[me.slot].gait.course = turned_towards(yaw, yaw_of(way), CALM_TURN)
+        }
     } else if on_ground || is_afloat {
         game.entities.mobs[me.slot].gait.course_left -= 1
         if game.entities.mobs[me.slot].gait.course_left <= 0 {
@@ -467,14 +492,15 @@ priv fn Game.hop(mut game: Game, me: Me, depth: physics.Depth) {
     game.entities.list[me.at].rotation.yaw = facing
     game.entities.list[me.at].head_yaw = facing
 
-    let pace = if is_afloat { 1.2 } else { 1.0 }
+    // Vanilla decides every other tick to go on, and in between it does not move its legs.
+    let pace = if is_afloat { 1.2 } else if looks && !is_there { 1.0 } else { 0.0 }
     let speed = pace * game.mob_attribute(me, gamedata.attribute.MOVEMENT_SPEED, game.traits(me).speed)
     if is_afloat && game.entities.random.unit() < 0.8 { game.entities.mobs[me.slot].legs.wants_jump = true }
-    if on_ground {
+    if on_ground && (looks || is_afloat) {
         game.entities.mobs[me.slot].gait.hop_wait -= 1
         if game.entities.mobs[me.slot].gait.hop_wait < 0 {
             let wait = (10 + game.entities.random.below(20).to_i32()) * (if is_magma { 4 } else { 1 })
-            game.entities.mobs[me.slot].gait.hop_wait = if target is .Some(_) && hurts { wait / 3 } else { wait }
+            game.entities.mobs[me.slot].gait.hop_wait = if is_eager { wait / 3 } else { wait }
             game.entities.mobs[me.slot].legs.wants_jump = true
             game.slime_sound(me, "jump")
         } else {
@@ -483,17 +509,41 @@ priv fn Game.hop(mut game: Game, me: Me, depth: physics.Depth) {
     }
     game.entities.mobs[me.slot].legs.set_speed(speed)
     game.walk(me, depth)
-    let lands = game.entities.list[me.at].body.on_ground
-    if lands && !game.entities.mobs[me.slot].gait.was_on_ground { game.slime_sound(me, "squish") }
-    game.entities.mobs[me.slot].gait.was_on_ground = lands
+    game.squish(me)
     if hurts { game.burn_touched(me) }
 }
 
+/// The sound of landing.
+priv fn Game.squish(mut game: Game, me: Me) {
+    let lands = game.entities.list[me.at].body.on_ground
+    if lands && !game.entities.mobs[me.slot].gait.was_on_ground { game.slime_sound(me, if game.is_toy(me) { "bounce" } else { "squish" }) }
+    game.entities.mobs[me.slot].gait.was_on_ground = lands
+}
+
+/// What the sounds of a slime or a cube of this size are called. Not every one has a version for small ones.
+priv fn squashy_sound(kind: gamedata.EntityType, size: u8, what: str) -> Option<u16> {
+    let name = voice_of(kind)
+    let small: Option<u16> = if size != 1 {
+        .None
+    } else if is_sulfur_cube(kind) {
+        sound_of("small_$name", what)
+    } else {
+        sound_of(name, "${what}_small")
+    }
+    if small is .Some(_) { small } else { sound_of(name, what) }
+}
+
 priv fn Game.slime_sound(mut game: Game, me: Me, what: str) {
-    let name = if game.entities.list[me.at].kind == gamedata.entity.SLIME { "slime" } else { "magma_cube" }
-    // Not every sound has a version for small ones.
-    let small: Option<u16> = if game.entities.mobs[me.slot].gait.size == 1 { sound_of(name, "${what}_small") } else { .None }
-    game.mob_sound(me, if small is .Some(_) { small } else { sound_of(name, what) })
+    let size = game.entities.mobs[me.slot].gait.size
+    let .Some(sound) = squashy_sound(game.entities.list[me.at].kind, size, what) else { return }
+    let varied = 1.0 + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+    game.play_sound(protocol.Sound {
+        sound
+        source: if game.traits(me).is_monster { .Hostile } else { .Neutral }
+        at: game.entities.list[me.at].body.position
+        volume: game.loudness(me)
+        pitch: if what != "jump" { varied / 0.8 } else if size == 1 { varied * 1.4 } else { varied * 0.8 }
+    })
 }
 
 /// Hurts the players that a slime touches, and the golem that it is after.
@@ -523,18 +573,15 @@ priv fn Game.burn_touched(mut game: Game, me: Me) {
 pub fn Mob.resize(mut mob: Mob, kind: gamedata.EntityType, size: u8) {
     let much = size.to_f64()
     mob.gait.size = size
-    mob.traits.most_health = much * much
+    mob.traits.most_health = if is_sulfur_cube(kind) { much * 4.0 } else { much * much }
     mob.traits.speed = 0.2 + 0.1 * much
     mob.traits.damage = much
     if kind == gamedata.entity.MAGMA_CUBE {
         mob.traits.armor = much * 3.0
         mob.traits.jump = 0.42 + much * 0.1
     }
-    if size == 1 {
-        let name = if kind == gamedata.entity.SLIME { "slime" } else { "magma_cube" }
-        mob.traits.hurt_sound = sound_of(name, "hurt_small")
-        mob.traits.death_sound = sound_of(name, "death_small")
-    }
+    mob.traits.hurt_sound = squashy_sound(kind, size, "hurt")
+    mob.traits.death_sound = squashy_sound(kind, size, "death")
     mob.life = combat.Life.new(mob.traits.most_health.to_f32())
 }
 
@@ -543,21 +590,23 @@ pub fn saved_size(saved: nbt.Compound) -> u8 {
     ((saved_number(saved, "Size", 0.0, LARGEST_SLIME - 1.0) ?? 0.0) + 1.0).to_u8()
 }
 
-/// What becomes of a large slime when it is gone: two to four of half its size.
+/// What becomes of a large slime when it is gone: two to four of half its size, or two young of a sulfur cube.
 pub fn Game.split_slime(mut game: Game, me: Me) {
     let Entity { kind, body, .. } = game.entities.list[me.at]
     let half = game.entities.mobs[me.slot].gait.size / 2
-    if !is_slime(kind) || half == 0 { return }
+    let is_cube = is_sulfur_cube(kind)
+    if !is_slime(kind) && !is_cube || half == 0 || game.entities.mobs[me.slot].cube.fuse is .Some(_) { return }
     let aside = body.width / 2.0
-    for i in 0..2 + game.entities.random.below(3) {
+    for i in 0..(if is_cube { 2 } else { 2 + game.entities.random.below(3) }) {
         let place = physics.add(body.position, world.Vec3 {
             x: if i % 2 == 0 { -aside / 2.0 } else { aside / 2.0 }
             y: 0.5
             z: if i / 2 == 0 { -aside / 2.0 } else { aside / 2.0 }
         })
         let yaw = game.entities.random.range_f64(0.0, 360.0).to_f32()
-        if game.let_out(kind, place, yaw, false) is .Some(child) {
+        if game.let_out(kind, place, yaw, is_cube) is .Some(child) {
             game.entities.mobs[child.slot].resize(kind, half)
+            game.take_after(child, me)
             game.fit_body(child)
         }
     }
