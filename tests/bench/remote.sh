@@ -116,7 +116,8 @@ EOF
 
     rm -f ../results.json
     echo "Started. The first numbers come in a few minutes." > ../results.txt
-    JAVA_HOME=$folder/java setsid nohup "$python" -m tests.bench "$folder/work" --accept-eula --out "$folder/results.json" \
+    # Paper leaves a folder in the user's cache otherwise.
+    XDG_CACHE_HOME=$folder/cache JAVA_HOME=$folder/java setsid nohup "$python" -m tests.bench "$folder/work" --accept-eula --out "$folder/results.json" \
         --program "$folder/downloads/$PROGRAM" --program-version "$build ($(echo "$commit" | cut -c 1-7))" \
         --rounds "$rounds" --port "$port" --server-cpus "$server_cpus" --load-cpus "$load_cpus" --workers "$workers" \
         > ../log.txt 2>&1 < /dev/null &
