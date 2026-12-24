@@ -19,6 +19,7 @@ A package may depend only on packages above it in this table.
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
+| `pkg/trials` | Vaults: who had their reward, what is still to come out, their form in saves | none | Add trial spawners and vaults |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
@@ -319,6 +320,16 @@ players put single items in without a window. `displays.blood` has what a click 
 - Clients see the items on shelves and campfires through `Game.send_block_data`. What a pot holds stays secret.
 - `books.blood` takes what players write. Only the server signs a book, because the author must be true.
 
+## Vaults
+
+`pkg/trials` has what a vault remembers, and `vaults.blood` what it does to the world. A vault is a container
+without slots: `containers.blood` loads, saves and ticks it like a furnace, but `Containers.storage_at` hides
+it from hoppers, comparators and commands that count slots.
+
+- It is always awake, because it has to notice who comes near.
+- Clients get only the `shared_data` of its save. Who had a reward, and what else will come out, stays secret.
+- `trials.blood` has what vaults will share with trial spawners.
+
 ## Blocks with words and looks
 
 Signs, banners, heads and decorated pots have no slots, but they keep components of the item that they
@@ -329,6 +340,17 @@ components a kind of block keeps, and under which names Mojang's format saves th
   `Game.send_block_data`.
 - `signs.blood` has what players do to signs. Only one player writes on a sign at a time, and
   `Player.writing` says who; text from anybody else is ignored.
+
+## Beacons and conduits
+
+`beacon.blood` of `pkg/blocks` knows how a beam climbs, how many layers a pyramid has and which blocks
+make a conduit's frame. The game does the rest:
+
+- `beacons.blood` scans the beams a few blocks each tick and gives the powers. The chosen powers live in
+  the block's saved data; everything else is found again after a restart. A payment is a slot of the
+  menu, and it falls to the ground when the window closes.
+- `conduits.blood` gives Conduit Power and hunts monsters. Clients draw the target, so they hear of
+  every change to it.
 
 ## Mining
 
@@ -360,6 +382,8 @@ says what happened:
   `Game.note_breeding`. Look there first, and add new ones there.
 - `Game.tick_advancements` looks by itself at items, places and blocks that players touch, and then tells
   each client once what is new.
+- Data packs bring advancements of their own, read by `read_advancement`. `/reload` makes a new `Catalog`,
+  so an advancement's id only holds until then; keep its name instead.
 
 `pkg/predicates` answers whether a condition holds for an `Occasion`: who was there, where, with which
 tool. It reads the world through the `Scene` trait, which `scene.blood` implements for the game. Vanilla

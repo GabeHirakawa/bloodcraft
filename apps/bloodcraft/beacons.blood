@@ -1,0 +1,210 @@
+/// Beacons: their window, and the powers that they give. `pkg/blocks` knows what a pyramid is worth.
+///
+/// What players chose is in the block's saved data. Only what the beacon finds out by itself is here.
+namespace bloodcraft
+
+/// Ticks between looks at the pyramid, each of which renews the powers.
+priv const RADIATES_EVERY: i64 = 80
+
+@derive(Copy)
+pub struct BeaconState {
+    beam: blocks.Beam
+    /// The layers of the pyramid when the beacon last looked. They stay while something blocks the beam.
+    layers: i32
+}
+
+pub fn BeaconState.new() -> BeaconState { BeaconState { beam: blocks.Beam.new(), layers: 0 } }
+
+/// Finds the beacons and conduits of a chunk that was loaded, among the data of its blocks.
+pub fn ChunkStore.find_beacons(mut store: ChunkStore, chunk: world.ChunkPos) {
+    for pos in store.systems.containers.places_of(chunk, gamedata.block_entity.BEACON) {
+        if is_kind_at(store, pos, gamedata.block.BEACON) { store.systems.beacons.insert(pos, BeaconState.new()) }
+    }
+    for pos in store.systems.containers.places_of(chunk, gamedata.block_entity.CONDUIT) {
+        if is_kind_at(store, pos, gamedata.block.CONDUIT) { store.systems.conduits.insert(pos, Conduit.new()) }
+    }
+}
+
+priv fn is_kind_at(store: ChunkStore, pos: world.BlockPos, block: gamedata.Block) -> bool {
+    store.block(pos) is .Some(state) && gamedata.block_of(state) == block
+}
+
+/// Call this when a block made way for one of another kind. The data of the one before are gone.
+pub fn Game.settle_beacon(mut game: Game, pos: world.BlockPos, before: gamedata.Block, after: gamedata.Block) {
+    if before == gamedata.block.BEACON {
+        let _ = game.chunks.systems.beacons.remove(pos)
+        // Heard even if it never shone, as in vanilla.
+        game.play_block_sound(pos, gamedata.sound.BLOCK_BEACON_DEACTIVATE, 1.0, 1.0, .None)
+    }
+    if before == gamedata.block.CONDUIT { let _ = game.chunks.systems.conduits.remove(pos) }
+    // Data from the first moment on, since a loaded chunk is searched for them.
+    if after == gamedata.block.BEACON {
+        game.chunks.systems.beacons.insert(pos, BeaconState.new())
+        game.chunks.systems.containers.put_data(pos, gamedata.block_entity.BEACON, nbt.Compound.new())
+    }
+    if after == gamedata.block.CONDUIT {
+        game.chunks.systems.conduits.insert(pos, Conduit.new())
+        game.chunks.systems.containers.put_data(pos, gamedata.block_entity.CONDUIT, nbt.Compound.new())
+    }
+}
+
+/// Opens the window of a beacon. False if the block is none.
+pub fn Game.open_beacon(mut game: Game, who: u64, pos: world.BlockPos, block: gamedata.Block) -> bool {
+    if block != gamedata.block.BEACON { return false }
+    let saved = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    // Nobody passes a lock until we can run its test on the item in hand.
+    if saved.contains("lock") && !(game.players[who].mode is .Spectator) {
+        game.tell_locked(who, pos, "container.beacon")
+        return true
+    }
+    let title = if saved.get_view("CustomName") is .Some(name) {
+        name.to_owned()
+    } else {
+        protocol.Text.translated("container.beacon").to_nbt()
+    }
+    game.open_window(who, .Beacon, gamedata.menu.BEACON, title, .Station(pos))
+    true
+}
+
+/// The numbers that a beacon's window shows: its layers and the ids of its powers plus one.
+pub fn Game.beacon_numbers(game: Game, pos: world.BlockPos) -> Vec<u16> {
+    let (primary, secondary) = game.powers_of(pos)
+    [game.layers_of(pos).to_u16(), window_number(primary), window_number(secondary)]
+}
+
+priv fn window_number(power: Option<u16>) -> u16 { if power is .Some(id) { id + 1 } else { 0 } }
+
+priv fn Game.layers_of(game: Game, pos: world.BlockPos) -> i32 {
+    if game.chunks.systems.beacons.lookup(pos) is .Some(beacon) { beacon.layers } else { 0 }
+}
+
+/// What players chose for the beacon at `pos`.
+priv fn Game.powers_of(game: Game, pos: world.BlockPos) -> (Option<u16>, Option<u16>) {
+    let .Some(saved) = game.chunks.systems.containers.data_at(pos) else { return (.None, .None) }
+    (saved_power(saved, "primary_effect"), saved_power(saved, "secondary_effect"))
+}
+
+/// Commands and other programs may have written anything there.
+priv fn saved_power(saved: nbt.Compound, field: str) -> Option<u16> {
+    let id = gamedata.registry.MOB_EFFECT.id_of(saved.get_str_view(field)?)?
+    if blocks.layers_for(id) is .Some(_) { .Some(id) } else { .None }
+}
+
+/// The button in a beacon's window that takes the payment.
+pub fn Game.choose_powers(mut game: Game, who: u64, primary: Option<u16>, secondary: Option<u16>) {
+    if !(game.players[who].window.menu.kind is .Beacon) || !game.window_stands(who) { return }
+    let .Station(pos) = game.players[who].window.source else { return }
+    let has_paid = game.players[who].window.menu.slots[0] is .Some(_)
+    if !has_paid || !blocks.may_choose(primary, secondary, game.layers_of(pos)) {
+        // The button is gray in such a case.
+        game.kick(who, protocol.Text.translated("multiplayer.disconnect.generic"))
+        return
+    }
+    let _ = items.take_from(mut game.players[who].window.menu.slots[0], 1)
+    let saved = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    for (field, power) in [("primary_effect", primary), ("secondary_effect", secondary)] {
+        if power is .Some(id) {
+            saved.insert(field.clone(), .String(gamedata.registry.MOB_EFFECT.entry_name(id)))
+        } else {
+            let _ = saved.remove(field)
+        }
+    }
+    game.chunks.systems.containers.keep_data(pos, gamedata.block_entity.BEACON, saved)
+    // The next one to come near has to get the chunk with these.
+    game.chunks.mark_changed(pos.chunk())
+    if game.chunks.systems.beacons.lookup(pos) is .Some(beacon) && beacon.beam.shines {
+        game.play_block_sound(pos, gamedata.sound.BLOCK_BEACON_POWER_SELECT, 1.0, 1.0, .None)
+    }
+}
+
+/// A tick of all beacons in the dimension.
+pub fn Game.tick_beacons(mut game: Game) {
+    if game.chunks.systems.beacons.is_empty() { return }
+    let places = [pos for pos in game.chunks.systems.beacons.keys()]
+    for pos in places {
+        if game.chunks.is_ready(pos.chunk()) { game.tick_beacon(pos) }
+    }
+}
+
+priv fn Game.tick_beacon(mut game: Game, pos: world.BlockPos) {
+    let .Some(beacon) = game.chunks.systems.beacons.lookup(pos) else { return }
+    let .Some(surface) = game.chunks.surface(pos.x, pos.z, .WorldSurface) else { return }
+    let before = beacon.layers
+    let is_through = beacon.beam.climb(game, pos, surface)
+    if game.time() % RADIATES_EVERY == 0 && beacon.beam.shines {
+        beacon.layers = blocks.pyramid_layers(game, pos, game.here.height().min_y())
+        if beacon.layers != before { game.note_layers(pos, beacon.layers) }
+        if beacon.layers > 0 {
+            game.radiate(pos, beacon.layers)
+            game.play_block_sound(pos, gamedata.sound.BLOCK_BEACON_AMBIENT, 1.0, 1.0, .None)
+        }
+    }
+    if is_through { beacon.beam.finish() }
+    game.chunks.systems.beacons.insert(pos, beacon)
+    if !is_through { return }
+    if before == 0 && beacon.layers > 0 {
+        game.play_block_sound(pos, gamedata.sound.BLOCK_BEACON_ACTIVATE, 1.0, 1.0, .None)
+        game.credit_beacon(pos, beacon.layers)
+    } else if before > 0 && beacon.layers == 0 {
+        game.play_block_sound(pos, gamedata.sound.BLOCK_BEACON_DEACTIVATE, 1.0, 1.0, .None)
+    }
+}
+
+/// Writes down the layers. Nothing here reads them back, but `/data` and other programs do.
+priv fn Game.note_layers(mut game: Game, pos: world.BlockPos, layers: i32) {
+    let saved = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    if saved.get_i64("Levels") == .Some(layers.to_i64()) { return }
+    saved.insert("Levels", .Int(layers))
+    game.chunks.systems.containers.keep_data(pos, gamedata.block_entity.BEACON, saved)
+    game.chunks.mark_unsaved(pos.chunk())
+}
+
+/// Gives everyone around a beacon its powers, however high above it they are.
+priv fn Game.radiate(mut game: Game, pos: world.BlockPos, layers: i32) {
+    let (primary, secondary) = game.powers_of(pos)
+    let .Some(first) = primary else { return }
+    let is_full = layers >= blocks.PYRAMID_LAYERS
+    let ticks = (9 + layers * 2) * TICKS_PER_SECOND.to_i32()
+    let area = game.area_above(pos, (layers * 10 + 10).to_f64())
+    let is_doubled = is_full && secondary == primary
+    let doses: Vec<items.Effect> = [items.Effect { id: first, amplifier: if is_doubled { 1 } else { 0 }, ticks, ambient: true }]
+    if is_full && !is_doubled && secondary is .Some(second) {
+        doses.push(items.Effect { id: second, amplifier: 0, ticks, ambient: true })
+    }
+    for dose in doses {
+        for who in 0..game.players.len() {
+            if game.players[who].is_present() && physics.overlaps(game.players[who].bounds(), area) {
+                let _ = game.add_effect(.Player(who), dose)
+            }
+        }
+    }
+}
+
+/// The block at `pos` and all that is within `reach` of it on every side, and above that as far as the
+/// dimension is high.
+pub fn Game.area_above(game: Game, pos: world.BlockPos, reach: f64) -> gamedata.Box {
+    let height = game.here.height()
+    let corner = physics.corner(pos)
+    gamedata.Box {
+        min: world.Vec3 { x: corner.x - reach, y: corner.y - reach, z: corner.z - reach }
+        max: world.Vec3 {
+            x: corner.x + 1.0 + reach
+            y: corner.y + 1.0 + reach + (height.end_y() - height.min_y()).to_f64()
+            z: corner.z + 1.0 + reach
+        }
+    }
+}
+
+/// Tells the advancements of those who stand around a beacon that begins to shine.
+priv fn Game.credit_beacon(mut game: Game, pos: world.BlockPos, layers: i32) {
+    let corner = physics.corner(pos)
+    let around = gamedata.Box {
+        min: world.Vec3 { x: corner.x - 10.0, y: corner.y - 9.0, z: corner.z - 10.0 }
+        max: world.Vec3 { x: corner.x + 10.0, y: corner.y + 5.0, z: corner.z + 10.0 }
+    }
+    for who in 0..game.players.len() {
+        if game.players[who].is_present() && physics.overlaps(game.players[who].bounds(), around) {
+            game.trigger(who, .ConstructBeacon, [.Number(.Level, layers.to_f64())])
+        }
+    }
+}
