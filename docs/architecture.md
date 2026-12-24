@@ -529,6 +529,8 @@ are. `Me` holds both places for the length of a tick.
   says what fits whom.
 - `leads.blood` has leads (`Entity.leash`): who holds them, how they pull, and knots on fences. It works for
   boats too. An animal from a save finds its holder again after a while.
+- `cushions.blood` has cushions (`What.Cushion`): what they can lie on, who sits on them, what breaks them. Like
+  knots, they hang on a block, and `Game.dislodge` ends both when something pushes them.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
 - `breezes.blood`, `allays.blood` and `porters.blood` (copper golems that carry items) each have a mind of their
   own instead of goals of the usual engine: `Game.live_as_…` in the thinking of a mob, with the state in
@@ -728,7 +730,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Statistics | `statistics.blood`, `pkg/stats` | Count what a player does with `Game.award_custom`, `Game.award_item` or `Game.award`, right where it succeeds. That also moves the objectives that watch it. Counts from before the file was read are added to it |
 | Data by path | `command_data.blood`, `tag_text.blood`, `pkg/nbt/path.blood`, `pkg/command/path.blood` | `/data`, `execute if data`, `execute store` and `function ... with` read and change saves of blocks and entities through `Game.data_in` and `Game.change_data`; `game.storage` holds what belongs to commands alone. Of the fields that this server has no use for, such as `Silent`, it only keeps the value |
 | Loot tables | `loot_tables.blood`, `command_loot.blood`, `command_predicates.blood`, `pkg/drops`, `pkg/loot` | Roll with `Game.rolled`: it asks the data packs first and then the generated tables of `pkg/loot`. `/loot`, `/item modify`, `/compute` and `execute if predicate` take names from packs and values spelled out |
-| Searches | `searches.blood`, `pausing.blood` | `/locate`. A worker searches for structures and biomes. Meanwhile the line, the functions and the command block that it is part of stop: a command that needs a worker calls `Game.pause`, fails with `Refusal.waiting()` and runs again after `Game.resume`, with everything around it as it was. Only functions that a condition runs cannot wait |
+| Searches | `searches.blood`, `pausing.blood` | `/locate`. A worker searches for structures and biomes. Meanwhile the line, the functions and the command block that it is part of stop: a command that needs a worker calls `Game.pause`, fails with `Refusal.waiting()` and runs again after `Game.resume`, with everything around it as it was |
 | Profiles | `profiles.blood`, `lookup.blood` | `/fetchprofile`, and names and ids of players who are not here. A task asks Mojang; the command waits, and then its whole line runs again |
 | Stopwatches | `stopwatches.blood` | `/stopwatch` and `execute if stopwatch`. They run in real time by `game.clock_ms`, and stand still while the server is off |
 | Locator bar | `waypoints.blood`, `pkg/protocol/waypoints.blood` | `Game.show_waypoints` compares what each client was told (`Player.marks`) with where everybody is, so nothing has to report moves. `Vitals.icon` and `Mob.icon` hold the looks that `/waypoint` sets |
