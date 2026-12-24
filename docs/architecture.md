@@ -19,7 +19,7 @@ A package may depend only on packages above it in this table.
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
-| `pkg/trials` | Vaults: who had their reward, what is still to come out, their form in saves | none | Add trial spawners and vaults |
+| `pkg/trials` | Trial spawners and vaults: their settings, who takes part or had a reward, what comes next, their form in saves | none | Add trial spawners and vaults |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
 | `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
@@ -329,7 +329,17 @@ it from hoppers, comparators and commands that count slots.
 
 - It is always awake, because it has to notice who comes near.
 - Clients get only the `shared_data` of its save. Who had a reward, and what else will come out, stays secret.
-- `trials.blood` has what vaults will share with trial spawners.
+
+## Trial spawners
+
+A trial spawner is such a container without slots too. `trial_spawners.blood` finds the players, brings the
+mobs and gives the rewards, and `trials.blood` has what it shares with vaults.
+
+- Its two settings, normal and ominous, are names or written out. The ones with names are generated as text,
+  so that `SpawnerConfig.from_nbt` reads both.
+- Mobs come through `Game.bring`, as from monster spawners. The spawner knows them by their UUIDs, so that
+  they still count after a restart, and forgets those that are gone or far away.
+- `item_spawners.blood` has the items that hang in the air in an ominous trial and then fall or fly down.
 
 ## Blocks with words and looks
 
