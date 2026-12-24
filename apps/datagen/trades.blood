@@ -1,0 +1,209 @@
+/// Turns the data pack's villager trades into the rows of pkg/trading/generated/trades.blood. Like the loot
+/// reader, it fails on whatever it does not know.
+namespace datagen
+
+priv const TRADE_FOLDER: str = "generated/data/minecraft/villager_trade"
+priv const TRADE_SET_FOLDER: str = "generated/data/minecraft/trade_set"
+priv const TRADE_TAG_FOLDER: str = "generated/data/minecraft/tags/villager_trade"
+
+/// The trades, the sets that merchants pick theirs from, and the tags that list the trades of a set.
+pub struct TradeData { pub trades: Vec<NamedJson>, pub sets: Vec<NamedJson>, pub tags: Vec<NamedJson> }
+
+pub fn load_trades(work: str) -> TradeData needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let data = TradeData { trades: [], sets: [], tags: [] }
+    load_folder(work, TRADE_FOLDER, "", mut data.trades)?
+    load_folder(work, TRADE_SET_FOLDER, "", mut data.sets)?
+    load_folder(work, TRADE_TAG_FOLDER, "", mut data.tags)?
+    data.sets.sort_by { a, b => a.name.cmp(b.name) }
+    data
+}
+
+priv struct TradeWriter {
+    registries: Registries
+    data: TradeData
+    /// For messages.
+    current: str
+    rows: Vec<str>
+    maps: Rows
+    stews: Rows
+}
+
+pub fn trades_file(registries: Registries, move data: TradeData) -> Vec<u8> fails { Unexpected } {
+    let w = TradeWriter { registries: registries.clone(), data: move data, current: "", rows: [], maps: Rows.new(), stews: Rows.new() }
+    let sets: Vec<str> = []
+    for i in 0..w.data.sets.len() {
+        let name = w.data.sets[i].name.clone()
+        let json = w.data.sets[i].json.clone()
+        w.current = name.clone()
+        w.only(json, ["amount", "random_sequence", "trades"])?
+        let first = w.rows.len()
+        for trade in w.listed(text(json, "trades"))? { w.push_trade(trade)? }
+        sets.push("SetRow { name: \"$name\", first: $first, count: ${w.rows.len() - first}, picks: ${w.whole(json, "amount", 0)?} }")
+    }
+    expect_u16(w.rows.len(), "trades")?
+    let source = Source.new("trading")
+    source.rows("SETS", "SetRow", sets)
+    source.rows("TRADES", "TradeRow", w.rows)
+    source.rows("MAPS", "MapWanted", w.maps.rows)
+    source.rows("STEWS", "items.StewEffect", w.stews.rows)
+    Source.finish(move source)
+}
+
+priv fn TradeWriter.odd(w: TradeWriter, what: str) -> Unexpected { Unexpected { message: "trades ${w.current}: $what" } }
+
+/// Fails if `json` has a key that is not in `known`.
+priv fn TradeWriter.only(w: TradeWriter, json: std.json.Value, known: Vec<str>) fails { Unexpected } {
+    let present: u64 = 0
+    for key in known { if json.get_view(key) is .Some(_) { present += 1 } }
+    if !json.is_object() || present != json.len() { fail w.odd("new keys in ${json.encode()}") }
+}
+
+/// A whole number, which must not depend on chance.
+priv fn TradeWriter.whole(w: TradeWriter, json: std.json.Value, key: str, otherwise: u64) -> u64 fails { Unexpected } {
+    let .Some(value) = json.get_view(key) else { return otherwise }
+    let .Some(number) = value.as_u64() else { fail w.odd("$key is ${value.encode()}") }
+    number
+}
+
+/// The names of the trades with a tag, which is given after `#`.
+priv fn TradeWriter.listed(w: TradeWriter, tag: str) -> Vec<str> fails { Unexpected } {
+    if !tag.starts_with("#") { fail w.odd("$tag is not a tag") }
+    for each in w.data.tags {
+        if each.name != tag[1..] { continue }
+        let names: Vec<str> = []
+        for value in list_at(each.json, "values") {
+            let name = value.as_str() ?? ""
+            if !name.starts_with("#") {
+                names.push(name)
+                continue
+            }
+            for inner in w.listed(name)? { names.push(inner.clone()) }
+        }
+        return names
+    }
+    fail w.odd("no tag $tag")
+}
+
+priv fn TradeWriter.push_trade(mut w: TradeWriter, name: str) fails { Unexpected } {
+    let found: Option<std.json.Value> = .None
+    for each in w.data.trades { if each.name == name { found = .Some(each.json.clone()) } }
+    let .Some(json) = found else { fail w.odd("no trade $name") }
+    w.current = name.clone()
+    w.only(json, [
+        "wants", "additional_wants", "gives", "max_uses", "xp", "reputation_discount", "merchant_predicate"
+        "given_item_modifier", "double_trade_price_enchantments"
+    ])?
+    let .Some(wants) = at_path(json, "wants") else { fail w.odd("it is free") }
+    let .Some(gives) = at_path(json, "gives") else { fail w.odd("it gives nothing") }
+    let (item, count, is_water) = w.cost(wants)?
+    let (other, other_count): (u64, u64) = (0, 0)
+    if json.get_view("additional_wants") is .Some(more) {
+        let (id, needed, water) = w.cost(more.to_owned())?
+        if water { fail w.odd("water on top") }
+        other = id
+        other_count = needed
+    }
+    w.only(gives, ["id", "count"])?
+    let given = w.registries.id("minecraft:item", text(gives, "id"))?
+    let given_count = w.whole(gives, "count", 1)?
+    let .Some(discount) = json.get_view("reputation_discount") else { fail w.odd("no discount") }
+    let .Some(multiplier) = discount.as_f64() else { fail w.odd("a random discount") }
+    let twist = w.twist(json)?
+    // What is worth more costs double only among the books, for which Blood code does it.
+    if json.get_view("double_trade_price_enchantments") is .Some(tag)
+        && (twist != "Book" || tag.as_str() != .Some("#minecraft:double_trade_price"))
+    {
+        fail w.odd("a new double price")
+    }
+    let uses = w.whole(json, "max_uses", 4)?
+    let xp = w.whole(json, "xp", 1)?
+    w.rows.push(
+        "TradeRow { wants: $item, price: $count, is_water: $is_water, also: $other, also_price: $other_count, gives: $given, count: $given_count, uses: $uses, xp: $xp, multiplier: ${float(multiplier)}, types: ${w.types(json)?}, twist: Twist.$twist }",
+    )
+}
+
+/// The item's id, how many, and whether it has to be a bottle of water.
+priv fn TradeWriter.cost(w: TradeWriter, json: std.json.Value) -> (u64, u64, bool) fails { Unexpected } {
+    w.only(json, ["id", "count", "components"])?
+    let is_water = false
+    if json.get_view("components") is .Some(components) {
+        if components.encode() != "{\"minecraft:potion_contents\":{\"potion\":\"minecraft:water\"}}" {
+            fail w.odd("new components ${components.encode()}")
+        }
+        is_water = true
+    }
+    (w.registries.id("minecraft:item", text(json, "id"))?, w.whole(json, "count", 1)?, is_water)
+}
+
+/// A bit for each type of villager that offers it, by the ids in `minecraft:villager_type`.
+priv fn TradeWriter.types(w: TradeWriter, json: std.json.Value) -> u64 fails { Unexpected } {
+    let .Some(predicate) = json.get_view("merchant_predicate") else { return 0xFF }
+    w.only(predicate.to_owned(), ["type", "entity", "predicate"])?
+    let .Some(names) = at_path(predicate.to_owned(), "predicate/minecraft:predicates") else { fail w.odd("a new predicate") }
+    w.only(names, ["minecraft:villager/variant"])?
+    let bits: u64 = 0
+    for name in list_at(names, "minecraft:villager/variant") {
+        bits |= 1u64 << w.registries.id("minecraft:villager_type", name.as_str() ?? "")?
+    }
+    if bits == 0 || bits > 0xFF { fail w.odd("the types do not fit a byte") }
+    bits
+}
+
+/// What is done to the item that the merchant gives.
+priv fn TradeWriter.twist(mut w: TradeWriter, json: std.json.Value) -> str fails { Unexpected } {
+    let steps = list_at(json, "given_item_modifier")
+    if steps.is_empty() { return "Plain" }
+    let first = steps[0].clone()
+    // The second only takes the trade away if the first could not do its work, as the merchant's code does too.
+    if steps.len() > 2 || steps.len() == 2 && text(steps[1], "type") != "minecraft:filtered" { fail w.odd("new steps") }
+    let written = first.encode()
+    match text(first, "type").replace("minecraft:", "") {
+        "enchant_with_levels" => {
+            if written != "{\"type\":\"minecraft:enchant_with_levels\",\"include_additional_cost_component\":true,\"levels\":{\"type\":\"minecraft:uniform\",\"max\":19,\"min\":5},\"options\":\"#minecraft:on_traded_equipment\"}" {
+                fail w.odd(written)
+            }
+            "Enchanted"
+        },
+        "enchant_randomly" => {
+            if written != "{\"type\":\"minecraft:enchant_randomly\",\"include_additional_cost_component\":true,\"only_compatible\":false,\"options\":\"#minecraft:tradeable\"}" {
+                fail w.odd(written)
+            }
+            "Book"
+        },
+        "set_random_dyes" => {
+            if written != "{\"type\":\"minecraft:set_random_dyes\",\"number_of_dyes\":{\"type\":\"minecraft:add\",\"inputs\":[1,{\"type\":\"minecraft:binomial\",\"n\":2,\"p\":0.75}]}}" {
+                fail w.odd(written)
+            }
+            "Dyed"
+        },
+        "set_random_potion" => {
+            if text(first, "options") != "#minecraft:tradeable" { fail w.odd(written) }
+            "AnyPotion"
+        },
+        "set_potion" => "Potion(${w.registries.id("minecraft:potion", text(first, "id"))?})",
+        "set_stew_effect" => {
+            let rows: Vec<str> = []
+            for effect in list_at(first, "effects") {
+                w.only(effect, ["type", "duration"])?
+                let name = text(effect, "type")
+                let id = w.registries.id("minecraft:mob_effect", name)?
+                // In seconds, except for what works at once.
+                let ticks = w.whole(effect, "duration", 0)? * if name == "minecraft:saturation" { 1 } else { 20 }
+                rows.push("items.StewEffect { id: $id, ticks: $ticks }")
+            }
+            let _ = w.stews.place(rows)
+            if w.stews.rows.len() != rows.len() { fail w.odd("two kinds of stew") }
+            "Stew"
+        },
+        "exploration_map" => {
+            w.only(first, ["type", "decoration", "destination", "search_radius"])?
+            let structures = text(first, "destination")
+            if !structures.starts_with("#") { fail w.odd("a map to $structures") }
+            let decoration = if first.get_view("decoration") is .Some(_) { text(first, "decoration") } else { "minecraft:mansion" }
+            let id = w.registries.id("minecraft:map_decoration_type", decoration)?
+            let radius = w.whole(first, "search_radius", 50)?
+            "Map(${w.maps.place(["MapWanted { structures: \"${structures[1..]}\", decoration: $id, radius: $radius }"])})"
+        },
+        _ => fail w.odd(written),
+    }
+}

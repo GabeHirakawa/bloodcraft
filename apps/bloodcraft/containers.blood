@@ -60,6 +60,8 @@ priv struct OpenBlock {
     pos: world.BlockPos
     block: gamedata.Block
     viewers: u32
+    /// The entity id of one who looks inside.
+    by: u32
 }
 
 /// Where the slots of a window live.
@@ -76,6 +78,8 @@ pub enum WindowSource {
     EnderChest { pos: world.BlockPos }
     /// In a boat or a minecart, by its entity id.
     Vehicle { id: u32 }
+    /// Lends its offers, by its entity id. What a player puts down stays in the window.
+    Merchant { id: u32 }
     /// On an animal, by its entity id.
     Mount { id: u32 }
 }
@@ -128,6 +132,7 @@ priv fn keeps_items(old: gamedata.Block, new: gamedata.Block) -> bool {
 pub fn Game.settle_storage(mut game: Game, pos: world.BlockPos, old: world.BlockState, new: world.BlockState) {
     let before = gamedata.block_of(old)
     let after = gamedata.block_of(new)
+    if is_heart(old) && !is_heart(new) { game.drop_heart(pos) }
     let has_playlist = after == gamedata.block.JUKEBOX && has_flag(new, "playlist_mode")
     if keeps_items(before, after) {
         // A fire that was lit cooks on, and a jukebox may have got a chest with more discs.
@@ -148,6 +153,7 @@ pub fn Game.settle_storage(mut game: Game, pos: world.BlockPos, old: world.Block
         let _ = game.chunks.systems.containers.ensure(pos, kind)
     }
     if after == gamedata.block.VAULT { game.chunks.systems.containers.add_trial(pos, after) }
+    if is_heart(new) { game.chunks.systems.add_heart(pos) }
 }
 
 pub fn Containers.new() -> Containers { Containers { blocks: [], chunks: [], open: [], kept: [], busy: [], news: [], spawners: [] } }
@@ -422,7 +428,7 @@ priv fn Game.has_room_for_lid(game: Game, pos: world.BlockPos, state: world.Bloc
 
 priv fn WindowSource.shows(source: WindowSource, pos: world.BlockPos) -> bool {
     match source {
-        .Player | .Vehicle(_) | .Mount(_) => false,
+        .Player | .Vehicle(_) | .Merchant(_) | .Mount(_) => false,
         .Station(at) | .Block(at) | .EnderChest(at) => at == pos,
         .DoubleChest { right, left } => right == pos || left == pos,
     }
@@ -446,6 +452,7 @@ pub fn Game.window_stands(game: Game, who: u64) -> bool {
         }
         .EnderChest(pos) => game.is_near(who, pos) && game.block_at(pos) == .Some(gamedata.block.ENDER_CHEST),
         .Vehicle(id) => game.is_cargo_near(who, id),
+        .Merchant(id) => game.is_customer(who, id),
         .Mount(id) => game.is_mount_near(who, id),
     }
 }
@@ -470,18 +477,19 @@ pub fn Game.storage_at(game: Game, pos: world.BlockPos) -> Option<StorageKind> {
 
 /// Closes the windows of blocks that are gone or out of reach, and moves the lids of the others.
 pub fn Game.check_windows(mut game: Game) {
-    let viewed: Vec<world.BlockPos> = []
+    let viewed: Vec<(world.BlockPos, u32)> = []
     for i in 0..game.players.len() {
         if !game.players[i].is_here { continue }
         if !game.window_stands(i) { game.dismiss_window(i) }
         // Nobody notices a spectator.
         if game.players[i].leaving || game.players[i].mode is .Spectator { continue }
+        let by = game.players[i].entity
         match game.players[i].window.source {
-            .Player | .Station(_) | .Vehicle(_) | .Mount(_) => (),
-            .Block(pos) | .EnderChest(pos) => viewed.push(pos),
+            .Player | .Station(_) | .Vehicle(_) | .Merchant(_) | .Mount(_) => (),
+            .Block(pos) | .EnderChest(pos) => viewed.push((pos, by)),
             .DoubleChest { right, left } => {
-                viewed.push(right)
-                viewed.push(left)
+                viewed.push((right, by))
+                viewed.push((left, by))
             }
         }
     }
@@ -490,12 +498,12 @@ pub fn Game.check_windows(mut game: Game) {
     let earlier: Vec<OpenBlock> = []
     std.mem.swap(mut earlier, mut game.chunks.systems.containers.open)
     let now: Vec<OpenBlock> = []
-    for pos in viewed {
+    for (pos, by) in viewed {
         let .Some(block) = game.block_at(pos) else { continue }
         if now.find_index({ each => each.pos == pos }) is .Some(at) {
             now[at].viewers += 1
         } else {
-            now.push(OpenBlock { pos, block, viewers: 1 })
+            now.push(OpenBlock { pos, block, viewers: 1, by })
         }
     }
     let counted: Vec<world.BlockPos> = []
@@ -526,6 +534,8 @@ pub fn Game.fullness(game: Game, pos: world.BlockPos) -> Option<u8> {
     if gamedata.block_of(state) == gamedata.block.DETECTOR_RAIL {
         return if gamedata.property(state, "powered") == .Some("true") { game.signal_on_rail(pos) } else { .None }
     }
+    if is_heart(state) { return .Some(game.heart_signal(pos)) }
+    if listener_kind(state) is .Some(_) { return .Some(game.heard_frequency(pos, state)) }
     let kind = storage_kind(gamedata.block_of(state))?
     // A vault gives no signal, though a command block, which has no slots either, does.
     if kind.works_as is .Vault { return .None }
@@ -612,6 +622,8 @@ priv fn Game.show_viewers(mut game: Game, now: OpenBlock, before: u32) {
         }
     }
     let .Some(sound) = (if opens { sounds.0 } else { sounds.1 }) else { return }
+    let event = if opens { gamedata.game_event.CONTAINER_OPEN } else { gamedata.game_event.CONTAINER_CLOSE }
+    game.emit(event, vibrations.middle(now.pos), .Some(now.by))
     // Both halves of a double chest move, but one sounds.
     if gamedata.property(state, "type") == .Some("left") && game.other_half(now.pos, state) is .Some(_) { return }
     game.play_sound(protocol.Sound {
@@ -635,6 +647,7 @@ pub fn Game.borrow_slots(mut game: Game, who: u64) {
         }
         .EnderChest(_) => game.players[who].swap_ender_chest(),
         .Vehicle(id) => game.swap_cargo(who, id),
+        .Merchant(id) => game.swap_offers(who, id),
         .Mount(id) => game.swap_bags(who, id),
     }
 }

@@ -1,0 +1,137 @@
+/// How shriekers call the warden: the warnings that players collect, the answers from the deep, and the
+/// darkness that comes with them.
+namespace bloodcraft
+
+/// With the last warning, the warden itself comes.
+priv const LAST_WARNING: u8 = 4
+/// Ticks until another shrieker can warn the same players.
+priv const WARNING_PAUSE: u32 = 200
+/// After so long without a warning, one is forgotten.
+priv const WARNING_LASTS: u32 = 12_000
+/// Everyone this near is warned too.
+priv const WARNED_WITHIN: f64 = 16.0
+/// Half the side of the cube in which a warden keeps shriekers quiet.
+priv const WARDEN_NEAR: f64 = 24.0
+
+priv const DARKNESS_TICKS: i32 = 260
+/// Darkness starts again for those who have less left than this.
+priv const DARKNESS_ENDS: i32 = 200
+priv const SHRIEK_DARKENS: f64 = 40.0
+
+/// How often shriekers have warned a player lately.
+@derive(Copy, Eq)
+pub struct Warnings { pub level: u8 = 0, since: u32 = 0, pause: u32 = 0 }
+
+pub fn Warnings.tick(mut warnings: Warnings) {
+    if warnings.since >= WARNING_LASTS {
+        if warnings.level > 0 { warnings.level -= 1 }
+        warnings.since = 0
+    } else {
+        warnings.since += 1
+    }
+    if warnings.pause > 0 { warnings.pause -= 1 }
+}
+
+pub fn Warnings.to_nbt(warnings: Warnings) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.insert("ticks_since_last_warning", .Int(warnings.since.to_i32()))
+    out.insert("warning_level", .Int(warnings.level.to_i32()))
+    out.insert("cooldown_ticks", .Int(warnings.pause.to_i32()))
+    out
+}
+
+pub fn Warnings.from_nbt(saved: nbt.Compound) -> Warnings {
+    Warnings {
+        level: std.num.clamp(saved.get_i64("warning_level") ?? 0, 0, LAST_WARNING.to_i64()).to_u8()
+        since: std.num.clamp(saved.get_i64("ticks_since_last_warning") ?? 0, 0, WARNING_LASTS.to_i64()).to_u32()
+        pause: std.num.clamp(saved.get_i64("cooldown_ticks") ?? 0, 0, WARNING_LASTS.to_i64()).to_u32()
+    }
+}
+
+/// Warns a player and all around the shrieker at `pos`. Answers their new level, or `.None` if it is too
+/// early for another warning or a warden is here already.
+priv fn Game.warn(mut game: Game, pos: world.BlockPos, who: u64) -> Option<u8> {
+    let center = vibrations.middle(pos)
+    for entity in game.entities.list {
+        if entity.gone || entity.kind != gamedata.entity.WARDEN { continue }
+        let box = physics.inflated(
+            gamedata.Box { min: center, max: center }, world.Vec3 { x: WARDEN_NEAR, y: WARDEN_NEAR, z: WARDEN_NEAR },
+        )
+        if physics.overlaps(entity.bounds(), box) { return .None }
+    }
+    let warned: Vec<u64> = [who]
+    for i in 0..game.players.len() {
+        let player = game.players[i]
+        if i == who || !player.is_present() || player.mode is .Spectator { continue }
+        if physics.distance_squared(player.position, center) < WARNED_WITHIN * WARNED_WITHIN { warned.push(i) }
+    }
+    if warned.any({ i => game.players[i].warnings.pause > 0 }) { return .None }
+    let level: u8 = 0
+    for i in warned { level = std.num.max(level, game.players[i].warnings.level) }
+    level = std.num.min(level + 1, LAST_WARNING)
+    for i in warned { game.players[i].warnings = Warnings { level, since: 0, pause: WARNING_PAUSE } }
+    .Some(level)
+}
+
+/// A player disturbs the shrieker at `pos`.
+pub fn Game.try_shriek(mut game: Game, pos: world.BlockPos, who: u64) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if has_flag(state, "shrieking") { return }
+    let level: u8 = 0
+    let is_quiet = false
+    if game.may_answer(state) {
+        match game.warn(pos, who) { .Some(now) => level = now, .None => is_quiet = true }
+    }
+    let _ = game.chunks.systems.sculk.listeners.modify(pos) { mut listener => listener.warning = level }
+    game.chunks.mark_unsaved(pos.chunk())
+    if is_quiet { return }
+    let rules = game.chunks.lend_rules()
+    rules.shriek(mut game, pos)
+    game.finish_rules(rules)
+}
+
+/// Whether the deep answers this shrieker at all. It never does those that players put down.
+priv fn Game.may_answer(game: Game, shrieker: world.BlockState) -> bool {
+    has_flag(shrieker, "can_summon") && !(game.difficulty is .Peaceful) && game.rules.on(.SpawnWardens)
+}
+
+/// What comes back when the shrieker at `pos` is done with its cry. `state` is its block, which may be gone.
+pub fn Game.answer_shriek(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let level = match game.chunks.systems.sculk.at(pos) { .Some(listener) => listener.warning, .None => return }
+    if level == 0 || !game.may_answer(state) { return }
+    if level < LAST_WARNING || !game.summon_warden(pos) {
+        let sound = match level {
+            1 => gamedata.sound.ENTITY_WARDEN_NEARBY_CLOSE,
+            2 => gamedata.sound.ENTITY_WARDEN_NEARBY_CLOSER,
+            3 => gamedata.sound.ENTITY_WARDEN_NEARBY_CLOSEST,
+            _ => gamedata.sound.ENTITY_WARDEN_LISTENING_ANGRY,
+        }
+        let off = world.Vec3 {
+            x: game.entities.random.below(21).to_f64() - 10.0
+            y: game.entities.random.below(21).to_f64() - 10.0
+            z: game.entities.random.below(21).to_f64() - 10.0
+        }
+        game.play_sound(protocol.Sound { sound, source: .Hostile, at: physics.add(physics.corner(pos), off), volume: 5.0 })
+    }
+    game.darken_around(vibrations.middle(pos), SHRIEK_DARKENS)
+}
+
+/// Lets a warden dig itself out of the ground near a shrieker. Answers whether one comes.
+// There are no wardens yet, so the deep only sounds angry.
+priv fn Game.summon_warden(mut game: Game, _: world.BlockPos) -> bool {
+    let _ = game
+    false
+}
+
+/// Darkness falls on the players around, as near a warden.
+pub fn Game.darken_around(mut game: Game, center: world.Vec3, radius: f64) {
+    let id = gamedata.effect.DARKNESS
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_present() || !(player.mode is .Survival | .Adventure) { continue }
+        if physics.distance_squared(player.position, center) >= radius * radius { continue }
+        if player.vitals.effects.find(id) is .Some(now) && (now.ticks < 0 || now.ticks >= DARKNESS_ENDS) { continue }
+        let dose = items.Effect { id, amplifier: 0, ticks: DARKNESS_TICKS, particles: false, icon: false }
+        let _ = game.add_effect(.Player(who), dose)
+    }
+}
