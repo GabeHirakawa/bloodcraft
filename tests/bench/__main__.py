@@ -77,7 +77,7 @@ def _merge(answers: list[dict[str, Any]], key: str) -> list[Any]:
 
 def watch(server: Server, seconds: float) -> dict[str, Any]:
     """The server's own cost over the next `seconds`."""
-    before, begun, busy_before = server.usage(), time.perf_counter(), busy_seconds()
+    before, begun, busy_before = server.usage(), time.perf_counter(), busy_seconds() - time.process_time()
     ticks: list[dict[str, float]] = []
     peak = before.memory_bytes
     while (left := begun + seconds - time.perf_counter()) > 0:
@@ -87,7 +87,7 @@ def watch(server: Server, seconds: float) -> dict[str, Any]:
         if left > 0 and (tick := server.tick_times(left)) is not None:
             ticks.append(tick)
         peak = max(peak, server.usage().memory_bytes)
-    after, ended, busy_after = server.usage(), time.perf_counter(), busy_seconds()
+    after, ended, busy_after = server.usage(), time.perf_counter(), busy_seconds() - time.process_time()
     return {
         "machine_cores": (busy_after - busy_before) / (ended - begun),
         "cores": (after.cpu_seconds - before.cpu_seconds) / (ended - begun),
@@ -105,16 +105,13 @@ def bench(kind: str, scenario_name: str, options: argparse.Namespace) -> dict[st
         program=options.program, program_version=options.program_version,
     )
     server = SERVERS[kind](options.directory / kind, settings)
+    workers: Workers | None = None
     try:
         server.start()
-    except BaseException:
-        server.stop()
-        raise
-    result: dict[str, Any] = {
-        "scenario": scenario_name, "server": server.name, "version": server.version, "startup_s": server.startup, "steps": [],
-    }
-    workers = Workers(options.workers, options.load_cpus, options.port)
-    try:
+        result: dict[str, Any] = {
+            "scenario": scenario_name, "server": server.name, "version": server.version, "startup_s": server.startup, "steps": [],
+        }
+        workers = Workers(options.workers, options.load_cpus, options.port)
         print(f"{scenario_name}, {server.name}: started in {server.startup:.1f} s", file=sys.stderr)
         time.sleep(5)
         result["idle"] = watch(server, 10)
@@ -128,7 +125,8 @@ def bench(kind: str, scenario_name: str, options: argparse.Namespace) -> dict[st
                 break
         return result
     finally:
-        workers.close()
+        if workers is not None:
+            workers.close()
         server.stop()
 
 

@@ -40,7 +40,7 @@ def table(report: dict[str, Any]) -> str:
     if failed:
         lines += ["", "Failed: " + "; ".join(failed)]
     disturbed = max((step["other_cores"] for rounds in steps.values() for step in rounds), default=0.0)
-    lines += ["", f"Other programs used up to {disturbed:.1f} cores meanwhile."]
+    lines += ["", f"Everything else on the machine used up to {disturbed:.1f} cores meanwhile."]
     return "\n".join(lines) + "\n"
 
 

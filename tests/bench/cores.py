@@ -136,10 +136,11 @@ def main() -> None:
     busy = {p: (now - before.get(p, now)) / seconds for p, now in _busy_by_processor().items()}
     allowed = os.sched_getaffinity(0)
     cores = sorted({tuple(p for p in _siblings(q) if p in allowed) for q in allowed})
-    server, load = choose(cores, busy)
+    # With the threads of a core that this process may not use, since they slow it down all the same.
+    by_core = {core[0]: sum(busy.get(p, 0.0) for p in _siblings(core[0])) for core in cores}
+    server, load = choose(cores, by_core)
     total = sum(busy.values())
-    chosen = [core for core in cores if core[0] in server + load]
-    if total > QUIET_MACHINE * len(busy) or any(sum(busy.get(p, 0.0) for p in core) > QUIET_CORE for core in chosen):
+    if total > QUIET_MACHINE * len(busy) or any(by_core[p] > QUIET_CORE for p in server + load):
         print(f"Other programs keep {total:.1f} of {len(busy)} processors busy:", file=sys.stderr)
         _tell_who(programs, seconds)
         if "--anyway" not in sys.argv[1:]:
