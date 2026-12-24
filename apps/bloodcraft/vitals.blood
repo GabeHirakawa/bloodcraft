@@ -44,6 +44,8 @@ pub struct Vitals {
     pub tread: Tread
     /// Being pulled along by a trident with Riptide.
     pub spin: Option<Spin>
+    /// Flying on an elytra.
+    pub glide: Option<Glide>
     pub effects: combat.Effects
     /// What commands changed about the attributes.
     pub attributes: combat.Attributes
@@ -64,7 +66,16 @@ pub struct Vitals {
 }
 
 @derive(Copy, Eq)
-priv struct Told { health: f32, food: u32, hungry: bool, air: i32, burning: bool, absorption: f32, parrots: (Option<u32>, Option<u32>) }
+priv struct Told {
+    health: f32
+    food: u32
+    hungry: bool
+    air: i32
+    burning: bool
+    gliding: bool
+    absorption: f32
+    parrots: (Option<u32>, Option<u32>)
+}
 
 /// How long a leap goes on at least, in ticks.
 priv const LEAP_LASTS: u32 = 40
@@ -80,7 +91,10 @@ pub fn Vitals.end_leap(mut vitals: Vitals) { if vitals.leap_lasts == 0 { vitals.
 
 /// Differs from every real state, so that the next tick tells everything.
 pub fn Told.nothing() -> Told {
-    Told { health: -1.0, food: 0, hungry: false, air: combat.FULL_AIR, burning: false, absorption: 0.0, parrots: (.None, .None) }
+    Told {
+        health: -1.0, food: 0, hungry: false, air: combat.FULL_AIR, burning: false, gliding: false, absorption: 0.0
+        parrots: (.None, .None)
+    }
 }
 
 pub fn Vitals.new() -> Vitals {
@@ -104,6 +118,7 @@ pub fn Vitals.new() -> Vitals {
         using: .None
         tread: Tread.new()
         spin: .None
+        glide: .None
         effects: combat.Effects.new()
         attributes: combat.Attributes.new()
         icon: protocol.WaypointIcon.new()
@@ -154,13 +169,18 @@ priv fn Game.tick_body(mut game: Game, who: u64) {
     if game.players[who].flying { game.players[who].vitals.life.fallen = 0.0 }
     game.tread(who)
     game.carry_parrots(who)
-    if game.players[who].mode is .Spectator { return }
+    if game.players[who].mode is .Spectator {
+        game.players[who].vitals.glide = .None
+        return
+    }
     if game.players[who].vitals.effects.softens_falls() { game.players[who].vitals.life.fallen = 0.0 }
     game.meet_hazards(who)
     game.tick_effects(.Player(who))
     // Hazards and effects kill.
     if game.players[who].vitals.life.is_dead() { return }
     game.keep_using(who)
+    game.keep_gliding(who)
+    if game.players[who].vitals.life.is_dead() { return }
     game.keep_spinning(who)
     game.digest(who)
 }
@@ -207,6 +227,7 @@ priv fn Game.tell_vitals(mut game: Game, who: u64) {
         hungry: hunger.saturation == 0.0
         air: life.air
         burning: life.burning > 0
+        gliding: game.players[who].vitals.glide is .Some(_)
         absorption: life.absorption
         parrots: game.players[who].parrots()
     }
@@ -217,7 +238,9 @@ priv fn Game.tell_vitals(mut game: Game, who: u64) {
     }
     let entity = game.players[who].entity
     let packets = game.packets()
-    if now.burning != told.burning || game.players[who].vitals.effects.changed { packets.posture(entity, game.players[who].stance()) }
+    if now.burning != told.burning || now.gliding != told.gliding || game.players[who].vitals.effects.changed {
+        packets.posture(entity, game.players[who].stance())
+    }
     if now.health != told.health || now.air != told.air {
         packets.entity_data(entity, [
             protocol.EntityData { index: protocol.AIR, value: .Int(life.air.to_u32()) },
@@ -244,6 +267,7 @@ pub fn Player.stance(player: Player) -> protocol.Posture {
         invisible: player.vitals.effects.has(gamedata.effect.INVISIBILITY)
         glowing: player.vitals.effects.has(gamedata.effect.GLOWING)
         spinning: player.vitals.spin is .Some(_)
+        gliding: player.vitals.glide is .Some(_)
         ..player.posture
     }
 }
@@ -258,6 +282,9 @@ pub fn Game.show_to_all(mut game: Game, who: u64, packets: protocol.Packets) {
     game.send_to_watchers(game.players[who].entity, packets)
 }
 
+/// A speed from a save. As in vanilla, one that is too high to be true counts as none.
+priv fn sane_speed(speed: f64) -> f64 { if speed.abs() > 10.0 { 0.0 } else { speed } }
+
 /// Takes over what a player's save says.
 pub fn Vitals.restore(mut vitals: Vitals, saved: nbt.Compound) {
     vitals.effects = effects_from_nbt(saved)
@@ -268,6 +295,11 @@ pub fn Vitals.restore(mut vitals: Vitals, saved: nbt.Compound) {
     vitals.effects.modify(gamedata.attribute.MAX_HEALTH, mut most_health)
     vitals.life.most_health = gamedata.fit_attribute(gamedata.attribute.MAX_HEALTH, most_health.total()).to_f32()
     restore_life(mut vitals.life, saved)
+    if saved.get_bool("FallFlying") ?? false {
+        let motion = vector(saved, "Motion") ?? physics.ZERO
+        let velocity = world.Vec3 { x: sane_speed(motion.x), y: sane_speed(motion.y), z: sane_speed(motion.z) }
+        vitals.glide = .Some(Glide { velocity })
+    }
     if saved_number(saved, "foodLevel", 0.0, 20.0) is .Some(food) { vitals.hunger.food = food.to_u32() }
     let food = vitals.hunger.food.to_f64()
     if saved_number(saved, "foodSaturationLevel", 0.0, food) is .Some(points) { vitals.hunger.saturation = points.to_f32() }
@@ -282,6 +314,8 @@ pub fn Vitals.restore(mut vitals: Vitals, saved: nbt.Compound) {
 /// Adds the fields that `restore` reads to a player's save.
 pub fn Vitals.add_fields(vitals: Vitals, mut saved: nbt.Compound) {
     add_life_fields(vitals.life, mut saved)
+    saved.insert("Motion", doubles(vitals.motion()))
+    saved.insert("FallFlying", nbt.Tag.from_bool(vitals.glide is .Some(_)))
     saved.insert("active_effects", effects_to_nbt(vitals.effects))
     saved.insert("attributes", attributes_to_nbt(vitals.attributes, gamedata.entity.PLAYER))
     add_icon(vitals.icon, mut saved)
@@ -389,7 +423,27 @@ pub fn Player.is_present(player: Player) -> bool {
     player.is_here && !player.leaving && !(player.mode is .Spectator) && !player.vitals.life.is_dead()
 }
 
-pub fn Player.bounds(player: Player) -> gamedata.Box {
+pub fn Player.bounds(player: Player) -> gamedata.Box { player.body().bounds() }
+
+/// The player as a body among blocks.
+pub fn Player.body(player: Player) -> physics.Body {
     let kind = gamedata.entity.PLAYER
-    physics.box_at(player.position, kind.width().to_f64(), kind.height().to_f64())
+    let height = if player.is_lying() { LYING_HEIGHT } else { kind.height().to_f64() }
+    physics.Body.at(player.position, kind.width().to_f64(), height)
+}
+
+/// Whether the player flies head first.
+pub fn Player.is_lying(player: Player) -> bool { player.vitals.glide is .Some(_) || player.vitals.spin is .Some(_) }
+
+/// How the player moves as far as the server knows, which pushes start from.
+pub fn Vitals.motion(vitals: Vitals) -> world.Vec3 {
+    if vitals.glide is .Some(glide) { return glide.velocity }
+    if vitals.push is .Some(push) { return push }
+    world.Vec3 { x: 0.0, y: vitals.rise, z: 0.0 }
+}
+
+/// Changes how the player moves, which their client hears at the end of the tick.
+pub fn Vitals.shove(mut vitals: Vitals, to: world.Vec3) {
+    vitals.push = .Some(to)
+    vitals.steer_glide(to)
 }

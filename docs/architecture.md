@@ -33,7 +33,7 @@ A package may depend only on packages above it in this table.
 | `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot`, `trading` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 | `site` | [The website](../site/README.md), bloodcraft.dev | none | Design the Bloodcraft website |
@@ -135,7 +135,8 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   what its neighbors left, so the world depends on where players went first. Here every chunk
   decorates bare ground, and a finished chunk collects what the 3x3 chunks around it put into it. A
   seed then gives one world, on any number of threads. Each chunk's own decoration equals vanilla's.
-  Where two chunks want the same place, the first one stays, but trunks grow through leaves.
+  Where two chunks want the same place, a structure goes before ores and plants. Otherwise the first
+  one stays, but trunks grow through leaves.
 - `WorldGenerator.origin` answers the chunk where vanilla begins to look for a new world's spawn point,
   and `ChunkSource.find_spawn` in the app looks from there on. `start_places.blood` then gives each player who
   starts there a place of their own around it, once the chunks to look at are loaded.
@@ -464,6 +465,9 @@ are. `Me` holds both places for the length of a tick.
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
   `cats.blood` has cats and ocelots: whom they fear, where they sit and lie, stalking, morning gifts.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
+- `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
+  `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
+  `villagers.blood` has their looks, profession and level (`Mob.trade`).
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -499,6 +503,16 @@ are. `Me` holds both places for the length of a tick.
 - What a hit does to a block is up to `Rules.take_shot` in `pkg/blocks`.
 - A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
   someone and may come back.
+
+## Elytras and rockets
+
+- Clients fly by themselves. `gliding.blood` says who may, wears the wings down, and keeps the speed that
+  the player should have by now in `Vitals.glide`, because clients only say where they are. Crashes and
+  pushes start from that speed. `physics.glided` has how wings carry.
+- What pushes a player goes through `Vitals.shove`, or through `Vitals.drift_by` if their client already
+  knows. Both keep the speed of a glider right.
+- `rockets.blood` has firework rockets, which start on a block, in a dispenser, on a crossbow or in the hand
+  of someone who flies.
 
 ## Boats, minecarts and riding
 
