@@ -1,5 +1,5 @@
 /// Data packs: reading them from the world's `datapacks` folder, which holds folders and zip archives.
-/// Of what vanilla finds in them, functions, their tags, advancements, what loot is made of and buildings count so far.
+/// Of what vanilla finds in them, functions, their tags, advancements, what loot is made of, buildings and tags count so far.
 namespace bloodcraft
 
 /// The files of one pack, as `data/minecraft/...` with what they hold.
@@ -44,7 +44,7 @@ pub struct Library {
     pub taken: Vec<str>
     /// All advancements, if packs have some of their own.
     pub catalog: Option<advancements.Catalog>
-    /// Loot tables, item modifiers, predicates and what they are made of.
+    /// Loot tables, item modifiers, predicates and what they are made of, with the tags of blocks, items and the like.
     pub loot: drops.Library
     /// By their names. `Buildings` takes them out of here.
     pub buildings: std.BTreeMap<str, PackBuilding>
@@ -64,11 +64,11 @@ pub const FUNCTION_LEVEL: u8 = 2
 priv const LARGEST_FILE: u64 = 16 << 20
 priv const LARGEST_ARCHIVE: u64 = 256 << 20
 
-pub fn Library.new() -> Library { Library { scripts: [], places: std.BTreeMap.new(), tags: std.BTreeMap.new(), packs: [], taken: [], catalog: .None, loot: drops.Library.new(), buildings: std.BTreeMap.new() } }
+pub fn Library.new(move tags: gamedata.Tags = .{}) -> Library { Library { scripts: [], places: std.BTreeMap.new(), tags: std.BTreeMap.new(), packs: [], taken: [], catalog: .None, loot: drops.Library.new(tags), buildings: std.BTreeMap.new() } }
 
 /// Reads the advancements of `packs`, by name. Of files with the same name only the last counts, so a
 /// broken one, which is `.None` here, takes the one it replaces along. Adds to `problems` what is wrong.
-pub fn read_advancements(packs: [Pack], mut problems: Vec<str>) -> Vec<(str, Option<advancements.Advancement>)> {
+pub fn read_advancements(packs: [Pack], mut problems: Vec<str>, tags: gamedata.Tags = .{}) -> Vec<(str, Option<advancements.Advancement>)> {
     let files: std.BTreeMap<str, (str, str)> = std.BTreeMap.new()
     for pack in packs {
         for (path, text) in pack.files {
@@ -79,7 +79,7 @@ pub fn read_advancements(packs: [Pack], mut problems: Vec<str>) -> Vec<(str, Opt
     for (name, (from_, text)) in move files.entries_cloned() {
         let one: Option<advancements.Advancement> = {
             let (tag, _) = nbt.read_snbt(text)?
-            .Some(advancements.read_advancement(name, tag, { text => protocol.read_markup(text, { _ => false }) })?)
+            .Some(advancements.read_advancement(name, tag, { text => protocol.read_markup(text, { _ => false }) }, tags)?)
         } catch {
             predicates.Malformed { message } => {
                 problems.push("the advancement $name of $from_ is left out: $message")
@@ -113,7 +113,7 @@ pub fn Library.build(packs: [Pack], tree: command.Tree, mut problems: Vec<str>) 
             tags.insert(name, entries)
         }
     }
-    let library = Library.new()
+    let library = Library.new(tree.tags.clone())
     for pack in packs { library.add_loot(pack, mut problems) }
     for (name, text) in move texts.entries_cloned() {
         let script = tree.script(text, FUNCTION_LEVEL) catch {
@@ -216,6 +216,38 @@ priv fn read_tag(text: str) -> Option<TagFile> {
     .Some(file)
 }
 
+/// What the tags of blocks, items, entities and the like hold with `packs`. Those of functions, and of what new
+/// chunks are made from, are read elsewhere.
+priv fn read_tags(packs: [Pack], mut problems: Vec<str>, added: gamedata.Additions) -> gamedata.Tags {
+    let files: Vec<gamedata.TagFile> = []
+    for pack in packs {
+        for (path, text) in pack.files {
+            let .Some((registry, name)) = tag_in(path) else { continue }
+            let .Some(tag) = read_tag(text) else {
+                problems.push("$path of ${pack.name} is no tag")
+                continue
+            }
+            files.push(gamedata.TagFile {
+                registry, name, replaces: tag.replaces, is_under: pack.is_under
+                entries: [gamedata.TagEntry { name: entry.name.clone(), is_tag: entry.is_tag, is_required: entry.required } for entry in tag.entries]
+            })
+        }
+    }
+    gamedata.Tags.from_files(files, added, mut problems)
+}
+
+/// The registry and the name of the tag in a file such as `data/a/tags/entity_type/b.json`.
+priv fn tag_in(path: str) -> Option<(gamedata.Registry, str)> {
+    if !path.starts_with("data/") || !path.ends_with(".json") || !path.contains("/tags/") { return .None }
+    for i in 0..gamedata.tagged_registry_count() {
+        let registry = gamedata.tagged_registry(i)
+        let full = registry.name()
+        let folder = full.strip_prefix("minecraft:") ?? full
+        if name_in(path, "tags/$folder", ".json") is .Some(name) { return .Some((registry, name)) }
+    }
+    .None
+}
+
 /// `a:b/c` for `data/a/<kind>/b/c<ending>`.
 priv fn name_in(path: str, kind: str, ending: str) -> Option<str> {
     if !path.starts_with("data/") || !path.ends_with(ending) { return .None }
@@ -242,7 +274,7 @@ pub fn load_library(
     let packs = read_packs(dir, .Reloaded, mut problems)
     let chosen = chosen_packs(packs, enabled, disabled)
     // Nothing to read is common, and the tree of commands takes a moment.
-    let library = if chosen.is_empty() { Library.new() } else { load_chosen(chosen, mut problems, added) }
+    let library = if chosen.is_empty() { Library.new(gamedata.Tags { added: added.clone() }) } else { load_chosen(chosen, mut problems, added) }
     library.packs = [KnownPack { name: pack.name.clone(), description: pack.description.clone() } for pack in packs]
     library.taken = names_in_folder(dir) catch { std.sys.IoError { .. } => [] }
     library
@@ -293,10 +325,11 @@ pub fn add_pack_worldgen(
 }
 
 priv fn load_chosen(packs: [Pack], mut problems: Vec<str>, added: gamedata.Additions = .{}) -> Library {
-    let own = read_advancements(packs, mut problems)
+    let tags = read_tags(packs, mut problems, added)
+    let own = read_advancements(packs, mut problems, tags)
     let (catalog, orphans) = advancements.Catalog.with_own(own)
     for name in orphans { problems.push("the advancement $name is left out, as it has no parent") }
-    let library = Library.build(packs, Commands.new(catalog, added).tree, mut problems)
+    let library = Library.build(packs, Commands.new(catalog, tags).tree, mut problems)
     if !own.is_empty() { library.catalog = .Some(catalog) }
     for pack in packs {
         for (name, packed) in pack.buildings {
@@ -393,6 +426,7 @@ priv fn matters(path: str, part: PackPart) -> bool {
     }
     name_in(path, "structure", ".nbt") is .Some(_) || name_in(path, "function", ".mcfunction") is .Some(_) || name_in(path, "tags/function", ".json") is .Some(_)
         || name_in(path, "advancement", ".json") is .Some(_)
+        || tag_in(path) is .Some(_)
         || drops.FOLDERS.any({ folder => name_in(path, folder, ".json") is .Some(_) })
 }
 
