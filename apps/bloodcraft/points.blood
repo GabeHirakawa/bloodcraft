@@ -1,0 +1,238 @@
+/// Beds, bells and the places where villagers work: where they are, and whose they are.
+namespace bloodcraft
+
+/// What a villager can call its own.
+@derive(Copy, Eq, Show)
+pub enum PointKind {
+    /// The half of a bed with the pillow.
+    Home
+    /// A bell, where they meet.
+    Meeting
+    /// The id is that of the profession.
+    Work(u16)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub pos: world.BlockPos, pub kind: PointKind }
+
+/// What a villager looks for.
+@derive(Copy, Eq, Show)
+pub enum Need {
+    Nothing
+    Home
+    Meeting
+    AnyWork
+    /// The id is that of the profession.
+    Work(u16)
+}
+
+pub fn Need.fits(need: Need, kind: PointKind) -> bool {
+    match (need, kind) {
+        (.Home, .Home) | (.Meeting, .Meeting) | (.AnyWork, .Work(_)) => true,
+        (.Work(mine), .Work(its)) => mine == its,
+        _ => false,
+    }
+}
+
+/// How many villagers can share a bell. Everything else is for one.
+priv const MEET_AT_BELL: u64 = 32
+
+/// The kind of point that each block state is, as a number that `kind_of_code` reads. Every block of every
+/// chunk goes through it.
+pub struct PointTable { codes: Vec<u8> }
+
+priv const HOME_CODE: u8 = 1
+priv const MEETING_CODE: u8 = 2
+priv const WORK_CODE: u8 = 3
+
+pub fn PointTable.new() -> PointTable {
+    let last = gamedata.Block { id: gamedata.registry.BLOCK.len() - 1 }
+    let table = PointTable { codes: Vec.filled((last.first_state().id + last.state_count()).to_u64(), 0) }
+    table.enter("minecraft:home", HOME_CODE)
+    table.enter("minecraft:meeting", MEETING_CODE)
+    let professions = gamedata.registry.VILLAGER_PROFESSION
+    // A workplace has the name of its profession.
+    for id in 0..professions.len() { table.enter(professions.entry_name(id), WORK_CODE + id.to_u8()) }
+    table
+}
+
+priv fn PointTable.enter(mut table: PointTable, name: str, code: u8) {
+    for block in blocks_of_point(name) {
+        for i in 0..block.state_count() {
+            let state = world.BlockState { id: block.first_state().id + i }
+            if is_point(block, state) { table.codes[state.id.to_u64()] = code }
+        }
+    }
+}
+
+pub fn PointTable.kind(table: PointTable, state: world.BlockState) -> Option<PointKind> {
+    match table.codes[state.id.to_u64()] {
+        0 => .None,
+        HOME_CODE => .Some(.Home),
+        MEETING_CODE => .Some(.Meeting),
+        code => .Some(.Work((code - WORK_CODE).to_u16())),
+    }
+}
+
+/// Every point of a chunk.
+pub fn PointTable.points_in(table: PointTable, chunk: world.Chunk) -> Vec<Point> {
+    let found: Vec<Point> = []
+    let sections = chunk.sections()
+    for nth in 0..sections.len {
+        let cells = sections[nth].blocks()
+        // Nearly all sections have none.
+        if !cells.any_id({ id => table.codes[id.to_u64()] != 0 }) { continue }
+        for i in 0..cells.len() {
+            let .Some(kind) = table.kind(world.BlockState { id: cells.at(i) }) else { continue }
+            let pos = world.BlockPos {
+                x: chunk.pos.x * 16 + (i & 15).to_i32()
+                y: chunk.height.min_y() + nth.to_i32() * 16 + (i >> 8).to_i32()
+                z: chunk.pos.z * 16 + ((i >> 4) & 15).to_i32()
+            }
+            found.push(Point { pos, kind })
+        }
+    }
+    found
+}
+
+/// The points of a dimension that were loaded since the server started, and who holds them. Villagers
+/// remember what is theirs in their saves, so that nothing else has to be kept.
+pub struct PointIndex {
+    table: PointTable
+    known: Map<world.ChunkPos, Vec<Point>>
+    holders: Map<world.BlockPos, Vec<std.Uuid>>
+}
+
+pub fn PointIndex.new() -> PointIndex { PointIndex { table: PointTable.new(), known: [], holders: [] } }
+
+pub fn PointIndex.learn(mut index: PointIndex, chunk: world.ChunkPos, points: Vec<Point>) {
+    if points.is_empty() { let _ = index.known.remove(chunk) } else { index.known.insert(chunk, points.clone()) }
+}
+
+/// Follows the change of a block in a loaded chunk.
+pub fn PointIndex.follow(mut index: PointIndex, pos: world.BlockPos, old: world.BlockState, new: world.BlockState) {
+    let was = index.table.kind(old)
+    let is_now = index.table.kind(new)
+    if was == is_now { return }
+    let points = index.known.get_cloned(pos.chunk()) ?? []
+    points.retain { point => point.pos != pos }
+    // Whoever held what was there has lost it.
+    let _ = index.holders.remove(pos)
+    if is_now is .Some(kind) { points.push(Point { pos, kind }) }
+    index.learn(pos.chunk(), points)
+}
+
+pub fn PointIndex.kind_at(index: PointIndex, pos: world.BlockPos) -> Option<PointKind> {
+    let .Some(points) = index.known.get_view(pos.chunk()) else { return .None }
+    for i in 0..points.len() { if points[i].pos == pos { return .Some(points[i].kind) } }
+    .None
+}
+
+/// The points within `reach` blocks that fit, the nearest first.
+pub fn PointIndex.near(index: PointIndex, around: world.BlockPos, reach: i32, need: Need) -> Vec<Point> {
+    let found: Vec<Point> = []
+    for x in (around.x - reach) >> 4..((around.x + reach) >> 4) + 1 {
+        for z in (around.z - reach) >> 4..((around.z + reach) >> 4) + 1 {
+            let .Some(points) = index.known.get_view(world.ChunkPos { x, z }) else { continue }
+            for i in 0..points.len() {
+                let point = points[i]
+                if need.fits(point.kind) && gap_squared(point.pos, around) <= reach.to_i64() * reach.to_i64() {
+                    found.push(point)
+                }
+            }
+        }
+    }
+    found.sort_by_key { point => gap_squared(point.pos, around) }
+    found
+}
+
+/// The square of the distance between two blocks.
+pub fn gap_squared(a: world.BlockPos, b: world.BlockPos) -> i64 {
+    let (x, y, z) = ((a.x - b.x).to_i64(), (a.y - b.y).to_i64(), (a.z - b.z).to_i64())
+    x * x + y * y + z * z
+}
+
+/// Whether nobody holds the point yet, or a bell has room for one more.
+pub fn PointIndex.is_free(index: PointIndex, point: Point) -> bool {
+    let .Some(holders) = index.holders.get_view(point.pos) else { return true }
+    holders.len() < (if point.kind is .Meeting { MEET_AT_BELL } else { 1 })
+}
+
+/// Makes the point a villager's own. It may be so already.
+pub fn PointIndex.hold(mut index: PointIndex, pos: world.BlockPos, who: std.Uuid) {
+    let holders = index.holders.get_cloned(pos) ?? []
+    if holders.contains(who) { return }
+    holders.push(who)
+    index.holders.insert(pos, holders)
+}
+
+pub fn PointIndex.let_go(mut index: PointIndex, pos: world.BlockPos, who: std.Uuid) {
+    let holders = index.holders.get_cloned(pos) ?? return
+    holders.retain { other => other != who }
+    if holders.is_empty() { let _ = index.holders.remove(pos) } else { index.holders.insert(pos, holders) }
+}
+
+/// How many sections away the nearest place is that some villager calls its own, and where that is.
+/// `.None` if that is further than anyone cares about.
+pub fn PointIndex.village_near(index: PointIndex, pos: world.BlockPos) -> Option<(i32, world.BlockPos)> {
+    let nearest = VILLAGE_ENDS + 1
+    let found: Option<world.BlockPos> = .None
+    for held in index.holders.keys_view() {
+        let across = std.num.max(((held.x >> 4) - (pos.x >> 4)).abs(), ((held.z >> 4) - (pos.z >> 4)).abs())
+        let away = std.num.max(across, ((held.y >> 4) - (pos.y >> 4)).abs())
+        if away < nearest {
+            nearest = away
+            found = .Some(held)
+        }
+    }
+    let .Some(place) = found else { return .None }
+    .Some((nearest, place))
+}
+
+/// Sections from a held point up to which a place has to do with its village.
+priv const VILLAGE_ENDS: i32 = 6
+
+/// Whether the place is in a village.
+pub fn PointIndex.is_village(index: PointIndex, pos: world.BlockPos) -> bool {
+    index.village_near(pos) is .Some((away, _)) && away <= 1
+}
+
+/// Only the half with the pillow counts as a bed.
+pub fn is_point(block: gamedata.Block, state: world.BlockState) -> bool {
+    !gamedata.block_tag.BEDS.contains(block.id) || gamedata.property(state, "part") == .Some("head")
+}
+
+/// The blocks that make up a type of point of interest, by its name.
+pub fn blocks_of_point(name: str) -> Vec<gamedata.Block> {
+    match name {
+        "minecraft:armorer" => [gamedata.block.BLAST_FURNACE]
+        "minecraft:butcher" => [gamedata.block.SMOKER]
+        "minecraft:cartographer" => [gamedata.block.CARTOGRAPHY_TABLE]
+        "minecraft:cleric" => [gamedata.block.BREWING_STAND]
+        "minecraft:farmer" => [gamedata.block.COMPOSTER]
+        "minecraft:fisherman" => [gamedata.block.BARREL]
+        "minecraft:fletcher" => [gamedata.block.FLETCHING_TABLE]
+        "minecraft:leatherworker" => [
+            gamedata.block.CAULDRON, gamedata.block.LAVA_CAULDRON, gamedata.block.WATER_CAULDRON
+            gamedata.block.POWDER_SNOW_CAULDRON
+        ]
+        "minecraft:librarian" => [gamedata.block.LECTERN]
+        "minecraft:mason" => [gamedata.block.STONECUTTER]
+        "minecraft:shepherd" => [gamedata.block.LOOM]
+        "minecraft:toolsmith" => [gamedata.block.SMITHING_TABLE]
+        "minecraft:weaponsmith" => [gamedata.block.GRINDSTONE]
+        "minecraft:home" => tagged_blocks(gamedata.block_tag.BEDS)
+        "minecraft:meeting" => [gamedata.block.BELL]
+        "minecraft:beehive" => [gamedata.block.BEEHIVE]
+        "minecraft:bee_nest" => [gamedata.block.BEE_NEST]
+        "minecraft:nether_portal" => [gamedata.block.NETHER_PORTAL]
+        "minecraft:lodestone" => [gamedata.block.LODESTONE]
+        "minecraft:test_instance" => [gamedata.block.TEST_INSTANCE_BLOCK]
+        "minecraft:lightning_rod" => tagged_blocks(gamedata.block_tag.LIGHTNING_RODS)
+        _ => []
+    }
+}
+
+priv fn tagged_blocks(tag: gamedata.Tag) -> Vec<gamedata.Block> {
+    [gamedata.Block { id: tag.at(i) } for i in 0..tag.len()]
+}

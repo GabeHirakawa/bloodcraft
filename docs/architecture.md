@@ -177,6 +177,9 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   in the world. `Generated.restless` lists them, together with water that will bubble over magma, but without
   those that are shut in. The list travels in the chunk's field `PostProcessing`, as in saves of the
   official server, and `blocks.Rules.start_block` starts each one.
+- `Generated.structures` lists the structures over the chunk, each with its whole box and the boxes of its
+  rooms, at the height where they stand: vanilla settles that of igloos, wrecks and others only while it builds
+  them. `structures_in` finds the same for a chunk that was made before.
 - `inhabitants.blood` moves in those who live in structures, and minecarts, item frames and End crystals.
   They stand where vanilla's do, but what vanilla rolls when a mob spawns, such as the profession of a
   villager or the color of a cat, isn't done. The app gets them as saved entities, which it wakes with the chunk.
@@ -194,6 +197,10 @@ server and the official one. Older or newer saves are refused with `WrongVersion
   `write_region_chunk` store those bytes. One worker does all writes to a dimension's region files.
 - `read_level`, `read_player`, `read_data` and their `write_` partners do the same for `level.dat`,
   players and the files in `data`.
+- A chunk says which structures are over it, and where all their rooms are, in a field of our own,
+  `bloodcraft:structures`. Minecraft writes only references, and the rooms in the chunk where a structure starts.
+  `recall_structures` reads those from its saves. `savecheck structures WORLD JAR` compares such a world with
+  what our generator says.
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
 
@@ -208,6 +215,10 @@ they have flown past.
 which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
 `take_changes`. Systems that keep part of a chunk in their own form, such as containers, take it out with
 `take_field` and give it back through `LiveData`.
+
+`ChunkStore.structures_near` in the app gives the structures over a place, and `StructureHere.has_room_at` tells
+whether it is inside one, as vanilla means it. A chunk that was saved without them finds them out when it loads,
+from Minecraft's fields or else from the generator, and is then saved with them.
 
 A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
 chunks go to players and take changes.
@@ -404,8 +415,7 @@ says what happened:
 
 `pkg/predicates` answers whether a condition holds for an `Occasion`: who was there, where, with which
 tool. It reads the world through the `Scene` trait, which `scene.blood` implements for the game. Vanilla
-uses the same conditions in loot tables and commands. A condition about a structure never holds yet,
-because loaded chunks do not know their structures.
+uses the same conditions in loot tables and commands.
 
 ## Entities
 
@@ -484,6 +494,11 @@ are. `Me` holds both places for the length of a tick.
 - `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
   `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
   `villagers.blood` has their looks, profession and level (`Mob.trade`).
+- `routines.blood` has the days of villagers (`Mob.routine`): they follow the time of the day instead of a list
+  of goals, and set out for one place at a time. `belongings.blood` has what each calls its own: a bed, a
+  workplace and a bell. `game.chunks.points` (`points.blood`) knows those of every chunk that was loaded, and
+  who holds them. Workers find them while they load a chunk, and `ChunkStore.set_block` follows changes. The
+  holders are not saved: villagers save what is theirs and claim it again when they wake.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -657,6 +672,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Crowds | `crowds.blood` | `Game.push_players` in step 2; mobs push players with `Game.drift_player`. Players' own clients work a push out, so only those who see them hear of it |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `treasure.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Vaults, trial spawners | `vaults.blood`, `trial_spawners.blood`, `item_spawners.blood`, `trials.blood`, `pkg/trials` | `Machine` variants without slots in `containers.blood`, always awake; `What.ItemSpawner` in the entities. See "Vaults" and "Trial spawners" |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
