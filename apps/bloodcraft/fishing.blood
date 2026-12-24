@@ -1,0 +1,474 @@
+/// Fishing rods: the bobber that players cast, what bites, and what it pulls in.
+namespace bloodcraft
+
+/// What a player casts with a fishing rod.
+@derive(Copy)
+pub struct Bobber {
+    /// The entity id of the player with the rod.
+    pub owner: u32
+    shooter: Shooter
+    /// From Luck of the Sea.
+    luck: u32
+    /// Ticks that Lure takes off the wait.
+    lure: i32
+    pub phase: Cast = .Flying
+    /// Someone or something on the hook, by its entity id.
+    pub caught: Option<u32> = .None
+    /// Ticks until a fish comes near, then until it bites, then until it is gone again.
+    until_near: i32 = 0
+    until_bite: i32 = 0
+    until_gone: i32 = 0
+    /// Where the fish comes from, in degrees.
+    course: f64 = 0.0
+    /// Ticks out of the water lately, up to `MOST_DRY`.
+    dry: u32 = 0
+    /// Whether there has been enough water around for treasure since the fish came near.
+    pub in_open: bool = true
+    /// Ticks on the ground.
+    aground: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cast { Flying, Holding, Floating }
+
+priv const HOOK_GRAVITY: f64 = 0.03
+priv const HOOK_DRAG: f64 = 0.92
+/// The square of how far players can be from their hook.
+priv const LINE_SQUARED: f64 = 1024.0
+priv const AGROUND_LASTS: u32 = 1200
+priv const MOST_DRY: u32 = 10
+/// How high on its catch the hook sits.
+priv const HOLD_HEIGHT: f64 = 0.8
+/// What a player and a catch are pulled by, for each block between them.
+priv const PULL: f64 = 0.1
+/// Vanilla's numbers for how much each part of a cast strays.
+priv const CAST_POWER: f64 = 0.6
+priv const CAST_EXTRA: f64 = 0.5
+priv const CAST_SPREAD: f64 = 0.0103365
+priv const LURE_TICKS: i32 = 100
+
+/// Casts the rod in a hand, or pulls in what it caught. False if this is no fishing rod.
+pub fn Game.use_rod(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    if held.item != gamedata.item.FISHING_ROD { return false }
+    let rod = held.clone()
+    let at = game.players[who].position
+    let pitch = 0.4 / (game.entities.random.unit_f32() * 0.4 + 0.8)
+    if game.hook_of(who) is .Some(hook) {
+        let wear = game.reel_in(who, hook, rod)
+        game.wear_item(who, if hand is .Main { .Mainhand } else { .Offhand }, wear)
+        let sound = gamedata.sound.ENTITY_FISHING_BOBBER_RETRIEVE
+        game.play_sound(protocol.Sound { sound, source: .Neutral, at, pitch })
+    } else {
+        let sound = gamedata.sound.ENTITY_FISHING_BOBBER_THROW
+        game.play_sound(protocol.Sound { sound, source: .Neutral, at, volume: 0.5, pitch })
+        game.cast(who, rod)
+    }
+    true
+}
+
+/// The place in the entities of what the player has cast.
+pub fn Game.hook_of(game: Game, who: u64) -> Option<u64> { game.entities.find(game.players[who].hook?) }
+
+priv fn Game.cast(mut game: Game, who: u64, rod: items.ItemStack) {
+    let player = game.players[who]
+    let (yaw, pitch) = (radians(player.rotation.yaw), radians(player.rotation.pitch))
+    let from_ = world.Vec3 {
+        x: player.position.x - yaw.sin() * 0.3
+        y: player.position.y + player.eye_height()
+        z: player.position.z + yaw.cos() * 0.3
+    }
+    let rise = std.f64.clamp(-pitch.sin() / pitch.cos(), -5.0, 5.0)
+    let way = world.Vec3 { x: -yaw.sin(), y: rise, z: yaw.cos() }
+    let power = CAST_POWER / physics.length_squared(way).sqrt() + CAST_EXTRA
+    let velocity = world.Vec3 {
+        x: way.x * (power + game.astray())
+        y: way.y * (power + game.astray())
+        z: way.z * (power + game.astray())
+    }
+    let bobber = Bobber {
+        owner: player.entity
+        shooter: Shooter { id: .Some(player.entity), is_past: false }
+        luck: rod.enchantment_level(gamedata.enchantment.LUCK_OF_THE_SEA).to_u32()
+        lure: rod.enchantment_level(gamedata.enchantment.LURE).to_i32() * LURE_TICKS
+    }
+    let id = game.launch(gamedata.entity.FISHING_BOBBER, from_, velocity, .Bobber(bobber))
+    game.players[who].hook = .Some(id)
+}
+
+priv fn Game.astray(mut game: Game) -> f64 {
+    CAST_SPREAD * (game.entities.random.unit() - game.entities.random.unit())
+}
+
+/// Whether the player who cast this still holds a rod and is near enough. Everything else ends it.
+priv fn Game.is_held(game: Game, at: u64, bobber: Bobber) -> bool {
+    let .Some(who) = game.find_player(bobber.owner) else { return false }
+    let player = game.players[who]
+    let holds = [protocol.Hand.Main, .Off].any { hand =>
+        player.item_in(hand) is .Some(stack) && stack.item == gamedata.item.FISHING_ROD
+    }
+    player.is_present() && holds
+        && physics.distance_squared(player.position, game.entities.list[at].body.position) <= LINE_SQUARED
+}
+
+pub fn Game.tick_bobber(mut game: Game, at: u64, was: Bobber) {
+    let bobber = was
+    if !game.is_held(at, bobber) || !game.move_bobber(at, mut bobber) { game.entities.list[at].gone = true }
+    if bobber.caught != was.caught || bobber.until_gone > 0 != was.until_gone > 0 { game.entities.list[at].changed = true }
+    game.entities.list[at].what = .Bobber(bobber)
+}
+
+/// Moves the bobber for a tick. False if it has lain on the ground for too long.
+priv fn Game.move_bobber(mut game: Game, at: u64, mut bobber: Bobber) -> bool {
+    game.leave_shooter(at, mut bobber.shooter)
+    let body = game.entities.list[at].body
+    bobber.aground = if body.on_ground { bobber.aground + 1 } else { 0 }
+    if bobber.aground >= AGROUND_LASTS { return false }
+    let pos = body.position.block()
+    let water = game.water_height(pos)
+    match bobber.phase {
+        .Flying => {
+            if bobber.caught is .Some(_) {
+                game.entities.list[at].body.velocity = physics.ZERO
+                bobber.phase = .Holding
+                return true
+            }
+            if water > 0.0 {
+                let v = body.velocity
+                game.entities.list[at].body.velocity = world.Vec3 { x: v.x * 0.3, y: v.y * 0.2, z: v.z * 0.3 }
+                bobber.phase = .Floating
+                return true
+            }
+            game.hook_on(at, mut bobber)
+        }
+        .Holding => {
+            if bobber.caught is .Some(id) && game.hold_on(id) is .Some(place) {
+                game.entities.list[at].body.position = place
+            } else {
+                bobber.caught = .None
+                bobber.phase = .Flying
+            }
+            return true
+        }
+        .Floating => game.bob(at, mut bobber, pos, water),
+    }
+    let moving = game.entities.list[at].body
+    if water <= 0.0 && !moving.on_ground && bobber.caught is .None {
+        moving.velocity.y -= game.entities.list[at].weight(HOOK_GRAVITY)
+    }
+    moving.advance(game.chunks)
+    game.entities.list[at].turn_along(moving.velocity)
+    if bobber.phase is .Flying && (moving.on_ground || moving.hit_side) { moving.velocity = physics.ZERO }
+    moving.velocity = physics.scale(moving.velocity, HOOK_DRAG)
+    game.entities.list[at].body = moving
+    true
+}
+
+/// How much of the block at `pos` is water, from the bottom.
+priv fn Game.water_height(game: Game, pos: world.BlockPos) -> f64 {
+    let .Some(fluid) = physics.fluid_at(game.chunks, pos) else { return 0.0 }
+    if fluid.is_lava { 0.0 } else { fluid.height }
+}
+
+/// Looks for whom or what the hook hits on its way.
+priv fn Game.hook_on(mut game: Game, at: u64, mut bobber: Bobber) {
+    let body = game.entities.list[at].body
+    let end = physics.add(body.position, body.velocity)
+    let hit = physics.cast(game.chunks, body.position, end)
+    if hit is .Some(block) { end = block.at }
+    let way = physics.subtract(end, body.position)
+    if game.first_on(at, bobber.shooter, way) is .Some(id) {
+        bobber.caught = .Some(id)
+    } else if hit is .Some(block) {
+        let left = physics.distance_squared(block.at, body.position).sqrt()
+        game.entities.list[at].body.velocity = physics.scale(physics.normalize(body.velocity), left)
+        game.shoot_block(block, bobber.shooter, false, false)
+    }
+}
+
+/// The first one on the way. Unlike other projectiles, a hook catches items that lie around too.
+priv fn Game.first_on(game: Game, at: u64, shooter: Shooter, way: world.Vec3) -> Option<u32> {
+    let first: Option<InTheWay> = .None
+    let beings = game.in_the_way(at, shooter, way)
+    if !beings.is_empty() { first = .Some(beings[0]) }
+    let Entity { body, ticks, .. } = game.entities.list[at]
+    let margin = projectile_margin(ticks)
+    let wide = world.Vec3 { x: margin, y: margin, z: margin }
+    let reach = world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    for i in game.entities.touching(physics.inflated(physics.swept(body.bounds(), way), reach)) {
+        if !(game.entities.list[i].what is .Item(_)) { continue }
+        let box = physics.inflated(game.entities.list[i].bounds(), wide)
+        let .Some(part) = physics.way_to_box(box, body.position, way) else { continue }
+        if first is .Some(nearest) && nearest.part <= part { continue }
+        first = .Some(InTheWay { id: game.entities.list[i].id, part, at: physics.add(body.position, physics.scale(way, part)) })
+    }
+    .Some(first?.id)
+}
+
+/// Where the hook sits on what it caught, or `.None` if that is gone.
+priv fn Game.hold_on(game: Game, id: u32) -> Option<world.Vec3> {
+    if game.being(id) is .Some(being) {
+        let height = being.box.max.y - being.box.min.y
+        return .Some(world.Vec3 { y: being.position.y + height * HOLD_HEIGHT, ..being.position })
+    }
+    // `being` leaves out what does not live, and the dead.
+    let at = game.entities.find(id)?
+    if game.mob_at(at) is .Some(_) { return .None }
+    let body = game.entities.list[at].body
+    .Some(world.Vec3 { y: body.position.y + body.height * HOLD_HEIGHT, ..body.position })
+}
+
+/// Floats at the surface, where fish may come.
+priv fn Game.bob(mut game: Game, at: u64, mut bobber: Bobber, pos: world.BlockPos, water: f64) {
+    let Entity { body, .. } = game.entities.list[at]
+    let v = body.velocity
+    let off = body.position.y + v.y - pos.y.to_f64() - water
+    if off.abs() < 0.01 { off += if off > 0.0 { 0.1 } else if off < 0.0 { -0.1 } else { 0.0 } }
+    let velocity = world.Vec3 { x: v.x * 0.9, y: v.y - off * game.entities.random.unit() * 0.2, z: v.z * 0.9 }
+    bobber.in_open = bobber.until_gone <= 0 && bobber.until_bite <= 0
+        || bobber.in_open && bobber.dry < MOST_DRY && game.is_open_water(pos)
+    if water > 0.0 {
+        bobber.dry -= std.num.min(bobber.dry, 1)
+        if bobber.until_gone > 0 { velocity.y -= 0.1 * game.entities.random.unit() * game.entities.random.unit() }
+        game.entities.list[at].body.velocity = velocity
+        game.await_fish(at, mut bobber, pos)
+    } else {
+        bobber.dry = std.num.min(bobber.dry + 1, MOST_DRY)
+        game.entities.list[at].body.velocity = velocity
+    }
+}
+
+/// A tick of waiting for a fish, for it to come closer, or for the player to notice the bite.
+priv fn Game.await_fish(mut game: Game, at: u64, mut bobber: Bobber, pos: world.BlockPos) {
+    let above = pos.neighbor(.Up)
+    let speed: i32 = 1
+    if game.entities.random.unit() < 0.25 && blocks.Level.rains_at(game, above) { speed += 1 }
+    if game.entities.random.unit() < 0.5 && !game.sees_sky(above) { speed -= 1 }
+    if bobber.until_gone > 0 {
+        bobber.until_gone -= 1
+        if bobber.until_gone == 0 {
+            bobber.until_near = 0
+            bobber.until_bite = 0
+        }
+    } else if bobber.until_bite > 0 {
+        bobber.until_bite -= speed
+        if bobber.until_bite > 0 { game.show_approach(at, mut bobber) } else { game.nibble(at, mut bobber) }
+    } else if bobber.until_near > 0 {
+        bobber.until_near -= speed
+        game.show_teaser(at, bobber.until_near)
+        if bobber.until_near <= 0 {
+            bobber.course = game.entities.random.range_f64(0.0, 360.0)
+            bobber.until_bite = game.between(20, 80)
+        }
+    } else {
+        bobber.until_near = game.between(100, 600) - bobber.lure
+    }
+}
+
+/// A whole number from `least` to `most`.
+priv fn Game.between(mut game: Game, least: i32, most: i32) -> i32 {
+    least + game.entities.random.below((most - least + 1).to_u64()).to_i32()
+}
+
+/// The trail of a fish that swims towards the hook.
+priv fn Game.show_approach(mut game: Game, at: u64, mut bobber: Bobber) {
+    bobber.course += 9.188 * (game.entities.random.unit() - game.entities.random.unit())
+    let angle = bobber.course * std.f64.PI / 180.0
+    let away = bobber.until_bite.to_f64() * 0.1
+    let (x, z) = (angle.sin(), angle.cos())
+    let .Some(place) = game.surface_near(at, x * away, z * away) else { return }
+    if game.entities.random.unit() < 0.15 {
+        let deeper = world.Vec3 { y: place.y - 0.1, ..place }
+        game.show_droplets(gamedata.particle.BUBBLE, deeper, world.Vec3 { x, y: 0.1, z }, 0.0, 1)
+    }
+    for side in [1.0f64, -1.0] {
+        let way = world.Vec3 { x: z * 0.04 * side, y: 0.01, z: -x * 0.04 * side }
+        game.show_droplets(gamedata.particle.FISHING, place, way, 1.0, 0)
+    }
+}
+
+/// Now and then something splashes in the distance, more often shortly before a fish comes.
+priv fn Game.show_teaser(mut game: Game, at: u64, left: i32) {
+    let chance = 0.15 + if left < 20 {
+        (20 - left).to_f64() * 0.05
+    } else if left < 40 {
+        (40 - left).to_f64() * 0.02
+    } else if left < 60 {
+        (60 - left).to_f64() * 0.01
+    } else {
+        0.0
+    }
+    if game.entities.random.unit() >= chance { return }
+    let angle = game.entities.random.range_f64(0.0, std.f64.TAU)
+    let away = game.entities.random.range_f64(2.5, 6.0)
+    let .Some(place) = game.surface_near(at, angle.sin() * away, angle.cos() * away) else { return }
+    let count = 2 + game.entities.random.below(2).to_u32()
+    game.show_droplets(gamedata.particle.SPLASH, place, world.Vec3 { x: 0.1, y: 0.0, z: 0.1 }, 0.0, count)
+}
+
+/// The surface so far from the hook, if there is water.
+priv fn Game.surface_near(game: Game, at: u64, x: f64, z: f64) -> Option<world.Vec3> {
+    let body = game.entities.list[at].body
+    let place = world.Vec3 { x: body.position.x + x, y: body.position.y.floor() + 1.0, z: body.position.z + z }
+    let under = world.Vec3 { y: place.y - 1.0, ..place }.block()
+    let .Some(state) = game.chunks.block(under) else { return .None }
+    // Flowing water does not count.
+    if is_still_water(state) { .Some(place) } else { .None }
+}
+
+priv fn is_still_water(state: world.BlockState) -> bool {
+    blocks.fluid_of(state) is .Some(inside) && inside.fluid is .Water && inside.source
+}
+
+/// The fish has the hook, and the player has a moment to pull it in.
+priv fn Game.nibble(mut game: Game, at: u64, mut bobber: Bobber) {
+    let body = game.entities.list[at].body
+    let pitch = 1.0 + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.4
+    let sound = gamedata.sound.ENTITY_FISHING_BOBBER_SPLASH
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: body.position, volume: 0.25, pitch })
+    let place = world.Vec3 { y: body.position.y + 0.5, ..body.position }
+    let spread = world.Vec3 { x: body.width, y: 0.0, z: body.width }
+    let count = (1.0 + body.width * 20.0).to_u32()
+    for kind in [gamedata.particle.BUBBLE, gamedata.particle.FISHING] { game.show_droplets(kind, place, spread, 0.2, count) }
+    bobber.until_gone = game.between(20, 40)
+    game.entities.list[at].body.velocity.y = -0.4 * game.entities.random.range_f64(0.6, 1.0)
+}
+
+priv fn Game.show_droplets(mut game: Game, kind: u16, at: world.Vec3, spread: world.Vec3, speed: f32, count: u32) {
+    let particle = protocol.Particle { kind, options: .Plain }
+    game.show_particles(protocol.ParticleCloud { particle, at, spread, speed, count, force: false })
+}
+
+@derive(Copy, Eq)
+priv enum Layer { Air, Water, Mixed }
+
+/// Whether the hook floats in enough water for treasure: 5 by 5 blocks, from one block below to two above,
+/// all water at the bottom and all air above it.
+priv fn Game.is_open_water(game: Game, pos: world.BlockPos) -> bool {
+    let below = Layer.Mixed
+    for y in -1i32..=2 {
+        let layer = game.layer_at(world.BlockPos { y: pos.y + y, ..pos })
+        let fits = match layer {
+            .Mixed => false,
+            .Air => !(below is .Mixed),
+            .Water => !(below is .Air),
+        }
+        if !fits { return false }
+        below = layer
+    }
+    true
+}
+
+priv fn Game.layer_at(game: Game, middle: world.BlockPos) -> Layer {
+    let all: Option<Layer> = .None
+    for x in -2i32..=2 {
+        for z in -2i32..=2 {
+            let pos = world.BlockPos { x: middle.x + x, y: middle.y, z: middle.z + z }
+            let state = game.chunks.block(pos) ?? world.AIR
+            let here = if state.is_air() || gamedata.block_of(state) == gamedata.block.LILY_PAD {
+                Layer.Air
+            } else if is_still_water(state) && gamedata.facts(state).collision.len() == 0 {
+                Layer.Water
+            } else {
+                return .Mixed
+            }
+            if all is .Some(other) && other != here { return .Mixed }
+            all = .Some(here)
+        }
+    }
+    all ?? .Mixed
+}
+
+/// Pulls the hook in, with whatever is on it. Answers how much that wears the rod.
+priv fn Game.reel_in(mut game: Game, who: u64, at: u64, rod: items.ItemStack) -> u32 {
+    let .Bobber(bobber) = game.entities.list[at].what else { return 0 }
+    game.players[who].hook = .None
+    game.entities.list[at].gone = true
+    if !game.is_held(at, bobber) { return 0 }
+    let wear: u32 = 0
+    if bobber.caught is .Some(id) {
+        game.pull(who, at, id)
+        game.note_catch(who, id, rod, [])
+        let is_item = game.entities.find(id) is .Some(it) && game.entities.list[it].what is .Item(_)
+        wear = if is_item { 3 } else { 5 }
+    } else if bobber.until_gone > 0 {
+        game.land_catch(who, at, bobber, rod)
+        wear = 1
+    }
+    if game.entities.list[at].body.on_ground { 2 } else { wear }
+}
+
+/// Draws a catch towards the player. Clients move themselves and what they steer, when they hear of it.
+priv fn Game.pull(mut game: Game, who: u64, at: u64, caught: u32) {
+    let id = game.entities.list[at].id
+    let packets = game.packets()
+    packets.entity_event(id, .PullsIn)
+    game.send_to_watchers(id, packets)
+    let .Some(it) = game.entities.find(caught) else { return }
+    let riders = game.entities.list[it].riders
+    if !riders.is_empty() && game.find_player(riders[0]) is .Some(_) { return }
+    let way = physics.subtract(game.players[who].position, game.entities.list[at].body.position)
+    let velocity = physics.add(game.entities.list[it].body.velocity, physics.scale(way, PULL))
+    game.entities.list[it].body.velocity = velocity
+    game.entities.list[it].needs_sync = true
+}
+
+/// What bit flies to the player, and gives experience.
+priv fn Game.land_catch(mut game: Game, who: u64, at: u64, bobber: Bobber, rod: items.ItemStack) {
+    let from_ = game.entities.list[at].body.position
+    let to = game.players[who].position
+    let drops = loot.table.GAMEPLAY_FISHING.roll(loot.Event {
+        tool: tool_for_loot(.Some(rod.clone()))
+        this: .Some(loot.Entity { kind: gamedata.entity.FISHING_BOBBER, open_water: bobber.in_open })
+        biome: .Some(world.Biome { id: game.chunks.biome(from_.block()) })
+        luck: bobber.luck.to_f32() + game.players[who].attribute(gamedata.attribute.LUCK, 0.0).to_f32()
+    }, mut game.entities.random).drops
+    let stacks = [finished(drop, .None, .None, mut game.entities.random) for drop in drops]
+    game.note_catch(who, game.entities.list[at].id, rod, stacks)
+    let way = physics.subtract(to, from_)
+    let far = physics.length_squared(way).sqrt()
+    let velocity = physics.scale(way, PULL)
+    velocity.y += far.sqrt() * 0.08
+    for stack in stacks {
+        let _ = game.drop_item(from_, velocity, stack.clone(), 0)
+        // One orb, however much it is worth.
+        let orb = Orb { value: 1 + game.entities.random.below(6).to_u32(), count: 1, age: 0 }
+        let hop = world.Vec3 {
+            x: game.entities.random.range_f64(-0.2, 0.2)
+            y: game.entities.random.range_f64(0.0, 0.4)
+            z: game.entities.random.range_f64(-0.2, 0.2)
+        }
+        let feet = world.Vec3 { x: to.x, y: to.y + 0.5, z: to.z + 0.5 }
+        let _ = game.add_entity(gamedata.entity.EXPERIENCE_ORB, feet, hop, .Experience(orb))
+    }
+}
+
+/// Tells advancements what was on the hook. `on_it` is the hook itself if a fish bit.
+priv fn Game.note_catch(mut game: Game, who: u64, on_it: u32, rod: items.ItemStack, stacks: [items.ItemStack]) {
+    if !game.awaits(who, .FishingRodHooked) { return }
+    let about: Vec<advancements.Fact> = [.Item(.Rod, rod.clone())]
+    if predicates.Scene.subject(game, on_it) is .Some(subject) {
+        about.push(.Entity(.Entity, predicates.Occasion {
+            origin: .Some(game.players[who].position)
+            cast: [(predicates.Party.This, subject)]
+        }))
+    }
+    let found = [stack.clone() for stack in stacks]
+    if game.entities.find(on_it) is .Some(at) && game.entities.list[at].what is .Item(item) { found.push(item.stack.clone()) }
+    if found.is_empty() { game.trigger(who, .FishingRodHooked, about) }
+    // It is enough if one of them is what an advancement asks for.
+    for stack in found {
+        let facts = about.clone()
+        facts.push(.Item(.Item, stack.clone()))
+        game.trigger(who, .FishingRodHooked, facts)
+    }
+}
+
+pub fn Bobber.data(bobber: Bobber) -> Vec<protocol.EntityData> {
+    // 0 is nobody.
+    let caught: u32 = if bobber.caught is .Some(id) { id + 1 } else { 0 }
+    [
+        protocol.EntityData { index: protocol.BOBBER_CATCH, value: .Int(caught) },
+        protocol.EntityData { index: protocol.BOBBER_BITES, value: .Bool(bobber.until_gone > 0) },
+    ]
+}
