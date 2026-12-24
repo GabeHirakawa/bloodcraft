@@ -8,13 +8,17 @@ pub struct Legs {
     beyond: Option<world.BlockPos>
     /// How fast it follows the path, as a multiple of its speed.
     pace: f64
-    heading: Heading
-    wanted: world.Vec3
+    pub heading: Heading
+    pub wanted: world.Vec3
     /// The speed it chose, and the push of its legs, which vanilla keeps apart.
     speed: f64
     forward: f64
     /// The same to its left, while it circles around someone.
     sideways: f64
+    /// The same upward, in those that fly.
+    pub rise: f64
+    /// It beats its wings, so that nothing pulls it down.
+    pub hovers: bool
     /// It wants to jump in this tick.
     pub wants_jump: bool
     jump_delay: u32
@@ -39,7 +43,7 @@ pub struct Legs {
 }
 
 @derive(Copy, Eq)
-priv enum Heading {
+pub enum Heading {
     Wait
     To
     Jumping
@@ -69,6 +73,8 @@ pub fn Legs.new(at: world.Vec3) -> Legs {
         speed: 0.0
         forward: 0.0
         sideways: 0.0
+        rise: 0.0
+        hovers: false
         wants_jump: false
         jump_delay: 0
         climbing: false
@@ -91,6 +97,7 @@ pub fn Legs.new(at: world.Vec3) -> Legs {
 pub fn Legs.rest(mut legs: Legs) {
     legs.path = .None
     legs.forward = 0.0
+    legs.rise = 0.0
     legs.wants_jump = false
 }
 
@@ -98,6 +105,7 @@ pub fn Legs.rest(mut legs: Legs) {
 pub fn Legs.stand(mut legs: Legs) {
     legs.forward = 0.0
     legs.sideways = 0.0
+    legs.rise = 0.0
     legs.wants_jump = false
 }
 
@@ -154,9 +162,9 @@ pub fn Game.go_to(
     let traits = game.traits(me)
     let depth = body.depth(game.chunks, 0.0)
     let in_fluid = depth.water > 0.0 || depth.lava > 0.0
-    if !(body.on_ground || in_fluid) || !game.chunks.is_loaded(target.chunk()) { return false }
+    if !(body.on_ground || in_fluid || traits.flies) || !game.chunks.is_loaded(target.chunk()) { return false }
     let is_amphibious = game.entities.list[me.at].kind == gamedata.entity.DROWNED
-    let goal = if is_amphibious { target } else { game.surface_at(target) }
+    let goal = if is_amphibious || traits.flies { target } else { game.surface_at(target) }
     if game.entities.mobs[me.slot].legs.path is .Some(path) && !path.is_done() && path.target == goal {
         game.entities.mobs[me.slot].legs.pace = pace
         return true
@@ -165,6 +173,11 @@ pub fn Game.go_to(
     if traits.food is .Some(_) {
         costs.set(.NearFire, 16.0)
         costs.set(.Fire, -1.0)
+    }
+    if traits.flies {
+        costs.set(.NearFire, -1.0)
+        costs.set(.Fire, -1.0)
+        costs.set(.AvoidInAir, -1.0)
     }
     if determined { costs.set(.Water, 0.0) }
     if is_fox(game.entities.list[me.at].kind) {
@@ -193,6 +206,7 @@ pub fn Game.go_to(
         opens_doors: false
         passes_doors: true
         brave: 3
+        flies: traits.flies
     }
     let start = pathing.Start { feet: body.position, on_ground: body.on_ground, in_water: depth.water > 0.0 }
     let reach = pathing.Reach {
@@ -253,7 +267,8 @@ priv fn Game.follow_path(mut game: Game, me: Me, depth: physics.Depth) {
         game.entities.mobs[me.slot].legs.climb_on(body)
         return
     }
-    if body.on_ground || depth.water > 0.0 || depth.lava > 0.0 {
+    let flies = game.traits(me).flies
+    if flies || body.on_ground || depth.water > 0.0 || depth.lava > 0.0 {
         game.pass_stops(me)
         game.give_up_if_stuck(me)
     } else if game.next_place(me) is .Some(next) {
@@ -263,7 +278,7 @@ priv fn Game.follow_path(mut game: Game, me: Me, depth: physics.Depth) {
     }
     let .Some(next) = game.next_place(me) else { return }
     let under = game.chunks.block(world.Vec3 { y: next.y - 1.0, ..next }.block()) ?? world.AIR
-    let y = if under.is_air() { next.y } else { pathing.floor_height(game.chunks, next.block()) }
+    let y = if flies || under.is_air() { next.y } else { pathing.floor_height(game.chunks, next.block()) }
     game.entities.mobs[me.slot].legs.wanted = world.Vec3 { y, ..next }
     game.entities.mobs[me.slot].legs.heading = .To
 }
@@ -301,6 +316,7 @@ priv fn Legs.advance(mut legs: Legs, at: world.Vec3) {
 priv fn Game.pass_stops(mut game: Game, me: Me) {
     let body = game.entities.list[me.at].body
     let .Some(path) = game.entities.mobs[me.slot].legs.path else { return }
+    let flies = game.traits(me).flies
     let stop = path.stops[path.next]
     let middle = middle_of(stop.pos)
     let near = if body.width > 0.75 { body.width / 2.0 } else { 0.75 - body.width / 2.0 }
@@ -308,8 +324,9 @@ priv fn Game.pass_stops(mut game: Game, me: Me) {
         && (body.position.z - middle.z).abs() < near
         && (body.position.y - middle.y).abs() < 1.0
     let may_cut = !(stop.ground is .NearFire | .NearDamage | .WalkableDoor)
+    let at = if flies { body.position } else { world.Vec3 { y: (body.position.y + 0.5).floor(), ..body.position } }
     let cuts = may_cut && path.next + 1 < path.stops.len()
-        && is_past(world.Vec3 { y: (body.position.y + 0.5).floor(), ..body.position }, middle, middle_of(path.stops[path.next + 1].pos))
+        && (flies && game.flies_straight_to(me, middle) || is_past(at, middle, middle_of(path.stops[path.next + 1].pos)))
     if is_there || cuts { game.entities.mobs[me.slot].legs.advance(body.position) }
 }
 
@@ -362,6 +379,10 @@ priv fn Game.give_up_if_stuck(mut game: Game, me: Me) {
 
 /// Turns the mob toward where it wants to go, and has it jump if that is higher.
 priv fn Game.head_for(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.traits(me).flies {
+        game.fly_toward(me)
+        return
+    }
     let body = game.entities.list[me.at].body
     let speed = game.entities.mobs[me.slot].legs.pace * game.walking_speed(me)
     game.entities.mobs[me.slot].legs.sideways = 0.0
@@ -535,7 +556,7 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     let start = body.position
     let wades = entity.wading_depth()
     let yaw = radians(entity.rotation.yaw)
-    let Legs { speed, forward, sideways, wants_jump, jump_delay, climbing, .. } = game.entities.mobs[me.slot].legs
+    let Legs { speed, forward, sideways, rise, hovers, wants_jump, jump_delay, climbing, .. } = game.entities.mobs[me.slot].legs
     // Vanilla lets things come to rest.
     let v = body.velocity
     body.velocity = world.Vec3 { x: settled(v.x), y: settled(v.y), z: settled(v.z) }
@@ -558,8 +579,8 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     }
     if jump_delay > 0 { jump_delay -= 1 }
 
-    let push = std.f64.min(forward * 0.98, 1.0)
-    let aside = sideways * 0.98
+    let push = world.Vec3 { x: sideways * 0.98, y: rise * 0.98, z: forward * 0.98 }
+    if physics.length_squared(push) > 1.0 { push = physics.normalize(push) }
     let is_swimming = depth.water > 0.0 || depth.lava > 0.0 && !body.treads_lava
     let friction = if body.on_ground { gamedata.block_of(floor).friction().to_f64() } else { 1.0 }
     let strength = if is_swimming || !body.on_ground {
@@ -569,8 +590,9 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     } else {
         speed
     }
-    body.velocity.x += (yaw.cos() * aside - yaw.sin() * push) * strength
-    body.velocity.z += (yaw.sin() * aside + yaw.cos() * push) * strength
+    body.velocity.x += (yaw.cos() * push.x - yaw.sin() * push.z) * strength
+    body.velocity.y += push.y * strength
+    body.velocity.z += (yaw.sin() * push.x + yaw.cos() * push.z) * strength
     let holds_on = climbing || game.is_climbable(start.block())
     if holds_on && !is_swimming {
         body.velocity = world.Vec3 {
@@ -583,7 +605,7 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     let falls = body.velocity.y <= 0.0
     body.advance(game.chunks)
     if holds_on && (body.hit_side || wants_jump) { body.velocity.y = 0.2 }
-    let gravity = game.entities.list[me.at].weight(traits.gravity)
+    let gravity = if hovers { 0.0 } else { game.entities.list[me.at].weight(traits.gravity) }
     if depth.water > 0.0 {
         body.velocity = sinking(physics.scale(body.velocity, 0.8), gravity, falls)
     } else if is_swimming {
@@ -597,7 +619,7 @@ pub fn Game.walk(mut game: Game, me: Me, depth: physics.Depth) {
     } else {
         body.velocity = world.Vec3 {
             x: body.velocity.x * friction * 0.91
-            y: game.sinks_or_floats(me, body.velocity.y, gravity) * 0.98
+            y: game.sinks_or_floats(me, body.velocity.y, gravity) * (if traits.flies { 0.91 } else { 0.98 })
             z: body.velocity.z * friction * 0.91
         }
     }
