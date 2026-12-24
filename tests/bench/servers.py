@@ -41,7 +41,6 @@ PROPERTIES = {
     "white-list": "false",
     "enforce-secure-profile": "false",
     "server-ip": "127.0.0.1",
-    "server-port": str(PORT),
     "max-players": "1000",
     "gamemode": "creative",
     "force-gamemode": "true",
@@ -69,7 +68,11 @@ class Settings:
     matched: bool = True
     heap: str = "4G"
     cpus: str = ""
+    port: int = PORT
     saved: Path | None = None  # A world to start from.
+    # A Bloodcraft that is built already, and what to call that version.
+    program: Path | None = None
+    program_version: str = ""
 
 
 def _download(url: str, path: Path, algorithm: str, digest: str) -> None:
@@ -120,6 +123,8 @@ class Server:
         if self.settings.cpus:
             command = ["taskset", "-c", self.settings.cpus, *command]
         self.log = self.directory / "bench.log"
+        if protocol.answers("127.0.0.1", self.settings.port):
+            raise SystemExit(f"another server uses port {self.settings.port}")
         begun = time.perf_counter()
         with self.log.open("wb") as output:
             self.process = subprocess.Popen(
@@ -129,7 +134,7 @@ class Server:
             if self.process.poll() is not None or time.perf_counter() - begun > 300:
                 self.stop()
                 raise SystemExit(f"{self.name} did not start:\n{self.log.read_text()[-3000:]}")
-            if protocol.answers("127.0.0.1", PORT):
+            if protocol.answers("127.0.0.1", self.settings.port):
                 break
             time.sleep(0.02)
         self.startup = time.perf_counter() - begun
@@ -172,6 +177,7 @@ class Server:
             shutil.copytree(settings.saved, self.directory / "world")
         properties = {
             **PROPERTIES,
+            "server-port": str(settings.port),
             "level-type": f"minecraft\\:{settings.world}",
             "view-distance": str(settings.view),
             "simulation-distance": str(settings.view),
@@ -180,6 +186,8 @@ class Server:
         (self.directory / "server.properties").write_text("".join(f"{k}={v}\n" for k, v in properties.items()))
 
     def stop(self) -> None:
+        if not hasattr(self, "process"):
+            return
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
         try:
@@ -267,25 +275,30 @@ class PaperTuned(Paper):
 
 
 class Bloodcraft(Server):
-    """Built from the working tree."""
+    """Built from the working tree, unless the settings name a program."""
 
     def prepare(self) -> list[str]:
         self.name = "Bloodcraft"
-        self.version = subprocess.run(
-            ["git", "describe", "--always", "--dirty"], cwd=REPOSITORY, check=True, capture_output=True, text=True
-        ).stdout.strip()
         self.write_properties()
-        binary = self.directory / "bloodcraft"
-        subprocess.run(
-            ["blood", "build", "bloodcraft.main", "--release", "-o", str(binary)],
-            cwd=REPOSITORY, check=True, stdout=subprocess.DEVNULL,
-        )
-        command = [str(binary), f"127.0.0.1:{PORT}", "--offline", "--max-players", PROPERTIES["max-players"]]
+        binary = self.settings.program or self._build()
+        self.version = self.settings.program_version or self.version
+        command = [str(binary), f"127.0.0.1:{self.settings.port}", "--offline", "--max-players", PROPERTIES["max-players"]]
         if self.settings.world == "normal":
             jar = self.directory / "server.jar"
             _download(JAR_URL.format(sha1=JAR_SHA1), jar, "sha1", JAR_SHA1)
             command += ["--server-jar", str(jar), "--seed", PROPERTIES["level-seed"]]
         return command
+
+    def _build(self) -> Path:
+        self.version = subprocess.run(
+            ["git", "describe", "--always", "--dirty"], cwd=REPOSITORY, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        binary = self.directory / "bloodcraft"
+        subprocess.run(
+            ["blood", "build", "bloodcraft.main", "--release", "-o", str(binary)],
+            cwd=REPOSITORY, check=True, stdout=subprocess.DEVNULL,
+        )
+        return binary
 
 
 SERVERS: dict[str, type[Server]] = {"vanilla": Vanilla, "paper": Paper, "paper-tuned": PaperTuned, "bloodcraft": Bloodcraft}
