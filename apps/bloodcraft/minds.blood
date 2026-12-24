@@ -44,6 +44,8 @@ pub struct Mind {
     pub aim: Aim
     /// It raises its arms, or whatever its kind does to threaten.
     pub arms_up: bool
+    /// Its attack with a spear is over.
+    pub is_spent: bool
 }
 
 /// Why it has a target.
@@ -153,6 +155,7 @@ pub fn Mind.new() -> Mind {
         fight: Fight { checked_at: 0, path_wait: 0, hit_wait: 0, aimed_at: .None, ticks: 0 }
         aim: Aim.new()
         arms_up: false
+        is_spent: false
     }
 }
 
@@ -275,6 +278,7 @@ priv fn Game.may_start(mut game: Game, me: Me, kind: GoalKind, depth: physics.De
             let .Some(gap) = game.gap(me, target) else { return false }
             gap >= 4.0 && gap <= 16.0 && game.entities.random.below(3) == 0
         }
+        .Joust => game.has_lance_ready(me) && game.entities.mobs[me.slot].lance.lowered is .None,
         .Melee { pace, .. } => {
             let .Some(target) = game.entities.mobs[me.slot].target else { return false }
             if game.has_bow(me) || !game.dares_attack(me, target) || !game.is_up_to_fight(me) || !game.may_sting(me) { return false }
@@ -454,6 +458,7 @@ priv fn Game.goes_on(mut game: Game, me: Me, kind: GoalKind, depth: physics.Dept
             game.gap(me, parent) is .Some(gap) && gap >= 9.0 && gap <= 256.0
         }
         .Leap { .. } => !game.entities.list[me.at].body.on_ground,
+        .Joust => game.has_lance_ready(me) && !game.entities.mobs[me.slot].mind.is_spent,
         .Melee { stubborn, .. } => {
             let .Some(target) = game.entities.mobs[me.slot].target else { return false }
             if game.has_bow(me) || !game.dares_attack(me, target) || !game.may_sting(me) { return false }
@@ -535,6 +540,10 @@ priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
             game.entities.mobs[me.slot].pet.begs = true
             game.entities.mobs[me.slot].mind.watch_left = 20 + game.entities.random.below(20).to_u32()
         }
+        .Joust => {
+            game.entities.mobs[me.slot].mind.is_spent = false
+            game.entities.mobs[me.slot].mind.arms_up = true
+        }
         .Shoot { .. } => game.entities.mobs[me.slot].mind.arms_up = true,
         .Graze => game.start_grazing(me),
         .Blaze => game.entities.mobs[me.slot].embers.volley = 0,
@@ -593,6 +602,10 @@ priv fn Game.stop_goal(mut game: Game, me: Me, bit: u32, kind: GoalKind) {
         .Melee { .. } => {
             game.entities.mobs[me.slot].mind.arms_up = false
             game.stop_walking(me)
+        }
+        .Joust => {
+            game.entities.mobs[me.slot].mind.arms_up = false
+            game.drop_lance(me)
         }
         .Shoot { .. } | .Spit { .. } => {
             game.entities.mobs[me.slot].mind.arms_up = false
@@ -654,6 +667,7 @@ priv fn Game.pursue(mut game: Game, me: Me, kind: GoalKind) {
             let _ = game.go_to(me, being.position.block(), 1, pace)
         }
         .Melee { pace, stubborn } => game.fight(me, pace, stubborn),
+        .Joust => if game.joust(me, 2) { game.entities.mobs[me.slot].mind.is_spent = true },
         .SeekLava { pace } => game.go_to_lava(me, pace),
         .SeekBeach { pace } => game.go_to_beach(me, pace),
         .SwimUp { pace } => game.rise_up(me, pace),
@@ -769,9 +783,16 @@ priv fn Game.fight(mut game: Game, me: Me, pace: f64, stubborn: bool) {
     }
 }
 
+/// Whether somebody is so near to a body, sideways.
+priv fn is_in_reach(body: gamedata.Box, reach: f64, victim: Being) -> bool {
+    physics.overlaps(physics.inflated(body, world.Vec3 { x: reach, y: 0.0, z: reach }), victim.box)
+}
+
 pub fn Game.can_strike(game: Game, me: Me, victim: Being) -> bool {
-    let reach = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: ARM, y: 0.0, z: ARM })
-    physics.overlaps(reach, victim.box)
+    let body = game.entities.list[me.at].body.bounds()
+    if game.entities.mobs[me.slot].spear() is .None { return is_in_reach(body, ARM, victim) }
+    let (nearest, farthest) = combat.SPEAR_REACH_MOBS
+    is_in_reach(body, farthest, victim) && !is_in_reach(body, nearest, victim)
 }
 
 pub fn Game.strike(mut game: Game, me: Me, target: u32) {
@@ -793,7 +814,13 @@ pub fn Game.strike(mut game: Game, me: Me, target: u32) {
     let kind = game.entities.list[me.at].kind
     if kind == gamedata.entity.WARDEN { game.follow_through(me) }
     let hit = Damage {
-        kind: if is_bee(kind) { gamedata.damage.STING } else { gamedata.damage.MOB_ATTACK }
+        kind: if game.entities.mobs[me.slot].spear() is .Some(_) {
+            gamedata.damage.SPEAR
+        } else if is_bee(kind) {
+            gamedata.damage.STING
+        } else {
+            gamedata.damage.MOB_ATTACK
+        }
         amount: game.mob_attribute(me, gamedata.attribute.ATTACK_DAMAGE, game.traits(me).damage).to_f32()
         cause: .Some(id)
         from_: .Some(game.entities.list[me.at].body.position)
@@ -1063,7 +1090,7 @@ priv fn Game.shade_near(mut game: Game, me: Me) -> Option<world.BlockPos> {
 /// A place within reach that the mob can stand on, the best of ten that it thinks of. With `toward`, all
 /// of them lie roughly in that direction.
 pub fn Game.random_place(
-    mut game: Game, me: Me, side: i32, up: i32, toward: Option<world.Vec3> = .None,
+    mut game: Game, me: Me, side: i32, up: i32, toward: Option<world.Vec3> = .None, far: Option<(f64, f64)> = .None,
 ) -> Option<world.BlockPos> {
     let feet = game.entities.list[me.at].body.position.block()
     let treads_lava = game.entities.list[me.at].body.treads_lava
@@ -1075,7 +1102,7 @@ pub fn Game.random_place(
     let found: Option<world.BlockPos> = .None
     for _ in 0..10 {
         let (dx, dz) = match toward {
-            .Some(way) => game.entities.random_step(side, way) ?? continue,
+            .Some(way) => game.entities.random_step(far ?? (0.0, side.to_f64()), way) ?? continue,
             .None => (
                 game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side,
                 game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side,
@@ -1103,14 +1130,17 @@ pub fn Game.random_place(
     found
 }
 
-/// A random step of up to `side` blocks along each axis, at an angle of at most `spread` to a direction. That
-/// is a right angle unless the caller says otherwise.
-pub fn Entities.random_step(mut entities: Entities, side: i32, way: world.Vec3, spread: f64 = 1.5707963267948966) -> Option<(i32, i32)> {
+/// A random step as long as `far` says along the axes, at an angle of at most `spread` to a direction. That is a
+/// right angle unless the caller says otherwise.
+pub fn Entities.random_step(
+    mut entities: Entities, far: (f64, f64), way: world.Vec3, spread: f64 = 1.5707963267948966,
+) -> Option<(i32, i32)> {
     let angle = std.f64.atan2(way.z, way.x) + entities.random.range_f64(-1.0, 1.0) * spread
-    let far = (entities.random.unit() * 2.0).sqrt() * side.to_f64()
-    let x = far * angle.cos()
-    let z = far * angle.sin()
-    if x.abs() > side.to_f64() || z.abs() > side.to_f64() { return .None }
+    let (least, most) = far
+    let length = (least + (most - least) * entities.random.unit().sqrt()) * 2.0f64.sqrt()
+    let x = length * angle.cos()
+    let z = length * angle.sin()
+    if x.abs() > most || z.abs() > most { return .None }
     .Some((x.floor().to_i32(), z.floor().to_i32()))
 }
 
