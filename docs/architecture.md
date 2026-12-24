@@ -513,12 +513,18 @@ are. `Me` holds both places for the length of a tick.
 - `amphibians.blood` moves animals that swim smoothly and also walk, along one path through water and over land
 - `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
   (`Mob.fins`). A worker looks for the wreck or ruin that a fed one leads to, for one dolphin at a time.
+- `frogs.blood` has frogs (`Mob.frog`), which follow their most urgent concern: tongue, spawn, leaps, swimming.
+  It also has tadpoles growing up (`Mob.tadpole`). `pathing.Walker.leaps_onto` keeps frogs from walking over pads.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
   players take them off with shears. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot`
   says what fits whom.
 - `leads.blood` has leads (`Entity.leash`): who holds them, how they pull, and knots on fences. It works for
   boats too. An animal from a save finds its holder again after a while.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
+- `breezes.blood`, `allays.blood` and `porters.blood` (copper golems that carry items) each have a mind of their
+  own instead of goals of the usual engine: `Game.live_as_…` in the thinking of a mob, with the state in
+  `Mob.breeze`, `Mob.allay` and `Mob.porter`. Allays hear note blocks through `Game.emit`. Copper golems look for
+  chests in `game.chunks.points`, which nobody holds, and count as viewers of a chest while they reach into it.
 - `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
   `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
   `villagers.blood` has their looks, profession and level (`Mob.trade`).
@@ -737,7 +743,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `treasure.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Vaults, trial spawners | `vaults.blood`, `trial_spawners.blood`, `item_spawners.blood`, `trials.blood`, `pkg/trials` | `Machine` variants without slots in `containers.blood`, always awake; `What.ItemSpawner` in the entities. See "Vaults" and "Trial spawners" |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
-| Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
+| Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood`, `notes.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
 | Item frames, paintings | `hanging.blood` | `What.Hanging` in the entities; `Game.hang_item` in `building.blood`, `Game.use_on_entity` and `Game.attack` for clicks |
 | Names from tags and eggs | `names.blood` | `Entity.name`; `Game.use_on_entity`, and `Entity.name_data` in `tracking.blood` |
@@ -750,7 +756,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers and structure files count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `breezes.blood`, `allays.blood`, `porters.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `spears.blood`, `boots.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 

@@ -1,0 +1,365 @@
+/// Reading biomes from data packs, except for what grows there.
+namespace terrain
+
+/// What an attribute holds, as far as clients or the server's rules use it.
+priv enum AttributeKind {
+    Switch
+    Number { least: f64, most: f64 }
+    /// Three or four pairs of digits.
+    Color { digits: u64 }
+    MoonPhase
+    Particle
+    Particles
+    Music
+    Sounds
+    /// Of no use here in a biome.
+    Unused
+}
+
+priv struct Attribute {
+    name: str
+    kind: AttributeKind
+    /// Whether clients want to hear of it.
+    is_shown: bool = true
+}
+
+/// Those that biomes can have, without `minecraft:`.
+priv const ATTRIBUTES: [Attribute; 45] = [
+    Attribute { name: "visual/fog_color", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/fog_start_distance", kind: ANY }
+    Attribute { name: "visual/fog_end_distance", kind: POSITIVE }
+    Attribute { name: "visual/sky_fog_end_distance", kind: POSITIVE }
+    Attribute { name: "visual/cloud_fog_end_distance", kind: POSITIVE }
+    Attribute { name: "visual/water_fog_color", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/water_fog_start_distance", kind: ANY }
+    Attribute { name: "visual/water_fog_end_distance", kind: POSITIVE }
+    Attribute { name: "visual/sky_color", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/sunrise_sunset_color", kind: .Color { digits: 8 } }
+    Attribute { name: "visual/cloud_color", kind: .Color { digits: 8 } }
+    Attribute { name: "visual/cloud_height", kind: ANY }
+    Attribute { name: "visual/sun_angle", kind: ANY }
+    Attribute { name: "visual/moon_angle", kind: ANY }
+    Attribute { name: "visual/star_angle", kind: ANY }
+    Attribute { name: "visual/moon_phase", kind: .MoonPhase }
+    Attribute { name: "visual/star_brightness", kind: UNIT }
+    Attribute { name: "visual/has_sky_occluder", kind: .Switch }
+    Attribute { name: "visual/block_light_tint", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/sky_light_color", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/sky_light_factor", kind: UNIT }
+    Attribute { name: "visual/night_vision_color", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/ambient_light_color", kind: .Color { digits: 6 } }
+    Attribute { name: "visual/default_dripstone_particle", kind: .Particle }
+    Attribute { name: "visual/ambient_particles", kind: .Particles }
+    Attribute { name: "audio/background_music", kind: .Music }
+    Attribute { name: "audio/music_volume", kind: UNIT }
+    Attribute { name: "audio/ambient_sounds", kind: .Sounds }
+    Attribute { name: "audio/firefly_bush_sounds", kind: .Switch }
+    Attribute { name: "gameplay/water_evaporates", kind: .Switch }
+    Attribute { name: "gameplay/piglins_zombify", kind: .Switch }
+    Attribute { name: "gameplay/creaking_active", kind: .Switch }
+    Attribute { name: "gameplay/can_start_raid", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/respawn_anchor_works", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/nether_portal_spawns_piglin", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/increased_fire_burnout", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/snow_golem_melts", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/bees_stay_in_hive", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/monsters_burn", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/can_pillager_patrol_spawn", kind: .Switch, is_shown: false }
+    Attribute { name: "gameplay/turtle_egg_hatch_chance", kind: UNIT, is_shown: false }
+    Attribute { name: "gameplay/surface_slime_spawn_chance", kind: UNIT, is_shown: false }
+    Attribute { name: "gameplay/cat_waking_up_gift_chance", kind: UNIT, is_shown: false }
+    Attribute { name: "gameplay/creature_world_gen_spawn_probability", kind: .Number { least: 0.0, most: 0.9999999 }, is_shown: false }
+    Attribute { name: "gameplay/natural_mob_spawns", kind: .Unused, is_shown: false }
+]
+priv const UNUSED: [str; 5] = [
+    "gameplay/bed_rule", "gameplay/straw_bed_rule", "gameplay/eyeblossom_open", "gameplay/villager_activity", "gameplay/baby_villager_activity"
+]
+priv const ANY: AttributeKind = .Number { least: -3.4e38, most: 3.4e38 }
+priv const POSITIVE: AttributeKind = .Number { least: 0.0, most: 3.4e38 }
+priv const UNIT: AttributeKind = .Number { least: 0.0, most: 1.0 }
+
+priv const MOON_PHASES: [str; 8] = [
+    "full_moon", "waning_gibbous", "third_quarter", "waning_crescent", "new_moon", "waxing_crescent", "first_quarter", "waxing_gibbous"
+]
+/// Usual likelihood of animals on new land.
+priv const ANIMAL_CHANCE: f64 = 0.1
+
+priv const CATEGORIES: [(str, gamedata.SpawnCategory); 8] = [
+    ("monster", .Monster), ("creature", .Creature), ("ambient", .Ambient), ("axolotls", .Axolotls)
+    ("underground_water_creature", .UndergroundWaterCreature), ("water_creature", .WaterCreature), ("water_ambient", .WaterAmbient)
+    ("misc", .Misc)
+]
+
+priv fn read_biome(data: WorldgenData, file: str) -> BiomePage fails { DataError } {
+    let root = data.open(file)?
+    try { read_page(root)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+/// Like vanilla, takes nothing from the biome's own file in the game: what is absent is absent.
+priv fn read_page(root: std.json.Cursor) -> BiomePage fails { std.json.Bad, DataError } {
+    // The generator reads these, in its own time.
+    let _ = read_biome_features(root)?
+    let _ = read_names(root, "carvers")?
+    let modifier = root.str_or("temperature_modifier", "none")?
+    if modifier != "none" && modifier != "frozen" { fail unsupported("unknown temperature_modifier $modifier") }
+    let page = BiomePage {
+        temperature: BiomeTemperature {
+            base: json_f32(root.field("temperature")?)?, patchy: modifier == "frozen", rains: root.field("has_precipitation")?.as_bool()?
+        }
+        animal_chance: ANIMAL_CHANCE.to_f32()
+    }
+    let shown = nbt.Compound.new()
+    shown.insert("has_precipitation", nbt.Tag.from_bool(page.temperature.rains))
+    shown.insert("temperature", .Float(page.temperature.base))
+    shown.insert("downfall", .Float(json_f32(root.field("downfall")?)?))
+    if modifier != "none" { shown.insert("temperature_modifier", .String(modifier)) }
+    shown.insert("effects", .Compound(read_effects(root.field("effects")?)?))
+    let attributes = nbt.Compound.new()
+    if root.opt_field("attributes")? is .Some(rest) {
+        while rest.next_field()? is .Some(field) { read_attribute(local_name(field.key_str()?), field.value, mut page, mut attributes)? }
+    }
+    shown.insert("attributes", .Compound(attributes))
+    let packed: Vec<u8> = []
+    nbt.encode_network_into(shown, mut packed) catch { _ => fail unsupported("too much for clients") }
+    page.shown = .Some(packed)
+    page
+}
+
+priv fn as_nbt(json: std.json.Cursor) -> nbt.Tag fails { std.json.Bad } { nbt.Tag.from_json(json.decode<std.json.Value>()?) }
+
+priv fn read_effects(json: std.json.Cursor) -> nbt.Compound fails { std.json.Bad, DataError } {
+    let effects = nbt.Compound.new()
+    for (name, is_needed) in [("water_color", true), ("foliage_color", false), ("dry_foliage_color", false), ("grass_color", false)] {
+        let .Some(color) = if is_needed { Option.Some(json.field(name)?) } else { json.opt_field(name)? } else { continue }
+        check_color(color, 6)?
+        effects.insert(name.clone(), as_nbt(color)?)
+    }
+    let modifier = json.str_or("grass_color_modifier", "none")?
+    if modifier != "none" && modifier != "dark_forest" && modifier != "swamp" { fail unsupported("unknown grass_color_modifier $modifier") }
+    if modifier != "none" { effects.insert("grass_color_modifier", .String(modifier)) }
+    effects
+}
+
+priv fn read_attribute(
+    name: str, json: std.json.Cursor, mut page: BiomePage, mut shown: nbt.Compound,
+) fails { std.json.Bad, DataError } {
+    if UNUSED.any({ other => other == name }) { return }
+    let .Some(at) = ATTRIBUTES.find_index({ one => one.name == name }) else { fail unsupported("no attribute $name for biomes") }
+    let attribute = ATTRIBUTES[at]
+    // A value, or how to change the dimension's.
+    let (operation, argument) = if json.kind()? == .Object && json.opt_field("modifier")? is .Some(modifier) {
+        (local_name(modifier.as_str()?), json.field("argument")?)
+    } else {
+        ("override", json)
+    }
+    if name == "gameplay/natural_mob_spawns" {
+        if operation != "override" && operation != "overlay" { fail unsupported("$name cannot $operation") }
+        // No dimension has spawns of its own.
+        read_spawns(argument, mut page)?
+        return
+    }
+    check_attribute(attribute.kind, operation, argument)?
+    if name == "gameplay/creature_world_gen_spawn_probability" {
+        page.animal_chance = changed_number(operation, argument, ANIMAL_CHANCE)?.clamp(0.0, 1.0).to_f32()
+    }
+    for (known, habit) in HABITS {
+        if known == name {
+            let told = argument.as_bool()?
+            page.habits.push((habit, Switch { if_off: changed_switch(operation, false, told), if_on: changed_switch(operation, true, told) }))
+        }
+    }
+    if attribute.is_shown { shown.insert("minecraft:$name", as_nbt(json)?) }
+}
+
+/// Clients would refuse to join with what they cannot read.
+priv fn check_attribute(kind: AttributeKind, operation: str, json: std.json.Cursor) fails { std.json.Bad, DataError } {
+    let is_plain = operation == "override"
+    match kind {
+        .Switch => {
+            if !is_plain && !["and", "nand", "or", "nor", "xor", "xnor"].any({ known => known == operation }) { fail unsupported("a switch cannot $operation") }
+            let _ = json.as_bool()?
+        }
+        .Number { least, most } => {
+            if operation == "alpha_blend" {
+                if json.kind()? == .Object {
+                    let _ = json.field("value")?.as_f64()?
+                    check_number(json.f64_or("alpha", 1.0)?, 0.0, 1.0)?
+                } else {
+                    let _ = json.as_f64()?
+                }
+            } else if is_plain {
+                check_number(json.as_f64()?, least, most)?
+            } else {
+                if !["add", "subtract", "multiply", "minimum", "maximum"].any({ known => known == operation }) { fail unsupported("a number cannot $operation") }
+                let _ = json.as_f64()?
+            }
+        }
+        .Color { digits } => match operation {
+            "override" => check_color(json, digits)?
+            "add" | "subtract" => check_color(json, 6)?
+            // Both take a color with or without how opaque it is.
+            "multiply" => check_color(json, digits)?
+            "alpha_blend" => check_color(json, 8)?
+            "blend_to_gray" => {
+                check_number(json.field("brightness")?.as_f64()?, 0.0, 1.0)?
+                check_number(json.field("factor")?.as_f64()?, 0.0, 1.0)?
+            }
+            _ => fail unsupported("a color cannot $operation")
+        }
+        .MoonPhase => if !is_plain || !is_moon_phase(json.as_str()?) { fail unsupported("no such moon phase") }
+        .Particle => if is_plain { check_particle(json)? } else { fail unsupported("a particle cannot $operation") }
+        .Particles => {
+            if !is_plain && operation != "append" { fail unsupported("particles cannot $operation") }
+            let rest = json
+            while rest.next_elem()? is .Some(item) {
+                check_particle(item.field("particle")?)?
+                check_number(item.field("probability")?.as_f64()?, 0.0, 1.0)?
+            }
+        }
+        .Music => {
+            if !is_plain { fail unsupported("music cannot $operation") }
+            for name in ["default", "creative", "underwater"] {
+                let .Some(music) = json.opt_field(name)? else { continue }
+                check_sound(music.field("sound")?)?
+                for delay in ["min_delay", "max_delay"] { check_count(music.field(delay)?)? }
+                let _ = music.bool_or("replace_current_music", false)?
+            }
+        }
+        .Sounds => {
+            if !is_plain { fail unsupported("sounds cannot $operation") }
+            if json.opt_field("loop")? is .Some(sound) { check_sound(sound)? }
+            if json.opt_field("mood")? is .Some(mood) {
+                check_sound(mood.field("sound")?)?
+                let _ = json_i32(mood.field("tick_delay")?)?
+                let _ = json_i32(mood.field("block_search_extent")?)?
+                let _ = mood.field("offset")?.as_f64()?
+            }
+            if json.opt_field("additions")? is .Some(additions) {
+                if additions.kind()? == .Object { check_addition(additions)? } else { while additions.next_elem()? is .Some(item) { check_addition(item)? } }
+            }
+        }
+        .Unused => {}
+    }
+}
+
+priv fn is_moon_phase(name: str) -> bool { MOON_PHASES.any({ phase => phase == name }) }
+
+priv fn check_addition(json: std.json.Cursor) fails { std.json.Bad, DataError } {
+    check_sound(json.field("sound")?)?
+    let _ = json.field("tick_chance")?.as_f64()?
+}
+
+priv fn check_count(json: std.json.Cursor) fails { std.json.Bad, DataError } { if json_i32(json)? < 0 { fail unsupported("a delay below 0") } }
+
+priv fn check_number(value: f64, least: f64, most: f64) fails { DataError } {
+    if !(value >= least && value <= most) { fail unsupported("$value is not from $least to $most") }
+}
+
+/// A whole number, or as many digits after a `#`.
+priv fn check_color(json: std.json.Cursor, digits: u64) fails { std.json.Bad, DataError } {
+    if json.kind()? == .Number {
+        let _ = json_i32(json)?
+        return
+    }
+    let text = json.as_str()?
+    if text.len() != digits + 1 || !text.starts_with("#") || !std.bytes.of_str(text)[1..text.len()].to_vec().all({ digit => is_hex(digit) }) {
+        fail unsupported("$text is not a color of $digits digits")
+    }
+}
+
+priv fn is_hex(digit: u8) -> bool { digit >= '0' && digit <= '9' || digit >= 'a' && digit <= 'f' || digit >= 'A' && digit <= 'F' }
+
+priv fn check_sound(json: std.json.Cursor) fails { std.json.Bad, DataError } {
+    let name = if json.kind()? == .Object {
+        if json.opt_field("range")? is .Some(range) { let _ = range.as_f64()? }
+        return check_name(json.field("sound_id")?.as_str()?)?
+    } else {
+        json.as_str()?
+    }
+    if gamedata.registry.SOUND_EVENT.id_of("minecraft:${local_name(name)}") is .None { fail unsupported("unknown sound $name") }
+}
+
+priv fn check_name(name: str) fails { DataError } {
+    let known = "abcdefghijklmnopqrstuvwxyz0123456789_.-/:"
+    for i in 0..name.len() { if !known.contains(name[i..i + 1].clone()) { fail unsupported("$name is no name") } }
+}
+
+/// Those that need more than a name must have more, which is not looked at.
+priv fn check_particle(json: std.json.Cursor) fails { std.json.Bad, DataError } {
+    let name = json.field("type")?.as_str()?
+    let .Some(_) = gamedata.registry.PARTICLE_TYPE.id_of("minecraft:${local_name(name)}") else { fail unsupported("unknown particle $name") }
+    let fields: u64 = 0
+    let rest = json
+    while rest.next_field()? is .Some(_) { fields += 1 }
+    if fields == 1 && DETAILED_PARTICLES.any({ other => other == local_name(name) }) { fail unsupported("$name lacks what it looks like") }
+}
+
+priv const DETAILED_PARTICLES: [str; 22] = [
+    "block", "block_marker", "geyser", "geyser_base", "geyser_poof", "geyser_plume", "dragon_breath", "dust", "dust_color_transition"
+    "effect", "entity_effect", "falling_dust", "tinted_leaves", "sculk_charge", "flash", "item", "vibration", "trail"
+    "shriek", "current_down", "dust_pillar", "block_crumble"
+]
+
+priv fn read_spawns(json: std.json.Cursor, mut page: BiomePage) fails { std.json.Bad, DataError } {
+    page.spawners.clear()
+    page.crowding.clear()
+    let categories = json.field("spawns_by_category")?
+    while categories.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        let .Some(at) = CATEGORIES.find_index({ one => one.0 == name }) else { fail unsupported("unknown category $name") }
+        let total: i32 = 0
+        let rest = field.value
+        while rest.next_elem()? is .Some(item) {
+            let count = read_int_provider(item.field("count")?)?
+            let (least, most) = range_of(count)
+            if least < 0 { fail unsupported("a count below 0") }
+            let named = entity_named(item.field("type")?.as_str()?)?
+            // Vanilla does so with everything that is no mob.
+            let kind = if named.category() is .Misc { gamedata.entity.PIG } else { named }
+            let weight = read_weight(item, mut total)?.to_u32()
+            page.spawners.push(gamedata.Spawner { kind, category: CATEGORIES[at].1, weight, least: least.to_u32(), most: most.to_u32() })
+        }
+    }
+    let costs = json.field("spawn_costs")?
+    while costs.next_field()? is .Some(field) {
+        page.crowding.push((entity_named(field.key_str()?)?, Crowding {
+            charge: field.value.field("charge")?.as_f64()?, most: field.value.field("energy_budget")?.as_f64()?
+        }))
+    }
+}
+
+priv fn entity_named(name: str) -> gamedata.EntityType fails { DataError } {
+    let .Some(kind) = gamedata.EntityType.from_name("minecraft:${local_name(name)}") else { fail unsupported("unknown entity $name") }
+    kind
+}
+
+priv fn changed_switch(operation: str, old: bool, told: bool) -> bool {
+    match operation {
+        "and" => old && told
+        "nand" => !(old && told)
+        "or" => old || told
+        "nor" => !(old || told)
+        "xor" => old != told
+        "xnor" => old == told
+        _ => told
+    }
+}
+
+priv fn changed_number(operation: str, json: std.json.Cursor, old: f64) -> f64 fails { std.json.Bad } {
+    if json.kind()? == .Object {
+        let alpha = json.f64_or("alpha", 1.0)?
+        return old + (json.field("value")?.as_f64()? - old) * alpha
+    }
+    let told = json.as_f64()?
+    match operation {
+        "add" => old + told
+        "subtract" => old - told
+        "multiply" => old * told
+        "minimum" => std.num.min(old, told)
+        "maximum" => std.num.max(old, told)
+        _ => told
+    }
+}

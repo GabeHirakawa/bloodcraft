@@ -28,6 +28,7 @@ pub struct WorldGenerator {
     priv decorations: Decorations
     priv structures: Structures
     priv grown: Grown
+    priv has_first_animals: bool
     priv seed: i64
     priv zoom_seed: i64
     /// The first free height of a flat world, which only commands ask for.
@@ -72,13 +73,7 @@ priv fn BiomeSource.all(b: BiomeSource) -> Vec<world.Biome> {
 pub fn WorldGenerator.load(
     data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height,
 ) -> WorldGenerator fails { DataError } {
-    let file = "world_preset/${local_name(preset)}"
-    let root = data.open(file)?
-    let (settings, biomes) = try { read_dimension(root, dimension)? } catch {
-        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
-        e => fail in_file(e, file)
-    }
-    load_settings(data, settings, move biomes, seed, height)?
+    load_dimension(data, preset, dimension, seed, height, false)?
 }
 
 /// Like `load`, for commands that put structures and features anywhere, whatever the biome: with all structures there
@@ -87,16 +82,28 @@ pub fn WorldGenerator.load(
 pub fn WorldGenerator.load_for_commands(
     data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height, flat_top: Option<i32> = .None,
 ) -> WorldGenerator fails { DataError } {
+    let made = load_dimension(data, preset, dimension, seed, height, true)?
+    if flat_top is .Some(_) { made.seas.sea_level = FLAT_SEA }
+    made.flat_top = flat_top
+    made
+}
+
+/// Where packs shape the land in a way that cannot be used, the game's own shapes count, and `problems` says so.
+priv fn load_dimension(
+    data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height, for_commands: bool,
+) -> WorldGenerator fails { DataError } {
     let file = "world_preset/${local_name(preset)}"
     let root = data.open(file)?
     let (settings, biomes) = try { read_dimension(root, dimension)? } catch {
         std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
         e => fail in_file(e, file)
     }
-    let made = load_settings(data, settings, move biomes, seed, height, true)?
-    if flat_top is .Some(_) { made.seas.sea_level = FLAT_SEA }
-    made.flat_top = flat_top
-    made
+    try { load_settings(data, settings, biomes.clone(), seed, height, for_commands)? } catch { problem => {
+        let .Some(own) = with_own_shapes(data) else { fail problem }
+        let made = load_settings(own, settings, move biomes, seed, height, for_commands)?
+        made.decorations.problems.push(problem)
+        made
+    } }
 }
 
 /// The sea level of every flat world.
@@ -134,14 +141,14 @@ priv fn read_dimension(root: std.json.Cursor, dimension: str) -> (str, BiomeSour
 }
 
 priv fn load_settings(
-    data: WorldgenData, file: str, move biomes: BiomeSource, seed: i64, height: world.Height, for_commands: bool = false,
+    data: WorldgenData, file: str, move biomes: BiomeSource, seed: i64, height: world.Height, for_commands: bool,
 ) -> WorldGenerator fails { DataError } {
     let root = data.open(file)?
-    let (heights, fluid, legacy) = try { read_basics(root, height)? } catch {
+    let Basics { heights, fluid, is_legacy, has_first_animals } = try { read_basics(root, height)? } catch {
         std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
         e => fail in_file(e, file)
     }
-    let l = DensityLoader.new(seed, legacy, heights)
+    let l = DensityLoader.new(seed, is_legacy, heights)
     let parts = try { read_functions(mut l, data, root)? } catch {
         std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
         e => fail in_file(e, file)
@@ -155,7 +162,10 @@ priv fn load_settings(
     let surface = load_surface(mut l, data)?
     let possible = biomes.possible()
     let decorations = if for_commands { Decorations {} } else { load_decorations(data, heights, biomes.all())? }
-    let grown = if for_commands { Grown { features: Map.new(), flowers: [] } } else { load_grown(data, heights, biomes.all(), mut decorations.problems)? }
+    let grown = if for_commands { Grown { features: Map.new(), flowers: [] } } else {
+        let own: Option<WorldgenData> = if decorations.has_own_order { with_own_shapes(data) } else { .None }
+        load_grown(own ?? data, heights, biomes.all(), mut decorations.problems)?
+    }
     let aquifer = l.random.named("minecraft:aquifer")
     let ore = l.random.named("minecraft:ore")
     let extra = l.random.named("minecraft:worldgen_region_random")
@@ -181,22 +191,37 @@ priv fn load_settings(
         decorations
         structures
         grown
+        has_first_animals
         seed
         zoom_seed: biome_zoom_seed(seed)
         graph
     }
 }
 
-/// Reads the heights that noise fills, the fluid of the seas, and which random numbers to use.
-priv fn read_basics(root: std.json.Cursor, height: world.Height) -> (HeightRange, u16, bool) fails { std.json.Bad, DataError } {
+@derive(Copy)
+priv struct Basics {
+    /// What noise fills.
+    heights: HeightRange
+    /// What the seas are of.
+    fluid: u16
+    is_legacy: bool
+    has_first_animals: bool
+}
+
+priv fn read_basics(root: std.json.Cursor, height: world.Height) -> Basics fails { std.json.Bad, DataError } {
     let noise = root.field("noise")?
     let min_y = small_i32(noise.field("min_y")?)?
     let size = small_i32(noise.field("height")?)?
+    if min_y % 16 != 0 || size % 16 != 0 { fail unsupported("min_y and height have to be multiples of 16") }
     let bottom = std.num.max(min_y, height.min_y())
     let top = std.num.min(min_y + size, height.end_y())
-    if size <= 0 || top <= bottom || bottom % 16 != 0 { fail unsupported("no room between the lowest and highest block") }
-    let heights = HeightRange { min_y: bottom, height: top - bottom, sea_level: small_i32(root.field("sea_level")?)? }
-    (heights, read_state(root.field("default_fluid")?)?, root.field("legacy_random_source")?.as_bool()?)
+    if size <= 0 || top <= bottom { fail unsupported("no room between the lowest and highest block") }
+    Basics {
+        heights: HeightRange { min_y: bottom, height: top - bottom, sea_level: small_i32(root.field("sea_level")?)? }
+        fluid: read_state(root.field("default_fluid")?)?
+        is_legacy: root.field("legacy_random_source")?.as_bool()?
+        has_first_animals: !root.bool_or("disable_mob_generation", false)?
+    }
 }
 
 @derive(Copy)
@@ -295,6 +320,9 @@ pub fn WorldGenerator.lay_terrain(
 }
 
 pub fn WorldGenerator.sea_level(t: WorldGenerator) -> i32 { t.seas.sea_level }
+
+/// Whether new land starts with animals on it.
+pub fn WorldGenerator.has_first_animals(t: WorldGenerator) -> bool { t.has_first_animals }
 
 /// The biomes of a chunk's blocks, by section.
 pub fn generate_biomes(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> Vec<world.Cells> {

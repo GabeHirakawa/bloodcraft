@@ -1,0 +1,161 @@
+/// What biomes mean once the world is made: how cold and wet they are, who appears there, and what clients show.
+namespace terrain
+
+/// Below this temperature, water freezes and rain falls as snow.
+priv const FREEZING: f32 = 0.15
+
+/// Every biome by its id. Without data packs, it is what the game data says, so it needs no server jar.
+pub struct BiomeBook {
+    /// Makes mountains and frozen oceans uneven. It is the same for every seed.
+    priv noise: TemperatureNoise
+    priv pages: Vec<BiomePage>
+}
+
+priv struct BiomePage {
+    temperature: BiomeTemperature
+    spawners: Vec<gamedata.Spawner> = []
+    crowding: Vec<(gamedata.EntityType, Crowding)> = []
+    /// How likely it is that a new chunk has animals.
+    animal_chance: f32 = 0.0
+    habits: Vec<(BiomeHabit, Switch)> = []
+    /// What clients need to know, as network NBT, if it is not what they know from the game.
+    shown: Option<Vec<u8>> = .None
+}
+
+/// How much a mob keeps others away, and how much of that it bears itself. This spreads the few mobs of some biomes out.
+@derive(Copy)
+pub struct Crowding { pub charge: f64, pub most: f64 }
+
+/// What a biome can turn on and off for those in it.
+@derive(Copy, Eq, Show)
+pub enum BiomeHabit { FireBurnsOut, SnowGolemsMelt, PiglinsZombify, PatrolsSpawn }
+
+/// What becomes of what the dimension says.
+@derive(Copy)
+priv struct Switch { if_off: bool, if_on: bool }
+
+priv const HABITS: [(str, BiomeHabit); 4] = [
+    ("gameplay/increased_fire_burnout", .FireBurnsOut), ("gameplay/snow_golem_melts", .SnowGolemsMelt)
+    ("gameplay/piglins_zombify", .PiglinsZombify)
+    ("gameplay/can_pillager_patrol_spawn", .PatrolsSpawn)
+]
+
+priv const DAMP: [world.Biome; 8] = [
+    gamedata.biome.BAMBOO_JUNGLE, gamedata.biome.FROZEN_PEAKS, gamedata.biome.JAGGED_PEAKS, gamedata.biome.JUNGLE
+    gamedata.biome.MANGROVE_SWAMP, gamedata.biome.MUSHROOM_FIELDS, gamedata.biome.SNOWY_SLOPES, gamedata.biome.SWAMP
+]
+priv const HOT: [world.Biome; 7] = [
+    gamedata.biome.BADLANDS, gamedata.biome.DESERT, gamedata.biome.ERODED_BADLANDS, gamedata.biome.SAVANNA
+    gamedata.biome.SAVANNA_PLATEAU, gamedata.biome.WINDSWEPT_SAVANNA, gamedata.biome.WOODED_BADLANDS
+]
+priv const ALWAYS: Switch = Switch { if_off: true, if_on: true }
+priv const NEVER: Switch = Switch { if_off: false, if_on: false }
+
+pub fn BiomeBook.new() -> BiomeBook {
+    let pages: Vec<BiomePage> = []
+    for id in 0..gamedata.registry.BIOME.len() {
+        let bytes = std.bytes.Bytes.new()
+        gamedata.registry.BIOME.push_entry_nbt(id, mut bytes)
+        let read = nbt.decode_network(bytes) catch { _ => assert false }
+        let biome = world.Biome { id }
+        let page = BiomePage {
+            temperature: BiomeTemperature {
+                base: (read.value.get_f64("temperature") ?? 0.5).to_f32()
+                patchy: read.value.get_str_view("temperature_modifier") is .Some("frozen")
+                rains: read.value.get_bool("has_precipitation") ?? false
+            }
+            spawners: gamedata.spawners_of(biome)
+            animal_chance: gamedata.animal_chance(biome)
+        }
+        if DAMP.any({ other => other == biome }) { page.habits.push((.FireBurnsOut, ALWAYS)) }
+        if HOT.any({ other => other == biome }) { page.habits.push((.SnowGolemsMelt, ALWAYS)) }
+        if biome == gamedata.biome.MUSHROOM_FIELDS { page.habits.push((.PatrolsSpawn, NEVER)) }
+        if biome == gamedata.biome.WARPED_FOREST {
+            page.crowding.push((gamedata.entity.ENDERMAN, Crowding { charge: 1.0, most: 0.12 }))
+        }
+        if biome == gamedata.biome.SOUL_SAND_VALLEY {
+            for kind in [gamedata.entity.ENDERMAN, gamedata.entity.GHAST, gamedata.entity.SKELETON, gamedata.entity.STRIDER] {
+                page.crowding.push((kind, Crowding { charge: 0.7, most: 0.15 }))
+            }
+        }
+        pages.push(page)
+    }
+    BiomeBook { noise: new_temperature_noise(), pages }
+}
+
+/// The game's biomes with what packs say about them. Takes out of `data` what cannot be used, and adds it to `problems`.
+pub fn BiomeBook.from_data(mut data: WorldgenData, mut problems: Vec<DataError>) -> BiomeBook {
+    let book = BiomeBook.new()
+    for id in 0..gamedata.registry.BIOME.len() {
+        let file = "biome/${local_name(gamedata.registry.BIOME.entry_name(id))}"
+        if !data.is_from_pack(file) { continue }
+        match (try read_biome(data, file)) {
+            .Ok(page) => { book.pages[id.to_u64()] = page }
+            .Err(problem) => {
+                problems.push(problem)
+                take_back(mut data, file)
+            }
+        }
+    }
+    book
+}
+
+priv fn BiomeBook.page(book: BiomeBook, biome: u16) -> Option<view BiomePage> from { book } { book.pages.get_view(biome.to_u64()) }
+
+/// Whether rain or snow falls in this biome at all.
+pub fn BiomeBook.is_wet(book: BiomeBook, biome: u16) -> bool {
+    let .Some(page) = book.page(biome) else { return false }
+    page.temperature.rains
+}
+
+/// Whether water freezes in this biome at `pos`. It is colder higher up.
+pub fn BiomeBook.is_freezing(book: BiomeBook, biome: u16, pos: world.BlockPos, sea_level: i32) -> bool {
+    let .Some(page) = book.page(biome) else { return false }
+    temperature_at(book.noise, page.temperature, pos.x, pos.y, pos.z, sea_level) < FREEZING
+}
+
+/// The weights of a biome's mobs in one category, added up. 0 if it has none.
+pub fn BiomeBook.spawn_weight(book: BiomeBook, biome: u16, category: gamedata.SpawnCategory) -> u32 {
+    let total: u32 = 0
+    let .Some(page) = book.page(biome) else { return 0 }
+    for spawner in page.spawners { if spawner.category == category { total += spawner.weight } }
+    total
+}
+
+/// The mob that `roll` falls on, for a roll below `spawn_weight`. `.None` for one past it.
+pub fn BiomeBook.pick_spawner(book: BiomeBook, biome: u16, category: gamedata.SpawnCategory, roll: u32) -> Option<gamedata.Spawner> {
+    let left = roll
+    let .Some(page) = book.page(biome) else { return .None }
+    for spawner in page.spawners {
+        if spawner.category != category { continue }
+        if left < spawner.weight { return .Some(spawner) }
+        left -= spawner.weight
+    }
+    .None
+}
+
+/// How likely it is that a new chunk in this biome has animals. More of them follow as likely.
+pub fn BiomeBook.animal_chance(book: BiomeBook, biome: u16) -> f32 {
+    let .Some(page) = book.page(biome) else { return 0.0 }
+    page.animal_chance
+}
+
+/// How mobs of a kind keep others away here, if they do.
+pub fn BiomeBook.crowding(book: BiomeBook, biome: u16, kind: gamedata.EntityType) -> Option<Crowding> {
+    for (other, crowding) in book.page(biome)?.crowding { if other == kind { return .Some(crowding) } }
+    .None
+}
+
+/// Whether a habit counts in this biome. `usually` is what the dimension says.
+pub fn BiomeBook.has(book: BiomeBook, biome: u16, habit: BiomeHabit, usually: bool) -> bool {
+    let .Some(page) = book.page(biome) else { return usually }
+    for (other, switch) in page.habits { if other == habit { return if usually { switch.if_on } else { switch.if_off } } }
+    usually
+}
+
+/// What clients have to be told about biomes since they cannot know it: ids with network NBT.
+pub fn BiomeBook.shown(book: BiomeBook) -> Vec<(u16, Vec<u8>)> {
+    let changed: Vec<(u16, Vec<u8>)> = []
+    for id in 0..book.pages.len() { if book.pages[id].shown is .Some(packed) { changed.push((id.to_u16(), packed.clone())) } }
+    changed
+}

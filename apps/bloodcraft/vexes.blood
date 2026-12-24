@@ -1,0 +1,144 @@
+/// Vexes, which fly through walls to whomever their owner fights.
+namespace bloodcraft
+
+@derive(Copy, Eq)
+pub struct Spirit {
+    /// The evoker that called it.
+    pub owner: Option<std.Uuid>
+    /// Around where it flies when it has nothing to do.
+    pub bound: Option<world.BlockPos>
+    /// Ticks until it starts to fade away, or `.None` if it never does.
+    pub life_left: Option<i32>
+    /// It attacks, with a red face.
+    pub charges: bool
+}
+
+pub fn Spirit.new() -> Spirit { Spirit { owner: .None, bound: .None, life_left: .None, charges: false } }
+
+/// Ticks between the wounds of one that fades.
+priv const FADES_EVERY: i32 = 20
+/// How much faster it gets per tick for each unit of pace.
+priv const VEX_PUSH: f64 = 0.05
+priv const VEX_FLITS_AT: f64 = 0.25
+/// Squares: how far away its target has to be for a charge, and within how much it follows them.
+priv const CHARGES_BEYOND: f64 = 4.0
+priv const VEX_FOLLOWS_WITHIN: f64 = 9.0
+
+pub fn Spirit.add_fields(spirit: Spirit, mut out: nbt.Compound) {
+    if spirit.owner is .Some(owner) { out.insert("owner", anvil.uuid_tag(owner)) }
+    if spirit.bound is .Some(pos) { out.insert("bound_pos", .IntArray([pos.x, pos.y, pos.z])) }
+    if spirit.life_left is .Some(ticks) { out.insert("life_ticks", .Int(ticks)) }
+}
+
+pub fn Spirit.from_nbt(saved: nbt.Compound) -> Spirit {
+    let left: Option<i32> = match saved_number(saved, "life_ticks", -1.0e9, 1.0e9) {
+        .Some(ticks) => .Some(ticks.to_i32()),
+        .None => .None,
+    }
+    Spirit { owner: saved_uuid(saved, "owner"), bound: block_in(saved, "bound_pos"), life_left: left, charges: false }
+}
+
+/// Lets a vex fade away once its time is over. Answers whether it is dead.
+pub fn Game.fade_vex(mut game: Game, me: Me) -> bool {
+    let .Some(left) = game.entities.mobs[me.slot].spirit.life_left else { return false }
+    game.entities.mobs[me.slot].spirit.life_left = .Some(if left <= 1 { FADES_EVERY } else { left - 1 })
+    if left <= 1 { let _ = game.hurt_mob(me, Damage { kind: gamedata.damage.STARVE, amount: 1.0 }) }
+    game.entities.mobs[me.slot].life.is_dead()
+}
+
+/// Takes over whom its owner fights. Answers whether there is somebody.
+pub fn Game.serves_owner(mut game: Game, me: Me) -> bool {
+    let .Some(owner) = game.with_uuid(game.entities.mobs[me.slot].spirit.owner) else { return false }
+    let .Some(master) = game.mob_of(owner) else { return false }
+    let .Some(target) = game.entities.mobs[master.slot].target else { return false }
+    if target == game.entities.list[me.at].id || !game.is_fair_game(target) { return false }
+    game.pick_quarrel(me, target, .Assist)
+    true
+}
+
+/// Flies through whatever is there.
+pub fn Game.phase_about(mut game: Game, me: Me, depth: physics.Depth) {
+    game.decide(me, depth)
+    let body = game.entities.list[me.at].body
+    if game.entities.mobs[me.slot].gait.wish is .Some(goal) {
+        let way = physics.subtract(goal, body.position)
+        let far = physics.length_squared(way).sqrt()
+        let size = (body.width * 2.0 + body.height) / 3.0
+        if far < size {
+            game.entities.mobs[me.slot].gait.wish = .None
+            body.velocity = physics.scale(body.velocity, 0.5)
+        } else {
+            let pace = game.entities.mobs[me.slot].gait.pace
+            body.velocity = physics.add(body.velocity, physics.scale(way, pace * VEX_PUSH / far))
+            let faces = body.velocity
+            if game.entities.mobs[me.slot].target is .Some(id) && game.being(id) is .Some(being) {
+                faces = physics.subtract(being.position, body.position)
+            }
+            let yaw = yaw_of(faces)
+            game.entities.list[me.at].rotation.yaw = yaw
+            game.entities.mobs[me.slot].legs.chest = yaw
+        }
+    }
+    body.position = physics.add(body.position, body.velocity)
+    let is_slowed = depth.water > 0.0 || depth.lava > 0.0
+    let across = if depth.water > 0.0 { 0.8 } else if depth.lava > 0.0 { 0.5 } else { 0.91 }
+    let upward = if is_slowed { across } else { 0.98 }
+    body.velocity = world.Vec3 { x: body.velocity.x * across, y: body.velocity.y * upward, z: body.velocity.z * across }
+    body.on_ground = false
+    game.entities.list[me.at].body = body
+    game.turn_head(me)
+}
+
+pub fn Game.may_charge(mut game: Game, me: Me) -> bool {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+    if game.entities.mobs[me.slot].gait.is_under_way() || game.entities.random.below(4) != 0 { return false }
+    game.gap(me, target) is .Some(gap) && gap > CHARGES_BEYOND
+}
+
+pub fn Game.goes_on_charging(game: Game, me: Me) -> bool {
+    let Mob { gait, spirit, target, .. } = game.entities.mobs[me.slot]
+    gait.is_under_way() && spirit.charges && target is .Some(_)
+}
+
+pub fn Game.start_charge(mut game: Game, me: Me) {
+    game.fly_at_target(me)
+    game.entities.mobs[me.slot].spirit.charges = true
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_VEX_CHARGE))
+}
+
+priv fn Game.fly_at_target(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    game.entities.mobs[me.slot].gait.wish = .Some(being.eyes)
+    game.entities.mobs[me.slot].gait.pace = 1.0
+}
+
+/// Hits the target once it touches it, and stays after it while it is near.
+pub fn Game.charge_on(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    if physics.overlaps(game.entities.list[me.at].body.bounds(), being.box) {
+        game.strike(me, target)
+        game.entities.mobs[me.slot].spirit.charges = false
+    } else if physics.distance_squared(being.position, game.entities.list[me.at].body.position) < VEX_FOLLOWS_WITHIN {
+        game.fly_at_target(me)
+    }
+}
+
+/// Flits to some free place around where it belongs.
+pub fn Game.flit_somewhere(mut game: Game, me: Me) {
+    let middle = game.entities.mobs[me.slot].spirit.bound ?? game.entities.list[me.at].body.position.block()
+    for _ in 0..3 {
+        let pos = world.BlockPos {
+            x: middle.x + game.entities.random.below(15).to_i32() - 7
+            y: middle.y + game.entities.random.below(11).to_i32() - 5
+            z: middle.z + game.entities.random.below(15).to_i32() - 7
+        }
+        if !game.is_empty_at(pos) { continue }
+        let place = in_block(pos, 0.5, 0.5, 0.5)
+        game.entities.mobs[me.slot].gait.wish = .Some(place)
+        game.entities.mobs[me.slot].gait.pace = VEX_FLITS_AT
+        if game.entities.mobs[me.slot].target is .None { game.entities.mobs[me.slot].legs.look_at(place, 180.0) }
+        return
+    }
+}
