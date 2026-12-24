@@ -1,0 +1,281 @@
+/// Drowned, which walk on the sea floor, swim after their prey and throw tridents, and the zombies that
+/// turn into them.
+namespace bloodcraft
+
+/// How long the head of a zombie has been under water, and in how many ticks it changes for that.
+@derive(Copy)
+pub struct Soak {
+    pub under: i32
+    pub left: Option<i32>
+}
+
+pub fn Soak.new() -> Soak { Soak { under: 0, left: .None } }
+
+/// Ticks under water before a zombie starts to change, and until it has.
+priv const SOAKS_FOR: i32 = 600
+priv const CHANGES_FOR: i32 = 300
+/// Level events with the sounds of the changes.
+priv const ZOMBIE_DROWNS: i32 = 1040
+priv const HUSK_SOAKS: i32 = 1041
+priv const FROSTBITE_THAWS: i32 = 1057
+
+priv const NAUTILUS_CHANCE: f64 = 0.03
+priv const DROWNED_PUSH: f64 = 0.01
+priv const TRIDENT_FLIES: f64 = 1.6
+/// How far a drowned looks for a beach, to the sides and up and down.
+priv const BEACH_SIDE: i32 = 7
+priv const BEACH_UP: i32 = 2
+priv const MOST_BEACH_TRIES: i32 = 1200
+/// The sky is so dark, as vanilla counts, once drowned dare come out.
+priv const DUSK: u8 = 4
+
+/// What this kind turns into under water, and the event that goes with it.
+pub fn soaks_into(kind: gamedata.EntityType) -> Option<(gamedata.EntityType, i32)> {
+    if kind == gamedata.entity.ZOMBIE { return .Some((gamedata.entity.DROWNED, ZOMBIE_DROWNS)) }
+    if kind == gamedata.entity.HUSK { return .Some((gamedata.entity.ZOMBIE, HUSK_SOAKS)) }
+    if kind == gamedata.entity.FROSTBITE { return .Some((gamedata.entity.ZOMBIE, FROSTBITE_THAWS)) }
+    .None
+}
+
+/// A tick of a zombie that may be under water. Answers whether it is another mob now.
+pub fn Game.soak(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let .Some((becomes, event)) = soaks_into(game.entities.list[me.at].kind) else { return false }
+    let soak = game.entities.mobs[me.slot].soak
+    if !depth.eyes_in_water {
+        game.entities.mobs[me.slot].soak = Soak { under: -1, left: .None }
+        return false
+    }
+    match soak.left {
+        .Some(left) => soak.left = .Some(left - 1),
+        .None => {
+            soak.under += 1
+            if soak.under >= SOAKS_FOR { soak.left = .Some(CHANGES_FOR) }
+        }
+    }
+    game.entities.mobs[me.slot].soak = soak
+    if !(soak.left is .Some(left) && left < 0) { return false }
+    let effects = std.mem.replace(mut game.entities.mobs[me.slot].effects, combat.Effects.new())
+    let gear = std.mem.replace(mut game.entities.mobs[me.slot].gear, Gear.new())
+    let stays = game.entities.mobs[me.slot].persistent
+    let .Some(other) = game.become(me, becomes) else { return false }
+    game.entities.mobs[other.slot].gear = gear
+    game.entities.mobs[other.slot].effects = effects
+    game.entities.mobs[other.slot].persistent = stays
+    game.show_event(game.entities.list[other.at].body.position.block(), event)
+    true
+}
+
+/// Whether the sun keeps drowned in the water.
+pub fn Game.is_bright_outside(game: Game) -> bool { game.here is .Overworld && game.darkness() < DUSK }
+
+/// Whether a mob would go after `id` now. By day, drowned leave everyone alone who is not in the water.
+pub fn Game.dares_attack(game: Game, me: Me, id: u32) -> bool {
+    game.entities.list[me.at].kind != gamedata.entity.DROWNED || !game.is_bright_outside() || game.is_bathing(id)
+}
+
+priv fn Game.is_bathing(game: Game, id: u32) -> bool {
+    let .Some(being) = game.being(id) else { return false }
+    let height = being.box.max.y - being.box.min.y
+    physics.Body.at(being.position, being.box.max.x - being.box.min.x, height).depth(game.chunks, 0.0).water > 0.0
+}
+
+pub fn Game.has_trident(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].gear.holds(.Mainhand, gamedata.item.TRIDENT)
+}
+
+/// What a drowned holds in its hands when it comes into the world.
+pub fn Game.equip_drowned(mut game: Game, me: Me) {
+    if game.entities.random.unit() > 0.9 {
+        let item = if game.entities.random.below(16) < 10 { gamedata.item.TRIDENT } else { gamedata.item.FISHING_ROD }
+        game.entities.mobs[me.slot].gear.put(.Mainhand, .Some(items.ItemStack.new(item)))
+    }
+    if game.entities.random.unit() < NAUTILUS_CHANCE {
+        game.entities.mobs[me.slot].gear.put(.Offhand, .Some(items.ItemStack.new(gamedata.item.NAUTILUS_SHELL)))
+        game.entities.mobs[me.slot].gear.keep(.Offhand)
+    }
+}
+
+/// Throws a trident like its own, which it keeps.
+pub fn Game.throw_trident(mut game: Game, me: Me, target: Being) {
+    let Entity { id, uuid, body, .. } = game.entities.list[me.at]
+    let (from_, way) = game.line_up(me, target)
+    let velocity = game.shot_velocity(way, TRIDENT_FLIES, 14.0 - game.difficulty.id().to_f64() * 4.0)
+    let stack = game.entities.mobs[me.slot].gear.copy_of(.Mainhand) ?? items.ItemStack.new(gamedata.item.TRIDENT)
+    let _ = game.launch(gamedata.entity.TRIDENT, from_, velocity, .Arrow(Arrow {
+        shooter: Shooter { id: .Some(id), is_past: false }, stack, pickup: .Nobody, damage: 0.0, is_critical: false
+        owner: .Some(uuid)
+    }))
+    let pitch = 1.0 / (game.entities.random.unit_f32() * 0.4 + 0.8)
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_DROWNED_SHOOT, source: .Hostile, at: body.position, pitch })
+}
+
+/// Whether it leaves the floor to swim, for its prey or on its way to land.
+pub fn Game.wants_to_swim(game: Game, me: Me) -> bool {
+    if game.entities.list[me.at].kind != gamedata.entity.DROWNED { return false }
+    game.entities.mobs[me.slot].mind.seeks_land
+        || game.entities.mobs[me.slot].target is .Some(id) && game.is_bathing(id)
+}
+
+/// Steers a swimmer straight to the next stop of its path. False if it walks as others do.
+pub fn Game.steer_drowned(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let body = game.entities.list[me.at].body
+    let swims = game.wants_to_swim(me)
+    game.entities.mobs[me.slot].swims = swims && depth.eyes_in_water
+    if !swims || depth.water == 0.0 {
+        if !body.on_ground { game.entities.list[me.at].body.velocity.y -= 0.008 }
+        return false
+    }
+    let is_below = game.entities.mobs[me.slot].target is .Some(id) && game.being(id) is .Some(being)
+        && being.position.y > body.position.y
+    if is_below || game.entities.mobs[me.slot].mind.seeks_land { body.velocity.y += 0.002 }
+    if game.entities.mobs[me.slot].legs.has_arrived() {
+        game.entities.mobs[me.slot].legs.set_speed(0.0)
+        game.entities.list[me.at].body = body
+        return true
+    }
+    let way = physics.subtract(game.entities.mobs[me.slot].legs.wanted, body.position)
+    let yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), 90.0)
+    game.entities.list[me.at].rotation.yaw = yaw
+    let fastest = game.entities.mobs[me.slot].legs.pace * game.walking_speed(me)
+    let speed = game.entities.mobs[me.slot].legs.speed
+    speed += (fastest - speed) * 0.125
+    game.entities.mobs[me.slot].legs.set_speed(speed)
+    body.velocity = physics.add(body.velocity, world.Vec3 {
+        x: speed * way.x * 0.005, y: speed * physics.normalize(way).y * 0.1, z: speed * way.z * 0.005
+    })
+    game.entities.list[me.at].body = body
+    true
+}
+
+/// A tick of swimming under water, without any weight.
+pub fn Game.swim_like_drowned(mut game: Game, me: Me) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let start = body.position
+    let yaw = radians(rotation.yaw)
+    let push = game.entities.mobs[me.slot].legs.forward * 0.98 * DROWNED_PUSH
+    body.velocity = physics.add(body.velocity, world.Vec3 { x: -yaw.sin() * push, y: 0.0, z: yaw.cos() * push })
+    body.advance(game.chunks)
+    body.velocity = physics.scale(body.velocity, 0.9)
+    game.entities.list[me.at].body = body
+    game.entities.mobs[me.slot].legs.wants_jump = false
+    game.turn_chest(me, physics.subtract(body.position, start))
+}
+
+/// Water around to hide in from the sun.
+pub fn Game.water_to_hide_in(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    for _ in 0..10 {
+        let pos = world.BlockPos {
+            x: feet.x + game.entities.random.below(20).to_i32() - 10
+            y: feet.y + 2 - game.entities.random.below(8).to_i32()
+            z: feet.z + game.entities.random.below(20).to_i32() - 10
+        }
+        if gamedata.block_of(game.chunks.block(pos) ?? world.AIR) == gamedata.block.WATER { return .Some(pos) }
+    }
+    .None
+}
+
+/// Whether it is time for a drowned to look for a beach, and there is one.
+pub fn Game.wants_beach(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    if game.entities.mobs[me.slot].mind.lava_wait > 0 {
+        game.entities.mobs[me.slot].mind.lava_wait -= 1
+        return false
+    }
+    game.entities.mobs[me.slot].mind.lava_wait = (200 + game.entities.random.below(200).to_u32()) / 2
+    let feet = game.entities.list[me.at].body.position
+    if game.is_bright_outside() || depth.water == 0.0 || feet.y < (game.sea_level() - 3).to_f64() { return false }
+    let .Some(pos) = game.beach_near(feet.block()) else { return false }
+    game.entities.mobs[me.slot].mind.wish = pos
+    let patience = 1200 + game.entities.random.below(1200 + game.entities.random.below(1200)).to_i32()
+    game.entities.mobs[me.slot].mind.beach_stay = patience
+    game.entities.mobs[me.slot].mind.beach_tries = 0
+    true
+}
+
+/// The nearest floor with two blocks of air on it.
+priv fn Game.beach_near(game: Game, feet: world.BlockPos) -> Option<world.BlockPos> {
+    for up in [0i32, 1, -1, BEACH_UP, -BEACH_UP] {
+        for ring in 0..BEACH_SIDE + 1 {
+            for x in -ring..ring + 1 {
+                for z in -ring..ring + 1 {
+                    if std.num.max(x.abs(), z.abs()) != ring { continue }
+                    let pos = world.BlockPos { x: feet.x + x, y: feet.y + up - 1, z: feet.z + z }
+                    if game.is_beach(pos) { return .Some(pos) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Game.is_beach(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(floor) = game.chunks.block(pos) else { return false }
+    let above = game.chunks.block(pos.neighbor(.Up)) ?? world.AIR
+    let higher = game.chunks.block(world.BlockPos { y: pos.y + 2, ..pos }) ?? world.AIR
+    above.is_air() && higher.is_air() && gamedata.facts(floor).has(.FullCube)
+}
+
+pub fn Game.goes_on_to_beach(game: Game, me: Me) -> bool {
+    let Mind { wish, beach_tries, beach_stay, .. } = game.entities.mobs[me.slot].mind
+    beach_tries >= -beach_stay && beach_tries <= MOST_BEACH_TRIES && game.is_beach(wish)
+}
+
+/// A tick on its way to a beach, or there, where it stays for a while.
+pub fn Game.go_to_beach(mut game: Game, me: Me, pace: f64) {
+    let Mind { wish, beach_tries, .. } = game.entities.mobs[me.slot].mind
+    let place = wish.neighbor(.Up)
+    let middle = physics.add(middle_of(place), world.Vec3 { x: 0.0, y: 0.5, z: 0.0 })
+    if physics.distance_squared(middle, game.entities.list[me.at].body.position) < 1.0 {
+        game.entities.mobs[me.slot].mind.beach_tries = beach_tries - 1
+        return
+    }
+    if beach_tries % 40 == 0 { let _ = game.go_to(me, place, 0, pace) }
+    game.entities.mobs[me.slot].mind.beach_tries = beach_tries + 1
+}
+
+/// Whether a drowned deep down should rise to the surface.
+pub fn Game.should_rise(game: Game, me: Me, depth: physics.Depth) -> bool {
+    !game.is_bright_outside() && depth.water > 0.0
+        && game.entities.list[me.at].body.position.y < (game.sea_level() - 2).to_f64()
+}
+
+/// A look at its way up. It gives up when it finds none.
+pub fn Game.rise_up(mut game: Game, me: Me, pace: f64) {
+    let at = game.entities.list[me.at].body.position
+    let top = (game.sea_level() - 1).to_f64()
+    if at.y >= top || !game.entities.mobs[me.slot].legs.is_nearly_there(at) { return }
+    let .Some(next) = game.water_above(me) else {
+        game.entities.mobs[me.slot].mind.seeks_land = false
+        return
+    }
+    let _ = game.go_to(me, next, 0, pace)
+}
+
+/// Whether what is left of its path is not worth waiting for.
+priv fn Legs.is_nearly_there(legs: Legs, at: world.Vec3) -> bool {
+    if legs.has_arrived() { return true }
+    legs.path is .Some(path) && physics.distance_squared(physics.corner(path.target), at) < 4.0
+}
+
+/// A place to swim to, higher up if there is one.
+priv fn Game.water_above(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    let found: Option<world.BlockPos> = .None
+    for _ in 0..10 {
+        let pos = world.BlockPos {
+            x: feet.x + game.entities.random.below(9).to_i32() - 4
+            y: feet.y + game.entities.random.below(17).to_i32() - 8
+            z: feet.z + game.entities.random.below(9).to_i32() - 4
+        }
+        if pos.y >= game.sea_level() || !game.is_place_for_drowned(pos) { continue }
+        if found is .Some(best) && best.y >= pos.y { continue }
+        found = .Some(pos)
+    }
+    found
+}
+
+/// Whether a drowned strolls there: water or floor, with something below it.
+pub fn Game.is_place_for_drowned(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(below) = game.chunks.block(pos.neighbor(.Down)) else { return false }
+    !below.is_air() && game.entities.finder.ground_at(game.chunks, pos) is .Water | .Walkable
+}

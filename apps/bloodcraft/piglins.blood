@@ -1,0 +1,628 @@
+/// Piglins and brutes: they love gold and barter for it, hunt hoglins, and fight whoever wears no gold.
+namespace bloodcraft
+
+/// How many stacks a piglin carries.
+pub const POUCH_SLOTS: u64 = 8
+priv const ADMIRES_FOR: u32 = 119
+/// Ticks for which a piglin that a player hurt does not care for gold.
+priv const SULKS_FOR: u32 = 400
+/// Ticks after which it gives up on something that it can't reach, and until it tries again.
+priv const TRIES_FOR: u32 = 200
+priv const GIVES_UP_FOR: u32 = 200
+priv const FULL_FOR: u32 = 200
+priv const REACHES_FOR_GOLD: f64 = 9.0
+priv const PIGLIN_GRUDGE: u32 = 600
+priv const PIGLIN_HITS_EVERY: u32 = 20
+priv const FEAST_LASTS: u32 = 300
+priv const DANCES_ONE_IN: u64 = 10
+/// How near those who turned may come, and from how near it goes on running.
+priv const DREADS_WITHIN: f64 = 6.0
+priv const PIGLIN_RUNS_WITHIN: f64 = 12.0
+priv const PIGLIN_STROLL: f64 = 0.6
+priv const ENVY_RANGE: f64 = 14.0
+/// How far piglins shoot, and how near their targets may come before they step back.
+priv const CROSSBOW_RANGE: f64 = 8.0
+priv const STEPS_BACK_WITHIN: f64 = 5.0
+priv const CROSSBOW_POWER_OF_MOBS: f64 = 1.6
+priv const THROW_SPEED: f64 = 0.3
+
+/// What a piglin would rather hold or wear than anything else.
+pub fn is_treasured(item: gamedata.Item) -> bool {
+    gamedata.item_tag.PIGLIN_LOVED.contains(item.id) || gamedata.item_tag.PIGLIN_PREFERRED_WEAPONS.contains(item.id)
+}
+
+/// Gives a piglin that comes into the world a weapon and some golden armor.
+pub fn Game.equip_piglin(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].gear.takes = true
+    let wait = game.some_seconds(30, 120)
+    game.entities.mobs[me.slot].mood.hunt_wait = wait
+    if game.entities.list[me.at].kind != gamedata.entity.PIGLIN || !game.is_grown(me) { return }
+    let weapon = if game.entities.random.below(2) == 0 {
+        gamedata.item.CROSSBOW
+    } else if game.entities.random.below(10) == 0 {
+        gamedata.item.GOLDEN_SPEAR
+    } else {
+        gamedata.item.GOLDEN_SWORD
+    }
+    game.entities.mobs[me.slot].gear.put(.Mainhand, .Some(items.ItemStack.new(weapon)))
+    for piece in [
+        gamedata.item.GOLDEN_HELMET, gamedata.item.GOLDEN_CHESTPLATE, gamedata.item.GOLDEN_LEGGINGS, gamedata.item.GOLDEN_BOOTS,
+    ] {
+        if game.entities.random.below(10) != 0 { continue }
+        game.entities.mobs[me.slot].gear.put(piece.equipment_slot() ?? .Head, .Some(items.ItemStack.new(piece)))
+    }
+}
+
+/// A tick of being a piglin or a brute.
+pub fn Game.live_as_piglin(mut game: Game, me: Me, looks: bool) {
+    let is_brute = game.entities.list[me.at].kind == gamedata.entity.PIGLIN_BRUTE
+    game.finish_off(me)
+    if looks { game.look_around_as_piglin(me) }
+    if !is_brute && game.entities.mobs[me.slot].mood.admire_time == 0
+        && game.entities.mobs[me.slot].gear.at(.Offhand) is .Some(_)
+    {
+        game.put_gold_away(me, true)
+    }
+    let mood = game.entities.mobs[me.slot].mood
+    let act: Act = if mood.admire_time > 0 {
+        .Admire
+    } else if game.entities.mobs[me.slot].target is .Some(_) {
+        .Fight
+    } else if mood.feared is .Some(_) {
+        .Flee
+    } else if mood.feast is .Some(_) {
+        .Feast
+    } else {
+        .Idle
+    }
+    if act != mood.act {
+        game.entities.mobs[me.slot].mood.act = act
+        if !(act is .Fight) { game.entities.mobs[me.slot].mood.loading = 0 }
+        game.entities.mobs[me.slot].legs.rest()
+        game.entities.mobs[me.slot].mood.walk_wait = 0
+        if !is_brute { game.mob_sound(me, .Some(game.voice_of_piglin(me))) }
+    }
+    match act {
+        .Admire => game.admire(me),
+        .Fight => {
+            if is_brute && game.entities.random.unit_f32() < 0.0125 {
+                game.mob_sound(me, .Some(gamedata.sound.ENTITY_PIGLIN_BRUTE_ANGRY))
+            }
+            game.fight_as_piglin(me)
+        }
+        .Flee => {
+            if mood.feared is .Some(id) && game.being(id) is .Some(being) && game.distance_to(me, being.position) < PIGLIN_RUNS_WITHIN {
+                game.run_from(me, being.position, 1.0)
+            } else {
+                game.roam(me, PIGLIN_STROLL)
+            }
+            game.glance(me)
+        }
+        .Feast => {
+            let .Some(place) = mood.feast else { return }
+            if game.avoid_nuisance(me) { return }
+            let near = if mood.dances { 4.0 } else { 2.0 }
+            if game.distance_to(me, middle_of(place)) > near + 1.0 {
+                game.walk_to(me, place, near.to_i32(), if mood.dances { PIGLIN_STROLL } else { 1.0 })
+            } else {
+                game.roam(me, PIGLIN_STROLL, 2, 1)
+            }
+            game.glance(me)
+        }
+        .Idle => {
+            if game.avoid_nuisance(me) { return }
+            if game.envied_player(me) is .Some(id) {
+                game.entities.mobs[me.slot].mind.watched = .Some(id)
+                game.entities.mobs[me.slot].mind.watch_left = 2
+            } else {
+                game.glance(me)
+            }
+            game.roam(me, PIGLIN_STROLL)
+        }
+    }
+}
+
+priv fn Game.avoid_nuisance(mut game: Game, me: Me) -> bool {
+    let .Some(pos) = game.entities.mobs[me.slot].mood.nuisance else { return false }
+    if game.distance_to(me, middle_of(pos)) >= CROSSBOW_RANGE { return false }
+    game.run_from(me, middle_of(pos), 1.0)
+    true
+}
+
+/// What a piglin sounds like now.
+pub fn Game.voice_of_piglin(game: Game, me: Me) -> u16 {
+    let mood = game.entities.mobs[me.slot].mood
+    if mood.act is .Fight { return gamedata.sound.ENTITY_PIGLIN_ANGRY }
+    if mood.away > 0 { return gamedata.sound.ENTITY_PIGLIN_RETREAT }
+    if mood.act is .Flee && mood.feared is .Some(id) && game.gap(me, id) is .Some(gap) && gap < PIGLIN_RUNS_WITHIN * PIGLIN_RUNS_WITHIN {
+        return gamedata.sound.ENTITY_PIGLIN_RETREAT
+    }
+    if mood.act is .Admire { return gamedata.sound.ENTITY_PIGLIN_ADMIRING_ITEM }
+    if mood.act is .Feast { return gamedata.sound.ENTITY_PIGLIN_CELEBRATE }
+    if game.envied_player(me) is .Some(_) { return gamedata.sound.ENTITY_PIGLIN_JEALOUS }
+    if mood.nuisance is .Some(_) { gamedata.sound.ENTITY_PIGLIN_RETREAT } else { gamedata.sound.ENTITY_PIGLIN_AMBIENT }
+}
+
+/// A player nearby with something golden in hand.
+priv fn Game.envied_player(game: Game, me: Me) -> Option<u32> {
+    let who = game.nearest_player(game.entities.list[me.at].body.position, ENVY_RANGE)?
+    let player = game.players[who]
+    for hand in [protocol.Hand.Main, protocol.Hand.Off] {
+        if player.item_in(hand) is .Some(stack) && gamedata.item_tag.PIGLIN_LOVED.contains(stack.item.id) { return .Some(player.entity) }
+    }
+    .None
+}
+
+/// Takes in who is around, and settles whom to fight or fear.
+priv fn Game.look_around_as_piglin(mut game: Game, me: Me) {
+    let is_brute = game.entities.list[me.at].kind == gamedata.entity.PIGLIN_BRUTE
+    let friends: u32 = 0
+    let rivals: u32 = 0
+    let nemesis: Option<u32> = .None
+    let undead: Option<u32> = .None
+    let game_near: Option<u32> = .None
+    let hunted_lately = false
+    let (to_nemesis, to_undead, to_game) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    for other in game.neighbors_of(me) {
+        let Entity { id, kind, .. } = game.entities.list[other.at]
+        let is_foe = kind == gamedata.entity.WITHER_SKELETON || kind == gamedata.entity.WITHER
+        let has_turned = kind == gamedata.entity.ZOMBIFIED_PIGLIN || kind == gamedata.entity.ZOGLIN
+        let matters = is_foe || has_turned || (is_live_piglin(kind) || kind == gamedata.entity.HOGLIN) && game.is_grown(other)
+        if !matters || !game.sees_mob(me, other) { continue }
+        let gap = game.gap(me, id) ?? std.f64.INFINITY
+        if is_foe && gap < to_nemesis {
+            to_nemesis = gap
+            nemesis = .Some(id)
+        } else if has_turned && gap < to_undead {
+            to_undead = gap
+            undead = .Some(id)
+        } else if kind == gamedata.entity.HOGLIN {
+            rivals += 1
+            if !game.entities.mobs[other.slot].mood.spared && gap < to_game {
+                to_game = gap
+                game_near = .Some(id)
+            }
+        } else if is_live_piglin(kind) {
+            friends += 1
+            if game.entities.mobs[other.slot].mood.hunt_wait > 0 && kind == gamedata.entity.PIGLIN { hunted_lately = true }
+        }
+    }
+    game.entities.mobs[me.slot].mood.friends = friends
+    game.entities.mobs[me.slot].mood.rivals = rivals
+    if is_brute {
+        game.settle_target(me, nemesis, .None)
+        return
+    }
+    game.entities.mobs[me.slot].mood.nuisance = game.nuisance_near(me, gamedata.block_tag.PIGLIN_REPELLENTS)
+    if undead is .Some(id) && to_undead < DREADS_WITHIN * DREADS_WITHIN {
+        game.set_target(me, .None)
+        let ticks = game.some_seconds(5, 7)
+        game.fears(me, id, ticks)
+    } else if !game.is_grown(me) {
+        if nemesis is .Some(id) {
+            let ticks = game.some_seconds(5, 7)
+            game.fears(me, id, ticks)
+        }
+    } else {
+        let mood = game.entities.mobs[me.slot].mood
+        let may_hunt = mood.act is .Idle && !mood.spared && mood.foe is .None && mood.hunt_wait == 0 && !hunted_lately
+        if may_hunt && game_near is .Some(id) { game.start_hunt(me, id) }
+        if !(game.entities.mobs[me.slot].mood.act is .Flee) || game.entities.mobs[me.slot].mood.feared is .None {
+            game.settle_target(me, nemesis, .Some(gamedata.item_tag.PIGLIN_SAFE_ARMOR))
+        }
+    }
+    game.eye_treasure(me)
+}
+
+/// Picks the one that it is angry with, or else someone whom it always fights.
+priv fn Game.settle_target(mut game: Game, me: Me, nemesis: Option<u32>, spared: Option<gamedata.Tag>) {
+    let is_brute = spared is .None
+    if game.entities.mobs[me.slot].mood.foe is .Some(id) && game.being(id) is .Some(_) && game.is_fair_game(id) {
+        game.set_target(me, .Some(id))
+        return
+    }
+    // Brutes look for players first.
+    if !is_brute && nemesis is .Some(_) {
+        game.set_target(me, nemesis)
+        return
+    }
+    let player = game.player_to_fight(me, spared)
+    game.set_target(me, if player is .Some(_) { player } else { nemesis })
+}
+
+priv fn Game.start_hunt(mut game: Game, me: Me, prey: u32) {
+    game.rest_from_hunting(me)
+    game.is_angry_with(me, prey)
+    for other in game.piglins_near(me) {
+        if !game.entities.mobs[other.slot].mood.spared && game.sees_mob(me, other) { game.turn_against(other, prey) }
+        game.rest_from_hunting(other)
+    }
+}
+
+priv fn Game.rest_from_hunting(mut game: Game, me: Me) {
+    let wait = game.some_seconds(30, 120)
+    game.entities.mobs[me.slot].mood.hunt_wait = wait
+}
+
+/// The other grown piglins and brutes nearby.
+priv fn Game.piglins_near(game: Game, me: Me) -> Vec<Me> {
+    let found = game.neighbors_of(me)
+    found.retain { other => is_live_piglin(game.entities.list[other.at].kind) && game.is_grown(other) }
+    found
+}
+
+pub fn Game.is_angry_with(mut game: Game, me: Me, foe: u32) {
+    if !game.is_fair_game(foe) { return }
+    game.entities.mobs[me.slot].mood.foe = .Some(foe)
+    game.entities.mobs[me.slot].mood.foe_time = PIGLIN_GRUDGE
+}
+
+/// The same, unless it is angry with someone nearer.
+priv fn Game.turn_against(mut game: Game, me: Me, foe: u32) {
+    if game.entities.mobs[me.slot].mood.foe is .Some(now) && (game.gap(me, now) ?? std.f64.INFINITY) <= (game.gap(me, foe) ?? std.f64.INFINITY) {
+        return
+    }
+    game.is_angry_with(me, foe)
+}
+
+/// Celebrates the death of its target, and forgets those who are gone.
+priv fn Game.finish_off(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].mood.foe is .Some(foe) && game.being(foe) is .None {
+        game.entities.mobs[me.slot].mood.foe = .None
+        game.entities.mobs[me.slot].mood.foe_time = 0
+    }
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    if game.being(target) is .Some(_) && game.is_fair_game(target) { return }
+    game.set_target(me, .None)
+    if game.entities.list[me.at].kind != gamedata.entity.PIGLIN { return }
+    let .Some(place) = game.where_died(target) else { return }
+    let was_hoglin = game.kind_of(target) == .Some(gamedata.entity.HOGLIN)
+    if was_hoglin { game.rest_from_hunting(me) }
+    game.entities.mobs[me.slot].mood.feast = .Some(place.block())
+    game.entities.mobs[me.slot].mood.feast_time = FEAST_LASTS
+    game.entities.mobs[me.slot].mood.dances = was_hoglin && game.entities.random.below(DANCES_ONE_IN) == 0
+}
+
+/// Where somebody lies dead.
+priv fn Game.where_died(game: Game, id: u32) -> Option<world.Vec3> {
+    if game.find_player(id) is .Some(who) {
+        return if game.players[who].vitals.life.is_dead() { .Some(game.players[who].position) } else { .None }
+    }
+    let at = game.entities.find(id)?
+    let me = game.mob_at(at)?
+    if game.entities.mobs[me.slot].life.is_dead() { .Some(game.entities.list[at].body.position) } else { .None }
+}
+
+priv fn Game.fight_as_piglin(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    if game.entities.mobs[me.slot].gear.holds(.Mainhand, gamedata.item.CROSSBOW) {
+        game.use_crossbow(me, being)
+        return
+    }
+    if !game.close_in(me, being, 1.0) || game.entities.mobs[me.slot].mood.hit_wait > 0 { return }
+    game.entities.mobs[me.slot].mood.hit_wait = PIGLIN_HITS_EVERY
+    game.strike(me, target)
+}
+
+/// Loads a crossbow, waits a little and shoots.
+priv fn Game.use_crossbow(mut game: Game, me: Me, target: Being) {
+    game.entities.mobs[me.slot].legs.look_at(target.eyes, 30.0)
+    let gap = game.distance_to(me, target.position)
+    let sees = game.sees_being(me, target)
+    if sees && gap < STEPS_BACK_WITHIN {
+        game.entities.mobs[me.slot].legs.rest()
+        game.entities.mobs[me.slot].legs.circle(-0.75, 0.0)
+        let way = physics.subtract(target.position, game.entities.list[me.at].body.position)
+        game.entities.list[me.at].rotation.yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), 30.0)
+    } else if sees && gap < CROSSBOW_RANGE - 1.0 {
+        game.entities.mobs[me.slot].legs.rest()
+    } else {
+        game.walk_to(me, target.position.block(), 1, 1.0)
+    }
+    let .Some(weapon) = game.entities.mobs[me.slot].gear.copy_of(.Mainhand) else { return }
+    let is_loaded = weapon.components.get_view(gamedata.component.CHARGED_PROJECTILES) is .Some(.ChargedProjectiles(arrows)) && !arrows.is_empty()
+    if !sees || gap > CROSSBOW_RANGE {
+        game.entities.mobs[me.slot].mood.loading = 0
+        return
+    }
+    if !is_loaded {
+        game.load_as_piglin(me, weapon)
+        return
+    }
+    if game.entities.mobs[me.slot].mood.shot_wait > 0 {
+        game.entities.mobs[me.slot].mood.shot_wait -= 1
+        return
+    }
+    weapon.components.reset(gamedata.component.CHARGED_PROJECTILES)
+    game.put_on_mob(me, .Mainhand, .Some(weapon.clone()))
+    game.shoot_as_piglin(me, target, weapon)
+}
+
+priv fn Game.load_as_piglin(mut game: Game, me: Me, move weapon: items.ItemStack) {
+    let quick = weapon.enchantment_level(gamedata.enchantment.QUICK_CHARGE)
+    let whole = ((LOADING_TIME_OF_CROSSBOW - QUICK_CHARGE_SAVES * quick.to_f32()) * 20.0).to_u32()
+    game.entities.mobs[me.slot].mood.loading += 1
+    let ticks = game.entities.mobs[me.slot].mood.loading
+    if ticks == whole / 5 { game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_START)) }
+    if quick == 0 && ticks == whole / 2 { game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_MIDDLE)) }
+    if ticks < whole { return }
+    game.entities.mobs[me.slot].mood.loading = 0
+    game.entities.mobs[me.slot].mood.shot_wait = 20 + game.entities.random.below(20).to_u32()
+    weapon.components.set(.ChargedProjectiles([items.ItemStack.new(gamedata.item.ARROW)]))
+    game.put_on_mob(me, .Mainhand, .Some(weapon))
+    game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_END))
+}
+
+priv fn Game.shoot_as_piglin(mut game: Game, me: Me, target: Being, weapon: items.ItemStack) {
+    let (from_, way) = game.line_up(me, target)
+    let id = game.entities.list[me.at].id
+    let spread = 14.0 - game.difficulty.id().to_f64() * 4.0
+    // Multishot sends two more to the sides.
+    let angles: Vec<f64> = if weapon.enchantment_level(gamedata.enchantment.MULTISHOT) > 0 { [0.0, -10.0, 10.0] } else { [0.0] }
+    for degrees in angles {
+        let turn = degrees * std.f64.PI / 180.0
+        let aside = world.Vec3 {
+            x: way.x * turn.cos() - way.z * turn.sin(), y: way.y, z: way.z * turn.cos() + way.x * turn.sin()
+        }
+        let velocity = game.shot_velocity(aside, CROSSBOW_POWER_OF_MOBS, spread)
+        let _ = game.launch(gamedata.entity.ARROW, from_, velocity, .Arrow(Arrow {
+            shooter: Shooter { id: .Some(id), is_past: false }
+            stack: items.ItemStack.new(gamedata.item.ARROW)
+            pickup: .Nobody
+            damage: ARROW_DAMAGE
+            weapon: .Some(weapon.clone())
+            pierces: weapon.enchantment_level(gamedata.enchantment.PIERCING)
+            burns: false
+            is_critical: false
+        }))
+    }
+    game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_SHOOT))
+}
+
+/// Notes the nearest shiny thing on the ground, and admires it from afar.
+priv fn Game.eye_treasure(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].mood.wanted = .None
+    if game.entities.mobs[me.slot].mood.spurn_time > 0 || !game.rules.on(.MobGriefing) { return }
+    let nearest = REACHES_FOR_GOLD
+    let around = world.Vec3 { x: REACHES_FOR_GOLD, y: REACHES_FOR_GOLD, z: REACHES_FOR_GOLD }
+    let position = game.entities.list[me.at].body.position
+    let eyes = world.Vec3 { y: position.y + game.entities.list[me.at].eye_height(), ..position }
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)) {
+        let .Item(item) = game.entities.list[at].what else { continue }
+        let gap = game.distance_to(me, game.entities.list[at].body.position)
+        if game.entities.list[at].gone || gap >= nearest || !gamedata.item_tag.PIGLIN_LOVED.contains(item.stack.item.id) { continue }
+        if !game.wants_to_take(me, item.stack) || !physics.is_clear(game.chunks, eyes, game.entities.list[at].body.position) { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    if found is .None { return }
+    game.entities.mobs[me.slot].mood.wanted = found
+    if game.entities.mobs[me.slot].mood.admire_time == 0 { game.entities.mobs[me.slot].mood.admire_time = ADMIRES_FOR }
+}
+
+/// Stands and looks at the gold in its hand, or goes to get some.
+priv fn Game.admire(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].gear.at(.Offhand) is .Some(_) {
+        game.entities.mobs[me.slot].mood.reached_for = 0
+        return
+    }
+    let wanted: Option<u64> = match game.entities.mobs[me.slot].mood.wanted {
+        .Some(id) => game.entities.find(id),
+        .None => .None,
+    }
+    let .Some(at) = wanted else {
+        game.entities.mobs[me.slot].mood.admire_time = 0
+        return
+    }
+    let place = game.entities.list[at].body.position
+    game.entities.mobs[me.slot].mood.reached_for += 1
+    if game.entities.mobs[me.slot].mood.reached_for > TRIES_FOR {
+        game.entities.mobs[me.slot].mood.reached_for = 0
+        game.entities.mobs[me.slot].mood.admire_time = 0
+        game.entities.mobs[me.slot].mood.spurn_time = GIVES_UP_FOR
+        return
+    }
+    game.entities.mobs[me.slot].legs.look_at(place)
+    game.walk_to(me, place.block(), 0, 1.0)
+}
+
+priv fn Game.wants_to_take(game: Game, me: Me, stack: items.ItemStack) -> bool {
+    let mob = game.entities.mobs[me.slot]
+    let item = stack.item
+    if game.entities.list[me.at].kind == gamedata.entity.PIGLIN_BRUTE {
+        return item == gamedata.item.GOLDEN_AXE && game.is_better(me, stack, .Mainhand)
+    }
+    if mob.youth > 0 && gamedata.item_tag.IGNORED_BY_PIGLIN_BABIES.contains(item.id) { return false }
+    if gamedata.item_tag.PIGLIN_REPELLENTS.contains(item.id) { return false }
+    if mob.mood.spurn_time > 0 && mob.target is .Some(_) { return false }
+    let is_free = !(mob.gear.at(.Offhand) is .Some(held) && gamedata.item_tag.PIGLIN_LOVED.contains(held.item.id))
+    if item == gamedata.item.GOLD_INGOT { return is_free }
+    if item == gamedata.item.GOLD_NUGGET { return mob.has_space_for(stack) }
+    if gamedata.item_tag.PIGLIN_FOOD.contains(item.id) { return mob.mood.full_time == 0 && mob.has_space_for(stack) }
+    if gamedata.item_tag.PIGLIN_LOVED.contains(item.id) { return is_free && mob.has_space_for(stack) }
+    let slot = stack.item.equipment_slot() ?? .Mainhand
+    !(slot is .Body | .Saddle) && game.is_better(me, stack, slot)
+}
+
+priv fn Mob.has_space_for(mob: Mob, stack: items.ItemStack) -> bool {
+    mob.pouch.len() < POUCH_SLOTS || mob.pouch.any { held => items.can_stack(held, stack) && held.count < held.max_stack() }
+}
+
+/// Lets a piglin pick up what lies around it.
+pub fn Game.gather_gold(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].gear.takes || !game.rules.on(.MobGriefing) { return }
+    let space = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: 1.0, y: 0.0, z: 1.0 })
+    for at in game.entities.touching(space) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        if item.pickup_delay > 0 || !game.wants_to_take(me, item.stack) { continue }
+        let stack = item.stack.clone()
+        if stack.item != gamedata.item.GOLD_NUGGET { stack.count = 1 }
+        game.entities.mobs[me.slot].legs.rest()
+        game.take_from_ground(me, at, stack.count)
+        if game.entities.list[me.at].kind == gamedata.entity.PIGLIN_BRUTE {
+            let _ = game.try_on(me, stack)
+        } else if gamedata.item_tag.PIGLIN_LOVED.contains(stack.item.id) {
+            game.hold_gold(me, stack)
+        } else if gamedata.item_tag.PIGLIN_FOOD.contains(stack.item.id) {
+            game.entities.mobs[me.slot].mood.full_time = FULL_FOR
+        } else if game.try_on(me, stack) == 0 {
+            game.stow(me, stack)
+        }
+    }
+}
+
+/// Holds something shiny up to admire it.
+priv fn Game.hold_gold(mut game: Game, me: Me, move stack: items.ItemStack) {
+    if game.entities.mobs[me.slot].gear.copy_of(.Offhand) is .Some(held) { game.let_fall(me, held) }
+    game.entities.mobs[me.slot].gear.keep(.Offhand)
+    game.entities.mobs[me.slot].persistent = true
+    game.put_on_mob(me, .Offhand, .Some(stack))
+    game.entities.mobs[me.slot].mood.reached_for = 0
+    game.entities.mobs[me.slot].mood.admire_time = ADMIRES_FOR
+}
+
+/// Has a player hand a piglin something. Answers whether it takes that.
+pub fn Game.offer_gold(mut game: Game, me: Me, move stack: items.ItemStack) -> bool {
+    let Mood { admire_time, spurn_time, .. } = game.entities.mobs[me.slot].mood
+    if stack.item != gamedata.item.GOLD_INGOT || !game.is_grown(me) || admire_time > 0 || spurn_time > 0 { return false }
+    game.entities.mobs[me.slot].legs.rest()
+    game.hold_gold(me, stack)
+    true
+}
+
+/// Is done with what it admired. It pays for gold ingots if it `barters`, and keeps the rest.
+priv fn Game.put_gold_away(mut game: Game, me: Me, barters: bool) {
+    let .Some(stack) = game.entities.mobs[me.slot].gear.copy_of(.Offhand) else { return }
+    game.put_on_mob(me, .Offhand, .None)
+    if game.is_grown(me) {
+        if stack.item != gamedata.item.GOLD_INGOT {
+            if game.try_on(me, stack) == 0 { game.stow(me, stack) }
+        } else if barters {
+            let goods = game.gifts(me, "minecraft:gameplay/piglin_bartering")
+            game.throw_goods(me, goods)
+        }
+        return
+    }
+    if game.try_on(me, stack) > 0 { return }
+    // The young ones play with it, and part with what they had before.
+    if game.entities.mobs[me.slot].gear.copy_of(.Mainhand) is .Some(old) {
+        if gamedata.item_tag.PIGLIN_LOVED.contains(old.item.id) { game.stow(me, old) } else { game.throw_goods(me, [old]) }
+    }
+    game.entities.mobs[me.slot].gear.keep(.Mainhand)
+    game.put_on_mob(me, .Mainhand, .Some(stack))
+}
+
+/// Puts something into its pouch, and throws away what does not fit.
+priv fn Game.stow(mut game: Game, me: Me, move stack: items.ItemStack) {
+    for held in mut game.entities.mobs[me.slot].pouch {
+        if stack.count == 0 { return }
+        if !items.can_stack(held, stack) { continue }
+        let moved = std.num.min(stack.count, held.max_stack() - std.num.min(held.count, held.max_stack()))
+        held.count += moved
+        stack.count -= moved
+    }
+    if stack.count == 0 { return }
+    if game.entities.mobs[me.slot].pouch.len() < POUCH_SLOTS {
+        game.entities.mobs[me.slot].pouch.push(stack)
+    } else {
+        game.throw_goods(me, [stack])
+    }
+}
+
+/// Leaves everything that it carries.
+pub fn Game.empty_pouch(mut game: Game, me: Me) {
+    for stack in move std.mem.replace(mut game.entities.mobs[me.slot].pouch, []) { game.let_fall(me, stack) }
+}
+
+/// Throws things to the nearest player whom it sees, or else just somewhere.
+priv fn Game.throw_goods(mut game: Game, me: Me, move goods: Vec<items.ItemStack>) {
+    if goods.is_empty() { return }
+    let entity = game.entities.list[me.at]
+    let id = entity.id
+    let position = entity.body.position
+    let hands = world.Vec3 { y: position.y + entity.eye_height() - 0.3, ..position }
+    let place = position
+    if game.nearest_player(position, TRIBE_SIGHT) is .Some(who) && game.being(game.players[who].entity) is .Some(being) && game.sees_being(me, being) {
+        place = being.position
+    } else if game.random_place(me, 4, 2) is .Some(pos) {
+        place = middle_of(pos)
+    }
+    let packets = game.packets()
+    packets.swing(id, .Off)
+    game.send_to_watchers(id, packets)
+    let way = physics.subtract(world.Vec3 { y: place.y + 1.0, ..place }, position)
+    let velocity = physics.scale(physics.normalize(way), THROW_SPEED)
+    for stack in move goods { let _ = game.drop_item(hands, velocity, stack, USUAL_PICKUP_DELAY) }
+}
+
+/// Has a piglin or brute answer to somebody who hurt it.
+pub fn Game.offend_piglin(mut game: Game, me: Me, attacker: u32) {
+    let .Some(theirs) = game.kind_of(attacker) else { return }
+    if game.entities.list[me.at].kind == gamedata.entity.PIGLIN_BRUTE {
+        if !is_live_piglin(theirs) { game.retaliate(me, attacker) }
+        return
+    }
+    if theirs == gamedata.entity.PIGLIN { return }
+    if game.entities.mobs[me.slot].gear.at(.Offhand) is .Some(_) { game.put_gold_away(me, false) }
+    game.entities.mobs[me.slot].mood.feast_time = 0
+    game.entities.mobs[me.slot].mood.feast = .None
+    game.entities.mobs[me.slot].mood.dances = false
+    game.entities.mobs[me.slot].mood.admire_time = 0
+    if theirs == gamedata.entity.PLAYER { game.entities.mobs[me.slot].mood.spurn_time = SULKS_FOR }
+    if game.entities.mobs[me.slot].mood.feared is .Some(id) && game.kind_of(id) != .Some(theirs) {
+        game.entities.mobs[me.slot].mood.feared = .None
+    }
+    let mood = game.entities.mobs[me.slot].mood
+    if !game.is_grown(me) {
+        game.fears(me, attacker, 100)
+        if game.is_fair_game(attacker) { game.rouse_piglins(me, attacker) }
+    } else if theirs == gamedata.entity.HOGLIN && mood.rivals > mood.friends + 1 {
+        let ticks = game.some_seconds(5, 20)
+        game.give_up_hunt(me, attacker, ticks)
+        for other in game.piglins_near(me) {
+            if game.entities.list[other.at].kind == gamedata.entity.PIGLIN && game.sees_mob(me, other) { game.give_up_hunt(other, attacker, ticks) }
+        }
+    } else {
+        game.retaliate(me, attacker)
+    }
+}
+
+priv fn Game.give_up_hunt(mut game: Game, me: Me, from_: u32, ticks: u32) {
+    game.entities.mobs[me.slot].mood.foe = .None
+    game.entities.mobs[me.slot].mood.foe_time = 0
+    game.set_target(me, .None)
+    game.fears(me, from_, ticks)
+    game.rest_from_hunting(me)
+}
+
+priv fn Game.retaliate(mut game: Game, me: Me, attacker: u32) {
+    if game.entities.mobs[me.slot].mood.feared is .Some(_) || !game.is_fair_game(attacker) || game.is_much_farther(me, attacker) { return }
+    game.is_angry_with(me, attacker)
+    game.set_target(me, .Some(attacker))
+    game.rouse_piglins(me, attacker)
+}
+
+priv fn Game.rouse_piglins(mut game: Game, me: Me, foe: u32) {
+    let is_hoglin = game.kind_of(foe) == .Some(gamedata.entity.HOGLIN)
+    for other in game.piglins_near(me) {
+        if is_hoglin && game.entities.mobs[other.slot].mood.spared { continue }
+        game.turn_against(other, foe)
+    }
+}
+
+/// Makes the piglins around angry with a player who takes what is theirs. With `if_seen`, only those who
+/// see it.
+pub fn Game.anger_piglins(mut game: Game, who: u64, if_seen: bool) {
+    let player = game.players[who].entity
+    let around = world.Vec3 { x: TRIBE_SIGHT, y: TRIBE_SIGHT, z: TRIBE_SIGHT }
+    for at in game.entities.touching(physics.inflated(game.players[who].bounds(), around)) {
+        if game.entities.list[at].kind != gamedata.entity.PIGLIN { continue }
+        let .Some(me) = game.mob_at(at) else { continue }
+        if game.entities.mobs[me.slot].life.is_dead() || !(game.entities.mobs[me.slot].mood.act is .Idle) { continue }
+        if if_seen && !(game.being(player) is .Some(being) && game.sees_being(me, being)) { continue }
+        game.is_angry_with(me, player)
+    }
+}
