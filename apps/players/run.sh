@@ -61,8 +61,8 @@ done
 play survival $port --survival --survival &
 runs="$runs survival:$!"
 if [ -n "${SERVER_JAR:-}" ]; then
-    # The parts take the ports after the first.
-    play jar $((port + parts + 1)) "--server-jar $(realpath "$SERVER_JAR")" --jar only &
+    # The parts take the ports after the first. The seed is that of official.sh, whose spawn has level ground.
+    play jar $((port + parts + 1)) "--server-jar $(realpath "$SERVER_JAR") --seed 1" --jar only &
     runs="$runs jar:$!"
 else
     echo "SERVER_JAR is not set: leaving out the scenarios that need vanilla's data"
