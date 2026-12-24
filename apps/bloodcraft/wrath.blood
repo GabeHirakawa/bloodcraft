@@ -1,0 +1,739 @@
+/// Wardens: what they hear, smell and hate, and what they do about it. How shriekers call them is in
+/// `wardens.blood`.
+namespace bloodcraft
+
+/// What a warden is up to, the most urgent first.
+@derive(Copy, Eq, Show)
+priv enum Pursuit { Emerge, Dig, Roar, Fight, Investigate, Sniff, Idle }
+
+/// Somebody who annoyed a warden.
+@derive(Copy)
+priv struct Suspicion { id: u32, uuid: std.Uuid, anger: u32, is_player: bool }
+
+/// Somebody who annoyed it and then left. It does not forget them at once.
+@derive(Copy)
+priv struct Absentee { uuid: std.Uuid, anger: u32 }
+
+/// What a warden remembers. A time that ends in `until` is the first tick, by the age of the game, in which
+/// it no longer holds.
+pub struct Wrath {
+    /// The age of the game in its last tick.
+    pub now: u64
+    pub ear: vibrations.Ear
+    /// In the order in which it turns on them.
+    suspects: Vec<Suspicion>
+    absent: Vec<Absentee>
+    pub pose: protocol.WardenPose
+    /// How angry it is, as clients know it, for the beat of its heart.
+    pub shown: u32
+    pursuit: Pursuit
+    /// Whoever it can smell.
+    scent: Option<u32>
+    /// Whom it roars at before it attacks them.
+    foe: Option<u32>
+    /// Where something made a noise.
+    noise: Option<world.BlockPos>
+    noise_until: u64
+    is_sniffing: bool
+    /// It does not dig itself in until then.
+    stays_until: u64
+    emerges_until: u64
+    sniffs_again_at: u64
+    deaf_until: u64
+    numb_until: u64
+    shot_until: u64
+    booms_again_at: u64
+    hits_again_at: u64
+    lazy_until: u64
+    /// Since when it does what takes a while.
+    emerging: Option<u64>
+    digging: Option<u64>
+    roaring: Option<u64>
+    sniffing: Option<u64>
+    charging: Option<u64>
+}
+
+/// How angry it gets at most, and from when on it growls or attacks.
+priv const MOST_ANGER: u32 = 150
+priv const AGITATED: u32 = 40
+priv const FURIOUS: u32 = 80
+priv const ANGER_FROM_NOISE: u32 = 35
+/// The first shot in a while could have been anyone's.
+priv const ANGER_FROM_SHOT: u32 = 10
+priv const ANGER_FROM_BLOW: u32 = 100
+priv const ANGER_FROM_ROAR: u32 = 20
+
+/// How long things take or last, in ticks.
+priv const EMERGES_FOR: u64 = 134
+priv const DIGS_FOR: u64 = 100
+priv const ROARS_FOR: u64 = 84
+priv const ROARS_AFTER: u64 = 25
+priv const SNIFFS_FOR: u64 = 84
+priv const CHARGES_FOR: u64 = 60
+priv const BOOMS_AFTER: u64 = 34
+priv const STAYS_FOR: u64 = 1200
+priv const MINDS_NOISE_FOR: u64 = 100
+priv const DEAF_FOR: u64 = 40
+priv const NUMB_FOR: u64 = 20
+priv const MINDS_SHOTS_FOR: u64 = 100
+priv const WARDEN_HITS_EVERY: u64 = 18
+/// Between two booms, or after a blow, and before the first one at somebody new.
+priv const BOOM_PAUSE: u64 = 40
+priv const FIRST_BOOM_PAUSE: u64 = 200
+
+priv const WARDEN_STROLL: f64 = 0.5
+priv const WARDEN_SEARCH: f64 = 0.7
+priv const WARDEN_CHASE: f64 = 1.2
+
+/// In blocks: how far it hears, and how near whoever it smells or booms at has to be, to the side and up.
+pub const WARDEN_HEARS: f64 = 16.0
+priv const SMELLS_WITHIN: f64 = 6.0
+priv const BOOMS_WITHIN: f64 = 15.0
+priv const WARDEN_UP: f64 = 20.0
+priv const MINDS_SHOOTERS_WITHIN: f64 = 30.0
+priv const WARDEN_DARKENS: f64 = 20.0
+priv const BLOW_IS_NEAR: f64 = 5.0
+
+priv const BOOM_DAMAGE: f32 = 10.0
+priv const BOOM_PUSH: f64 = 2.5
+priv const BOOM_LIFT: f64 = 0.5
+/// How far above its feet the boom leaves its chest, and how far beyond the target it shows.
+priv const CHEST_UP: f64 = 1.6
+priv const BOOM_BEYOND: u32 = 7
+
+/// How high it is while the ground holds it.
+pub const BURIED_HEIGHT: f64 = 1.0
+
+priv const STAY_MEMORY: str = "minecraft:dig_cooldown"
+priv const EMERGE_MEMORY: str = "minecraft:is_emerging"
+
+pub fn Wrath.new(now: u64) -> Wrath {
+    Wrath {
+        now, ear: vibrations.Ear.new(), suspects: [], absent: [], pose: .Stands, shown: 0, pursuit: .Idle, scent: .None, foe: .None
+        noise: .None, noise_until: 0, is_sniffing: false, stays_until: now + STAYS_FOR + 1, emerges_until: 0, sniffs_again_at: 0
+        deaf_until: 0, numb_until: 0, shot_until: 0, booms_again_at: 0, hits_again_at: 0, lazy_until: 0, emerging: .None
+        digging: .None, roaring: .None, sniffing: .None, charging: .None
+    }
+}
+
+/// Whether most of it is in the ground, where nothing reaches it.
+pub fn Wrath.is_buried(wrath: Wrath) -> bool { wrath.pose is .Emerges | .Digs }
+
+/// What it mumbles to itself.
+pub fn Wrath.voice(wrath: Wrath, target: Option<u32>) -> Option<u16> {
+    if wrath.is_buried() || wrath.pose is .Roars { return .None }
+    let anger = wrath.anger(target)
+    .Some(if anger >= FURIOUS {
+        gamedata.sound.ENTITY_WARDEN_ANGRY
+    } else if anger >= AGITATED {
+        gamedata.sound.ENTITY_WARDEN_AGITATED
+    } else {
+        gamedata.sound.ENTITY_WARDEN_AMBIENT
+    })
+}
+
+/// How angry it is: at its target, if it has one, or else at whoever annoyed it most.
+pub fn Wrath.anger(wrath: Wrath, target: Option<u32>) -> u32 {
+    let most: u32 = 0
+    for each in wrath.suspects {
+        if target is .Some(id) { if each.id == id { return each.anger } } else { most = std.num.max(most, each.anger) }
+    }
+    most
+}
+
+/// Adds to its anger at somebody, and answers how angry at them it is now.
+pub fn Wrath.resent(mut wrath: Wrath, who: Suspicion) -> u32 {
+    let now = std.num.min(who.anger, MOST_ANGER)
+    if wrath.suspects.find_index({ each => each.id == who.id }) is .Some(nth) {
+        now = std.num.min(wrath.suspects[nth].anger + who.anger, MOST_ANGER)
+        wrath.suspects[nth].anger = now
+    } else {
+        for each in wrath.absent { if each.uuid == who.uuid { now += each.anger } }
+        wrath.absent.retain { each => each.uuid != who.uuid }
+        wrath.suspects.push(Suspicion { anger: now, ..who })
+    }
+    wrath.rank_suspects()
+    now
+}
+
+/// Whoever it would attack comes first, then players, then whoever annoyed it more.
+priv fn Wrath.rank_suspects(mut wrath: Wrath) {
+    wrath.suspects.sort_by_key { each => (each.anger < FURIOUS, !each.is_player, MOST_ANGER * 2 - each.anger) }
+}
+
+priv fn Wrath.forgive(mut wrath: Wrath, id: u32) { wrath.suspects.retain { each => each.id != id } }
+
+/// Has it stay for a while longer, unless it already wants to leave.
+priv fn Wrath.stay(mut wrath: Wrath, now: u64) { if now < wrath.stays_until { wrath.stays_until = now + STAYS_FOR + 1 } }
+
+pub fn Wrath.add_fields(wrath: Wrath, mut out: nbt.Compound) {
+    let suspects: Vec<nbt.Tag> = []
+    for each in wrath.suspects { suspects.push(grudge_tag(each.uuid, each.anger)) }
+    for each in wrath.absent { suspects.push(grudge_tag(each.uuid, each.anger)) }
+    let anger = nbt.Compound.new()
+    anger.insert("suspects", .List(suspects))
+    out.insert("anger", .Compound(anger))
+    out.insert("listener", .Compound(wrath.ear.to_nbt()))
+    let memories = nbt.Compound.new()
+    for (name, until) in [(STAY_MEMORY, wrath.stays_until), (EMERGE_MEMORY, wrath.emerges_until)] {
+        if until <= wrath.now { continue }
+        let memory = nbt.Compound.new()
+        memory.insert("value", .Compound(nbt.Compound.new()))
+        memory.insert("ttl", .Long((until - wrath.now).to_i64()))
+        memories.insert(name.clone(), .Compound(memory))
+    }
+    let brain = nbt.Compound.new()
+    brain.insert("memories", .Compound(memories))
+    out.insert("Brain", .Compound(brain))
+}
+
+priv fn grudge_tag(uuid: std.Uuid, anger: u32) -> nbt.Tag {
+    let out = nbt.Compound.new()
+    out.insert("uuid", anvil.uuid_tag(uuid))
+    out.insert("anger", .Int(anger.to_i32()))
+    .Compound(out)
+}
+
+/// A warden without the memory of when it came digs itself in at once, as in vanilla.
+pub fn Wrath.from_nbt(saved: nbt.Compound, now: u64) -> Wrath {
+    let wrath = Wrath.new(now)
+    wrath.stays_until = remembered_until(saved, STAY_MEMORY, now)
+    wrath.emerges_until = remembered_until(saved, EMERGE_MEMORY, now)
+    if wrath.emerges_until > now { wrath.pursuit = .Emerge }
+    if saved.get_compound_view("listener") is .Some(ear) { wrath.ear = vibrations.Ear.from_nbt(ear) }
+    let .Some(anger) = saved.get_compound_view("anger") else { return wrath }
+    for tag in anger.get_list_view("suspects") ?? [] {
+        let .Compound(fields) = tag else { continue }
+        let .Some(uuid) = saved_uuid(fields, "uuid") else { continue }
+        let .Some(amount) = saved_number(fields, "anger", 0.0, MOST_ANGER.to_f64()) else { continue }
+        wrath.absent.push(Absentee { uuid, anger: amount.to_u32() })
+    }
+    wrath
+}
+
+priv fn remembered_until(saved: nbt.Compound, name: str, now: u64) -> u64 {
+    let .Some(brain) = saved.get_compound_view("Brain") else { return 0 }
+    let .Some(memories) = brain.get_compound_view("memories") else { return 0 }
+    let .Some(memory) = memories.get_compound_view(name) else { return 0 }
+    now + (saved_number(memory, "ttl", 0.0, 1.0e9) ?? 1.0e9).to_u64()
+}
+
+/// Whether nothing reaches this entity because it is a warden in the ground.
+pub fn Game.is_buried(game: Game, at: u64) -> bool {
+    game.entities.list[at].kind == gamedata.entity.WARDEN && game.mob_at(at) is .Some(me)
+        && game.entities.mobs[me.slot].wrath.is_buried()
+}
+
+priv fn Game.warden_sound(mut game: Game, me: Me, sound: u16, volume: f32, varies: bool = false) {
+    let off = if varies { (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2 } else { 0.0 }
+    let at = game.entities.list[me.at].body.position
+    game.play_sound(protocol.Sound { sound, source: .Hostile, at, volume, pitch: 1.0 + off })
+}
+
+/// The steps of a warden shake the ground for everyone around.
+pub fn Game.stomp(mut game: Game, at: u64) {
+    if game.mob_at(at) is .Some(me) { game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_STEP, 10.0) }
+}
+
+priv fn Game.gesture(mut game: Game, me: Me, event: protocol.EntityEvent) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, event)
+    game.send_to_watchers(id, packets)
+}
+
+priv fn Game.take_pose(mut game: Game, me: Me, pose: protocol.WardenPose) {
+    if game.entities.mobs[me.slot].wrath.pose == pose { return }
+    game.entities.mobs[me.slot].wrath.pose = pose
+    game.fit_body(me)
+    game.entities.list[me.at].changed = true
+}
+
+/// Stands up again, unless it does something else by now.
+priv fn Game.end_pose(mut game: Game, me: Me, pose: protocol.WardenPose) {
+    if game.entities.mobs[me.slot].wrath.pose == pose { game.take_pose(me, .Stands) }
+}
+
+/// Has a warden dig itself out of the ground that it stands on.
+pub fn Game.emerge(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].wrath.pursuit = .Emerge
+    game.entities.mobs[me.slot].wrath.emerges_until = game.age + EMERGES_FOR + 1
+    game.take_pose(me, .Emerges)
+    game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_AGITATED, 5.0)
+}
+
+/// Whether the warden may be angry at somebody at all.
+priv fn Game.may_hate(game: Game, me: Me, id: u32) -> bool {
+    let .Some(being) = game.being(id) else { return false }
+    let .Some(kind) = game.kind_of(id) else { return false }
+    if kind == gamedata.entity.ARMOR_STAND || kind == gamedata.entity.WARDEN { return false }
+    let name = ""
+    if game.find_player(id) is .Some(who) {
+        if game.players[who].mode is .Creative | .Spectator { return false }
+        name = game.players[who].profile.name.clone()
+    } else if game.entities.find(id) is .Some(at) {
+        if game.entities.list[at].rest.get_bool("Invulnerable") ?? false { return false }
+        name = game.member_name(at)
+    }
+    !game.teams.are_allies(game.member_name(me.at), name) && game.border.holds(being.position.block())
+}
+
+priv fn Game.anger_of(game: Game, me: Me) -> u32 {
+    let mob = game.entities.mobs[me.slot]
+    mob.wrath.anger(mob.target)
+}
+
+/// The first that it would turn on.
+priv fn Game.prime_suspect(game: Game, me: Me) -> Option<u32> {
+    for each in game.entities.mobs[me.slot].wrath.suspects { if game.may_hate(me, each.id) { return .Some(each.id) } }
+    .None
+}
+
+/// Whom it is angry enough at to attack them.
+priv fn Game.hated_by(game: Game, me: Me) -> Option<u32> {
+    if game.anger_of(me) < FURIOUS { return .None }
+    game.prime_suspect(me)
+}
+
+/// Somebody annoys the warden. If it `answers`, it growls.
+priv fn Game.annoy(mut game: Game, me: Me, id: u32, amount: u32, answers: bool) {
+    if game.entities.mobs[me.slot].is_still || !game.may_hate(me, id) { return }
+    let .Some(uuid) = game.uuid_of(.Some(id)) else { return }
+    let is_player = game.find_player(id) is .Some(_)
+    game.entities.mobs[me.slot].wrath.stay(game.age)
+    let anger = game.entities.mobs[me.slot].wrath.resent(Suspicion { id, uuid, anger: amount, is_player })
+    // It leaves others alone for a player.
+    let fights_player = game.entities.mobs[me.slot].target is .Some(target) && game.find_player(target) is .Some(_)
+    if is_player && !fights_player && anger >= FURIOUS { game.entities.mobs[me.slot].target = .None }
+    if !answers || game.entities.mobs[me.slot].wrath.pose is .Roars { return }
+    let is_calm = game.anger_of(me) < AGITATED
+    let sound = if is_calm { gamedata.sound.ENTITY_WARDEN_LISTENING } else { gamedata.sound.ENTITY_WARDEN_LISTENING_ANGRY }
+    game.warden_sound(me, sound, 10.0, true)
+}
+
+/// Has it look into a place where something happened, unless it has a fight on its mind.
+priv fn Game.disturb(mut game: Game, me: Me, pos: world.BlockPos) {
+    let is_busy = game.entities.mobs[me.slot].target is .Some(_) || game.hated_by(me) is .Some(_)
+    if is_busy || !game.border.holds(pos) { return }
+    let now = game.age
+    game.entities.mobs[me.slot].wrath.stay(now)
+    game.entities.mobs[me.slot].wrath.sniffs_again_at = now + 101
+    game.entities.mobs[me.slot].wrath.noise = .Some(pos)
+    game.entities.mobs[me.slot].wrath.noise_until = now + MINDS_NOISE_FOR + 1
+    game.stop_way(me)
+}
+
+/// Whether an event would get the attention of the warden with this id. `by` is who caused it.
+pub fn Game.is_heard_by_warden(game: Game, id: u32, by: Option<u32>) -> bool {
+    let .Some(at) = game.entities.find(id) else { return false }
+    let .Some(me) = game.mob_at(at) else { return false }
+    let mob = game.entities.mobs[me.slot]
+    if mob.is_still || mob.life.is_dead() || mob.wrath.is_buried() || game.age < mob.wrath.deaf_until { return false }
+    !(by is .Some(who) && game.is_living(who) && !game.may_hate(me, who))
+}
+
+/// A tick of listening, which even one that stands still does.
+pub fn Game.listen(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].wrath.now = game.age
+    let entity = game.entities.list[me.at]
+    let id = entity.id
+    let position = entity.body.position
+    let height = entity.eye_height()
+    let place = world.Vec3 { y: position.y + height, ..position }
+    let is_bound = entity.vehicle is .Some(_)
+    game.chunks.systems.sculk.follow_ear(id, place)
+    if game.entities.mobs[me.slot].persistent || is_bound { game.entities.mobs[me.slot].wrath.stay(game.age) }
+    let news = game.entities.mobs[me.slot].wrath.ear.tick(game.chunks.systems.sculk.now, place)
+    if news.shows is .Some(flight) && game.nearest_player(flight.pos, 32.0) is .Some(_) {
+        game.show_particles(protocol.ParticleCloud {
+            particle: protocol.Particle {
+                kind: gamedata.particle.VIBRATION
+                options: .VibrationTo { entity: id, height: height.to_f32(), ticks: flight.ticks.to_i32() }
+            }
+            at: flight.pos, spread: physics.ZERO, speed: 0.0, count: 1, force: false
+        })
+        game.entities.mobs[me.slot].wrath.ear.seen()
+    }
+    if news.arrives is .Some(vibration) { game.hear_out(me, vibration) }
+}
+
+/// What it heard arrives, and tells it whom to be angry at.
+priv fn Game.hear_out(mut game: Game, me: Me, vibration: vibrations.Vibration) {
+    let now = game.age
+    game.entities.mobs[me.slot].wrath.deaf_until = now + DEAF_FOR + 1
+    game.gesture(me, .TendrilsClick)
+    game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_TENDRIL_CLICKS, 5.0, true)
+    let pos = vibration.pos.block()
+    let source = game.with_uuid(vibration.source)
+    let shooter = game.with_uuid(vibration.owner)
+    if shooter is .Some(id) {
+        if game.gap(me, id) is .Some(gap) && gap < MINDS_SHOOTERS_WITHIN * MINDS_SHOOTERS_WITHIN {
+            if now < game.entities.mobs[me.slot].wrath.shot_until {
+                if game.may_hate(me, id) && game.being(id) is .Some(being) { pos = being.position.block() }
+                game.annoy(me, id, ANGER_FROM_NOISE, true)
+            } else {
+                game.annoy(me, id, ANGER_FROM_SHOT, true)
+            }
+        }
+        game.entities.mobs[me.slot].wrath.shot_until = now + MINDS_SHOTS_FOR + 1
+    } else if source is .Some(id) {
+        game.annoy(me, id, ANGER_FROM_NOISE, true)
+    }
+    if game.anger_of(me) >= FURIOUS { return }
+    let prime = game.prime_suspect(me)
+    if shooter is .Some(_) || prime is .None || prime == source { game.disturb(me, pos) }
+}
+
+/// Somebody bumps into the warden.
+pub fn Game.brush_past(mut game: Game, me: Me, id: u32) {
+    if game.entities.mobs[me.slot].is_still || game.age < game.entities.mobs[me.slot].wrath.numb_until { return }
+    game.entities.mobs[me.slot].wrath.numb_until = game.age + NUMB_FOR + 1
+    game.annoy(me, id, ANGER_FROM_NOISE, true)
+    if game.being(id) is .Some(being) { game.disturb(me, being.position.block()) }
+}
+
+/// Somebody hits the warden, whether that hurts it or not.
+pub fn Game.enrage(mut game: Game, me: Me, damage: Damage) {
+    if game.entities.mobs[me.slot].is_still || game.entities.mobs[me.slot].wrath.is_buried() { return }
+    let .Some(id) = damage.cause else { return }
+    game.annoy(me, id, ANGER_FROM_BLOW, false)
+    if game.entities.mobs[me.slot].target is .Some(_) || !game.is_living(id) { return }
+    let is_direct = damage.direct is .None || damage.direct == damage.cause
+    let is_near = game.gap(me, id) is .Some(gap) && gap < BLOW_IS_NEAR * BLOW_IS_NEAR
+    if is_direct || is_near { game.go_after(me, id) }
+}
+
+/// Goes after somebody. It takes its time with the first boom.
+priv fn Game.go_after(mut game: Game, me: Me, id: u32) {
+    game.entities.mobs[me.slot].wrath.foe = .None
+    game.entities.mobs[me.slot].target = .Some(id)
+    game.entities.mobs[me.slot].wrath.booms_again_at = game.age + FIRST_BOOM_PAUSE + 1
+}
+
+/// What comes with every blow of a warden.
+pub fn Game.follow_through(mut game: Game, me: Me) {
+    game.gesture(me, .SwingsArms)
+    game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_ATTACK_IMPACT, 10.0, true)
+    game.entities.mobs[me.slot].wrath.booms_again_at = game.age + BOOM_PAUSE + 1
+}
+
+/// The nearest player that it can smell, or else the nearest other being.
+priv fn Game.scent_near(game: Game, me: Me) -> Option<u32> {
+    let sight = game.traits(me).sight
+    let space = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: sight, y: sight, z: sight })
+    let own = game.entities.list[me.at].id
+    let found: Option<u32> = .None
+    let best = (true, std.f64.INFINITY)
+    for id in game.entities_touching(space) {
+        if id == own || !game.may_hate(me, id) { continue }
+        let rank = (game.find_player(id) is .None, game.gap(me, id) ?? continue)
+        if rank < best {
+            best = rank
+            found = .Some(id)
+        }
+    }
+    found
+}
+
+/// Whether somebody is within so many blocks to the side and up.
+priv fn Game.is_within(game: Game, me: Me, id: u32, side: f64, up: f64) -> bool {
+    let .Some(being) = game.being(id) else { return false }
+    let way = physics.subtract(being.position, game.entities.list[me.at].body.position)
+    way.x * way.x + way.z * way.z < side * side && way.y.abs() < up
+}
+
+/// A tick of a warden's life, up to where it wants to go and look.
+pub fn Game.live_as_warden(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    let now = game.age
+    if (depth.water > game.entities.list[me.at].wading_depth() || depth.lava > 0.0) && game.entities.random.unit_f32() < 0.8 {
+        game.entities.mobs[me.slot].legs.wants_jump = true
+    }
+    if now >= game.entities.mobs[me.slot].wrath.noise_until { game.entities.mobs[me.slot].wrath.noise = .None }
+    if (ticks + id) % 20 == 0 {
+        let scent = game.scent_near(me)
+        game.entities.mobs[me.slot].wrath.scent = scent
+    }
+    match game.entities.mobs[me.slot].wrath.pursuit {
+        .Emerge => game.start_emerging(me),
+        .Dig => game.start_digging(me, depth),
+        .Roar => game.start_roaring(me),
+        .Fight => game.fight_as_warden(me),
+        .Investigate => {
+            game.pick_foe(me)
+            game.search_noise(me)
+        }
+        .Sniff => {
+            game.pick_foe(me)
+            game.start_sniffing(me)
+        }
+        .Idle => {
+            game.pick_foe(me)
+            game.idle_as_warden(me)
+        }
+    }
+    if game.entities.list[me.at].gone { return }
+    game.face_what_matters(me)
+    game.go_on_emerging(me)
+    game.go_on_digging(me)
+    game.go_on_roaring(me)
+    game.go_on_sniffing(me)
+    game.go_on_charging(me)
+    game.follow_way(me)
+    if (ticks + id) % 120 == 0 { game.darken_around(game.entities.list[me.at].body.position, WARDEN_DARKENS) }
+    if ticks % 20 == 0 { game.calm_a_little(me) }
+    game.choose_pursuit(me)
+}
+
+/// Lets its anger fade a little, and tells clients how much is left.
+priv fn Game.calm_a_little(mut game: Game, me: Me) {
+    let back: Vec<Suspicion> = []
+    let absent: Vec<Absentee> = []
+    for each in game.entities.mobs[me.slot].wrath.absent {
+        if game.with_uuid(.Some(each.uuid)) is .Some(id) && game.is_here(id) {
+            back.push(Suspicion { id, uuid: each.uuid, anger: each.anger, is_player: game.find_player(id) is .Some(_) })
+        } else if each.anger > 1 {
+            absent.push(Absentee { anger: each.anger - 1, ..each })
+        }
+    }
+    let left: Vec<Suspicion> = []
+    for each in game.entities.mobs[me.slot].wrath.suspects { back.push(each) }
+    for each in back {
+        if each.anger <= 1 { continue }
+        if game.may_hate(me, each.id) {
+            left.push(Suspicion { anger: each.anger - 1, ..each })
+        } else if !game.is_here(each.id) {
+            absent.push(Absentee { uuid: each.uuid, anger: each.anger - 1 })
+        }
+    }
+    game.entities.mobs[me.slot].wrath.absent = absent
+    game.entities.mobs[me.slot].wrath.suspects = left
+    game.entities.mobs[me.slot].wrath.rank_suspects()
+    let anger = game.anger_of(me)
+    if anger == game.entities.mobs[me.slot].wrath.shown { return }
+    game.entities.mobs[me.slot].wrath.shown = anger
+    game.entities.list[me.at].changed = true
+}
+
+/// Whether somebody is in this dimension, dead or alive.
+priv fn Game.is_here(game: Game, id: u32) -> bool {
+    if game.find_player(id) is .Some(who) { return game.players[who].is_here && !game.players[who].leaving }
+    game.entities.find(id) is .Some(_)
+}
+
+/// Turns to the most urgent thing. What it was up to before is forgotten.
+priv fn Game.choose_pursuit(mut game: Game, me: Me) {
+    let now = game.age
+    let mob = game.entities.mobs[me.slot]
+    let next: Pursuit = if now < mob.wrath.emerges_until {
+        .Emerge
+    } else if mob.wrath.foe is .None && now >= mob.wrath.stays_until {
+        .Dig
+    } else if mob.wrath.foe is .Some(_) {
+        .Roar
+    } else if mob.target is .Some(_) {
+        .Fight
+    } else if mob.wrath.noise is .Some(_) {
+        .Investigate
+    } else if mob.wrath.is_sniffing {
+        .Sniff
+    } else {
+        .Idle
+    }
+    let before = mob.wrath.pursuit
+    if next == before { return }
+    game.entities.mobs[me.slot].wrath.pursuit = next
+    match before {
+        .Emerge => game.entities.mobs[me.slot].wrath.emerges_until = 0,
+        .Roar => game.entities.mobs[me.slot].wrath.foe = .None,
+        .Fight => game.entities.mobs[me.slot].target = .None,
+        .Investigate => game.entities.mobs[me.slot].wrath.noise = .None,
+        .Sniff => game.entities.mobs[me.slot].wrath.is_sniffing = false,
+        .Dig | .Idle => (),
+    }
+}
+
+/// Decides to roar at whom it hates.
+priv fn Game.pick_foe(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].wrath.foe is .Some(_) || game.entities.mobs[me.slot].target is .Some(_) { return }
+    if game.hated_by(me) is .Some(id) { game.entities.mobs[me.slot].wrath.foe = .Some(id) }
+}
+
+/// Looks at whoever or whatever it cares about most.
+priv fn Game.face_what_matters(mut game: Game, me: Me) {
+    let Mob { target, wrath, .. } = game.entities.mobs[me.slot]
+    let place: Option<world.Vec3> = if target is .Some(id) {
+        match game.being(id) { .Some(being) => .Some(being.eyes), .None => .None }
+    } else if wrath.foe is .Some(id) && game.being(id) is .Some(being) {
+        .Some(vibrations.middle(being.position.block()))
+    } else if wrath.noise is .Some(pos) {
+        .Some(vibrations.middle(pos))
+    } else {
+        .None
+    }
+    if place is .Some(at) { game.entities.mobs[me.slot].legs.look_at(at) }
+}
+
+priv fn Game.start_emerging(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].wrath.emerging is .Some(_) || game.is_going(me) { return }
+    game.entities.mobs[me.slot].wrath.emerging = .Some(game.age)
+    game.take_pose(me, .Emerges)
+    game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_EMERGE, 5.0)
+}
+
+priv fn Game.go_on_emerging(mut game: Game, me: Me) {
+    if !(game.entities.mobs[me.slot].wrath.emerging is .Some(since) && game.age > since + EMERGES_FOR) { return }
+    game.entities.mobs[me.slot].wrath.emerging = .None
+    game.end_pose(me, .Emerges)
+}
+
+/// Digs itself into the ground, once it has nothing left to do here.
+priv fn Game.start_digging(mut game: Game, me: Me, depth: physics.Depth) {
+    if game.entities.list[me.at].vehicle is .Some(_) { game.dismount(game.entities.list[me.at].id) }
+    let is_busy = game.entities.mobs[me.slot].target is .Some(_) || game.is_going(me)
+    if is_busy || game.entities.mobs[me.slot].wrath.digging is .Some(_) { return }
+    if game.entities.list[me.at].body.on_ground {
+        game.entities.mobs[me.slot].wrath.digging = .Some(game.age)
+        game.take_pose(me, .Digs)
+        game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_DIG, 5.0)
+    } else if depth.water > 0.0 || depth.lava > 0.0 {
+        game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_AGITATED, 5.0)
+        game.entities.list[me.at].gone = true
+    }
+}
+
+priv fn Game.go_on_digging(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].wrath.digging is .Some(since) && game.age > since + DIGS_FOR { game.entities.list[me.at].gone = true }
+}
+
+priv fn Game.start_roaring(mut game: Game, me: Me) {
+    let .Some(foe) = game.entities.mobs[me.slot].wrath.foe else { return }
+    if game.entities.mobs[me.slot].wrath.roaring is .Some(_) || game.entities.mobs[me.slot].target is .Some(_) { return }
+    game.entities.mobs[me.slot].wrath.roaring = .Some(game.age)
+    game.stop_way(me)
+    game.take_pose(me, .Roars)
+    game.annoy(me, foe, ANGER_FROM_ROAR, false)
+}
+
+priv fn Game.go_on_roaring(mut game: Game, me: Me) {
+    let .Some(since) = game.entities.mobs[me.slot].wrath.roaring else { return }
+    if game.age == since + ROARS_AFTER + 1 { game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_ROAR, 3.0) }
+    if game.age <= since + ROARS_FOR { return }
+    game.entities.mobs[me.slot].wrath.roaring = .None
+    game.end_pose(me, .Roars)
+    if game.entities.mobs[me.slot].wrath.foe is .Some(foe) { game.go_after(me, foe) }
+}
+
+/// Goes to where it heard something, roughly.
+priv fn Game.search_noise(mut game: Game, me: Me) {
+    let .Some(pos) = game.entities.mobs[me.slot].wrath.noise else { return }
+    if game.entities.mobs[me.slot].target is .Some(_) || game.is_going(me) { return }
+    let feet = game.entities.list[me.at].body.position.block()
+    if gap_squared(feet, pos) < 4 { return }
+    let near = world.BlockPos {
+        x: pos.x + game.entities.random.below(3).to_i32() - 1, y: pos.y, z: pos.z + game.entities.random.below(3).to_i32() - 1
+    }
+    game.set_way(me, near, WARDEN_SEARCH, 2)
+}
+
+priv fn Game.start_sniffing(mut game: Game, me: Me) {
+    let is_busy = game.entities.mobs[me.slot].target is .Some(_) || game.is_going(me)
+    if is_busy || game.entities.mobs[me.slot].wrath.sniffing is .Some(_) { return }
+    game.entities.mobs[me.slot].wrath.sniffing = .Some(game.age)
+    game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_SNIFF, 5.0)
+}
+
+priv fn Game.go_on_sniffing(mut game: Game, me: Me) {
+    if !(game.entities.mobs[me.slot].wrath.sniffing is .Some(since) && game.age > since + SNIFFS_FOR) { return }
+    game.entities.mobs[me.slot].wrath.sniffing = .None
+    game.entities.mobs[me.slot].wrath.is_sniffing = false
+    game.end_pose(me, .Sniffs)
+    let .Some(id) = game.entities.mobs[me.slot].wrath.scent else { return }
+    if !game.may_hate(me, id) { return }
+    if game.is_within(me, id, SMELLS_WITHIN, WARDEN_UP) { game.annoy(me, id, ANGER_FROM_NOISE, true) }
+    let knows_place = game.entities.mobs[me.slot].wrath.noise is .Some(_)
+    if !knows_place && game.being(id) is .Some(being) { game.disturb(me, being.position.block()) }
+}
+
+/// Starts to sniff when somebody is around, or else strolls or does nothing for a while.
+priv fn Game.idle_as_warden(mut game: Game, me: Me) {
+    let now = game.age
+    let wrath = game.entities.mobs[me.slot].wrath
+    if wrath.scent is .Some(_) && wrath.noise is .None && now >= wrath.sniffs_again_at {
+        game.entities.mobs[me.slot].wrath.is_sniffing = true
+        game.entities.mobs[me.slot].wrath.sniffs_again_at = now + 101 + game.entities.random.below(101)
+        game.stop_way(me)
+        game.take_pose(me, .Sniffs)
+    }
+    if game.entities.mobs[me.slot].wrath.is_sniffing || now < game.entities.mobs[me.slot].wrath.lazy_until { return }
+    if game.is_going(me) || game.entities.random.below(3) == 0 {
+        game.entities.mobs[me.slot].wrath.lazy_until = now + 31 + game.entities.random.below(31)
+    } else if game.random_place(me, 10, 7) is .Some(pos) {
+        game.set_way(me, pos, WARDEN_STROLL, 0)
+    }
+}
+
+/// Runs after its target, hits it when near and booms at it when not.
+priv fn Game.fight_as_warden(mut game: Game, me: Me) {
+    let now = game.age
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    game.entities.mobs[me.slot].wrath.stay(now)
+    let is_target = game.may_hate(me, target)
+    let being = game.being(target)
+    if !is_target || being is .None || game.anger_of(me) < FURIOUS {
+        if !is_target { game.entities.mobs[me.slot].wrath.forgive(target) }
+        game.entities.mobs[me.slot].target = .None
+        return
+    }
+    let .Some(victim) = being else { return }
+    let is_in_reach = game.can_strike(me, victim) && game.sees_being(me, victim)
+    if is_in_reach {
+        if game.is_going(me) { game.stop_way(me) }
+    } else {
+        game.set_way(me, victim.position.block(), WARDEN_CHASE, 0, .Some(target))
+    }
+    let wrath = game.entities.mobs[me.slot].wrath
+    let may_boom = wrath.charging is .None && now >= wrath.booms_again_at && game.is_within(me, target, BOOMS_WITHIN, WARDEN_UP)
+    if may_boom {
+        game.entities.mobs[me.slot].wrath.charging = .Some(now)
+        game.entities.mobs[me.slot].wrath.hits_again_at = now + CHARGES_FOR + 1
+        game.gesture(me, .ChargesBoom)
+        game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_SONIC_CHARGE, 3.0)
+    }
+    if is_in_reach && now >= game.entities.mobs[me.slot].wrath.hits_again_at {
+        game.strike(me, target)
+        game.entities.mobs[me.slot].wrath.hits_again_at = now + WARDEN_HITS_EVERY + 1
+    }
+}
+
+priv fn Game.go_on_charging(mut game: Game, me: Me) {
+    let .Some(since) = game.entities.mobs[me.slot].wrath.charging else { return }
+    if game.age > since + CHARGES_FOR {
+        game.entities.mobs[me.slot].wrath.charging = .None
+        game.entities.mobs[me.slot].wrath.booms_again_at = game.age + BOOM_PAUSE + 1
+        return
+    }
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    if game.being(target) is .Some(victim) { game.entities.mobs[me.slot].legs.look_at(victim.position) }
+    if game.age == since + BOOMS_AFTER + 1 { game.boom(me, target) }
+}
+
+/// Shouts at somebody, through walls and armor.
+priv fn Game.boom(mut game: Game, me: Me, target: u32) {
+    if !game.may_hate(me, target) || !game.is_within(me, target, BOOMS_WITHIN, WARDEN_UP) { return }
+    let .Some(victim) = game.being(target) else { return }
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let chest = world.Vec3 { y: body.position.y + CHEST_UP, ..body.position }
+    let way = physics.subtract(victim.eyes, chest)
+    let toward = physics.normalize(way)
+    for step in 1..physics.length_squared(way).sqrt().floor().to_u32() + BOOM_BEYOND {
+        game.show_particles(protocol.ParticleCloud {
+            particle: protocol.Particle { kind: gamedata.particle.SONIC_BOOM, options: .Plain }
+            at: physics.add(chest, physics.scale(toward, step.to_f64())), spread: physics.ZERO, speed: 0.0, count: 1, force: false
+        })
+    }
+    game.warden_sound(me, gamedata.sound.ENTITY_WARDEN_SONIC_BOOM, 3.0)
+    let hit = Damage { kind: gamedata.damage.SONIC_BOOM, amount: BOOM_DAMAGE, cause: .Some(id), from_: .Some(body.position) }
+    if !game.hurt(target, hit) { return }
+    game.fling(target, world.Vec3 { x: toward.x * BOOM_PUSH, y: toward.y * BOOM_LIFT, z: toward.z * BOOM_PUSH })
+}

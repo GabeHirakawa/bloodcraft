@@ -1,9 +1,7 @@
 /// `/locate`: searches for the nearest structure, biome or point of interest. The first two can take seconds, so a
-/// worker does them, and the command waits and then runs again.
+/// worker does them, and the command waits for it.
 namespace bloodcraft
 
-/// Commands that may wait for a search at once.
-priv const MOST_SEARCHING: u64 = 16
 /// Vanilla's limits for the command.
 priv const STRUCTURE_STEPS: i32 = 100
 priv const BIOME_RADIUS: i32 = 6400
@@ -17,38 +15,22 @@ pub struct StructureNames {
     tags: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
 }
 
-@derive(Eq)
 pub enum Wanted {
     /// The nearest of these. `steps` says how far to look; each is as long as structures of a kind are apart.
     Structures { names: Vec<str>, steps: i32 }
     Biomes { biomes: Vec<world.Biome> }
 }
 
-/// Who wants to know, so that the answer finds them.
-@derive(Copy, Eq, Show)
-pub enum Seeker {
-    /// A command: which run of one, and the entity that `@s` was in this part of it, and
-    /// where that looked.
-    Command { run: u64, asker: Option<u32>, dimension: world.Dimension }
-}
-
-/// A search for a worker.
-pub struct Search { pub seeker: Seeker, pub wanted: Wanted, pub origin: world.BlockPos }
+/// A search for a worker, for the paused command with this ticket.
+pub struct Search { pub ticket: u64, pub wanted: Wanted, pub origin: world.BlockPos }
 
 pub struct FoundPlace { pub name: str, pub position: world.BlockPos }
 
 pub struct SearchAnswer { pub search: Search, pub found: Option<FoundPlace> }
 
-/// A command that runs again once `left` searches are done. The console or a client
-/// of RCON typed it if `typist` is `None`.
-priv struct Searching { run: u64, line: str, typist: Option<ConnectionId>, hearer: Hearer, left: u64, answers: Vec<SearchAnswer> }
-
 pub struct Searches {
-    waiting: Vec<Searching> = []
-    /// What the command that runs now asked for when it ran before.
-    answers: Vec<SearchAnswer> = []
-    /// Whether that is so.
-    runs_again: bool = false
+    /// What the command asked for that goes on now.
+    answer: Option<SearchAnswer> = .None
 }
 
 /// Reads the names from Mojang's files.
@@ -138,16 +120,16 @@ pub fn Game.command_locate(mut game: Game, source: Source, stage: command.Stage)
         }
         _ => (entries_named(stage, "poi", gamedata.registry.POINT_OF_INTEREST_TYPE).0, .None),
     }
-    let (from_, found) = if wanted is .Some(search) { game.searched(source, move search, origin)? } else {
+    let found = if wanted is .Some(search) { game.searched(move search, origin)? } else {
         let (_, kinds) = entries_named(stage, "poi", gamedata.registry.POINT_OF_INTEREST_TYPE)
-        (origin, game.nearest_point(kinds, origin))
+        game.nearest_point(kinds, origin)
     }
     let .Some(place) = found else {
         fail Refusal.new("commands.locate.$kind.not_found", [protocol.Text.literal(shown)])
     }
     let to = place.position
     let is_exact = kind == "biome"
-    let distance = way(from_, to, is_exact)
+    let distance = way(origin, to, is_exact)
     game.result = distance
     let height = if is_exact { "${to.y}" } else { "~" }
     let name = if shown.starts_with("#") { "$shown (${place.name})" } else { shown }
@@ -203,67 +185,21 @@ priv fn unknown_structure(key: str, name: str, end: u64) -> Refusal {
     Refusal { at: .Some(end), ..Refusal.new(key, words) }
 }
 
-/// What a worker found, and from where. Fails for now if it has to search first.
-priv fn Game.searched(mut game: Game, source: Source, move wanted: Wanted, origin: world.BlockPos)
-    -> (world.BlockPos, Option<FoundPlace>) fails { Refusal }
-{
-    // Neither a function nor a block can wait for a worker, and searching right here could stop the game for seconds.
-    if source.frame is .Some(_) || source.silent || source.hearer is .Block {
-        fail Refusal { reason: protocol.Text.literal("Bloodcraft does not search for structures and biomes for functions and command blocks") }
-    }
-    let asker: Option<u32> = if source.who is .Some(target) { .Some(game.entity_id(target)) } else { .None }
-    if game.searches.runs_again {
-        // Selectors may find others now than before, so an answer is known by who asked for what. They may
-        // have moved, so what counts is where they were: of several places, the nearest to this one.
-        let best: Option<(f64, u64)> = .None
-        for i in 0..game.searches.answers.len() {
-            let search = game.searches.answers[i].search
-            let is_theirs = search.seeker is .Command { asker: before, dimension, .. } && before == asker && dimension == game.here
-            if !is_theirs || search.wanted != wanted { continue }
-            let away = squared(search.origin, origin)
-            if best is .Some((least, _)) && least <= away { continue }
-            best = .Some((away, i))
-        }
-        let .Some((_, i)) = best else {
-            fail Refusal { reason: protocol.Text.literal("This was not searched for yet. Try again.") }
-        }
-        let answer = game.searches.answers[i]
-        return (answer.search.origin, answer.found.clone())
-    }
-    let run = game.lookups.run()
-    let at = game.searches.waiting.find_index({ each => each.run == run }) ?? game.searches.waiting.len()
-    if at == game.searches.waiting.len() {
-        if at >= MOST_SEARCHING {
-            fail Refusal { reason: protocol.Text.literal("Too many searches are going on. Try again later.") }
-        }
-        let typist: Option<ConnectionId> = if source.typist is .Some(i) { .Some(game.players[i].connection) } else { .None }
-        game.searches.waiting.push(Searching { run, line: game.lookups.line.clone(), typist, hearer: source.hearer, left: 0, answers: [] })
-    } else if game.searches.waiting[at].left >= MOST_SEARCHING {
-        fail Refusal { reason: protocol.Text.literal("Too many searches are going on. Try again later.") }
-    }
-    game.searches.waiting[at].left += 1
-    let search = Search { seeker: .Command { run, asker, dimension: game.here }, wanted, origin }
+/// What a worker found. Fails for now if it has to search first.
+priv fn Game.searched(mut game: Game, move wanted: Wanted, origin: world.BlockPos) -> Option<FoundPlace> fails { Refusal } {
+    if game.searches.answer.take() is .Some(answer) { return answer.found }
+    let ticket = game.pause()?
+    let search = Search { ticket, wanted, origin }
     game.work.push(ChunkOrder { dimension: game.here, job: .Search { search } })
-    fail Refusal { reason: protocol.Text.literal(""), is_waiting: true }
+    fail Refusal.waiting()
 }
 
-/// Gives an answer to whoever asked.
+/// Gives an answer to the command that asked.
 pub fn Game.finish_search(mut game: Game, move answer: SearchAnswer) {
-    match answer.search.seeker { .Command { run, .. } => game.finish_command_search(run, answer) }
-}
-
-/// Runs a command again once it has all its answers.
-priv fn Game.finish_command_search(mut game: Game, run: u64, move answer: SearchAnswer) {
-    let .Some(at) = game.searches.waiting.find_index({ each => each.run == run }) else { return }
-    game.searches.waiting[at].left -= 1
-    game.searches.waiting[at].answers.push(move answer)
-    if game.searches.waiting[at].left > 0 { return }
-    let .Ok(Searching { line, typist, hearer, answers, .. }) = (try game.searches.waiting.remove(at)) else { return }
-    game.searches.answers = move answers
-    game.searches.runs_again = true
-    game.run_again(typist, hearer, line)
-    game.searches.runs_again = false
-    game.searches.answers = []
+    let ticket = answer.search.ticket
+    game.searches.answer = .Some(answer)
+    game.resume(ticket)
+    game.searches.answer = .None
 }
 
 /// The nearest point of interest of these types in the chunks that are loaded.

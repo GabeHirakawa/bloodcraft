@@ -516,6 +516,8 @@ are. `Me` holds both places for the length of a tick.
 - `company.blood` has what villagers do with others (`Mob.company`): they gossip, share food, have children, call
   golems, hide when a bell rings, and show players what they would sell or give. `farming.blood` has the work of
   farmers, and what villagers eat. `pouches.blood` has the slots that villagers and piglins carry goods in.
+- `cures.blood` turns villagers that a zombie kills into zombies (`Game.turn_undead`), and heals them again
+  (`Mob.cure`). `golems.blood` says who hunts villagers and golems (`Game.find_quarry`).
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -596,9 +598,12 @@ shriekers. `state` is the block that it happened to, since nobody hears wool.
 - `footfalls.blood` compares where entities are with where they were a tick ago, so steps, splashes and
   landings of new kinds of entities need no calls.
 - `pkg/vibrations` has the `Ear` of a listener: `hear` offers it a vibration, and `tick` says when one
-  arrives. It knows no blocks, so a warden or an allay can have one too.
-- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` answers whether a
-  warden comes, and `Game.darken_around` brings the darkness.
+  arrives. It knows no blocks. The ears of entities are listed in `sculk.blood` as `MovingEar`s, which
+  `follow_ear` keeps where the entity is; wardens use one, and an allay can.
+- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` looks for a
+  place, answers whether a warden comes, and `Game.darken_around` brings the darkness.
+- `wrath.blood` is the mind of a warden: whom it suspects and how much, what it smells, and when it roars,
+  strikes, booms and digs itself away.
 - `catalysts.blood` gives the experience of the dead to the nearest catalyst, and `pkg/blocks/spread.blood`
   moves it over sculk as charges. `Game.kill_mob` and `Game.kill_player` ask `Game.catalyst_near` first.
 - Generated sculk has no block entity until it is saved, so `ChunkStore.start_blocks` looks for the blocks.
@@ -677,8 +682,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Statistics | `statistics.blood`, `pkg/stats` | Count what a player does with `Game.award_custom`, `Game.award_item` or `Game.award`, right where it succeeds. That also moves the objectives that watch it. Counts from before the file was read are added to it |
 | Data by path | `command_data.blood`, `tag_text.blood`, `pkg/nbt/path.blood`, `pkg/command/path.blood` | `/data`, `execute if data`, `execute store` and `function ... with` read and change saves of blocks and entities through `Game.data_in` and `Game.change_data`; `game.storage` holds what belongs to commands alone. Of the fields that this server has no use for, such as `Silent`, it only keeps the value |
 | Loot tables | `loot_tables.blood`, `command_loot.blood`, `command_predicates.blood`, `pkg/drops`, `pkg/loot` | Roll with `Game.rolled`: it asks the data packs first and then the generated tables of `pkg/loot`. `/loot`, `/item modify`, `/compute` and `execute if predicate` take names from packs and values spelled out |
-| Searches | `searches.blood` | `/locate`. A worker searches for structures and biomes, and the command runs again with the answer; functions cannot wait, so they cannot search. Others who need a place add a `Seeker` |
-| Profiles | `profiles.blood`, `lookup.blood` | `/fetchprofile`, and names and ids of players who are not here. A task asks Mojang; the command waits as for a search |
+| Searches | `searches.blood`, `pausing.blood` | `/locate`. A worker searches for structures and biomes. Meanwhile the line, the functions and the command block that it is part of stop: a command that needs a worker calls `Game.pause`, fails with `Refusal.waiting()` and runs again after `Game.resume`, with everything around it as it was. Only functions that a condition runs cannot wait |
+| Profiles | `profiles.blood`, `lookup.blood` | `/fetchprofile`, and names and ids of players who are not here. A task asks Mojang; the command waits, and then its whole line runs again |
 | Stopwatches | `stopwatches.blood` | `/stopwatch` and `execute if stopwatch`. They run in real time by `game.clock_ms`, and stand still while the server is off |
 | Locator bar | `waypoints.blood`, `pkg/protocol/waypoints.blood` | `Game.show_waypoints` compares what each client was told (`Player.marks`) with where everybody is, so nothing has to report moves. `Vitals.icon` and `Mob.icon` hold the looks that `/waypoint` sets |
 | Relations | `relations.blood` | `Game.related` answers who hurt, hunts, owns, rides, shot or lit whom, for `/execute on`. Leads belong here once they exist |
@@ -708,14 +713,15 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Armor stands | `stands.blood` | `What.Stand` in the entities; `Game.set_up_stand` in `building.blood`, `Game.use_on_entity`, `Game.hurt` and `Game.dress` for dispensers |
 | Explosions, TNT, falling blocks | `explosions.blood`, `loose_blocks.blood` | `What.Tnt` and `What.Falling` in the entities, and effects of `pkg/blocks` |
 | Arrows, bows, thrown items, tridents | `projectiles.blood`, `arrows.blood`, `bows.blood`, `thrown.blood`, `tridents.blood` | `What.Arrow` and `What.Thrown` in the entities; `Game.use_item` and `Game.release_item` in `using.blood` |
+| Brushes, horns, spyglasses, compasses, debug sticks | `brushes.blood`, `horns.blood`, `compasses.blood`, `debug_sticks.blood` | `Game.use_item` in `using.blood` and what goes on while an item is in use, clicks on blocks in `building.blood` and `mining.blood`, and suspicious blocks in `container_saves.blood` |
 | Lightning | `lightning.blood` | `What.Bolt` in the entities; `Game.tick_thunder` in step 2 after the blocks |
 | Status effects, potions | `effects.blood`, `splashes.blood`, `command_effect.blood` | `Vitals.effects` and `Mob.effects`, `What.Cloud` in the entities; `Game.show_attributes` before the packets go out |
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates and numbers count so far, and vanilla's own data stays built in |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
 | Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
-| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
+| Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `spears.blood`, `boots.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
   on `Game` in its own file. Rules worth testing alone, such as redstone power or path finding, go in

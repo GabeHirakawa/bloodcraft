@@ -40,6 +40,33 @@ pub struct CommandBlock {
     pub condition_met: bool = false
 }
 
+/// The block or minecart whose command runs, and the command, since both may change while it runs.
+pub enum BlockHome {
+    /// `face` is where its chain goes on, and `left` how many blocks may still follow.
+    Block { dimension: world.Dimension, pos: world.BlockPos, line: str, face: world.Face, left: i32 }
+    Cart { id: u32, line: str }
+}
+
+/// The command blocks that run in a row right now.
+pub struct Chain {
+    pub head: Option<world.BlockPos>
+    /// Those that ran. None of them runs again in this chain, or a ring would never stop.
+    done: Set<world.BlockPos>
+    /// Whether one had to wait, so that the time of its last run does not tell whether a block ran in this chain.
+    pub has_waited: bool
+}
+
+pub fn Chain.new(head: Option<world.BlockPos>) -> Chain { Chain { head, done: [], has_waited: false } }
+
+/// What came of asking a command block to run.
+priv enum Turn {
+    Ran
+    /// It ran in this tick or in this chain already.
+    Refused
+    /// Its command waits. The chain goes on after it.
+    Waits
+}
+
 /// What a running command block has heard so far.
 pub struct BlockRun {
     /// How chat names it.
@@ -47,6 +74,8 @@ pub struct BlockRun {
     pub tracks: bool
     pub output: Option<nbt.Tag> = .None
     pub successes: i32 = 0
+    /// What runs. `None` once the command waits, see `Game.pause`, which keeps the rest of this.
+    pub home: Option<BlockHome> = .None
 }
 
 pub fn BlockRun.new() -> BlockRun { BlockRun { name: protocol.Text.literal(NAMELESS), tracks: false } }
@@ -292,14 +321,27 @@ pub fn Game.tick_command_block(mut game: Game, pos: world.BlockPos) {
     let .Some(state) = game.chunks.block(pos) else { return }
     let kind = command_kind(state)
     if kind is .Chain { return }
+    // Its own command may wait in a chain of others, if it was a chain block until now.
+    if game.is_chain_paused(pos) || game.is_paused_at(pos) {
+        // One after the other: it has its turn once the chain is through, if it still may then.
+        if kind is .Repeating && game.take_command(pos) is .Some(waiting) {
+            waiting.condition_met = game.is_condition_met(pos, state)
+            game.put_command(pos, waiting)
+        }
+        let rules = game.chunks.lend_rules()
+        rules.schedule(pos, state, 1)
+        game.finish_rules(rules)
+        return
+    }
     let .Some(block) = game.take_command(pos) else { return }
     let runs = block.condition_met
     if kind is .Repeating { block.condition_met = game.is_condition_met(pos, state) }
     if !runs && has_flag(state, "conditional") { block.unit.successes = 0 }
     game.put_command(pos, block)
     if runs {
-        let _ = game.run_command_block(pos, state)
-        game.run_chain(pos, blocks.facing_of(state))
+        let most = std.num.max(game.rules.number(.MaxCommandSequenceLength), 0)
+        game.chain = Chain.new(.Some(pos))
+        if !(game.run_command_block(pos, state, most) is .Waits) { game.run_chain(pos, blocks.facing_of(state), most) }
     }
     // Its command may have put something else here.
     if kind is .Repeating && game.command_at(pos) is .Some(now) && (now.is_powered || now.is_automatic) {
@@ -310,9 +352,8 @@ pub fn Game.tick_command_block(mut game: Game, pos: world.BlockPos) {
     game.update_comparators(pos)
 }
 
-/// Runs the chain command blocks that follow the one at `start`, which looks towards `face`.
-priv fn Game.run_chain(mut game: Game, start: world.BlockPos, face: world.Face) {
-    let most = std.num.max(game.rules.number(.MaxCommandSequenceLength), 0)
+/// Runs the up to `most` chain command blocks that follow the one at `start`, which looks towards `face`.
+priv fn Game.run_chain(mut game: Game, start: world.BlockPos, face: world.Face, most: i32) {
     let left = most
     let pos = start
     let way = face
@@ -330,8 +371,8 @@ priv fn Game.run_chain(mut game: Game, start: world.BlockPos, face: world.Face) 
         let runs = has_turn && block.condition_met
         game.put_command(pos, block)
         if runs {
-            // One that ran in this tick already ends the chain, or a ring would never stop.
-            if !game.run_command_block(pos, state) { break }
+            // One that ran already ends the chain, or a ring would never stop.
+            if !(game.run_command_block(pos, state, left) is .Ran) { return }
             game.update_comparators(pos)
         }
         way = blocks.facing_of(state)
@@ -341,15 +382,19 @@ priv fn Game.run_chain(mut game: Game, start: world.BlockPos, face: world.Face) 
     }
 }
 
-/// Runs the command of the block at `pos`. False if it ran in this tick already.
-priv fn Game.run_command_block(mut game: Game, pos: world.BlockPos, state: world.BlockState) -> bool {
-    let .Some(block) = game.take_command(pos) else { return false }
-    let start = block.unit.begin(game.time(), game.rules.on(.CommandBlocksWork))
+/// Runs the command of the block at `pos`, in a chain that may have `left` more blocks.
+priv fn Game.run_command_block(mut game: Game, pos: world.BlockPos, state: world.BlockState, left: i32) -> Turn {
+    // Another chain may have led here while the command waits.
+    if game.is_paused_at(pos) { return .Refused }
+    let .Some(block) = game.take_command(pos) else { return .Refused }
+    let has_run = game.chain.has_waited && game.chain.done.contains(pos)
+    let start: Start = if has_run { .Refused } else { block.unit.begin(game.time(), game.rules.on(.CommandBlocksWork)) }
+    let _ = game.chain.done.insert(pos)
     let tracks = block.unit.tracks
     game.put_command(pos, block)
     let line = match move start {
-        .Refused => return false,
-        .Done => return true,
+        .Refused => return .Refused,
+        .Done => return .Ran,
         .Runs(line) => line,
     }
     let name = game.custom_name(pos) ?? protocol.Text.literal(NAMELESS).to_nbt()
@@ -358,13 +403,59 @@ priv fn Game.run_command_block(mut game: Game, pos: world.BlockPos, state: world
         rotation: world.Rotation { yaw: turn_to(blocks.facing_of(state)), pitch: 0.0 }, from_eyes: false
         eye_height: 0.0, hearer: .Block
     }
-    let run = game.run_for_block(line, source, BlockRun { name: protocol.Text.saved(name), tracks })
-    // The command may have changed the block that it is in. Then what came of it is nobody's.
-    if game.take_command(pos) is .Some(after) {
-        if after.unit.line == line { after.unit.finish(run) }
-        game.put_command(pos, after)
+    let home = BlockHome.Block { dimension: game.here, pos, line: line.clone(), face: blocks.facing_of(state), left }
+    if game.run_for_block(line, source, BlockRun { name: protocol.Text.saved(name), tracks, home: .Some(home) }) { .Ran } else { .Waits }
+}
+
+/// Whether the command of the block at `wanted` still waits for something.
+priv fn Game.is_paused_at(game: Game, wanted: world.BlockPos) -> bool {
+    game.runs.paused.any { paused =>
+        paused.block_run.home is .Some(.Block { dimension, pos, .. }) && dimension == game.here && pos == wanted
     }
-    true
+}
+
+/// Whether the chain that starts with the block at `head` still waits for something.
+priv fn Game.is_chain_paused(game: Game, head: world.BlockPos) -> bool {
+    game.runs.paused.any { paused =>
+        paused.block_run.home is .Some(.Block { dimension, .. }) && dimension == game.here && paused.chain.head == .Some(head)
+    }
+}
+
+/// Tells a block or a minecart what came of its command.
+priv fn Game.finish_unit(mut game: Game, move run: BlockRun) {
+    // The command may have changed the block that it is in. Then what came of it is nobody's.
+    match run.home.take() {
+        .Some(.Block { pos, line, .. }) => if game.take_command(pos) is .Some(after) {
+            if after.unit.line == line { after.unit.finish(run) }
+            game.put_command(pos, after)
+        }
+        .Some(.Cart { id, line }) => if game.entities.find(id) is .Some(now) {
+            let after = CommandUnit.from_nbt(game.entities.list[now].rest)
+            if after.line == line {
+                after.finish(run)
+                game.keep_unit(now, after)
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Finishes the command of a block or minecart that went on after a pause, and the chain behind it.
+pub fn Game.finish_block_run(mut game: Game) {
+    let run = std.mem.replace(mut game.block_run, BlockRun.new())
+    match run.home.clone() {
+        .Some(.Block { dimension, pos, face, left, .. }) => {
+            game.enter(dimension)
+            game.finish_unit(run)
+            game.update_comparators(pos)
+            game.run_chain(pos, face, left)
+        }
+        .Some(.Cart { id, .. }) => {
+            game.visit(.Thing(id))
+            game.finish_unit(run)
+        }
+        .None => ()
+    }
 }
 
 /// Which way players look who face this side.
@@ -379,10 +470,16 @@ priv fn turn_to(face: world.Face) -> f32 {
     }
 }
 
-priv fn Game.run_for_block(mut game: Game, line: str, source: Source, move run: BlockRun) -> BlockRun {
+/// False if the command waits for something.
+priv fn Game.run_for_block(mut game: Game, line: str, source: Source, move run: BlockRun) -> bool {
+    let back = game.here
     game.block_run = run
     game.run_line(if line.starts_with("/") { line[1..line.len()].clone() } else { line.clone() }, source)
-    std.mem.replace(mut game.block_run, BlockRun.new())
+    game.enter(back)
+    let after = std.mem.replace(mut game.block_run, BlockRun.new())
+    if after.home is .None { return false }
+    game.finish_unit(after)
+    true
 }
 
 /// The running command block hears an answer, and keeps it if it is the last.
@@ -428,6 +525,8 @@ pub fn Game.run_command_carts(mut game: Game) {
     for id in std.mem.replace(mut game.command_carts, []) {
         let .Some(at) = game.entities.find(id) else { continue }
         if game.entities.list[at].gone { continue }
+        // One command at a time, even if that one has to wait.
+        if game.runs.paused.any({ paused => paused.block_run.home is .Some(.Cart { id: busy, .. }) && busy == id }) { continue }
         let unit = CommandUnit.from_nbt(game.entities.list[at].rest)
         let start = unit.begin(game.time(), game.rules.on(.CommandBlocksWork))
         let tracks = unit.tracks
@@ -439,12 +538,7 @@ pub fn Game.run_command_carts(mut game: Game) {
             typist: .None, who: .Some(who), level: BLOCK_LEVEL, dimension: game.here, position: body.position
             rotation, from_eyes: false, eye_height: game.whereabouts(who).eye_height, hearer: .Block
         }
-        let run = game.run_for_block(line, source, BlockRun { name: game.name_text(who), tracks })
-        let .Some(now) = game.entities.find(id) else { continue }
-        let after = CommandUnit.from_nbt(game.entities.list[now].rest)
-        if after.line == line {
-            after.finish(run)
-            game.keep_unit(now, after)
-        }
+        let run = BlockRun { name: game.name_text(who), tracks, home: .Some(BlockHome.Cart { id, line: line.clone() }) }
+        let _ = game.run_for_block(line, source, run)
     }
 }
