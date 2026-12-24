@@ -87,9 +87,13 @@ priv const FORTRESS_WEIGHT: u64 = 28
 /// All that ocean monuments have.
 priv const MONUMENT_GUARD: gamedata.Spawner =
     gamedata.Spawner { kind: gamedata.entity.GUARDIAN, category: .Monster, weight: 1, least: 2, most: 4 }
-/// Where monuments stand, at any height in it.
-priv const MONUMENT_FLOOR: i32 = 39
-priv const MONUMENT_TOP: i32 = 61
+/// All that swamp huts have.
+priv const HUT_WITCH: gamedata.Spawner =
+    gamedata.Spawner { kind: gamedata.entity.WITCH, category: .Monster, weight: 1, least: 1, most: 1 }
+
+/// Who appears in a structure in place of the mobs of the biome.
+@derive(Copy, Eq)
+priv enum Guards { Fortress, Monument, Hut, Nobody }
 
 /// Kinds that are missing here do not appear yet, because they cannot do yet what makes them special.
 priv fn habitat_of(kind: gamedata.EntityType, biome: world.Biome) -> Option<Habitat> {
@@ -250,21 +254,36 @@ priv fn Game.is_uncrowded(game: Game, census: Census, kind: gamedata.EntityType,
     felt * charge <= most
 }
 
-/// Whether the mobs of a fortress appear at `pos`. Vanilla also asks for the fortress itself, which this
-/// server forgets once its blocks are placed.
-priv fn Game.is_in_fortress(game: Game, pos: world.BlockPos) -> bool {
-    game.here is .Nether && game.chunks.block(pos.neighbor(.Down)) is .Some(floor)
-        && gamedata.block_of(floor) == gamedata.block.NETHER_BRICKS
+/// The guards of the structure around `pos`, if it has some for this category. Outposts should have pillagers, which this
+/// server lacks, so they have what the biome has.
+priv fn Game.guards_at(game: Game, category: gamedata.SpawnCategory, pos: world.BlockPos) -> Option<Guards> {
+    let .Some(near) = game.chunks.structures_near(pos) else { return .None }
+    let is_monster = category is .Monster
+    for i in 0..near.len() {
+        let one = near[i]
+        match one.name {
+            "minecraft:fortress" => if is_monster && (one.has_room_at(pos) || one.whole.contains(pos) && game.is_on_bricks(pos)) {
+                return .Some(.Fortress)
+            }
+            "minecraft:monument" => if one.whole.contains(pos) {
+                if is_monster { return .Some(.Monument) }
+                if category is .UndergroundWaterCreature | .Axolotls { return .Some(.Nobody) }
+            }
+            "minecraft:swamp_hut" => if one.has_room_at(pos) {
+                if is_monster { return .Some(.Hut) }
+                // Cats belong here, but on this server only the hut itself brings one.
+                if category is .Creature { return .Some(.Nobody) }
+            }
+            "minecraft:trial_chambers" => if one.has_room_at(pos) { return .Some(.Nobody) }
+            "minecraft:ancient_city" => if one.whole.contains(pos) { return .Some(.Nobody) }
+            _ => {}
+        }
+    }
+    .None
 }
 
-/// The same for ocean monuments. Whoever is in the water of one has its stone below.
-priv fn Game.is_in_monument(game: Game, pos: world.BlockPos) -> bool {
-    if !(game.here is .Overworld) || pos.y < MONUMENT_FLOOR || pos.y > MONUMENT_TOP { return false }
-    let floor = pos
-    while floor.y > MONUMENT_FLOOR && game.is_water(floor) { floor.y -= 1 }
-    let block = gamedata.block_of(game.chunks.block(floor) ?? world.AIR)
-    block == gamedata.block.PRISMARINE || block == gamedata.block.PRISMARINE_BRICKS
-        || block == gamedata.block.DARK_PRISMARINE || block == gamedata.block.SEA_LANTERN
+priv fn Game.is_on_bricks(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos.neighbor(.Down)) is .Some(floor) && gamedata.block_of(floor) == gamedata.block.NETHER_BRICKS
 }
 
 priv fn category_index(kind: gamedata.EntityType) -> Option<u64> {
@@ -325,9 +344,8 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
     for _ in 0..3 {
         let pos = start
         let chosen: Option<gamedata.Spawner> = .None
+        let guards: Option<Guards> = .None
         let has_babies = false
-        let in_fortress = CATEGORIES[category] is .Monster && game.is_in_fortress(start)
-        let in_monument = CATEGORIES[category] is .Monster && game.is_in_monument(start)
         let tries = game.entities.random.below(4).to_u32() + 1
         let group: u32 = 0
         let first: u32 = 0
@@ -342,12 +360,13 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
                 // Land that is not there has no biome of its own.
                 if !game.chunks.is_loaded(pos.chunk()) { continue }
                 let biome = world.Biome { id: game.chunks.biome(pos) }
-                let choice: Option<gamedata.Spawner> = if in_fortress {
-                    game.choose_guard()
-                } else if in_monument {
-                    .Some(MONUMENT_GUARD)
-                } else {
-                    game.choose_spawner(biome, CATEGORIES[category])
+                guards = game.guards_at(CATEGORIES[category], pos)
+                let choice: Option<gamedata.Spawner> = match guards {
+                    .Some(.Fortress) => game.choose_guard()
+                    .Some(.Monument) => .Some(MONUMENT_GUARD)
+                    .Some(.Hut) => .Some(HUT_WITCH)
+                    .Some(.Nobody) => .None
+                    .None => game.choose_spawner(biome, CATEGORIES[category])
                 }
                 let .Some(spawner) = choice else { break }
                 chosen = .Some(spawner)
@@ -355,8 +374,7 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
                 has_babies = is_zombie(spawner.kind) && game.entities.random.unit_f32() < BABY_CHANCE
             }
             let .Some(gamedata.Spawner { kind, .. }) = chosen else { break }
-            if CATEGORIES[category] is .Monster && game.is_in_fortress(pos) != in_fortress { continue }
-            if in_monument && !game.is_in_monument(pos) { continue }
+            if game.guards_at(CATEGORIES[category], pos) != guards { continue }
             if !game.is_uncrowded(census, kind, pos) { continue }
             if !game.suits(kind, pos) || !game.has_space(kind, place) { continue }
             let is_baby = has_babies || is_fox(kind) && group >= 2 || !is_zombie(kind) && group > 0 && !is_fox(kind) && game.has_baby(kind)

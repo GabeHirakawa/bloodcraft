@@ -177,6 +177,9 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   in the world. `Generated.restless` lists them, together with water that will bubble over magma, but without
   those that are shut in. The list travels in the chunk's field `PostProcessing`, as in saves of the
   official server, and `blocks.Rules.start_block` starts each one.
+- `Generated.structures` lists the structures over the chunk, each with its whole box and the boxes of its
+  rooms, at the height where they stand: vanilla settles that of igloos, wrecks and others only while it builds
+  them. `structures_in` finds the same for a chunk that was made before.
 - `inhabitants.blood` moves in those who live in structures, and minecarts, item frames and End crystals.
   They stand where vanilla's do, but what vanilla rolls when a mob spawns, such as the profession of a
   villager or the color of a cat, isn't done. The app gets them as saved entities, which it wakes with the chunk.
@@ -194,6 +197,10 @@ server and the official one. Older or newer saves are refused with `WrongVersion
   `write_region_chunk` store those bytes. One worker does all writes to a dimension's region files.
 - `read_level`, `read_player`, `read_data` and their `write_` partners do the same for `level.dat`,
   players and the files in `data`.
+- A chunk says which structures are over it, and where all their rooms are, in a field of our own,
+  `bloodcraft:structures`. Minecraft writes only references, and the rooms in the chunk where a structure starts.
+  `recall_structures` reads those from its saves. `savecheck structures WORLD JAR` compares such a world with
+  what our generator says.
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
 
@@ -208,6 +215,10 @@ they have flown past.
 which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
 `take_changes`. Systems that keep part of a chunk in their own form, such as containers, take it out with
 `take_field` and give it back through `LiveData`.
+
+`ChunkStore.structures_near` in the app gives the structures over a place, and `StructureHere.has_room_at` tells
+whether it is inside one, as vanilla means it. A chunk that was saved without them finds them out when it loads,
+from Minecraft's fields or else from the generator, and is then saved with them.
 
 A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
 chunks go to players and take changes.
@@ -404,8 +415,7 @@ says what happened:
 
 `pkg/predicates` answers whether a condition holds for an `Occasion`: who was there, where, with which
 tool. It reads the world through the `Scene` trait, which `scene.blood` implements for the game. Vanilla
-uses the same conditions in loot tables and commands. A condition about a structure never holds yet,
-because loaded chunks do not know their structures.
+uses the same conditions in loot tables and commands.
 
 ## Entities
 
