@@ -490,6 +490,17 @@ are. `Me` holds both places for the length of a tick.
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
   `cats.blood` has cats and ocelots: whom they fear, where they sit and lie, stalking, morning gifts.
+  `wolf_armor.blood` has how armor takes the blows for a wolf, cracks and is mended.
+- `flight.blood` has how animals with wings get about (`Traits.flies`, and `flies` in `pathing.Walker`).
+  `parrots.blood` has parrots: taming, what they imitate, and the shoulders that they sit on.
+- `horses.blood` has everything that people ride like a horse (`is_steed`, `Pet.steed`): temper, looks, food,
+  rearing. `llamas.blood`, `camels.blood` and `dead_horses.blood` have what sets those apart, the last one with the
+  skeleton trap. `bags.blood` has their chests and windows, `caravans.blood` llamas that walk in a row.
+- `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
+- `barding.blood` puts saddles, armor, carpets and harnesses on animals and takes them off, for players and
+  dispensers. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot` says what fits whom.
+- `leads.blood` has leads (`Entity.leash`): who holds them, how they pull, and knots on fences. It works for
+  boats too. An animal from a save finds its holder again after a while.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
 - `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
   `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
@@ -505,6 +516,8 @@ are. `Me` holds both places for the length of a tick.
   `Entity.vehicle` always agree, so change them only through these. After something with riders moved,
   `Game.seat_riders` takes them along; `Game.tick_entities` does so by itself. Seats come from
   `EntityType.seat`.
+- `steering.blood` says who steers what (`Game.driver_of`) and checks where clients move it. `jockeys.blood` has
+  mobs steer what they ride: their goals move its legs.
 - `entity_saves.blood` saves entities of every kind with their chunk, in vanilla's format, and wakes them
   when the chunk loads. Kinds and fields that this server does not know stay in the save as they were. Riders
   are saved with what they ride, and what one player alone rides is saved with that player.
@@ -679,7 +692,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Attributes | `attributes.blood`, `effects.blood` | `Vitals.attributes` and `Mob.attributes` for what `/attribute` changed; `Player.modifiers_of` collects it with what items and effects do. `scale` changes no hitbox yet, and other players hear of no attributes |
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Only functions and their tags count, `function ... with` needs `/data` first, and vanilla's own data stays built in |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
-| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
 - A system keeps its state in one struct of its own, in one field of `Game`, and defines its methods
