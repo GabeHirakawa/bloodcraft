@@ -7,12 +7,22 @@ time, and measures what each server costs and how well it keeps up.
 python3 -m tests.bench /tmp/bench --accept-eula --out results.json --rounds 3 --server-cpus 0-2 --load-cpus 3
 ```
 
-That plays the whole set, which takes hours. `--scenario` and `--server` pick parts of it, and
+That plays the whole set, which takes about two hours. `results.txt` has the medians so far. `--scenario` and `--server` pick parts of it, and
 `--players`, `--seconds` and `--warmup` make a run shorter.
 
 It needs Linux, Python 3.11, Blood, and Java 25 from `$JAVA_HOME` or the `PATH`. The jars are
 downloaded into the directory you name; keep it outside the repository. `--accept-eula` says that you
 accept the [Minecraft EULA](https://aka.ms/MinecraftEULA).
+
+On a machine without the repository, such as a rented server, this does all of it with the newest
+release. It needs no root, stays in one folder, and goes on in the background:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/GabeHirakawa/bloodcraft/main/tests/bench/remote.sh | sh -s -- --accept-eula
+```
+
+`cores.py` picks four quiet cores for the server and two for the bots there, and says which programs and
+containers keep the machine busy.
 
 | Scenario | What happens | What it stresses |
 |---|---|---|
@@ -34,6 +44,7 @@ first time, in a few minutes. Every server gets a copy, so they all load the sam
 - **`loaded_s`**: from connecting until the last chunk of the first view arrives, when `new` players
   join at once.
 - **`tick_ms`**: from `/tick query`, on the Java servers only.
+- **`other_cores`**: what everything else on the machine used meanwhile. Distrust results where it is not near 0.
 - **`entities`**: how many the overworld had after the measurement, besides players.
 - **`memory_mb`**: what the process holds. The Java servers get a fixed 4 GB heap and use most of it
   by design, so this is what they take from the machine, not what they need.
