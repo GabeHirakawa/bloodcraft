@@ -1,0 +1,171 @@
+/// How players steer what they ride. Their clients move it, and the server only checks where to.
+namespace bloodcraft
+
+/// A run that a pig or strider makes for the food on a stick.
+@derive(Copy)
+pub struct Boost {
+    pub runs: bool
+    time: u32
+    /// Clients work out the speed from this.
+    pub total: u32
+}
+
+/// The square of the farthest that anything goes between two packets.
+priv const FASTEST_RIDE: f64 = 100.0
+/// The square of how far a client's idea of a collision may be off.
+priv const RIDE_LEEWAY: f64 = 0.0625
+/// Ticks that a run lasts at least and at most.
+priv const SHORTEST_RUN: u64 = 140
+priv const LONGEST_RUN: u64 = 700
+
+pub fn Boost.new() -> Boost { Boost { runs: false, time: 0, total: 0 } }
+
+/// The food on a stick that leads this kind, and how much a run wears the stick.
+priv fn lure_of(kind: gamedata.EntityType) -> Option<(gamedata.Item, u32)> {
+    if kind == gamedata.entity.PIG { return .Some((gamedata.item.CARROT_ON_A_STICK, 7)) }
+    if kind == gamedata.entity.STRIDER { return .Some((gamedata.item.WARPED_FUNGUS_ON_A_STICK, 1)) }
+    .None
+}
+
+/// Whether players can only ride this kind once it has a saddle, and need a stick to steer it.
+priv fn is_led(kind: gamedata.EntityType) -> bool { lure_of(kind) is .Some(_) }
+
+/// What this player steers: a boat, or an animal with a saddle for which they hold what it wants.
+pub fn Game.steered_by(game: Game, who: u64) -> Option<u64> {
+    let at = game.entities.find(game.players[who].vehicle?)?
+    if game.entities.list[at].vehicle is .Some(_) || game.driver_of(at) != .Some(who) { return .None }
+    .Some(at)
+}
+
+/// The player who steers an entity.
+pub fn Game.driver_of(game: Game, at: u64) -> Option<u64> {
+    if game.entities.list[at].riders.is_empty() { return .None }
+    let who = game.find_player(game.entities.list[at].riders[0])?
+    if game.entities.list[at].what is .Boat(_) { return .Some(who) }
+    let me = game.mob_at(at)?
+    if !game.entities.mobs[me.slot].gear.has_saddle() || game.entities.mobs[me.slot].life.is_dead() { return .None }
+    let kind = game.entities.list[at].kind
+    if lure_of(kind) is .Some((lure, _)) {
+        let holds = game.players[who].item_in(.Main) is .Some(main) && main.item == lure
+            || game.players[who].item_in(.Off) is .Some(other) && other.item == lure
+        return if holds { .Some(who) } else { .None }
+    }
+    if is_steed(kind) { .Some(who) } else { .None }
+}
+
+/// The client moved what its player steers.
+pub fn Game.steer_vehicle(mut game: Game, who: u64, to: world.Vec3, rotation: world.Rotation, on_ground: bool) {
+    if game.players[who].teleport is .Some(_) || !game.players[who].is_active() { return }
+    let .Some(at) = game.steered_by(who) else { return }
+    let body = game.entities.list[at].body
+    let position = world.Vec3 {
+        x: std.num.clamp(to.x, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+        y: std.num.clamp(to.y, -MAX_VERTICAL, MAX_VERTICAL)
+        z: std.num.clamp(to.z, -MAX_HORIZONTAL, MAX_HORIZONTAL)
+    }
+    let way = physics.subtract(position, body.position)
+    if physics.length_squared(way) > FASTEST_RIDE || !game.can_go(body, way) {
+        game.players[who].out.vehicle_position(body.position, game.entities.list[at].rotation)
+        return
+    }
+    if physics.length_squared(way) > STANDS_STILL_SQUARED { game.players[who].acted_ms = game.clock_ms }
+    game.entities.list[at].body.position = position
+    game.entities.list[at].body.on_ground = on_ground
+    let turned = turn_within_reach(rotation)
+    game.entities.list[at].rotation = turned
+    game.entities.list[at].head_yaw = turned.yaw
+    game.entities.move_index(at)
+    game.seat_riders(at)
+    let .Some(me) = game.mob_at(at) else { return }
+    let depth = body.depth(game.chunks, game.entities.list[at].eye_height())
+    game.mob_falls(me, body.position, depth)
+}
+
+/// Whether blocks let a body go this way. One that is stuck in some already may go anywhere.
+priv fn Game.can_go(game: Game, body: physics.Body, way: world.Vec3) -> bool {
+    let box = body.bounds()
+    if !physics.is_free(game.chunks, slack(box)) { return true }
+    let missing = physics.subtract(way, physics.reach(game.chunks, box, way, body.step_height, body.on_ground))
+    missing.x * missing.x + missing.z * missing.z <= RIDE_LEEWAY
+        && physics.is_free(game.chunks, slack(physics.shifted(box, way)))
+}
+
+/// Clients round what they send.
+priv fn slack(box: gamedata.Box) -> gamedata.Box { physics.inflated(box, world.Vec3 { x: -0.00001, y: -0.00001, z: -0.00001 }) }
+
+/// A tick of an animal that a player steers. It has no will of its own.
+pub fn Game.tick_steered(mut game: Game, me: Me, who: u64) {
+    let rotation = game.players[who].rotation
+    game.entities.list[me.at].rotation = world.Rotation { yaw: wrapped(rotation.yaw), pitch: rotation.pitch / 2.0 }
+    game.entities.list[me.at].head_yaw = wrapped(rotation.yaw)
+    // Whoever steers has the speed too.
+    game.entities.list[me.at].body.velocity = physics.ZERO
+    game.entities.mobs[me.slot].legs.rest()
+    let boost = game.entities.mobs[me.slot].boost
+    if !boost.runs { return }
+    boost.time += 1
+    if boost.time > boost.total + 1 { boost = Boost.new() }
+    game.entities.mobs[me.slot].boost = boost
+}
+
+/// A horse whose rider lets go of the jump key rises for the leap that their client makes.
+pub fn Game.leap_with_rider(mut game: Game, who: u64) {
+    if !game.players[who].is_active() { return }
+    let .Some(at) = game.steered_by(who) else { return }
+    if !is_steed(game.entities.list[at].kind) { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    game.rear(me)
+    let kind = game.entities.list[at].kind
+    let .Some(sound) = sound_of(voice_of(kind), "jump") else { return }
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[at].body.position, volume: 0.4 })
+}
+
+/// Food on a stick makes the animal under its holder run. It wears the stick, of which only the fishing
+/// rod is left in the end. Answers whether the held item is such a stick.
+pub fn Game.dangle_food(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    let stick = held.item
+    if stick != gamedata.item.CARROT_ON_A_STICK && stick != gamedata.item.WARPED_FUNGUS_ON_A_STICK { return false }
+    let .Some(at) = game.steered_by(who) else { return true }
+    let .Some((lure, wear)) = lure_of(game.entities.list[at].kind) else { return true }
+    let .Some(me) = game.mob_at(at) else { return true }
+    if lure != stick || game.entities.mobs[me.slot].boost.runs { return true }
+    let total = SHORTEST_RUN + game.entities.random.below(LONGEST_RUN - SHORTEST_RUN + 1)
+    game.entities.mobs[me.slot].boost = Boost { runs: true, time: 0, total: total.to_u32() }
+    game.swing_hand(who, hand)
+    if game.players[who].mode is .Creative { return true }
+    let .Some(slot) = menus.equipment_index(worn_slot(hand), game.players[who].slot) else { return true }
+    let kept = game.players[who].inventory[slot].clone()
+    if items.wear(mut game.players[who].inventory[slot], wear, mut game.entities.random) && move kept is .Some(rod) {
+        rod.item = gamedata.item.FISHING_ROD
+        rod.set_damage(0)
+        game.players[who].inventory[slot] = .Some(rod)
+    }
+    true
+}
+
+/// A click on a pig or a strider. Answers whether it did something besides feeding.
+pub fn Game.use_on_led(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let Entity { id, kind, .. } = game.entities.list[me.at]
+    if !is_led(kind) { return false }
+    if game.players[who].item_in(hand) is .Some(held) && game.traits(me).food is .Some(food) && food.contains(held.item.id) { return false }
+    let may_ride = game.entities.list[me.at].riders.is_empty() && !game.players[who].posture.sneaking
+    if !may_ride || !game.entities.mobs[me.slot].gear.has_saddle() { return game.put_on_animal(who, me, hand) }
+    game.mount(game.players[who].entity, id)
+    true
+}
+
+pub fn Boost.add_fields(boost: Boost, mut out: nbt.Compound) {
+    let saved = nbt.Compound.new()
+    saved.insert("boosting", nbt.Tag.from_bool(boost.runs))
+    saved.insert("boost_time", .Int(boost.time.to_i32()))
+    saved.insert("boost_time_total", .Int(boost.total.to_i32()))
+    out.insert("item_based_steering", .Compound(saved))
+}
+
+pub fn Boost.from_nbt(saved: nbt.Compound) -> Boost {
+    let .Some(tag) = saved.get_compound_view("item_based_steering") else { return Boost.new() }
+    if !(tag.get_bool("boosting") ?? false) { return Boost.new() }
+    let time = saved_number(tag, "boost_time", 0.0, LONGEST_RUN.to_f64()) ?? 0.0
+    Boost { runs: true, time: time.to_u32(), total: (saved_number(tag, "boost_time_total", 0.0, LONGEST_RUN.to_f64()) ?? 0.0).to_u32() }
+}

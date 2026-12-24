@@ -11,6 +11,7 @@ and a wrong one fails on Mojang's server.
 ```sh
 blood build players.main -o /tmp/players
 /tmp/players operators DIRECTORY_OF_THE_SERVER   # before the server starts
+echo spawn-protection=0 > DIRECTORY_OF_THE_SERVER/server.properties
 bloodcraft 127.0.0.1:25565 --offline --world /tmp/world
 /tmp/players 127.0.0.1:25565
 /tmp/players 127.0.0.1:25565 --only join --only chunks

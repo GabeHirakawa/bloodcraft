@@ -28,6 +28,8 @@ play() (
     mkdir -p "$work/$name"
     cd "$work/$name"
     "$players" operators .
+    # The players that are not operators build at the spawn too.
+    echo spawn-protection=0 > server.properties
     "$bloodcraft" "$address" --offline $mode --world world > server.log 2>&1 &
     server=$!
     trap 'kill -TERM $server' INT TERM
