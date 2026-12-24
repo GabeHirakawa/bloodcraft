@@ -175,14 +175,28 @@ priv fn Mob.add_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compoun
     add_icon(mob.icon, mut out)
     out.insert("PersistenceRequired", nbt.Tag.from_bool(mob.persistent))
     mob.add_pet_fields(kind, mut out)
+    if is_fox(kind) { mob.fox.add_fields(mut out) }
     if is_villager(kind) { mob.trade.add_fields(mut out) }
     if is_led(kind) { mob.boost.add_fields(mut out) }
-    if is_zombie(kind) {
+    if stays_young(kind) {
         out.insert("IsBaby", nbt.Tag.from_bool(mob.youth > 0))
-    } else if kind.category() is .Creature || kind == gamedata.entity.VILLAGER {
+    } else if kind.category() is .Creature || kind == gamedata.entity.HOGLIN || kind == gamedata.entity.VILLAGER {
         out.insert("Age", .Int(mob.parent_rest.to_i32() - mob.youth.to_i32()))
         out.insert("ForcedAge", .Int(mob.fed.to_i32()))
         out.insert("InLove", .Int(mob.love.to_i32()))
+    }
+    if soaks_into(kind) is .Some(_) {
+        out.insert("InWaterTime", .Int(mob.soak.under))
+        out.insert("DrownedConversionTime", .Int(mob.soak.left ?? -1))
+    }
+    if is_tribal(kind) && kind != gamedata.entity.ZOGLIN {
+        out.insert("IsImmuneToZombification", nbt.Tag.from_bool(mob.mood.immune))
+        out.insert("TimeInOverworld", .Int(mob.mood.away.to_i32()))
+        if kind == gamedata.entity.HOGLIN { out.insert("CannotBeHunted", nbt.Tag.from_bool(mob.mood.spared)) }
+    }
+    if kind == gamedata.entity.PIGLIN {
+        out.insert("CannotHunt", nbt.Tag.from_bool(mob.mood.spared))
+        out.insert("Inventory", .List([.Compound(stack.to_nbt()) for stack in mob.pouch]))
     }
     if bears_grudges(kind) {
         out.insert("anger_end_time", .Long(mob.grudge.until))
@@ -204,6 +218,10 @@ priv fn Mob.add_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compoun
         out.insert("AttachFace", .Byte(mob.shell.face.index().to_i8()))
         out.insert("Peek", .Byte(mob.shell.gape.to_i8()))
         out.insert("Color", .Byte(mob.shell.color.to_i8()))
+    }
+    if kind == gamedata.entity.PHANTOM {
+        out.insert("size", .Int(mob.flight.size.to_i32()))
+        if mob.flight.anchor is .Some(at) { out.insert("anchor_pos", .IntArray([at.x, at.y, at.z])) }
     }
     if kind == gamedata.entity.ENDERMITE { out.insert("Lifetime", .Int(mob.vermin.lived.to_i32())) }
     if kind == gamedata.entity.SHEEP {
@@ -474,8 +492,17 @@ priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound
     if saved_face(saved, "AttachFace") is .Some(face) { mob.shell.face = face }
     mob.shell.gape = (saved_number(saved, "Peek", 0.0, 100.0) ?? 0.0).to_u8()
     mob.shell.color = (saved_number(saved, "Color", 0.0, 16.0) ?? 16.0).to_u8()
+    if kind == gamedata.entity.PHANTOM {
+        mob.grow_phantom((saved_number(saved, "size", 0.0, 64.0) ?? 0.0).to_u8())
+        mob.flight.anchor = if saved.get_ints_view("anchor_pos") is .Some(at) && at.len == 3 {
+            .Some(world.BlockPos { x: at[0], y: at[1], z: at[2] })
+        } else {
+            .None
+        }
+    }
     mob.vermin.lived = (saved_number(saved, "Lifetime", 0.0, 2400.0) ?? 0.0).to_u32()
     mob.restore_pet(kind, saved)
+    if is_fox(kind) { mob.fox.restore(saved) }
     if Trade.from_nbt(saved) is .Some(trade) { mob.trade = trade }
     if is_led(kind) { mob.boost = Boost.from_nbt(saved) }
     mob.attributes = attributes_from_nbt(saved, kind)
@@ -486,6 +513,11 @@ priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound
     restore_life(mut mob.life, saved)
     mob.persistent = saved.get_bool("PersistenceRequired") ?? false
     mob.is_still = saved.get_bool("NoAI") ?? false
+    let left = (saved_number(saved, "DrownedConversionTime", -1.0, 1.0e6) ?? -1.0).to_i32()
+    mob.soak = Soak {
+        under: (saved_number(saved, "InWaterTime", -1.0, 1.0e6) ?? 0.0).to_i32()
+        left: if left < 0 { .None } else { .Some(left) }
+    }
     mob.fuse.charged = saved.get_bool("powered") ?? false
     mob.fuse.lit = saved.get_bool("ignited") ?? false
     if saved_number(saved, "Age", -1.0e6, 1.0e6) is .Some(age) {
@@ -497,6 +529,13 @@ priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound
     mob.laying = (saved_number(saved, "EggLayTime", 0.0, 1.0e6) ?? 0.0).to_u32()
     mob.shorn = saved.get_bool("Sheared") ?? !(saved.get_bool("Pumpkin") ?? true)
     mob.gait.resting = (saved_number(saved, "BatFlags", 0.0, 255.0) ?? 0.0) == 1.0
+    mob.mood.immune = saved.get_bool("IsImmuneToZombification") ?? false
+    mob.mood.away = (saved_number(saved, "TimeInOverworld", 0.0, 1.0e6) ?? 0.0).to_u32()
+    mob.mood.spared = (saved.get_bool("CannotHunt") ?? false) || (saved.get_bool("CannotBeHunted") ?? false)
+    mob.pouch.clear()
+    for tag in saved.get_list_view("Inventory") ?? [] {
+        if tag is .Compound(fields) && mob.pouch.len() < POUCH_SLOTS && items.ItemStack.from_nbt(fields) is .Some(stack) { mob.pouch.push(stack) }
+    }
     mob.grudge.against = saved_uuid(saved, "angry_at")
     mob.grudge.until = saved.get_i64("anger_end_time") ?? 0
     mob.built = saved.get_bool("PlayerCreated") ?? false

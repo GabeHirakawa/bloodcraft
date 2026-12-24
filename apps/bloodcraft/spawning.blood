@@ -27,6 +27,12 @@ priv enum Habitat {
     Cave
     /// Deep down in some chunks, and in swamps on nights with enough of a moon.
     Slimy
+    /// On lava with air above it.
+    Lava
+    /// Water under water, most often out of sight of the sky.
+    Monument
+    /// Dark water: deep down in oceans, and anywhere in rivers.
+    Sunken
     /// Any floor, whatever the light, for one try in so many. Some do not like nether wart blocks.
     Anywhere { one_in: u64, shuns_wart: bool }
 }
@@ -78,6 +84,12 @@ priv const FORTRESS: [gamedata.Spawner; 5] = [
     gamedata.Spawner { kind: gamedata.entity.MAGMA_CUBE, category: .Monster, weight: 3, least: 4, most: 4 },
 ]
 priv const FORTRESS_WEIGHT: u64 = 28
+/// All that ocean monuments have.
+priv const MONUMENT_GUARD: gamedata.Spawner =
+    gamedata.Spawner { kind: gamedata.entity.GUARDIAN, category: .Monster, weight: 1, least: 2, most: 4 }
+/// Where monuments stand, at any height in it.
+priv const MONUMENT_FLOOR: i32 = 39
+priv const MONUMENT_TOP: i32 = 61
 
 /// Kinds that are missing here do not appear yet, because they cannot do yet what makes them special.
 priv fn habitat_of(kind: gamedata.EntityType, biome: world.Biome) -> Option<Habitat> {
@@ -95,8 +107,13 @@ priv fn habitat_of(kind: gamedata.EntityType, biome: world.Biome) -> Option<Habi
     if kind == gamedata.entity.BLAZE || kind == gamedata.entity.MAGMA_CUBE {
         return .Some(.Anywhere { one_in: 1, shuns_wart: false })
     }
-    if kind == gamedata.entity.ZOMBIFIED_PIGLIN { return .Some(.Anywhere { one_in: 1, shuns_wart: true }) }
+    if kind == gamedata.entity.ZOMBIFIED_PIGLIN || kind == gamedata.entity.PIGLIN || kind == gamedata.entity.HOGLIN {
+        return .Some(.Anywhere { one_in: 1, shuns_wart: true })
+    }
     if kind == gamedata.entity.BAT { return .Some(.Cave) }
+    if is_guardian(kind) { return .Some(.Monument) }
+    if kind == gamedata.entity.DROWNED { return .Some(.Sunken) }
+    if kind == gamedata.entity.STRIDER { return .Some(.Lava) }
     if kind == gamedata.entity.GLOW_SQUID { return .Some(.Depths) }
     if kind == gamedata.entity.SQUID || kind == gamedata.entity.COD || kind == gamedata.entity.SALMON
         || kind == gamedata.entity.PUFFERFISH || kind == gamedata.entity.TROPICAL_FISH
@@ -240,6 +257,16 @@ priv fn Game.is_in_fortress(game: Game, pos: world.BlockPos) -> bool {
         && gamedata.block_of(floor) == gamedata.block.NETHER_BRICKS
 }
 
+/// The same for ocean monuments. Whoever is in the water of one has its stone below.
+priv fn Game.is_in_monument(game: Game, pos: world.BlockPos) -> bool {
+    if !(game.here is .Overworld) || pos.y < MONUMENT_FLOOR || pos.y > MONUMENT_TOP { return false }
+    let floor = pos
+    while floor.y > MONUMENT_FLOOR && game.is_water(floor) { floor.y -= 1 }
+    let block = gamedata.block_of(game.chunks.block(floor) ?? world.AIR)
+    block == gamedata.block.PRISMARINE || block == gamedata.block.PRISMARINE_BRICKS
+        || block == gamedata.block.DARK_PRISMARINE || block == gamedata.block.SEA_LANTERN
+}
+
 priv fn category_index(kind: gamedata.EntityType) -> Option<u64> {
     let category = kind.category()
     CATEGORIES[0..CATEGORIES.len()].find_index { known => known == category }
@@ -300,6 +327,7 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
         let chosen: Option<gamedata.Spawner> = .None
         let has_babies = false
         let in_fortress = CATEGORIES[category] is .Monster && game.is_in_fortress(start)
+        let in_monument = CATEGORIES[category] is .Monster && game.is_in_monument(start)
         let tries = game.entities.random.below(4).to_u32() + 1
         let group: u32 = 0
         let first: u32 = 0
@@ -314,8 +342,10 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
                 // Land that is not there has no biome of its own.
                 if !game.chunks.is_loaded(pos.chunk()) { continue }
                 let biome = world.Biome { id: game.chunks.biome(pos) }
-                let choice = if in_fortress {
+                let choice: Option<gamedata.Spawner> = if in_fortress {
                     game.choose_guard()
+                } else if in_monument {
+                    .Some(MONUMENT_GUARD)
                 } else {
                     game.choose_spawner(biome, CATEGORIES[category])
                 }
@@ -326,9 +356,11 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
             }
             let .Some(gamedata.Spawner { kind, .. }) = chosen else { break }
             if CATEGORIES[category] is .Monster && game.is_in_fortress(pos) != in_fortress { continue }
+            if in_monument && !game.is_in_monument(pos) { continue }
             if !game.is_uncrowded(census, kind, pos) { continue }
             if !game.suits(kind, pos) || !game.has_space(kind, place) { continue }
-            let is_baby = has_babies || !is_zombie(kind) && group > 0 && game.has_baby(kind)
+            let is_baby = has_babies || is_fox(kind) && group >= 2 || !is_zombie(kind) && group > 0 && !is_fox(kind) && game.has_baby(kind)
+                || is_tribal(kind) && game.is_born_young(kind)
             let .Some(id) = game.spawn_mob(kind, place, is_baby) else { return }
             if group == 0 { first = id } else { game.join_herd(id, first) }
             game.count(mut census, category, pos.chunk())
@@ -417,10 +449,31 @@ priv fn Game.habitat_at(game: Game, kind: gamedata.EntityType, pos: world.BlockP
     habitat_of(kind, world.Biome { id: game.chunks.biome(pos) })
 }
 
+/// Whether light and floor suit what a spawner brings. It needs no floor where others would.
+pub fn Game.allows_spawner(mut game: Game, next: nbt.Compound, kind: gamedata.EntityType, pos: world.BlockPos) -> bool {
+    if game.difficulty is .Peaceful && kind.category() is .Monster { return false }
+    if next.get_compound_view("custom_spawn_rules") is .Some(limits) {
+        return is_within(limits, "block_light_limit", game.chunks.light(.Block, pos).to_i32())
+            && is_within(limits, "sky_light_limit", game.chunks.light(.Sky, pos).to_i32())
+    }
+    let .Some(habitat) = game.habitat_at(kind, pos) else { return true }
+    match habitat {
+        .Dark | .DarkOutside => game.is_dark_enough(pos),
+        .Slimy | .Anywhere { .. } => true,
+        .Bright { on, .. } => {
+            let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+            on.contains(gamedata.block_of(floor).id) && game.is_welcome(kind, pos)
+        }
+        .Shallows | .Depths | .Cave | .Lava | .Monument | .Sunken => game.has_right_light(habitat, pos),
+    }
+}
+
 /// Whether there is a floor below `pos` and nothing that keeps mobs away above it.
 priv fn Game.is_open(game: Game, habitat: Habitat, pos: world.BlockPos) -> bool {
     if habitat is .Bright { is_open: false, .. } { return true }
-    if habitat is .Shallows | .Depths {
+    if habitat is .Lava { return game.is_lava(pos) }
+    if habitat is .Monument { return game.is_water(pos) }
+    if habitat is .Shallows | .Depths | .Sunken {
         let above = game.chunks.block(pos.neighbor(.Up)) ?? world.AIR
         return game.is_water(pos) && !gamedata.facts(above).has(.ConductsRedstone)
     }
@@ -455,7 +508,25 @@ priv fn Game.has_right_light(mut game: Game, habitat: Habitat, pos: world.BlockP
                 && game.light_now(pos) <= game.entities.random.below(4).to_i32()
                 && gamedata.block_tag.BATS_SPAWNABLE_ON.contains(gamedata.block_of(floor).id)
         }
+        .Monument => {
+            game.is_water(pos.neighbor(.Down))
+                && (game.entities.random.below(20) == 0 || !game.is_under_open_water(pos))
+        }
+        .Sunken => {
+            let is_river = gamedata.biome_tag.MORE_FREQUENT_DROWNED_SPAWNS.contains(game.chunks.biome(pos))
+            let is_time = if is_river {
+                game.entities.random.below(15) == 0
+            } else {
+                game.entities.random.below(40) == 0 && pos.y < game.sea_level() - 5
+            }
+            is_time && game.is_water(pos.neighbor(.Down)) && game.is_dark_enough(pos)
+        }
         .Slimy => game.is_slimy(pos),
+        .Lava => {
+            let top = pos
+            while game.is_lava(top) { top.y += 1 }
+            (game.chunks.block(top) ?? world.AIR).is_air()
+        }
         .Anywhere { one_in, shuns_wart } => {
             let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
             !(shuns_wart && gamedata.block_of(floor) == gamedata.block.NETHER_WART_BLOCK)
@@ -467,6 +538,13 @@ priv fn Game.has_right_light(mut game: Game, habitat: Habitat, pos: world.BlockP
                 && std.num.max(game.chunks.light(.Sky, pos), game.chunks.light(.Block, pos)) > 8
         }
     }
+}
+
+/// Whether only water and air are above `pos`.
+priv fn Game.is_under_open_water(game: Game, pos: world.BlockPos) -> bool {
+    let top = pos
+    while game.is_water(top) { top.y += 1 }
+    game.chunks.light(.Sky, top) == 15
 }
 
 priv fn Game.is_slimy(mut game: Game, pos: world.BlockPos) -> bool {
@@ -509,7 +587,7 @@ priv fn Game.is_welcome(game: Game, kind: gamedata.EntityType, pos: world.BlockP
 }
 
 /// Whether nothing at `pos` keeps mobs from appearing in it. That is more than room for them.
-priv fn Game.is_empty_for_mobs(game: Game, pos: world.BlockPos) -> bool {
+pub fn Game.is_empty_for_mobs(game: Game, pos: world.BlockPos) -> bool {
     let state = game.chunks.block(pos) ?? world.AIR
     if state.is_air() { return true }
     let facts = gamedata.facts(state)
@@ -533,20 +611,21 @@ priv fn Game.is_dark_enough(mut game: Game, pos: world.BlockPos) -> bool {
 priv const LARGEST_NEW_SLIME: f64 = 4.0
 
 /// Whether a mob fits at `place` without touching a block, a fluid, a player or another mob.
-priv fn Game.has_space(game: Game, kind: gamedata.EntityType, place: world.Vec3) -> bool {
+pub fn Game.has_space(game: Game, kind: gamedata.EntityType, place: world.Vec3) -> bool {
     let body = physics.Body.at(place, kind.width().to_f64(), kind.height().to_f64())
     let box = body.bounds()
     // How large a slime is, is drawn later, so there must be room for the largest.
     let scale = if is_slime(kind) { LARGEST_NEW_SLIME } else { 1.0 }
     let room = physics.Body.at(place, kind.width().to_f64() * scale, kind.height().to_f64() * scale).bounds()
-    if !physics.is_free(game.chunks, room) || !lives_in_water(kind) && !game.is_dry(kind, body) { return false }
+    if !physics.is_free(game.chunks, room) || !lives_in_water(kind) && !is_guardian(kind) && kind != gamedata.entity.DROWNED
+        && !game.is_dry(kind, body) { return false }
     if game.players.any({ player => player.is_present() && physics.overlaps(player.bounds(), box) }) { return false }
     !game.entities.touching(box).any { at => game.mob_at(at) is .Some(_) }
 }
 
 priv fn Game.is_dry(game: Game, kind: gamedata.EntityType, body: physics.Body) -> bool {
     let depth = body.depth(game.chunks, kind.eye_height().to_f64())
-    depth.water == 0.0 && depth.lava == 0.0
+    depth.water == 0.0 && (depth.lava == 0.0 || kind == gamedata.entity.STRIDER)
 }
 
 /// Puts the first animals on new land. Draws the same numbers as vanilla, so that the same seed has the
@@ -603,6 +682,15 @@ priv fn Game.settle_group(
     }
 }
 
+/// The height of the first block below the roof of the Nether that has air above it.
+priv fn Game.floor_under_roof(game: Game, roof: world.BlockPos) -> i32 {
+    let bottom = game.here.height().min_y()
+    let pos = roof.neighbor(.Down)
+    while pos.y > bottom && !(game.chunks.block(pos) ?? world.AIR).is_air() { pos.y -= 1 }
+    while pos.y > bottom && (game.chunks.block(pos) ?? world.AIR).is_air() { pos.y -= 1 }
+    pos.y
+}
+
 priv enum Outcome { Settled(u32), BadGround, NoRoom }
 
 priv fn Game.settle_one(
@@ -615,6 +703,7 @@ priv fn Game.settle_one(
     mut random: terrain.Random,
 ) -> Outcome {
     let .Some(top) = game.chunks.surface(x, z, .MotionBlockingNoLeaves) else { return .BadGround }
+    if game.here is .Nether { top = game.floor_under_roof(world.BlockPos { x, y: top, z }) }
     // Not so close to the edge that it would reach into a chunk that may not be there yet.
     let width = kind.width().to_f64()
     let place = world.Vec3 {
@@ -629,7 +718,7 @@ priv fn Game.settle_one(
     let yaw = random.next_f32() * 360.0
     // Vanilla lets the first animals stand in each other. They make room soon.
     if !game.is_welcome(kind, place.block()) || !game.is_dry(kind, body) { return .BadGround }
-    let is_baby = group > 0 && game.has_baby(kind)
+    let is_baby = if is_fox(kind) { group >= 2 } else { group > 0 && game.has_baby(kind) }
     let .Some(id) = game.spawn_mob(kind, place, is_baby) else { return .BadGround }
     if game.entities.find(id) is .Some(at) {
         game.entities.list[at].rotation.yaw = yaw
