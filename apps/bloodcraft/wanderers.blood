@@ -1,0 +1,298 @@
+/// Wandering traders: when they come and go, where they walk, and the llamas that they bring.
+namespace bloodcraft
+
+/// How long a trader or its llama stays, and where it means to be.
+@derive(Copy)
+pub struct Visit {
+    /// Ticks until it leaves. A trader for whom this is 0 stays for good.
+    pub leaves_in: i32
+    /// Where it walks to first.
+    pub heads_for: Option<world.BlockPos>
+    /// It comes back when it strays from there.
+    pub home: Option<Homestead>
+}
+
+/// The place that a mob does not leave by itself, and how many blocks around it that is.
+@derive(Copy)
+pub struct Homestead { pub pos: world.BlockPos, pub radius: i32 }
+
+/// When the next trader comes. The whole world shares one.
+@derive(Copy)
+pub struct TraderTimes {
+    /// Ticks until the next look.
+    look_in: u32
+    /// Ticks until the next try, and how likely that brings one, in percent.
+    pub delay: i32
+    pub chance: i32
+}
+
+priv const ASKS_EVERY: i32 = 1200
+priv const COMES_EVERY: i32 = 24000
+priv const LEAST_CHANCE: i32 = 25
+priv const MOST_CHANCE: i32 = 75
+/// Even when one is due, only one in so many finds the way.
+priv const FINDS_WAY: u64 = 10
+priv const TRADER_COMES_WITHIN: i32 = 48
+priv const TRADER_STAYS_FOR: i32 = 48000
+priv const TRADER_HOME: i32 = 16
+priv const LLAMAS_OF_TRADER: u32 = 2
+priv const LLAMA_COMES_WITHIN: i32 = 4
+priv const LLAMA_STAYS_FOR: i32 = 47999
+priv const PLACES_TO_TRY: u32 = 10
+/// A trader goes to a place that is farther away in legs of this length.
+priv const LONGEST_LEG: f64 = 10.0
+/// How far into a drink one hears it.
+priv const SIPS_AFTER: u32 = 7
+
+pub fn Visit.new(kind: gamedata.EntityType) -> Visit {
+    Visit { leaves_in: if kind == gamedata.entity.TRADER_LLAMA { LLAMA_STAYS_FOR } else { 0 }, heads_for: .None, home: .None }
+}
+
+pub fn Visit.add_fields(visit: Visit, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    if kind == gamedata.entity.WANDERING_TRADER || kind == gamedata.entity.TRADER_LLAMA {
+        out.insert("DespawnDelay", .Int(visit.leaves_in))
+    }
+    match visit.heads_for {
+        .Some(pos) => out.insert("wander_target", .IntArray([pos.x, pos.y, pos.z])),
+        // Else the place from the last save would still be there.
+        .None => {
+            let _ = out.remove("wander_target")
+        }
+    }
+    if visit.home is .Some(home) {
+        out.insert("home_radius", .Int(home.radius))
+        out.insert("home_pos", .IntArray([home.pos.x, home.pos.y, home.pos.z]))
+    }
+}
+
+pub fn Visit.from_nbt(saved: nbt.Compound, kind: gamedata.EntityType) -> Visit {
+    let visit = Visit.new(kind)
+    if saved_number(saved, "DespawnDelay", -1.0e9, 1.0e9) is .Some(ticks) { visit.leaves_in = ticks.to_i32() }
+    visit.heads_for = block_in(saved, "wander_target")
+    if saved_number(saved, "home_radius", 0.0, 1.0e6) is .Some(radius) && block_in(saved, "home_pos") is .Some(pos) {
+        visit.home = .Some(Homestead { pos, radius: radius.to_i32() })
+    }
+    visit
+}
+
+/// Whether a mob at `feet` may look for places around it that are far from home. One that is lost already may.
+pub fn Visit.keeps_near(visit: Visit, feet: world.Vec3, side: i32) -> Option<Homestead> {
+    let home = visit.home?
+    let far = (home.radius + side + 1).to_f64()
+    if physics.distance_squared(heart_of_block(home.pos), feet) < far * far { .Some(home) } else { .None }
+}
+
+pub fn Homestead.contains(home: Homestead, pos: world.BlockPos) -> bool {
+    gap_squared(home.pos, pos) < home.radius.to_i64() * home.radius.to_i64()
+}
+
+priv fn heart_of_block(pos: world.BlockPos) -> world.Vec3 {
+    physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+}
+
+pub fn TraderTimes.new() -> TraderTimes {
+    TraderTimes { look_in: ASKS_EVERY.to_u32(), delay: COMES_EVERY, chance: LEAST_CHANCE }
+}
+
+pub fn TraderTimes.load(saved: nbt.Compound) -> TraderTimes {
+    let times = TraderTimes.new()
+    if saved_number(saved, "spawn_delay", -1.0e9, 1.0e9) is .Some(delay) { times.delay = delay.to_i32() }
+    if saved_number(saved, "spawn_chance", 0.0, 100.0) is .Some(chance) { times.chance = chance.to_i32() }
+    times
+}
+
+pub fn TraderTimes.save(times: TraderTimes) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.insert("spawn_delay", .Int(times.delay))
+    out.insert("spawn_chance", .Int(times.chance))
+    out
+}
+
+/// Now and then brings a trader to somebody in the overworld.
+pub fn Game.send_traders(mut game: Game) {
+    if !(game.here is .Overworld) || !game.rules.on(.SpawnWanderingTraders) { return }
+    if game.trader_times.look_in > 1 {
+        game.trader_times.look_in -= 1
+        return
+    }
+    game.trader_times.look_in = ASKS_EVERY.to_u32()
+    game.trader_times.delay -= ASKS_EVERY
+    if game.trader_times.delay > 0 { return }
+    game.trader_times.delay = COMES_EVERY
+    let chance = game.trader_times.chance
+    game.trader_times.chance = std.num.clamp(chance + LEAST_CHANCE, LEAST_CHANCE, MOST_CHANCE)
+    if game.entities.random.below(100).to_i32() > chance { return }
+    if game.bring_trader() { game.trader_times.chance = LEAST_CHANCE }
+}
+
+/// Answers whether a trader came, or there was nobody to come to.
+priv fn Game.bring_trader(mut game: Game) -> bool {
+    let hosts = [who for who in 0..game.players.len() if game.players[who].is_present()]
+    if hosts.is_empty() { return true }
+    let host = hosts[game.entities.random.below(hosts.len())]
+    if game.entities.random.below(FINDS_WAY) != 0 { return false }
+    game.bring_trader_to(game.players[host].position.block())
+}
+
+/// Puts a trader with its llamas somewhere around a place, or around a bell near that. Answers whether it worked.
+pub fn Game.bring_trader_to(mut game: Game, place: world.BlockPos) -> bool {
+    let goal = place
+    let bells = game.chunks.points.near(place, TRADER_COMES_WITHIN, .Meeting)
+    if !bells.is_empty() { goal = bells[0].pos }
+    let .Some(pos) = game.landing_near(goal, TRADER_COMES_WITHIN) else { return false }
+    if !game.has_room_for_trader(pos) { return false }
+    if gamedata.biome_tag.WITHOUT_WANDERING_TRADER_SPAWNS.contains(game.chunks.biome(pos)) { return false }
+    let yaw = game.entities.random.unit_f32() * 360.0
+    let .Some(trader) = game.let_out(gamedata.entity.WANDERING_TRADER, in_block(pos, 0.5, 0.0, 0.5), yaw, false) else { return false }
+    game.entities.mobs[trader.slot].visit = Visit {
+        leaves_in: TRADER_STAYS_FOR, heads_for: .Some(goal), home: .Some(Homestead { pos: goal, radius: TRADER_HOME })
+    }
+    let id = game.entities.list[trader.at].id
+    for _ in 0..LLAMAS_OF_TRADER {
+        let .Some(spot) = game.landing_near(pos, LLAMA_COMES_WITHIN) else { continue }
+        let turn = game.entities.random.unit_f32() * 360.0
+        let .Some(llama) = game.let_out(gamedata.entity.TRADER_LLAMA, in_block(spot, 0.5, 0.0, 0.5), turn, false) else { continue }
+        game.tie(llama.at, id)
+    }
+    true
+}
+
+/// A place under the open sky where a mob can appear.
+priv fn Game.landing_near(mut game: Game, around: world.BlockPos, reach: i32) -> Option<world.BlockPos> {
+    for _ in 0..PLACES_TO_TRY {
+        let x = around.x + game.entities.random.below((reach * 2).to_u64()).to_i32() - reach
+        let z = around.z + game.entities.random.below((reach * 2).to_u64()).to_i32() - reach
+        let .Some(y) = game.chunks.surface(x, z, .MotionBlockingNoLeaves) else { continue }
+        let pos = world.BlockPos { x, y, z }
+        if game.is_ground_for(gamedata.entity.WANDERING_TRADER, pos) { return .Some(pos) }
+    }
+    .None
+}
+
+/// Vanilla wants two blocks to the sides and three upward without anything to bump into.
+priv fn Game.has_room_for_trader(game: Game, pos: world.BlockPos) -> bool {
+    let from_ = physics.corner(pos)
+    physics.is_free(game.chunks, gamedata.Box { min: from_, max: physics.add(from_, world.Vec3 { x: 2.0, y: 3.0, z: 2.0 }) })
+}
+
+/// What a trader or its llama does in every tick apart from thinking. Answers whether it left.
+pub fn Game.tick_visit(mut game: Game, me: Me) -> bool {
+    if game.entities.list[me.at].kind == gamedata.entity.TRADER_LLAMA { return game.tick_trader_llama(me) }
+    game.miss_customer(me)
+    if game.entities.mobs[me.slot].visit.leaves_in > 0 && game.entities.mobs[me.slot].shop.customer is .None {
+        game.entities.mobs[me.slot].visit.leaves_in -= 1
+        if game.entities.mobs[me.slot].visit.leaves_in == 0 {
+            game.entities.list[me.at].gone = true
+            return true
+        }
+    }
+    if !game.entities.mobs[me.slot].is_still { game.hide_at_night(me) }
+    false
+}
+
+/// The trader at the other end of the lead of a llama.
+pub fn Game.trader_of(game: Game, at: u64) -> Option<Me> {
+    let trader = game.mob_of(game.holder_of(at)?)?
+    if game.entities.list[trader.at].kind == gamedata.entity.WANDERING_TRADER { .Some(trader) } else { .None }
+}
+
+/// The llamas of a trader leave with it, unless someone made one theirs.
+priv fn Game.tick_trader_llama(mut game: Game, me: Me) -> bool {
+    let trader = game.trader_of(me.at)
+    let is_theirs = trader is .None && game.entities.list[me.at].leash is .Some(_)
+    let riders = game.entities.list[me.at].riders.len()
+    let is_ridden = riders == 1 && game.find_player(game.entities.list[me.at].riders[0]) is .Some(_)
+    if game.entities.mobs[me.slot].pet.steed.tame || is_theirs || is_ridden || game.entities.mobs[me.slot].persistent {
+        return false
+    }
+    let left = if trader is .Some(other) {
+        game.entities.mobs[other.slot].visit.leaves_in
+    } else {
+        game.entities.mobs[me.slot].visit.leaves_in
+    } - 1
+    game.entities.mobs[me.slot].visit.leaves_in = left
+    if left > 0 { return false }
+    game.untie(me.at, false)
+    game.entities.list[me.at].gone = true
+    true
+}
+
+/// A trader drinks to be invisible in the dark, and milk to show itself again by day.
+priv fn Game.hide_at_night(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].brew is .Some(brew) {
+        game.sip(me, brew)
+        return
+    }
+    let is_hidden = game.entities.mobs[me.slot].effects.has(gamedata.effect.INVISIBILITY)
+    let drink: Drink = if game.is_bright_outside() && is_hidden {
+        .Milk
+    } else if game.here is .Overworld && !game.is_bright_outside() && !is_hidden {
+        .Potion(gamedata.potion.INVISIBILITY)
+    } else {
+        return
+    }
+    game.entities.mobs[me.slot].brew = .Some(Brew { drink, ticks_left: DRINKING_TIME })
+    game.show_in_hand(me)
+}
+
+priv fn Game.sip(mut game: Game, me: Me, brew: Brew) {
+    let left = brew.ticks_left - 1
+    if left % 4 == 0 && DRINKING_TIME - left > SIPS_AFTER {
+        let sound = if brew.drink is .Milk {
+            gamedata.sound.ENTITY_WANDERING_TRADER_DRINK_MILK
+        } else {
+            gamedata.sound.ENTITY_WANDERING_TRADER_DRINK_POTION
+        }
+        game.trader_noise(me, sound, 0.5, 0.9 + game.entities.random.unit_f32() * 0.1)
+    }
+    if left > 0 {
+        game.entities.mobs[me.slot].brew = .Some(Brew { ticks_left: left, ..brew })
+        return
+    }
+    game.entities.mobs[me.slot].brew = .None
+    game.show_in_hand(me)
+    game.swallow(me, brew.drink)
+    let sound = if brew.drink is .Milk {
+        gamedata.sound.ENTITY_WANDERING_TRADER_REAPPEARED
+    } else {
+        gamedata.sound.ENTITY_WANDERING_TRADER_DISAPPEARED
+    }
+    game.trader_noise(me, sound, 1.0, 0.9 + game.entities.random.unit_f32() * 0.2)
+}
+
+priv fn Game.trader_noise(mut game: Game, me: Me, sound: u16, volume: f32, pitch: f32) {
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[me.at].body.position, volume, pitch })
+}
+
+/// Whether it has farther than `stop` blocks to go to where it is heading.
+pub fn Game.is_under_way(game: Game, me: Me, stop: f64) -> bool {
+    let .Some(goal) = game.entities.mobs[me.slot].visit.heads_for else { return false }
+    physics.distance_squared(heart_of_block(goal), game.entities.list[me.at].body.position) >= stop * stop
+}
+
+/// Walks on to where it is heading.
+pub fn Game.head_on(mut game: Game, me: Me, pace: f64) {
+    let .Some(goal) = game.entities.mobs[me.slot].visit.heads_for else { return }
+    if !game.has_arrived(me) { return }
+    let next = goal
+    if game.is_under_way(me, LONGEST_LEG) {
+        let feet = game.entities.list[me.at].body.position
+        let way = physics.normalize(physics.subtract(physics.corner(goal), feet))
+        next = physics.add(feet, physics.scale(way, LONGEST_LEG)).block()
+    }
+    let _ = game.go_to(me, next, 0, pace)
+}
+
+/// A place on the way home for a mob that strayed, or `.None` if it did not.
+pub fn Game.way_home(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let home = game.entities.mobs[me.slot].visit.home?
+    let feet = game.entities.list[me.at].body.position
+    if home.contains(feet.block()) { return .None }
+    let middle = physics.add(physics.corner(home.pos), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+    game.random_place(me, 16, 7, .Some(physics.subtract(middle, feet)))
+}
+
+/// Kinds that the llamas of a trader spit at, besides wolves.
+pub fn threatens_traders(kind: gamedata.EntityType) -> bool {
+    is_zombie(kind) && kind != gamedata.entity.ZOMBIFIED_PIGLIN || is_illager(kind)
+}
