@@ -1,0 +1,213 @@
+/// Armadillos: they roll up when something frightens them, and lose a scute now and then.
+namespace bloodcraft
+
+/// What only armadillos keep.
+@derive(Copy)
+pub struct Curl {
+    pub act: CurlAct
+    /// Ticks for which it has done that.
+    lasted: u32
+    /// The tick until which it remembers that something is around.
+    fears_until: u64
+    /// Ticks until it peeks out, and whether something was right here when it last looked.
+    peek_wait: u32
+    was_near: bool
+    /// Ticks until it loses a scute.
+    shed_wait: u32
+}
+
+/// As clients have it, in this order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum CurlAct { Idle, Rolling, Scared, Unrolling }
+
+/// How far it notices the undead, runners and riders, to the sides and up or down.
+priv const FEARS_WITHIN: world.Vec3 = world.Vec3 { x: 7.0, y: 2.0, z: 7.0 }
+/// Ticks between two looks around, and for which it fears what it saw.
+priv const WATCHES_EVERY: u64 = 5
+priv const FEARS_FOR: u64 = 80
+/// While more than so many of those are left, whatever it fears is still here.
+priv const STILL_HERE: u64 = 75
+/// Ticks that it takes to roll up and to unroll.
+priv const ROLLS_FOR: u32 = 10
+priv const UNROLLS_FOR: u64 = 30
+/// Ticks between two peeks: at least so many, and as many more at random.
+priv const PEEKS_AFTER: u32 = 150
+priv const PEEKS_VARY: u64 = 301
+/// Ticks between two scutes: at least so many, and as many more at random.
+priv const SHEDS_AFTER: u32 = 6000
+
+/// How far its head turns from its chest.
+pub const ARMADILLO_NECK: f32 = 32.0
+
+pub fn Curl.new() -> Curl {
+    Curl { act: .Idle, lasted: 0, fears_until: 0, peek_wait: 0, was_near: false, shed_wait: SHEDS_AFTER }
+}
+
+pub fn is_armadillo(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.ARMADILLO }
+
+/// Whether it is anything but at ease.
+pub fn Curl.is_scared(curl: Curl) -> bool { !(curl.act is .Idle) }
+
+pub fn Curl.add_fields(curl: Curl, mut out: nbt.Compound) {
+    out.insert("state", .String(match curl.act {
+        .Idle => "idle",
+        .Rolling => "rolling",
+        .Scared => "scared",
+        .Unrolling => "unrolling",
+    }))
+    out.insert("scute_time", .Int(curl.shed_wait.to_i32()))
+}
+
+pub fn Curl.from_nbt(saved: nbt.Compound, usual: Curl) -> Curl {
+    let act: CurlAct = match (saved.get_str_view("state") ?? "").to_owned() {
+        "rolling" => .Rolling,
+        "scared" => .Scared,
+        "unrolling" => .Unrolling,
+        _ => .Idle,
+    }
+    let shed_wait = if saved_number(saved, "scute_time", 0.0, 1.0e6) is .Some(ticks) { ticks.to_u32() } else { usual.shed_wait }
+    Curl { act, shed_wait, ..usual }
+}
+
+pub fn Game.dress_armadillo(mut game: Game, me: Me) { game.entities.mobs[me.slot].curl.shed_wait = game.time_to_shed() }
+
+priv fn Game.time_to_shed(mut game: Game) -> u32 { SHEDS_AFTER + game.entities.random.below(SHEDS_AFTER.to_u64()).to_u32() }
+
+/// The passing of time for its scute and for what it does.
+pub fn Game.tick_armadillo(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].curl.lasted += 1
+    let wait = std.u32.saturating_sub(game.entities.mobs[me.slot].curl.shed_wait, 1)
+    game.entities.mobs[me.slot].curl.shed_wait = wait
+    if wait > 0 || !game.is_grown(me) || !game.rules.on(.MobDrops) { return }
+    let at = game.entities.list[me.at].body.position
+    let shed = game.gifts(me, "minecraft:gameplay/armadillo_shed")
+    if !shed.is_empty() {
+        for stack in move shed {
+            let velocity = game.scatter()
+            let _ = game.drop_item(at, velocity, stack, USUAL_PICKUP_DELAY)
+        }
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_ARMADILLO_SCUTE_DROP))
+        game.emit_at(gamedata.game_event.ENTITY_PLACE, me.at, .Some(game.entities.list[me.at].id))
+    }
+    game.entities.mobs[me.slot].curl.shed_wait = game.time_to_shed()
+}
+
+/// Lives through a tick of fear, if there is any. Answers whether that keeps it from doing anything else.
+pub fn Game.live_in_shell(mut game: Game, me: Me, depth: physics.Depth) -> bool {
+    let is_wet = depth.water > 0.0 || depth.lava > 0.0
+    let Entity { id, ticks, body, .. } = game.entities.list[me.at]
+    let may_curl = game.may_stay_curled(me, is_wet)
+    if (game.age + id.to_u64()) % WATCHES_EVERY == 0 {
+        if !may_curl {
+            game.entities.mobs[me.slot].curl.fears_until = 0
+        } else if game.is_frightened(me) {
+            game.entities.mobs[me.slot].curl.fears_until = game.age + FEARS_FOR
+        }
+    }
+    let left = std.u64.saturating_sub(game.entities.mobs[me.slot].curl.fears_until, game.age)
+    let is_scared = game.entities.mobs[me.slot].curl.is_scared()
+    if left == 0 || !may_curl {
+        if is_scared { game.unroll(me) }
+        return false
+    }
+    if !is_scared {
+        if !body.on_ground || is_wet { return false }
+        game.roll_up(me)
+    }
+    game.sit_in_shell(me, left)
+    true
+}
+
+priv fn Game.may_stay_curled(game: Game, me: Me, is_wet: bool) -> bool {
+    let Entity { vehicle, .. } = game.entities.list[me.at]
+    !is_wet && !game.is_panicking(me) && vehicle is .None && game.entities.list[me.at].riders.is_empty() && game.holder_of(me.at) is .None
+}
+
+/// Whether someone around makes it curl up: the undead, whoever hurt it, and players who run or ride.
+priv fn Game.is_frightened(game: Game, me: Me) -> bool {
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), FEARS_WITHIN)
+    let enemy: Option<u32> = match game.entities.mobs[me.slot].hurt_by {
+        .Some((id, at)) => if game.age - at <= GRUDGE_LASTS { .Some(id) } else { .None },
+        .None => .None,
+    }
+    for player in game.players {
+        if !player.is_present() || player.mode is .Spectator || !physics.overlaps(player.bounds(), around) { continue }
+        if player.posture.sprinting || player.vehicle is .Some(_) || enemy == .Some(player.entity) { return true }
+    }
+    for at in game.entities.touching(around) {
+        if at == me.at || !(game.entities.list[at].what is .Mob(_)) { continue }
+        let Entity { id, kind, .. } = game.entities.list[at]
+        if gamedata.entity_tag.UNDEAD.contains(kind.id) || enemy == .Some(id) { return true }
+    }
+    false
+}
+
+priv fn Game.turn_curl(mut game: Game, me: Me, act: CurlAct) {
+    game.entities.mobs[me.slot].curl.act = act
+    game.entities.mobs[me.slot].curl.lasted = 0
+}
+
+priv fn Game.roll_up(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].curl.is_scared() { return }
+    game.stop_walking(me)
+    game.entities.mobs[me.slot].love = 0
+    game.emit_at(gamedata.game_event.ENTITY_ACTION, me.at, .Some(game.entities.list[me.at].id))
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_ARMADILLO_ROLL))
+    game.turn_curl(me, .Rolling)
+}
+
+priv fn Game.unroll(mut game: Game, me: Me) {
+    game.emit_at(gamedata.game_event.ENTITY_ACTION, me.at, .Some(game.entities.list[me.at].id))
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_ARMADILLO_UNROLL_FINISH))
+    game.turn_curl(me, .Idle)
+}
+
+/// `left` is for how many ticks it still is afraid.
+priv fn Game.sit_in_shell(mut game: Game, me: Me, left: u64) {
+    let Curl { act, lasted, peek_wait, was_near, .. } = game.entities.mobs[me.slot].curl
+    let on_ground = game.entities.list[me.at].body.on_ground
+    peek_wait = std.u32.saturating_sub(peek_wait, 1)
+    if act is .Rolling {
+        game.entities.mobs[me.slot].curl.peek_wait = peek_wait
+        if lasted <= ROLLS_FOR { return }
+        game.turn_curl(me, .Scared)
+        if on_ground { game.mob_sound(me, .Some(gamedata.sound.ENTITY_ARMADILLO_LAND)) }
+        return
+    }
+    let is_near = left > STILL_HERE
+    if is_near != was_near { peek_wait = game.time_to_peek() }
+    if act is .Scared {
+        if peek_wait == 0 && on_ground && is_near {
+            let id = game.entities.list[me.at].id
+            let packets = game.packets()
+            packets.entity_event(id, .Peeks)
+            game.send_to_watchers(id, packets)
+            peek_wait = game.time_to_peek()
+        }
+        if left < UNROLLS_FOR {
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_ARMADILLO_UNROLL_START))
+            game.turn_curl(me, .Unrolling)
+        }
+    } else if act is .Unrolling && left > UNROLLS_FOR {
+        game.turn_curl(me, .Scared)
+    }
+    game.entities.mobs[me.slot].curl.peek_wait = peek_wait
+    game.entities.mobs[me.slot].curl.was_near = is_near
+}
+
+priv fn Game.time_to_peek(mut game: Game) -> u32 { PEEKS_AFTER + game.entities.random.below(PEEKS_VARY).to_u32() }
+
+/// What is left of a blow when its shell is in the way.
+pub fn Curl.soften(curl: Curl, amount: f32) -> f32 { if curl.is_scared() { (amount - 1.0) / 2.0 } else { amount } }
+
+/// Has one that was just hurt roll up, or run if it burns or the like.
+pub fn Game.startle_armadillo(mut game: Game, me: Me, damage: Damage) {
+    if game.entities.mobs[me.slot].is_still || game.entities.mobs[me.slot].life.is_dead() { return }
+    if damage.cause is .Some(id) && game.being(id) is .Some(_) {
+        game.entities.mobs[me.slot].curl.fears_until = game.age + FEARS_FOR
+        let depth = game.entities.list[me.at].body.depth(game.chunks, 0.0)
+        if game.may_stay_curled(me, depth.water > 0.0 || depth.lava > 0.0) { game.roll_up(me) }
+    } else if gamedata.damage_tag.PANIC_ENVIRONMENTAL_CAUSES.contains(damage.kind) && game.entities.mobs[me.slot].curl.is_scared() {
+        game.unroll(me)
+    }
+}

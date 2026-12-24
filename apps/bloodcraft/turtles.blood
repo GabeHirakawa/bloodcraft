@@ -1,0 +1,412 @@
+/// Turtles: they live in the sea, and come back to the beach where they were born to lay their eggs.
+namespace bloodcraft
+
+/// What only turtles keep.
+@derive(Copy)
+pub struct Turtle {
+    /// Where it was born, or came into the world.
+    home: world.BlockPos
+    pub has_egg: bool
+    /// How far it is with digging a hole and laying an egg into it. 0 if it does neither.
+    laid_for: u32
+    is_homesick: bool
+    /// Looks near its home for which it has not got there.
+    lost_for: u32
+    /// Where it swims to.
+    voyage: Option<world.BlockPos>
+    is_stuck: bool
+    /// The sand or the water that it goes to, for how long, how long it means to stay, and looks until it searches.
+    spot: world.BlockPos
+    spot_tries: i32
+    spot_patience: i32
+    spot_wait: u32
+}
+
+/// What clients draw of that.
+@derive(Copy, Eq)
+pub struct TurtleLook { has_egg: bool, digs: bool }
+
+/// The square of how near its home it has to be to lay its egg, and to stop going there.
+priv const LAYS_WITHIN: f64 = 81.0
+priv const HOME_WITHIN: f64 = 49.0
+/// The square of how near its home it takes care where it swims, and gives up after so many looks.
+priv const NEARLY_HOME: f64 = 256.0
+priv const TRIES_AT_HOME: u32 = 300
+/// The square of how far away it may long for its home without an egg, and in how many looks.
+priv const LONGS_FROM: f64 = 4096.0
+priv const LONGS_EVERY: u64 = 350
+/// The square of how near its home it does not sink while it swims there.
+priv const FLOATS_WITHIN: f64 = 400.0
+/// How far it looks for sand and for water, and the layers below its feet that it looks at.
+priv const SEES_SAND: i32 = 16
+priv const SEES_WATER: i32 = 24
+/// Ticks after which it gives up on a place, and looks for a new way there.
+priv const SPOT_TRIES: i32 = 1200
+priv const LOOKS_FOR_WAY: i32 = 160
+priv const DIGS_FOR_WAY: i32 = 40
+/// Ticks that an egg takes, between two showers of sand, and for which it is in love again after it.
+priv const LAYS_FOR: u32 = 200
+priv const THROWS_SAND_EVERY: u32 = 5
+priv const LOVES_AFTER: u32 = 600
+/// How far it plans to swim, to each side and up or down.
+priv const VOYAGE: u64 = 512
+priv const VOYAGE_DEPTH: u64 = 4
+/// Land has to be loaded so far around where it swims to.
+priv const KNOWS_AROUND: i32 = 34
+/// How far it turns off its course, and how far when it finds no other way.
+priv const KEEPS_COURSE: f64 = 0.3141592653589793
+priv const LOSES_COURSE: f64 = 1.5707963267948966
+/// How fast hatchlings run to the water.
+priv const DASHES: f64 = 2.0
+/// Its slowest speed on land, in water far from home, and that of hatchlings in water.
+priv const CRAWLS: f64 = 0.06
+priv const CRUISES: f64 = 0.08
+
+pub fn Turtle.new(home: world.BlockPos) -> Turtle {
+    Turtle {
+        home, has_egg: false, laid_for: 0, is_homesick: false, lost_for: 0, voyage: .None, is_stuck: false
+        spot: home, spot_tries: 0, spot_patience: 0, spot_wait: 0
+    }
+}
+
+pub fn is_turtle(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.TURTLE }
+
+pub fn Turtle.look(turtle: Turtle) -> TurtleLook { TurtleLook { has_egg: turtle.has_egg, digs: turtle.laid_for > 0 } }
+
+pub fn TurtleLook.data(look: TurtleLook) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .Bool(look.has_egg) },
+        protocol.EntityData { index: 19, value: .Bool(look.digs) },
+    ]
+}
+
+pub fn Turtle.add_fields(turtle: Turtle, mut out: nbt.Compound) {
+    out.insert("home_pos", .IntArray([turtle.home.x, turtle.home.y, turtle.home.z]))
+    out.insert("has_egg", nbt.Tag.from_bool(turtle.has_egg))
+}
+
+/// One whose home nobody wrote down feels at home where it is.
+pub fn Turtle.from_nbt(saved: nbt.Compound, feet: world.BlockPos) -> Turtle {
+    let home = if saved.get_ints_view("home_pos") is .Some(at) && at.len == 3 {
+        world.BlockPos { x: at[0], y: at[1], z: at[2] }
+    } else {
+        feet
+    }
+    Turtle { has_egg: saved.get_bool("has_egg") ?? false, ..Turtle.new(home) }
+}
+
+/// Whether it may want young: not while it carries an egg.
+pub fn Game.may_love(game: Game, me: Me) -> bool {
+    !game.entities.mobs[me.slot].turtle.has_egg && !game.entities.mobs[me.slot].curl.is_scared()
+}
+
+pub fn Game.give_egg(mut game: Game, me: Me) { game.entities.mobs[me.slot].turtle.has_egg = true }
+
+/// The square of how far it is from home.
+priv fn Game.away_from_beach(game: Game, me: Me) -> f64 {
+    physics.distance_squared(center_of(game.entities.mobs[me.slot].turtle.home), game.entities.list[me.at].body.position)
+}
+
+/// A turtle that has grown up sheds a scute.
+pub fn Game.shed_scute(mut game: Game, me: Me) {
+    if !game.rules.on(.MobDrops) { return }
+    let at = game.entities.list[me.at].body.position
+    for stack in move game.gifts(me, "minecraft:gameplay/turtle_grow") {
+        let velocity = game.scatter()
+        let _ = game.drop_item(at, velocity, stack, USUAL_PICKUP_DELAY)
+    }
+}
+
+/// Sand flies while it digs.
+pub fn Game.tick_turtle(mut game: Game, me: Me) {
+    let laid_for = game.entities.mobs[me.slot].turtle.laid_for
+    if laid_for == 0 || laid_for % THROWS_SAND_EVERY != 0 { return }
+    let feet = game.entities.list[me.at].body.position.block()
+    if !game.is_sand(feet.neighbor(.Down)) { return }
+    let sand = game.chunks.block(feet.neighbor(.Down)) ?? world.AIR
+    let packets = game.packets()
+    packets.block_break_effect(feet, sand)
+    game.send_to_viewers(feet.chunk(), packets)
+    game.emit_at(gamedata.game_event.ENTITY_ACTION, me.at, .Some(game.entities.list[me.at].id))
+}
+
+pub fn Game.is_sand(game: Game, pos: world.BlockPos) -> bool {
+    gamedata.block_tag.SAND.contains(gamedata.block_of(game.chunks.block(pos) ?? world.AIR).id)
+}
+
+priv fn Game.is_still_water(game: Game, pos: world.BlockPos) -> bool {
+    gamedata.block_of(game.chunks.block(pos) ?? world.AIR) == gamedata.block.WATER
+}
+
+/// How much it likes a place: water unless it goes home, and sand.
+pub fn Game.liking_of_turtle(game: Game, me: Me, pos: world.BlockPos) -> f32 {
+    let is_wet = physics.fluid_at(game.chunks, pos) is .Some(fluid) && !fluid.is_lava
+    if is_wet && !game.entities.mobs[me.slot].turtle.is_homesick || game.is_sand(pos.neighbor(.Down)) { return 10.0 }
+    game.brightness(pos) - 0.5
+}
+
+/// Whether it may wander about on land.
+pub fn Game.may_ramble(game: Game, me: Me, depth: physics.Depth) -> bool {
+    let Turtle { has_egg, is_homesick, .. } = game.entities.mobs[me.slot].turtle
+    depth.water == 0.0 && !is_homesick && !has_egg
+}
+
+pub fn Game.may_start_turtle(mut game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
+    let Turtle { has_egg, is_homesick, .. } = game.entities.mobs[me.slot].turtle
+    let is_wet = depth.water > 0.0
+    match kind {
+        .LayEgg => has_egg && game.away_from_beach(me) < LAYS_WITHIN && game.finds_spot(me, true),
+        .GoToSea => !is_wet && (!game.is_grown(me) || !is_homesick && !has_egg) && game.finds_spot(me, false),
+        .GoToBeach => {
+            if !game.is_grown(me) { return false }
+            has_egg || game.entities.random.below(LONGS_EVERY) == 0 && game.away_from_beach(me) >= LONGS_FROM
+        }
+        .SwimAway => is_wet && !is_homesick && !has_egg,
+        _ => false,
+    }
+}
+
+pub fn Game.goes_on_turtle(game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
+    let Turtle { has_egg, is_homesick, is_stuck, lost_for, spot, spot_tries, spot_patience, .. } = game.entities.mobs[me.slot].turtle
+    match kind {
+        .LayEgg => {
+            spot_tries >= -spot_patience && spot_tries <= SPOT_TRIES && game.is_nest(spot) && has_egg
+                && game.away_from_beach(me) < LAYS_WITHIN
+        }
+        .GoToSea => depth.water == 0.0 && spot_tries <= SPOT_TRIES && game.is_still_water(spot),
+        .GoToBeach => game.away_from_beach(me) >= HOME_WITHIN && !is_stuck && lost_for <= TRIES_AT_HOME,
+        .SwimAway => {
+            !game.has_arrived(me) && !is_stuck && !is_homesick && !has_egg && game.entities.mobs[me.slot].love == 0
+        }
+        _ => false,
+    }
+}
+
+pub fn Game.start_turtle(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .LayEgg | .GoToSea => {
+            let longer = game.entities.random.below(SPOT_TRIES.to_u64()) + SPOT_TRIES.to_u64()
+            let patience = game.entities.random.below(longer).to_i32() + SPOT_TRIES
+            game.entities.mobs[me.slot].turtle.spot_tries = 0
+            game.entities.mobs[me.slot].turtle.spot_patience = patience
+            game.head_for_spot(me, kind)
+        }
+        .GoToBeach => {
+            game.entities.mobs[me.slot].turtle.is_homesick = true
+            game.entities.mobs[me.slot].turtle.is_stuck = false
+            game.entities.mobs[me.slot].turtle.lost_for = 0
+        }
+        .SwimAway => {
+            let feet = game.entities.list[me.at].body.position.block()
+            let (dx, dz) = (game.entities.random.below(2 * VOYAGE + 1), game.entities.random.below(2 * VOYAGE + 1))
+            let dy = game.entities.random.below(2 * VOYAGE_DEPTH + 1).to_i32() - VOYAGE_DEPTH.to_i32()
+            if feet.y + dy > game.sea_level() - 1 { dy = 0 }
+            game.entities.mobs[me.slot].turtle.voyage = .Some(world.BlockPos {
+                x: feet.x + dx.to_i32() - VOYAGE.to_i32(), y: feet.y + dy, z: feet.z + dz.to_i32() - VOYAGE.to_i32()
+            })
+            game.entities.mobs[me.slot].turtle.is_stuck = false
+        }
+        _ => (),
+    }
+}
+
+pub fn Game.stop_turtle(mut game: Game, me: Me, kind: GoalKind) {
+    if kind is .GoToBeach { game.entities.mobs[me.slot].turtle.is_homesick = false }
+    if kind is .SwimAway { game.entities.mobs[me.slot].turtle.voyage = .None }
+}
+
+pub fn Game.pursue_turtle(mut game: Game, me: Me, kind: GoalKind) {
+    let depth = game.entities.list[me.at].body.depth(game.chunks, 0.0)
+    match kind {
+        .LayEgg => if game.is_at_spot(me, kind) && depth.water == 0.0 { game.lay_egg(me) },
+        .GoToSea => { let _ = game.is_at_spot(me, kind) }
+        .GoToBeach => game.go_to_beach_of_birth(me),
+        .SwimAway => game.voyage_on(me),
+        _ => (),
+    }
+}
+
+/// Whether there is sand to dig in, or water to go into. It only looks now and then.
+priv fn Game.finds_spot(mut game: Game, me: Me, is_nest: bool) -> bool {
+    let wait = game.entities.mobs[me.slot].turtle.spot_wait
+    if wait > 0 {
+        game.entities.mobs[me.slot].turtle.spot_wait = wait - 1
+        return false
+    }
+    game.entities.mobs[me.slot].turtle.spot_wait = 100 + game.entities.random.below(100).to_u32()
+    let feet = game.entities.list[me.at].body.position.block()
+    let found = if is_nest {
+        search_rings(feet, [-1, 0, -2], SEES_SAND, { pos => game.is_nest(pos) })
+    } else {
+        // Only two blocks below its feet, like in vanilla: that is where the sea begins beside a beach.
+        search_rings(feet, [-2], SEES_WATER, { pos => game.is_still_water(pos) })
+    }
+    let .Some(spot) = found else { return false }
+    game.entities.mobs[me.slot].turtle.spot = spot
+    true
+}
+
+/// Sand with nothing on it.
+priv fn Game.is_nest(game: Game, pos: world.BlockPos) -> bool {
+    game.is_sand(pos) && (game.chunks.block(pos.neighbor(.Up)) ?? world.AIR).is_air()
+}
+
+priv fn Game.head_for_spot(mut game: Game, me: Me, kind: GoalKind) {
+    let pace = if kind is .GoToSea && !game.is_grown(me) { DASHES } else { 1.0 }
+    let _ = game.go_to(me, game.entities.mobs[me.slot].turtle.spot.neighbor(.Up), 1, pace)
+}
+
+/// Goes on to the spot, and answers whether it is there.
+priv fn Game.is_at_spot(mut game: Game, me: Me, kind: GoalKind) -> bool {
+    let Turtle { spot, spot_tries, .. } = game.entities.mobs[me.slot].turtle
+    if physics.distance_squared(center_of(spot.neighbor(.Up)), game.entities.list[me.at].body.position) < 1.0 {
+        game.entities.mobs[me.slot].turtle.spot_tries = spot_tries - 1
+        return true
+    }
+    let tries = spot_tries + 1
+    game.entities.mobs[me.slot].turtle.spot_tries = tries
+    if tries % (if kind is .GoToSea { LOOKS_FOR_WAY } else { DIGS_FOR_WAY }) == 0 { game.head_for_spot(me, kind) }
+    false
+}
+
+priv fn Game.lay_egg(mut game: Game, me: Me) {
+    let laid_for = game.entities.mobs[me.slot].turtle.laid_for
+    if laid_for <= LAYS_FOR {
+        game.entities.mobs[me.slot].turtle.laid_for = std.num.max(laid_for, 1) + 1
+        return
+    }
+    let nest = game.entities.mobs[me.slot].turtle.spot.neighbor(.Up)
+    let pitch = 0.9 + game.entities.random.unit_f32() * 0.2
+    if !game.entities.list[me.at].is_silent {
+        let feet = game.entities.list[me.at].body.position.block()
+        game.play_block_sound(feet, gamedata.sound.ENTITY_TURTLE_LAY_EGG, 0.3, pitch, .None)
+    }
+    let eggs = "${game.entities.random.below(4) + 1}"
+    let _ = game.change_block(nest, gamedata.with_property(gamedata.block.TURTLE_EGG.default_state(), "eggs", eggs) ?? world.AIR)
+    game.emit(gamedata.game_event.BLOCK_PLACE, vibrations.middle(nest), .Some(game.entities.list[me.at].id))
+    game.entities.mobs[me.slot].turtle.has_egg = false
+    game.entities.mobs[me.slot].turtle.laid_for = 0
+    game.entities.mobs[me.slot].love = LOVES_AFTER
+}
+
+/// Swims and crawls home, a few steps at a time.
+priv fn Game.go_to_beach_of_birth(mut game: Game, me: Me) {
+    let Turtle { home, lost_for, .. } = game.entities.mobs[me.slot].turtle
+    let is_near = game.away_from_beach(me) < NEARLY_HOME
+    if is_near { game.entities.mobs[me.slot].turtle.lost_for = lost_for + 1 }
+    if !game.has_arrived(me) { return }
+    let next = game.leg_towards(me, home, 16, 3, KEEPS_COURSE)
+    if next is .None { next = game.leg_towards(me, home, 8, 7, LOSES_COURSE) }
+    // Far from home it stays in the water as long as it can.
+    if !is_near && next is .Some(pos) && !game.is_still_water(pos) { next = game.leg_towards(me, home, 16, 5, LOSES_COURSE) }
+    let .Some(pos) = next else {
+        game.entities.mobs[me.slot].turtle.is_stuck = true
+        return
+    }
+    let _ = game.go_to(me, pos, 1, 1.0)
+}
+
+priv fn Game.voyage_on(mut game: Game, me: Me) {
+    let .Some(goal) = game.entities.mobs[me.slot].turtle.voyage else {
+        game.entities.mobs[me.slot].turtle.is_stuck = true
+        return
+    }
+    if !game.has_arrived(me) { return }
+    let next = game.leg_towards(me, goal, 16, 3, KEEPS_COURSE)
+    if next is .None { next = game.leg_towards(me, goal, 8, 7, LOSES_COURSE) }
+    let .Some(pos) = next else {
+        game.entities.mobs[me.slot].turtle.is_stuck = true
+        return
+    }
+    if !game.is_known_around(pos) {
+        game.entities.mobs[me.slot].turtle.is_stuck = true
+        return
+    }
+    let _ = game.go_to(me, pos, 1, 1.0)
+}
+
+priv fn Game.is_known_around(game: Game, pos: world.BlockPos) -> bool {
+    let first = world.BlockPos { x: pos.x - KNOWS_AROUND, z: pos.z - KNOWS_AROUND, ..pos }.chunk()
+    let last = world.BlockPos { x: pos.x + KNOWS_AROUND, z: pos.z + KNOWS_AROUND, ..pos }.chunk()
+    for x in first.x..last.x + 1 {
+        for z in first.z..last.z + 1 {
+            if !game.chunks.is_loaded(world.ChunkPos { x, z }) { return false }
+        }
+    }
+    true
+}
+
+/// The place that it likes best among ten in the direction of `goal`: in water on a voyage, and otherwise above
+/// something.
+priv fn Game.leg_towards(mut game: Game, me: Me, goal: world.BlockPos, side: i32, up: i32, spread: f64) -> Option<world.BlockPos> {
+    let start = game.entities.list[me.at].body.position
+    let way = physics.subtract(middle_of(goal), start)
+    let feet = start.block()
+    let is_voyage = game.entities.mobs[me.slot].turtle.voyage is .Some(_)
+    let costs = pathing.Costs.usual()
+    costs.set(.Water, 0.0)
+    let best = -std.f32.INFINITY
+    let found: Option<world.BlockPos> = .None
+    for _ in 0..10 {
+        let .Some((dx, dz)) = game.entities.random_step((0.0, side.to_f64()), way, spread) else { continue }
+        let dy = game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up
+        let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+        if !game.chunks.is_loaded(pos.chunk()) { continue }
+        let is_stable = if is_voyage {
+            game.is_still_water(pos)
+        } else {
+            !(game.chunks.block(pos.neighbor(.Down)) ?? world.AIR).is_air()
+        }
+        if !is_stable || costs.of(game.entities.finder.ground_at(game.chunks, pos)) != 0.0 { continue }
+        let value = game.liking_of_turtle(me, pos)
+        if value > best {
+            best = value
+            found = .Some(pos)
+        }
+    }
+    found
+}
+
+/// Turns towards the next stop, and gets faster little by little.
+pub fn Game.steer_turtle(mut game: Game, me: Me, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    let is_going = !game.entities.mobs[me.slot].legs.has_arrived()
+    let speed = game.entities.mobs[me.slot].legs.speed
+    let is_wet = depth.water > 0.0
+    if is_wet {
+        game.entities.list[me.at].body.velocity.y += 0.005
+        if game.away_from_beach(me) >= NEARLY_HOME { speed = std.f64.max(speed / 2.0, CRUISES) }
+        if !game.is_grown(me) { speed = std.f64.max(speed / 3.0, CRAWLS) }
+    } else if body.on_ground {
+        speed = std.f64.max(speed / 2.0, CRAWLS)
+    }
+    game.entities.mobs[me.slot].legs.heading = .Wait
+    game.entities.mobs[me.slot].legs.stand()
+    if !is_going { return game.entities.mobs[me.slot].legs.set_speed(0.0) }
+    let way = physics.subtract(game.entities.mobs[me.slot].legs.wanted, body.position)
+    let far = physics.length_squared(way).sqrt()
+    if far < 0.00001 { return game.entities.mobs[me.slot].legs.set_speed(0.0) }
+    let yaw = turned_towards(game.entities.list[me.at].rotation.yaw, yaw_of(way), 90.0)
+    game.entities.list[me.at].rotation.yaw = yaw
+    game.entities.mobs[me.slot].legs.chest = yaw
+    let wished = game.entities.mobs[me.slot].legs.pace * game.walking_speed(me)
+    speed += (wished - speed) * 0.125
+    game.entities.mobs[me.slot].legs.set_speed(speed)
+    game.entities.list[me.at].body.velocity.y += speed * way.y / far * 0.1
+}
+
+/// A tick in the water, which carries it.
+pub fn Game.swim_as_turtle(mut game: Game, me: Me) {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let start = body.position
+    let yaw = radians(rotation.yaw)
+    let Legs { forward, .. } = game.entities.mobs[me.slot].legs
+    let push = std.f64.min(forward * 0.98, 1.0) * 0.1
+    body.velocity = physics.add(body.velocity, world.Vec3 { x: -yaw.sin() * push, y: 0.0, z: yaw.cos() * push })
+    game.move_body(me.at, mut body)
+    body.velocity = physics.scale(body.velocity, 0.9)
+    if !game.entities.mobs[me.slot].turtle.is_homesick || game.away_from_beach(me) >= FLOATS_WITHIN { body.velocity.y -= 0.005 }
+    game.entities.list[me.at].body = body
+    game.entities.mobs[me.slot].legs.wants_jump = false
+    game.turn_chest(me, physics.subtract(body.position, start))
+}

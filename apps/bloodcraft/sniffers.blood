@@ -1,0 +1,323 @@
+/// Sniffers: they smell old seeds in the ground, walk there and dig them up. Two of them have an egg, not a
+/// young one.
+namespace bloodcraft
+
+/// What only sniffers keep.
+pub struct Nose {
+    pub act: NoseAct
+    /// Ticks until it is done with that, or until it thinks of something new.
+    left: u32
+    /// Ticks until it may smell for seeds again.
+    pub rest: u32
+    /// The ground that it means to dig in.
+    target: Option<world.BlockPos>
+    /// How old it is when the seed comes up, which clients are told too.
+    pub seed_at: u64
+    /// The ground where it dug last, the newest first.
+    explored: Vec<(world.Dimension, world.BlockPos)>
+}
+
+/// As clients have it, in this order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NoseAct { Idle, Happy, Scents, Sniffs, Searches, Digs, Rises }
+
+/// The parts of a sniffer that clients see.
+@derive(Copy, Eq)
+pub struct NoseLook { act: NoseAct, seed_at: u64 }
+
+/// Its childhood is twice as long as that of others.
+pub const SNIFFER_CHILDHOOD: u32 = 48000
+/// How much lower it is while it digs.
+pub const DIGS_LOWER: f64 = 0.4
+pub const SNIFFER_NECK: f32 = 50.0
+/// How far its nose is ahead of its middle.
+priv const NOSE_AHEAD: f64 = 2.25
+/// Ticks for each thing that it does: at least so many, and as many more at random.
+priv const SMELLS_FOR: (u32, u64) = (40, 41)
+priv const DIGS_UP_FOR: (u32, u64) = (160, 21)
+priv const HAPPY_FOR: (u32, u64) = (40, 61)
+priv const IDLES_FOR: (u32, u64) = (5, 16)
+priv const WATCHES_FOR: (u32, u64) = (45, 46)
+priv const SEARCHES_FOR: u32 = 600
+priv const RISES_FOR: u32 = 40
+priv const SEED_AFTER: u64 = 120
+/// Ticks between two digs.
+priv const RESTS_FROM_DIGGING: u32 = 9600
+priv const HURRIES: f64 = 1.25
+/// How many places it does not dig in again.
+priv const REMEMBERS: u64 = 21
+priv const SEES_PLAYERS: f64 = 6.0
+/// Ticks between two vibrations while it digs.
+priv const SHAKES_GROUND_EVERY: u64 = 10
+
+priv const EXPLORED_MEMORY: str = "minecraft:sniffer_explored_positions"
+priv const REST_MEMORY: str = "minecraft:sniff_cooldown"
+
+pub fn Nose.new() -> Nose {
+    Nose { act: .Idle, left: 0, rest: 0, target: .None, seed_at: 0, explored: [] }
+}
+
+pub fn is_sniffer(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.SNIFFER }
+
+pub fn Nose.look(nose: Nose) -> NoseLook { NoseLook { act: nose.act, seed_at: nose.seed_at } }
+
+pub fn NoseLook.data(look: NoseLook) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 18, value: .SnifferAct(look.act.index().to_u8()) },
+        protocol.EntityData { index: 19, value: .Int(std.num.min(look.seed_at, std.i32.MAX.to_u64()).to_u32()) },
+    ]
+}
+
+/// Whether it may look for a partner now.
+pub fn Nose.is_at_leisure(nose: Nose) -> bool { nose.act is .Idle | .Scents | .Happy }
+
+/// Whether it is too busy with the ground to make a sound.
+pub fn Nose.is_in_ground(nose: Nose) -> bool { nose.act is .Digs | .Searches }
+
+pub fn Nose.add_fields(nose: Nose, mut out: nbt.Compound) {
+    let memories = nbt.Compound.new()
+    if !nose.explored.is_empty() {
+        let places: Vec<nbt.Tag> = []
+        for (dimension, pos) in nose.explored {
+            let place = nbt.Compound.new()
+            place.insert("dimension", .String(dimension.name()))
+            place.insert("pos", .IntArray([pos.x, pos.y, pos.z]))
+            places.push(.Compound(place))
+        }
+        let memory = nbt.Compound.new()
+        memory.insert("value", .List(places))
+        memories.insert(EXPLORED_MEMORY.clone(), .Compound(memory))
+    }
+    if nose.rest > 0 {
+        let memory = nbt.Compound.new()
+        memory.insert("value", .Compound(nbt.Compound.new()))
+        memory.insert("ttl", .Long(nose.rest.to_i64()))
+        memories.insert(REST_MEMORY.clone(), .Compound(memory))
+    }
+    let brain = nbt.Compound.new()
+    brain.insert("memories", .Compound(memories))
+    out.insert("Brain", .Compound(brain))
+}
+
+pub fn Nose.from_nbt(saved: nbt.Compound) -> Nose {
+    let nose = Nose.new()
+    let .Some(brain) = saved.get_compound_view("Brain") else { return nose }
+    let .Some(memories) = brain.get_compound_view("memories") else { return nose }
+    if memories.get_compound_view(REST_MEMORY) is .Some(memory) {
+        nose.rest = (saved_number(memory, "ttl", 0.0, 1.0e6) ?? 0.0).to_u32()
+    }
+    if memories.get_compound_view(EXPLORED_MEMORY) is .Some(memory) && memory.get_list_view("value") is .Some(places) {
+        for i in 0..std.num.min(places.len, REMEMBERS) {
+            let .Compound(place) = places[i] else { continue }
+            if world.Dimension.from_name(place.get_str_view("dimension") ?? "") is .Some(dimension) && block_in(place, "pos") is .Some(pos) {
+                nose.explored.push((dimension, pos))
+            }
+        }
+    }
+    nose
+}
+
+priv fn Game.span(mut game: Game, range: (u32, u64)) -> u32 { range.0 + game.entities.random.below(range.1).to_u32() }
+
+/// Has it do something else, with the sound of that.
+priv fn Game.turn_nose(mut game: Game, me: Me, act: NoseAct, left: u32) {
+    let was = game.entities.mobs[me.slot].nose.act
+    game.entities.mobs[me.slot].nose.act = act
+    game.entities.mobs[me.slot].nose.left = left
+    let sound: Option<u16> = match act {
+        .Happy => .Some(gamedata.sound.ENTITY_SNIFFER_HAPPY),
+        .Scents => .Some(gamedata.sound.ENTITY_SNIFFER_SCENTING),
+        .Sniffs => .Some(gamedata.sound.ENTITY_SNIFFER_SNIFFING),
+        .Rises => .Some(gamedata.sound.ENTITY_SNIFFER_DIGGING_STOP),
+        .Idle | .Searches | .Digs => .None,
+    }
+    if sound is .Some(_) { game.mob_sound(me, sound) }
+    if was is .Digs || act is .Digs { game.fit_body(me) }
+}
+
+/// Forgets what it was up to, because something else matters more.
+pub fn Game.leave_off_sniffing(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].nose.target = .None
+    game.entities.mobs[me.slot].mind.watched = .None
+    game.stop_walking(me)
+    if !(game.entities.mobs[me.slot].nose.act is .Idle) { game.turn_nose(me, .Idle, 0) }
+}
+
+priv fn Game.can_sniff(game: Game, me: Me) -> bool {
+    let Entity { body, vehicle, .. } = game.entities.list[me.at]
+    body.on_ground && vehicle is .None && !game.is_in_water(me) && game.entities.mobs[me.slot].love == 0
+        && game.holder_of(me.at) is .None
+}
+
+/// The block in front of its nose.
+priv fn Game.nose_block(game: Game, me: Me) -> world.BlockPos {
+    let Entity { body, rotation, .. } = game.entities.list[me.at]
+    let nose = physics.add(body.position, physics.scale(look_along(rotation), NOSE_AHEAD))
+    world.Vec3 { y: body.position.y + 0.2, ..nose }.block()
+}
+
+/// Whether there may be a seed in this ground.
+priv fn Game.is_worth_digging(game: Game, me: Me, ground: world.BlockPos) -> bool {
+    let block = gamedata.block_of(game.chunks.block(ground) ?? world.AIR)
+    gamedata.block_tag.SNIFFER_DIGGABLE_BLOCK.contains(block.id) && !game.entities.mobs[me.slot].nose.explored.contains((game.here, ground))
+}
+
+pub fn Game.can_dig(game: Game, me: Me) -> bool {
+    let Entity { body, vehicle, .. } = game.entities.list[me.at]
+    game.is_grown(me) && body.on_ground && vehicle is .None && !game.is_in_water(me)
+        && game.is_worth_digging(me, game.nose_block(me).neighbor(.Down))
+}
+
+pub fn Game.tick_sniffer(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].nose.rest = std.u32.saturating_sub(game.entities.mobs[me.slot].nose.rest, 1)
+}
+
+/// A tick of idling about, sniffing or digging.
+pub fn Game.follow_nose(mut game: Game, me: Me) {
+    let act = game.entities.mobs[me.slot].nose.act
+    let left = std.u32.saturating_sub(game.entities.mobs[me.slot].nose.left, 1)
+    game.entities.mobs[me.slot].nose.left = left
+    game.keep_watching(me)
+    match act {
+        .Idle => if left == 0 { game.think_of_something(me) },
+        .Scents | .Happy => if left == 0 { game.turn_nose(me, .Idle, 0) },
+        .Sniffs => {
+            if !game.can_sniff(me) {
+                game.turn_nose(me, .Idle, 0)
+            } else if left == 0 {
+                game.turn_nose(me, .Idle, 0)
+                game.set_out_to_dig(me)
+            }
+        }
+        .Searches => {
+            if !game.can_sniff(me) {
+                game.leave_off_sniffing(me)
+            } else if left == 0 || game.has_arrived(me) {
+                game.stop_walking(me)
+                game.entities.mobs[me.slot].nose.target = .None
+                if game.can_dig(me) { game.dig_for_seeds(me) } else { game.turn_nose(me, .Idle, 0) }
+            }
+        }
+        .Digs => game.dig_on(me, left),
+        .Rises => if left == 0 {
+            // The block that it stands on, like vanilla, though its nose was further ahead.
+            let ground = game.entities.list[me.at].body.position.block().neighbor(.Down)
+            let explored: Vec<(world.Dimension, world.BlockPos)> = [(game.here, ground)]
+            for place in game.entities.mobs[me.slot].nose.explored { if explored.len() < REMEMBERS { explored.push(place) } }
+            game.entities.mobs[me.slot].nose.explored = explored
+            game.turn_nose(me, .Happy, game.span(HAPPY_FOR))
+        },
+    }
+}
+
+/// Goes on looking at the player who caught its eye.
+priv fn Game.keep_watching(mut game: Game, me: Me) {
+    let Mind { watched, watch_left, .. } = game.entities.mobs[me.slot].mind
+    let .Some(id) = watched else { return }
+    if watch_left == 0 || game.being(id) is .None {
+        game.entities.mobs[me.slot].mind.watched = .None
+        return
+    }
+    game.entities.mobs[me.slot].mind.watch_left = watch_left - 1
+    if game.being(id) is .Some(being) { game.entities.mobs[me.slot].legs.look_at(being.eyes) }
+}
+
+/// Settles what an idle one does next, as often as vanilla has it.
+priv fn Game.think_of_something(mut game: Game, me: Me) {
+    let is_going = !game.has_arrived(me)
+    let watched = game.entities.mobs[me.slot].mind.watched
+    let may_sniff = !is_going && game.is_grown(me) && game.can_sniff(me) && game.entities.mobs[me.slot].nose.rest == 0
+    let seen: Option<u32> = if watched is .Some(_) {
+        .None
+    } else {
+        match game.nearest_player(game.entities.list[me.at].body.position, SEES_PLAYERS) {
+            .Some(who) => .Some(game.players[who].entity),
+            .None => .None,
+        }
+    }
+    // What it can't do now leaves the others more likely.
+    let odds: [u64; 6] = [
+        if watched is .Some(_) && !is_going { 2 } else { 0 }, 1, if may_sniff { 1 } else { 0 }
+        if seen is .Some(_) { 1 } else { 0 }, if is_going { 0 } else { 1 }, 2
+    ]
+    let total: u64 = 0
+    for share in odds { total += share }
+    let drawn = game.entities.random.below(total)
+    let what: u64 = 0
+    for nth in 0..odds.len {
+        if drawn < odds[nth] {
+            what = nth
+            break
+        }
+        drawn -= odds[nth]
+    }
+    match what {
+        0 => if watched is .Some(id) && game.being(id) is .Some(being) { let _ = game.go_to(me, being.position.block(), 3, 1.0) },
+        1 => game.turn_nose(me, .Scents, game.span(SMELLS_FOR)),
+        2 => game.turn_nose(me, .Sniffs, game.span(SMELLS_FOR)),
+        3 => {
+            game.entities.mobs[me.slot].mind.watched = seen
+            game.entities.mobs[me.slot].mind.watch_left = game.span(WATCHES_FOR)
+        }
+        4 => if game.random_place(me, 10, 7) is .Some(place) { let _ = game.go_to(me, place, 0, 1.0) },
+        _ => game.entities.mobs[me.slot].nose.left = game.span(IDLES_FOR),
+    }
+}
+
+/// Walks to some ground that smells of seeds, if it found any.
+priv fn Game.set_out_to_dig(mut game: Game, me: Me) {
+    for nth in 0i32..5 {
+        let .Some(place) = game.random_place(me, 10 + 2 * nth, 3) else { continue }
+        let ground = place.neighbor(.Down)
+        if !game.is_worth_digging(me, ground) || !game.go_to(me, place, 0, HURRIES) { continue }
+        game.entities.mobs[me.slot].nose.target = .Some(ground)
+        game.turn_nose(me, .Searches, SEARCHES_FOR)
+        return
+    }
+}
+
+pub fn Game.dig_for_seeds(mut game: Game, me: Me) {
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    game.turn_nose(me, .Digs, game.span(DIGS_UP_FOR))
+    game.entities.mobs[me.slot].nose.seed_at = ticks.to_u64() + SEED_AFTER
+    let packets = game.packets()
+    packets.entity_event(id, .Digs)
+    game.send_to_watchers(id, packets)
+}
+
+priv fn Game.dig_on(mut game: Game, me: Me, left: u32) {
+    if !game.can_dig(me) || game.entities.mobs[me.slot].love > 0 {
+        game.turn_nose(me, .Idle, 0)
+        return
+    }
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    let ahead = game.nose_block(me)
+    if ticks.to_u64() == game.entities.mobs[me.slot].nose.seed_at {
+        let corner = world.Vec3 { x: ahead.x.to_f64(), y: ahead.y.to_f64(), z: ahead.z.to_f64() }
+        for stack in move game.gifts(me, "minecraft:gameplay/sniffer_digging") {
+            let velocity = game.scatter()
+            let _ = game.drop_item(corner, velocity, stack, USUAL_PICKUP_DELAY)
+        }
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_SNIFFER_DROP_SEED))
+    }
+    if ticks.to_u64() % SHAKES_GROUND_EVERY == 0 { game.emit(gamedata.game_event.ENTITY_ACTION, center_of(ahead), .Some(id)) }
+    if left > 0 { return }
+    game.entities.mobs[me.slot].nose.rest = RESTS_FROM_DIGGING
+    game.turn_nose(me, .Rises, RISES_FOR)
+}
+
+/// What two sniffers have.
+pub fn Game.drop_sniffer_egg(mut game: Game, me: Me) {
+    let at = game.entities.list[me.at].body.position
+    let velocity = game.scatter()
+    let _ = game.drop_item(at, velocity, items.ItemStack.new(gamedata.item.SNIFFER_EGG), USUAL_PICKUP_DELAY)
+    let pitch = (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2 + 0.5
+    game.play_sound_of(me.at, protocol.Sound { sound: gamedata.sound.BLOCK_SNIFFER_EGG_PLOP, source: .Neutral, at, volume: 1.0, pitch })
+}
+
+/// It enjoys a meal.
+pub fn Game.enjoy_as_sniffer(mut game: Game, me: Me) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let pitch = 0.8 + game.entities.random.unit_f32() * 0.4
+    game.play_sound_from(id, protocol.Sound { sound: gamedata.sound.ENTITY_SNIFFER_EAT, source: .Neutral, at: body.position, volume: 1.0, pitch })
+}
