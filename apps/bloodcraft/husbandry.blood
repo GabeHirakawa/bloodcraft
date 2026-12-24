@@ -22,61 +22,67 @@ priv const LAYING_TIME: u32 = 6000
 /// A right click on an entity.
 pub fn Game.use_on_entity(mut game: Game, who: u64, target: u32, hand: protocol.Hand, clicked: world.Vec3) {
     if !game.players[who].is_active() { return }
-    let .Some(at) = game.entities.find(target) else { return }
-    if !game.players[who].can_hit(game.entities.list[at].bounds()) { return }
+    let held = game.players[who].item_in(hand).to_owned()
+    if game.interact(who, target, hand, clicked) { game.note_interaction(who, target, held) }
+}
+
+/// Answers whether the click did something.
+priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand, clicked: world.Vec3) -> bool {
+    let .Some(at) = game.entities.find(target) else { return false }
+    if !game.players[who].can_hit(game.entities.list[at].bounds()) { return false }
     if game.entities.list[at].what is .Hanging(_) {
-        game.use_frame(who, at, hand)
-        return
+        return game.use_frame(who, at, hand)
     }
     if game.tag_entity(who, at, hand) {
         game.swing_hand(who, hand)
-        return
+        return true
     }
     if game.entities.list[at].what is .Stand(_) {
-        if game.dress_stand(who, at, hand, clicked.y) { game.swing_hand(who, hand) }
-        return
+        let is_dressed = game.dress_stand(who, at, hand, clicked.y)
+        if is_dressed { game.swing_hand(who, hand) }
+        return is_dressed
     }
     if game.entities.list[at].what is .Boat(_) {
-        game.board(who, at)
-        return
+        return game.board(who, at)
     }
     if game.entities.list[at].what is .Cart(_) {
-        if game.players[who].can_hit(game.entities.list[at].body.bounds()) { game.use_cart(who, at, hand) }
-        return
+        return game.players[who].can_hit(game.entities.list[at].body.bounds()) && game.use_cart(who, at, hand)
     }
-    let .Some(me) = game.mob_at(at) else { return }
-    if game.entities.mobs[me.slot].life.is_dead() { return }
+    let .Some(me) = game.mob_at(at) else { return false }
+    if game.entities.mobs[me.slot].life.is_dead() { return false }
     let kind = game.entities.list[at].kind
     if game.players[who].item_in(hand).to_owned() is .Some(egg) && mob_in(egg) == .Some(kind) {
-        if !can_have_young(kind) { return }
-        let .Some(young) = game.bear(me, me) else { return }
+        if !can_have_young(kind) { return false }
+        let .Some(young) = game.bear(me, me) else { return false }
         game.entities.name_after(young, egg)
         game.take_held(who, hand)
-        return
+        return true
     }
-    if game.use_on_pet(who, me, hand) { return }
-    if game.befriend_ocelot(who, me, hand) { return }
-    let .Some(held) = game.players[who].item_in(hand) else { return }
+    if game.use_on_pet(who, me, hand) { return true }
+    if game.befriend_ocelot(who, me, hand) { return true }
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
     let item = held.item
     if kind == gamedata.entity.CREEPER && gamedata.item_tag.CREEPER_IGNITERS.contains(item.id) {
         game.light_creeper(who, me, hand, item)
     } else if kind == gamedata.entity.IRON_GOLEM && item == gamedata.item.IRON_INGOT {
-        game.mend_golem(who, me, hand)
+        return game.mend_golem(who, me, hand)
     } else if can_be_shorn(kind) && item == gamedata.item.SHEARS {
-        if game.shear(me) {
-            game.wear_item(who, worn_slot(hand), 1)
-            game.swing_hand(who, hand)
-        }
+        if !game.shear(me) { return false }
+        game.wear_item(who, worn_slot(hand), 1)
+        game.swing_hand(who, hand)
     } else if kind == gamedata.entity.SHEEP && dye_in(item) is .Some(color) && !game.entities.mobs[me.slot].shorn {
-        if game.entities.mobs[me.slot].color == color { return }
+        if game.entities.mobs[me.slot].color == color { return false }
         game.entities.mobs[me.slot].color = color
         game.sound_at(me, gamedata.sound.ITEM_DYE_USE, .Some(who))
         game.take_held(who, hand)
     } else if is_cow(kind) && item == gamedata.item.BUCKET && game.entities.mobs[me.slot].youth == 0 {
         game.milk(who, me, hand)
     } else if game.traits(me).food is .Some(food) && food.contains(item.id) {
-        let _ = game.feed(who, me, hand)
+        return game.feed(who, me, hand)
+    } else {
+        return false
     }
+    true
 }
 
 pub fn can_have_young(kind: gamedata.EntityType) -> bool { kind.category() is .Creature || is_zombie(kind) }
@@ -186,6 +192,7 @@ pub fn Game.feed(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool 
     if parent_rest == 0 && love == 0 {
         game.take_held(who, hand)
         game.entities.mobs[me.slot].love = LOVE_LASTS
+        game.entities.mobs[me.slot].fed_by = .Some(game.players[who].entity)
         game.show_hearts(me)
         game.swing_hand(who, hand)
         return true
@@ -280,9 +287,15 @@ pub fn Game.court(mut game: Game, me: Me, pace: f64) {
 
 priv fn Game.breed(mut game: Game, me: Me, partner: Me) {
     let position = game.entities.list[me.at].body.position
-    let _ = game.bear(me, partner)
+    let mine = game.entities.mobs[me.slot].fed_by
+    let feeder = if mine is .Some(_) { mine } else { game.entities.mobs[partner.slot].fed_by }
+    let young = game.bear(me, partner)
+    if feeder is .Some(id) && game.find_player(id) is .Some(who) {
+        game.note_breeding(who, game.entities.list[me.at].id, game.entities.list[partner.at].id, young)
+    }
     for parent in [me, partner] {
         game.entities.mobs[parent.slot].love = 0
+        game.entities.mobs[parent.slot].fed_by = .None
         game.entities.mobs[parent.slot].parent_rest = REST_AFTER_BIRTH
     }
     game.show_hearts(me)
