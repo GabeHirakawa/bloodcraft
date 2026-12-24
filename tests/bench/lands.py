@@ -16,6 +16,7 @@ EDGE = TILE * TILES
 AT_ONCE = 6
 MOBS = ("cow", "pig", "sheep", "chicken", "zombie")
 ROWS = 10  # Of ten mobs of each kind.
+UNLOADED = r"force loaded|force loading"
 
 
 def prepare(directory: Path, name: str) -> Path:
@@ -43,18 +44,20 @@ def prepare(directory: Path, name: str) -> Path:
 
 
 def _generate(server: Vanilla) -> None:
-    # The console stands at the spawn point.
     corners = [(x * TILE, z * TILE) for x in range(-TILES, TILES) for z in range(-TILES, TILES)]
     for first in range(0, len(corners), AT_ONCE):
         tiles = corners[first : first + AT_ONCE]
-        areas = [f"~{x} ~{z} ~{x + TILE - 1} ~{z + TILE - 1}" for x, z in tiles]
-        for area in areas:
-            server.ask(f"forceload add {area}", r"to be force loaded", 60)
-        for x, z in tiles:
-            _wait_until_there(server, x, z)
-        for area in areas:
-            server.ask(f"forceload remove {area}", r"for force loading", 60)
+        _load(server, tiles)
+        server.ask("forceload remove all", UNLOADED, 60)
         print(f"  {first + len(tiles)} of {len(corners)} parts", file=sys.stderr)
+
+
+def _load(server: Vanilla, tiles: list[tuple[int, int]]) -> None:
+    """Keeps tiles loaded, and waits until they are. The console stands at the spawn point."""
+    for x, z in tiles:
+        server.ask(f"forceload add ~{x} ~{z} ~{x + TILE - 1} ~{z + TILE - 1}", r"to be force loaded", 60)
+    for x, z in tiles:
+        _wait_until_there(server, x, z)
 
 
 def _wait_until_there(server: Vanilla, x: int, z: int) -> None:
@@ -70,8 +73,12 @@ def _wait_until_there(server: Vanilla, x: int, z: int) -> None:
 
 
 def _populate(server: Vanilla) -> None:
-    server.ask("forceload add ~-64 ~-64 ~63 ~63", r"to be force loaded", 60)
-    server.ask("execute if blocks ~-64 0 ~-64 ~63 0 ~63 ~-64 0 ~-64 all", r"Test passed", 60)
+    _load(server, [(x * TILE, z * TILE) for x in range(-2, 2) for z in range(-2, 2)])
+    # The animals that came with the land differ from the herd: they may vanish. Entities load after
+    # their chunks, and the second time takes what the first ones dropped.
+    for _ in range(2):
+        time.sleep(5)
+        server.say("kill @e[type=!player]")
     # The dark keeps zombies from burning.
     server.say("gamerule advance_time false")
     server.say("time set midnight")
@@ -82,4 +89,4 @@ def _populate(server: Vanilla) -> None:
                 f"execute positioned ~{x} 0 ~{z} positioned over motion_blocking_no_leaves "
                 f"run summon {MOBS[column % len(MOBS)]} ~ ~ ~ {{PersistenceRequired:1b}}"
             )
-    server.ask("forceload remove all", r"force loaded|force loading", 120)
+    server.ask("forceload remove all", UNLOADED, 120)

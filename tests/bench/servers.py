@@ -50,14 +50,14 @@ PROPERTIES = {
     "pause-when-empty-seconds": "0",  # Never: an idle server must still tick.
 }
 
-# Work that Bloodcraft does not do, or did not when the benchmark began. Turned
-# off everywhere, so that no server is praised for skipping it.
-MATCHED_RULES = {
-    "spawn_mobs": "false",
-    "random_tick_speed": "0",
-    "advance_weather": "false",
-    "spawn_wandering_traders": "false",
-    "locator_bar": "false",
+# What `matched` makes of the game rules whose work differs from run to run or between servers, and
+# their usual values. Always set, since a saved world brings the rules along that it was made with.
+RULES = {
+    "spawn_mobs": ("false", "true"),
+    "random_tick_speed": ("0", "3"),
+    "advance_weather": ("false", "true"),
+    "spawn_wandering_traders": ("false", "true"),
+    "locator_bar": ("false", "true"),
 }
 
 
@@ -133,9 +133,8 @@ class Server:
                 break
             time.sleep(0.02)
         self.startup = time.perf_counter() - begun
-        if self.settings.matched:
-            for rule, value in MATCHED_RULES.items():
-                self.say(f"gamerule {rule} {value}")
+        for rule, (matched, usual) in RULES.items():
+            self.say(f"gamerule {rule} {matched if self.settings.matched else usual}")
 
     def say(self, command: str) -> None:
         assert self.process.stdin is not None
