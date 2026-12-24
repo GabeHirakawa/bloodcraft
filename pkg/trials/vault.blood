@@ -1,0 +1,196 @@
+/// Vaults, which give every player a reward once, for a key.
+namespace trials
+
+pub const DEFAULT_REWARD: str = "minecraft:chests/trial_chambers/reward"
+/// Within so many blocks a vault opens its eyes for a player, and beyond the other it closes them.
+priv const NEAR: f64 = 4.0
+priv const FAR: f64 = 4.5
+/// Only so many are remembered. The first may come again after that.
+priv const MOST_REWARDED: u64 = 128
+priv const MOST_REWARDS: u64 = 1024
+/// How long a vault that refused something stays silent.
+priv const REFUSAL_LASTS: i64 = 15
+
+/// The property `vault_state`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum VaultState { Inactive, Active, Unlocking, Ejecting }
+
+priv const STATE_NAMES: [str; 4] = ["inactive", "active", "unlocking", "ejecting"]
+
+pub fn VaultState.name(state: VaultState) -> str { STATE_NAMES[std.arena.Ordinal.index(state)].clone() }
+
+pub fn VaultState.from_name(name: str) -> VaultState {
+    if name == "active" { return .Active }
+    if name == "unlocking" { return .Unlocking }
+    if name == "ejecting" { .Ejecting } else { .Inactive }
+}
+
+pub struct VaultConfig {
+    /// The loot table of the reward.
+    pub reward: str
+    pub near: f64
+    pub far: f64
+    /// Without a key, nobody can open it.
+    pub key: Option<items.ItemStack>
+    /// The loot table of what it shows, if that is another one.
+    pub shows: Option<str>
+}
+
+pub struct Vault {
+    pub config: VaultConfig
+    /// Those who had their reward, the first ones first.
+    pub rewarded: Vec<std.Uuid>
+    /// The time in the world until which its state stays as it is.
+    pub resumes_at: i64
+    /// What is still to come out, the last one first.
+    pub rewards: Vec<items.ItemStack>
+    /// How many there were at first.
+    rewards_total: u32
+    refused_at: i64
+    /// The item that clients see in it.
+    pub shown: Option<items.ItemStack>
+    /// Those near it who may still get a reward. Clients draw a trail to each.
+    pub guests: Vec<std.Uuid>
+    trail: f64
+}
+
+pub fn VaultConfig.new() -> VaultConfig {
+    VaultConfig {
+        reward: DEFAULT_REWARD
+        near: NEAR
+        far: FAR
+        key: .Some(items.ItemStack.new(gamedata.item.TRIAL_KEY))
+        shows: .None
+    }
+}
+
+/// Data that makes no sense gives the usual vault.
+priv fn VaultConfig.from_nbt(saved: nbt.Compound) -> VaultConfig {
+    let config = VaultConfig.new()
+    config.key = .None
+    if saved.get_str_view("loot_table") is .Some(name) { config.reward = with_namespace(name) }
+    if saved.get_str_view("override_loot_table_to_display") is .Some(name) { config.shows = .Some(with_namespace(name)) }
+    if saved.get_compound_view("key_item") is .Some(key) { config.key = items.ItemStack.from_nbt(key) }
+    config.near = saved.get_f64("activation_range") ?? NEAR
+    config.far = saved.get_f64("deactivation_range") ?? FAR
+    if config.near <= config.far { config } else { VaultConfig.new() }
+}
+
+priv fn VaultConfig.to_nbt(config: VaultConfig) -> nbt.Compound {
+    let saved = nbt.Compound.new()
+    if config.reward != DEFAULT_REWARD { saved.insert("loot_table", .String(config.reward.clone())) }
+    if config.near != NEAR { saved.insert("activation_range", .Double(config.near)) }
+    if config.far != FAR { saved.insert("deactivation_range", .Double(config.far)) }
+    if config.key is .Some(key) { saved.insert("key_item", .Compound(key.to_nbt())) }
+    if config.shows is .Some(name) { saved.insert("override_loot_table_to_display", .String(name.clone())) }
+    saved
+}
+
+/// The loot table to show items of.
+pub fn VaultConfig.display(config: VaultConfig) -> str {
+    if config.shows is .Some(name) { return name.clone() }
+    config.reward.clone()
+}
+
+/// Whether this stack opens the vault.
+pub fn VaultConfig.opens_with(config: VaultConfig, stack: items.ItemStack) -> bool {
+    config.key is .Some(key) && items.can_stack(stack, key) && stack.count >= key.count
+}
+
+pub fn Vault.new() -> Vault {
+    Vault {
+        config: VaultConfig.new()
+        rewarded: []
+        resumes_at: 0
+        rewards: []
+        rewards_total: 0
+        refused_at: 0
+        shown: .None
+        guests: []
+        trail: FAR
+    }
+}
+
+pub fn Vault.from_saved(saved: nbt.Compound) -> Vault {
+    let vault = Vault.new()
+    if saved.get_compound_view("config") is .Some(config) { vault.config = VaultConfig.from_nbt(config) }
+    if saved.get_compound_view("server_data") is .Some(own) {
+        vault.rewarded = read_players(own, "rewarded_players")
+        vault.resumes_at = own.get_i64("state_updating_resumes_at") ?? 0
+        for tag in own.get_list_view("items_to_eject") ?? [] {
+            if vault.rewards.len() >= MOST_REWARDS { break }
+            if tag.as_compound_view() is .Some(entry) && items.ItemStack.from_nbt(entry) is .Some(stack) {
+                vault.rewards.push(stack)
+            }
+        }
+        vault.rewards_total = std.num.clamp(own.get_i64("total_ejections_needed") ?? 0, 0, MOST_REWARDS.to_i64()).to_u32()
+    }
+    if saved.get_compound_view("shared_data") is .Some(shared) {
+        if shared.get_compound_view("display_item") is .Some(entry) { vault.shown = items.ItemStack.from_nbt(entry) }
+        vault.guests = read_players(shared, "connected_players")
+        vault.trail = shared.get_f64("connected_particles_range") ?? FAR
+    }
+    vault
+}
+
+pub fn Vault.add_fields(vault: Vault, mut saved: nbt.Compound) {
+    let own = nbt.Compound.new()
+    write_players(mut own, "rewarded_players", vault.rewarded)
+    if vault.resumes_at != 0 { own.insert("state_updating_resumes_at", .Long(vault.resumes_at)) }
+    if !vault.rewards.is_empty() {
+        own.insert("items_to_eject", .List([.Compound(stack.to_nbt()) for stack in vault.rewards]))
+    }
+    if vault.rewards_total != 0 { own.insert("total_ejections_needed", .Int(vault.rewards_total.to_i32())) }
+    let shared = nbt.Compound.new()
+    if vault.shown is .Some(stack) { shared.insert("display_item", .Compound(stack.to_nbt())) }
+    write_players(mut shared, "connected_players", vault.guests)
+    if vault.trail != FAR { shared.insert("connected_particles_range", .Double(vault.trail)) }
+    saved.insert("config", .Compound(vault.config.to_nbt()))
+    saved.insert("shared_data", .Compound(shared))
+    saved.insert("server_data", .Compound(own))
+}
+
+/// Remembers that a player had their reward.
+pub fn Vault.note_rewarded(mut vault: Vault, player: std.Uuid) {
+    if !vault.rewarded.contains(player) { vault.rewarded.push(player) }
+    if vault.rewarded.len() > MOST_REWARDED { vault.rewarded = [vault.rewarded[i] for i in 1..vault.rewarded.len()] }
+}
+
+/// Gets ready to give these away, and shows the first.
+pub fn Vault.load(mut vault: Vault, move rewards: Vec<items.ItemStack>) {
+    vault.rewards_total = rewards.len().to_u32()
+    vault.rewards = rewards
+    vault.show_next()
+}
+
+/// The next reward, and the pitch of its sound, which rises from one to the next.
+pub fn Vault.take_next(mut vault: Vault) -> Option<(items.ItemStack, f32)> {
+    let total = vault.rewards_total
+    let left = vault.rewards.len()
+    let .Ok(stack) = try vault.rewards.pop() else {
+        vault.rewards_total = 0
+        return .None
+    }
+    let progress: f32 = if total == 1 { 1.0 } else { 1.0 - (left.to_f32() - 1.0) / (total.to_f32() - 1.0) }
+    vault.show_next()
+    .Some((stack, 0.8 + 0.4 * progress))
+}
+
+priv fn Vault.show_next(mut vault: Vault) {
+    vault.shown = if vault.rewards.is_empty() { .None } else { .Some(vault.rewards[vault.rewards.len() - 1].clone()) }
+}
+
+/// Whether it may say no aloud now. It does not do so again at once.
+pub fn Vault.refuse(mut vault: Vault, now: i64) -> bool {
+    if now < vault.refused_at + REFUSAL_LASTS { return false }
+    vault.refused_at = now
+    true
+}
+
+/// The full name of something that a save may name without `minecraft:`.
+priv fn with_namespace(name: str) -> str {
+    let out = ""
+    if !name.contains(":") { out.push("minecraft:") }
+    out.push(name)
+    out
+}
