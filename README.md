@@ -80,12 +80,6 @@ Type commands in the server's terminal, without the slash. `op NAME` makes a pla
 can then use commands in the game. `stop` saves the world and ends the server. To copy a world in use,
 type `save-off` and `save-all` first and `save-on` afterwards.
 
-Once the server has an operator, only operators change blocks near the spawn; `spawn-protection` is how
-far that goes, and 0 turns it off.
-
-The names for a resource pack (`resource-pack` and those that belong to it) and for a link in the pause
-menu (`bug-report-link`) work too.
-
 As in the original, `enable-rcon` with an `rcon.password` lets programs run commands from outside, and
 `enable-query` lets server lists ask who is playing. Both are off by default. RCON is not encrypted, so
 don't open its port to the internet.
