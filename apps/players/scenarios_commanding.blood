@@ -1,0 +1,128 @@
+/// Command blocks and the minecarts that carry one.
+namespace players
+
+/// The kinds of command blocks, as their screen sends them.
+priv const CHAIN: i32 = 0
+priv const REPEATING: i32 = 1
+priv const IMPULSE: i32 = 2
+/// Data indexes of a minecart with a command block: the command, and its last answer.
+priv const CART_COMMAND: u8 = 13
+priv const CART_ANSWER: u8 = 14
+
+/// Closes the screen of a command block that needs no redstone.
+priv fn Player.write_command(mut player: Player, pos: world.BlockPos, line: str, kind: i32, conditional: bool = false) {
+    let body = Body.empty()
+    body.block_pos(pos)
+    body.string(line)
+    body.varint(kind)
+    // It keeps answers, and is automatic.
+    body.u8(if conditional { 7 } else { 5 })
+    player.send(.SetCommandBlock, body)
+}
+
+/// Closes the screen of a minecart with a command block.
+priv fn Player.write_cart_command(mut player: Player, cart: i32, line: str) {
+    let body = Body.empty()
+    body.varint(cart)
+    body.string(line)
+    body.boolean(true)
+    player.send(.SetCommandMinecart, body)
+}
+
+/// How often `/say` brought exactly these words to the player.
+priv fn Player.times_said(player: Player, words: str) -> u64 { player.chat.count { line => line.text == words } }
+
+/// Whether the player knows what a command block at `pos` says and that this is its command.
+priv fn Player.knows_command(player: Player, pos: world.BlockPos, line: str) -> bool {
+    player.data_of(pos) is .Some(data) && data.get("Command") is .Some(.Text { value }) && value == line
+        && data.get("LastOutput") is .Some(_)
+}
+
+/// An operator writes command blocks, which run in a row. Nobody else can place or write them.
+priv fn command_blocks(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let guest = stage.join("guest")?
+    let ground = stage.workshop(chief, 3)?
+    let first = above(ground)
+    stage.fly_to(guest, over(ground, 6.0))?
+    stage.bare(chief, ground)?
+
+    stage.players[guest].hold(gamedata.item.COMMAND_BLOCK)
+    let tried = stage.players[guest].place_on(ground)
+    stage.wait(guest, "an answer to the guest's click") { player => player.has_done(tried) }?
+    let block = stage.put(chief, gamedata.item.COMMAND_BLOCK, ground)?
+    expect(block == first, "it is at $block")?
+    let screen = stage.players[chief].touch(block, TOP, 0.5, 1.0, 0.5)
+    stage.wait(chief, "what the command block says") { player => player.has_done(screen) && player.data_of(block) is .Some(_) }?
+
+    let (one, two) = (fresh_name("one")?, fresh_name("two")?)
+    stage.players[guest].write_command(block, "say wrong $one", IMPULSE)
+    stage.wait(guest, "a refusal") { player => player.heard("advMode.notAllowed") > 0 }?
+    // The second block runs only if the first had success, and that is a chain, so it needs no power.
+    let (x, y, z) = (block.x, block.y, block.z)
+    stage.players[chief].command("setblock $x $y $z command_block[facing=up]")
+    stage.players[chief].command("setblock $x ${y + 1} $z chain_command_block[facing=up]")
+    stage.players[chief].command("setblock $x ${y + 2} $z chain_command_block[facing=up]")
+    let second = above(block)
+    let third = above(block, 2)
+    stage.wait(chief, "the row of blocks") { player =>
+        player.property(block, "facing") == "up" && player.property(third, "facing") == "up"
+    }?
+    stage.players[chief].write_command(second, "say $two", CHAIN, true)
+    stage.players[chief].write_command(third, "kill @e[tag=$two]", CHAIN)
+    stage.wait(chief, "two confirmations") { player => player.heard("advMode.setCommand.success") == 2 }?
+    stage.players[chief].write_command(block, "say $one", IMPULSE)
+    for who in [chief, guest] {
+        stage.wait(who, "both messages") { player => player.times_said(one) == 1 && player.times_said(two) == 1 }?
+    }
+    stage.settle(300)?
+    expect(stage.players[guest].times_said(one) == 1, "an impulse block ran more than once")?
+    let looked = stage.players[chief].touch(third, TOP, 0.5, 1.0, 0.5)
+    stage.wait(chief, "the last answer") { player =>
+        player.has_done(looked) && player.knows_command(third, "kill @e[tag=$two]")
+    }?
+    let answer = stage.players[chief].data_of(third) ?? { fail .Unmet { why: "it says nothing" } }
+    expect(answer.get("SuccessCount") is .Some(.Whole { value }) && value == 0, "killing nobody was a success")?
+
+    // As a repeating one it goes on until it breaks.
+    stage.players[chief].write_command(block, "say again $one", REPEATING)
+    stage.wait(guest, "it to repeat") { player => player.times_said("again $one") >= 3 }?
+    let _ = stage.players[guest].dig(second)
+    let _ = stage.players[chief].dig(block)
+    stage.wait(guest, "the first block to break") { player => player.sees_air(block) }?
+    expect(!stage.players[guest].sees_air(second), "a guest broke a command block")?
+    for each in [second, third] { let _ = stage.players[chief].dig(each) }
+    stage.wait(chief, "the others to break") { player => player.sees_air(second) && player.sees_air(third) }?
+}
+
+/// A minecart runs its command on an activator rail with power.
+priv fn command_carts(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(chief, 2)?
+    let words = fresh_name("cart")?
+    let line = "say $words"
+    stage.bare(chief, ground)?
+    let rail = above(ground)
+    let known = stage.players[chief].entity_ids()
+    stage.players[chief].command("setblock ${rail.x} ${rail.y} ${rail.z} activator_rail")
+    stage.wait(chief, "the rail") { player => !player.sees_air(rail) }?
+    stage.players[chief].hold(gamedata.item.COMMAND_BLOCK_MINECART)
+    let _ = stage.players[chief].place_on(rail)
+    let cart = stage.find(chief, "the minecart") { player =>
+        player.newcomer(gamedata.entity.COMMAND_BLOCK_MINECART, known)
+    }?.id
+    stage.players[chief].write_cart_command(cart, line)
+    stage.wait(chief, "the minecart to show its command") { player =>
+        player.entity(cart) is .Some(it) && it.text(CART_COMMAND) == line
+    }?
+    expect(stage.players[chief].times_said(words) == 0, "it ran without power")?
+    stage.players[chief].command("setblock ${ground.x} ${ground.y} ${ground.z} redstone_block")
+    stage.wait(chief, "the minecart to speak again and again") { player => player.times_said(words) >= 3 }?
+    // Saying something has no answer of its own.
+    stage.players[chief].write_cart_command(cart, "time query gametime")
+    stage.wait(chief, "the minecart to show its answer") { player =>
+        player.entity(cart) is .Some(it) && it.text(CART_ANSWER).contains("commands.time.query")
+    }?
+    stage.players[chief].attack(cart)
+    stage.wait(chief, "the minecart to break") { player => player.entity(cart) is .None }?
+}
