@@ -43,6 +43,7 @@ END
 echo eula=true > eula.txt
 rm -rf world
 "$players" operators .
+"$players" pack .
 
 "$java" -Xmx2G -jar server.jar nogui > server.log 2>&1 < /dev/null &
 server=$!

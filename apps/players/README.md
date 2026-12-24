@@ -11,8 +11,9 @@ and a wrong one fails on Mojang's server.
 ```sh
 blood build players.main -o /tmp/players
 /tmp/players operators DIRECTORY_OF_THE_SERVER   # before the server starts
+/tmp/players pack DIRECTORY_OF_THE_SERVER        # the data pack of some scenarios, for the world called world
 echo spawn-protection=0 > DIRECTORY_OF_THE_SERVER/server.properties
-bloodcraft 127.0.0.1:25565 --offline --world /tmp/world
+bloodcraft 127.0.0.1:25565 --offline --world DIRECTORY_OF_THE_SERVER/world
 /tmp/players 127.0.0.1:25565
 /tmp/players 127.0.0.1:25565 --only join --only chunks
 /tmp/players 127.0.0.1:25566 --survival          # for a server that runs with --survival
@@ -35,7 +36,8 @@ and `run.sh` starts one more server for the scenarios that need them. It plays t
 others with `--jar none`. Without the option, `players` plays them all.
 
 `operators` makes two players operators: the one in the scenarios about commands, and the caretaker,
-who removes every item and animal after each scenario.
+who removes every item and animal after each scenario. `pack` writes the data pack that `pack_buildings` and
+`pack_pools` build from.
 
 [`official.sh`](official.sh) plays on Mojang's own server, which checks the players themselves. It
 downloads the server into the directory that you name (keep that outside the repository), and needs
