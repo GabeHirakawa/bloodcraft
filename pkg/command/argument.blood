@@ -138,7 +138,7 @@ pub enum Value {
     Axes { x: bool, y: bool, z: bool }
     Range { range: Range }
     Entry { id: u16 }
-    Tag { tag: gamedata.Tag }
+    Tag { name: str, entries: gamedata.Entries }
     Slots { slots: Slots }
     Function { name: str, is_tag: bool }
     Uuid { id: std.Uuid }
@@ -167,7 +167,7 @@ pub enum Asked { Nothing, Block, Entity }
 
 /// A block, or any with a tag, with the properties that were named.
 pub struct BlockPattern {
-    pub blocks: gamedata.Matcher
+    pub blocks: gamedata.Entries
     /// The block's default state with those properties. Air for a tag.
     pub state: world.BlockState
     pub properties: Vec<(str, str)>
@@ -177,7 +177,7 @@ pub struct BlockPattern {
 
 /// Whether a block with this state fits, whatever `data` says.
 pub fn BlockPattern.matches(pattern: BlockPattern, state: world.BlockState) -> bool {
-    if !pattern.blocks.matches(gamedata.block_of(state).id) { return false }
+    if !pattern.blocks.has(gamedata.block_of(state).id) { return false }
     pattern.properties.all { wanted => gamedata.property(state, wanted.0) == .Some(wanted.1.clone()) }
 }
 
@@ -198,8 +198,8 @@ priv fn parse_hex(digits: str) -> Option<i32> {
     .Some(value)
 }
 
-/// Reads one argument. Stops at the first character that cannot belong to it.
-pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError } {
+/// Reads one argument, for which `tags` says what the tags of the world hold. Stops at the first character that cannot belong to it.
+pub fn Reader.argument(mut r: Reader, kind: Kind, tags: gamedata.Tags = .{}) -> Value fails { SyntaxError } {
     let start = r.at
     match kind {
         .Bool => .Flag(r.boolean()?),
@@ -227,14 +227,14 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
         }
         .RichText => {
             let typed = r.value()?
-            let markup = protocol.read_markup(typed, is_selector) ?? {
+            let markup = protocol.read_markup(typed, { text => is_selector(text, tags) }) ?? {
                 r.at = start
                 fail r.error("argument.component.invalid", [protocol.Text.literal("this is no text")])
             }
             .Markup(markup)
         }
         .Entities { single, players } => {
-            let selector = r.selector()?
+            let selector = r.selector(tags)?
             // Vanilla blames the whole line for these.
             if single && !selector.is_single() {
                 r.at = 0
@@ -248,7 +248,7 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
             .Targets(selector)
         }
         .Profiles => {
-            let selector = if r.peek() == '@' { r.selector()? } else {
+            let selector = if r.peek() == '@' { r.selector(tags)? } else {
                 let name = r.word()
                 match parse_id(name) {
                     .Some(id) => Selector.new(.Exactly(id), .None, .Arbitrary),
@@ -260,7 +260,7 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
         }
         .Holders { single } => {
             if r.peek() != '@' { return .Text(r.word()) }
-            let selector = r.selector()?
+            let selector = r.selector(tags)?
             if single && !selector.is_single() {
                 r.at = 0
                 fail r.error("argument.entity.toomany")
@@ -330,10 +330,10 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
         .Vec3 => .Place(r.place(true)?),
         .Offset => .Place(r.place(false)?),
         .Rotation => .Turn(r.turn()?),
-        .BlockState => .Block(r.block(false)?),
-        .BlockPredicate => .Block(r.block(true)?),
+        .BlockState => .Block(r.block(false, tags)?),
+        .BlockPredicate => .Block(r.block(true, tags)?),
         .Item => .Stack(r.stack()?),
-        .ItemPredicate => .Items(r.item_pattern()?),
+        .ItemPredicate => .Items(r.item_pattern(tags)?),
         .GameMode => {
             let word = r.unquoted()
             let mode = mode_named(word) ?? {
@@ -384,7 +384,7 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
             }
             .Integer(total.to_i32())
         }
-        .Resource(registry) => .Entry(r.entry(registry)?),
+        .Resource(registry) => .Entry(r.entry(registry, tags.added)?),
         .Slots => match r.known_slots() { .Some(slots) => .Slots(slots), .None => r.pack_file()? },
         .OneSlot => .Slots(r.one_slot()?),
         .PackFile(_) => r.pack_file()?,
@@ -409,14 +409,14 @@ pub fn Reader.argument(mut r: Reader, kind: Kind) -> Value fails { SyntaxError }
             .Entry(recipe.index)
         }
         .ResourceOrTag(registry) => {
-            if !r.eat('#') { return .Entry(r.entry(registry)?) }
+            if !r.eat('#') { return .Entry(r.entry(registry, tags.added)?) }
             let name = r.identifier()?
-            let tag = registry.tag(name) ?? {
+            let entries = tags.find(registry, name) ?? {
                 fail r.error("argument.resource_tag.not_found", [
                     protocol.Text.literal(name), protocol.Text.literal(registry.name()),
                 ])
             }
-            .Tag(tag)
+            .Tag { name, entries }
         }
     }
 }
@@ -497,33 +497,33 @@ priv fn Reader.axes(mut r: Reader) -> Value fails { SyntaxError } {
     .Axes { x, y, z }
 }
 
-priv fn Reader.entry(mut r: Reader, registry: gamedata.Registry) -> u16 fails { SyntaxError } {
+priv fn Reader.entry(mut r: Reader, registry: gamedata.Registry, added: gamedata.Additions) -> u16 fails { SyntaxError } {
     let name = r.identifier()?
-    registry.id_of(name) ?? { fail r.not_found(name, registry.name()) }
+    added.id_of(registry, name) ?? { fail r.not_found(name, registry.name()) }
 }
 
 pub fn Reader.not_found(r: Reader, name: str, registry: str) -> SyntaxError {
     r.error("argument.resource.not_found", [protocol.Text.literal(name), protocol.Text.literal(registry)])
 }
 
-/// `chest[facing=east]{Lock:...}`, or with `tags`, also `#logs[axis=x]`.
-priv fn Reader.block(mut r: Reader, tags: bool) -> BlockPattern fails { SyntaxError } {
-    let pattern = r.block_state(tags)?
+/// `chest[facing=east]{Lock:...}`, or with `takes_tags`, also `#logs[axis=x]`.
+priv fn Reader.block(mut r: Reader, takes_tags: bool, tags: gamedata.Tags) -> BlockPattern fails { SyntaxError } {
+    let pattern = r.block_state(takes_tags, tags)?
     if !r.is_done() && r.peek() == '{' { pattern.data = .Some(r.compound()?) }
     pattern
 }
 
-priv fn Reader.block_state(mut r: Reader, tags: bool) -> BlockPattern fails { SyntaxError } {
+priv fn Reader.block_state(mut r: Reader, takes_tags: bool, tags: gamedata.Tags) -> BlockPattern fails { SyntaxError } {
     let start = r.at
     if r.peek() == '#' {
-        if !tags { fail r.error("argument.block.tag.disallowed") }
+        if !takes_tags { fail r.error("argument.block.tag.disallowed") }
         r.at += 1
         let name = r.identifier()?
-        let tag = gamedata.registry.BLOCK.tag(name) ?? {
+        let blocks = tags.find(gamedata.registry.BLOCK, name) ?? {
             r.at = start
             fail r.error("arguments.block.tag.unknown", [protocol.Text.literal(name)])
         }
-        let pattern = BlockPattern { blocks: .Tagged(tag), state: world.AIR, properties: [] }
+        let pattern = BlockPattern { blocks, state: world.AIR, properties: [] }
         if r.eat('[') {
             while !r.at_end_of_properties(pattern.properties.is_empty())? {
                 // Not every block with the tag has the property, so vanilla takes any name and value.
@@ -539,7 +539,7 @@ priv fn Reader.block_state(mut r: Reader, tags: bool) -> BlockPattern fails { Sy
         r.at = start
         fail r.error("argument.block.id.invalid", [protocol.Text.literal(name)])
     }
-    let pattern = BlockPattern { blocks: .One(block.id), state: block.default_state(), properties: [] }
+    let pattern = BlockPattern { blocks: .Listed([block.id]), state: block.default_state(), properties: [] }
     if !r.eat('[') { return pattern }
     while !r.at_end_of_properties(pattern.properties.is_empty())? {
         let property_at = r.at
