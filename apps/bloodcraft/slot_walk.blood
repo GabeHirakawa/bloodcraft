@@ -1,0 +1,267 @@
+/// How `/item` goes through the slots of a slot source and changes them, also those inside of items.
+namespace bloodcraft
+
+/// What a command puts into one slot after the other.
+pub struct Supply {
+    stacks: Vec<Option<items.ItemStack>>
+    after: AfterLast
+    at: u64 = 0
+}
+
+/// What follows the last stack: nothing, the first one again, or empty slots.
+@derive(Copy, Eq, Show)
+pub enum AfterLast { Stop, Repeat, Empty }
+
+pub fn Supply.new(stacks: Vec<Option<items.ItemStack>>, after: AfterLast) -> Supply {
+    Supply { stacks: stacks.clone(), after }
+}
+
+priv fn Supply.has_next(supply: Supply) -> bool {
+    match supply.after {
+        .Stop => supply.at < supply.stacks.len()
+        .Repeat => !supply.stacks.is_empty()
+        .Empty => true
+    }
+}
+
+priv fn Supply.peek(supply: Supply) -> Option<items.ItemStack> {
+    if supply.at < supply.stacks.len() { supply.stacks[supply.at].clone() } else { .None }
+}
+
+priv fn Supply.next(mut supply: Supply) -> Option<items.ItemStack> {
+    let stack = supply.peek()
+    if supply.at < supply.stacks.len() { supply.at += 1 }
+    if supply.after == .Repeat && supply.at == supply.stacks.len() { supply.at = 0 }
+    stack
+}
+
+/// Goes on to the next stack that is not empty. If there is none, stays and answers false.
+priv fn Supply.skip_gaps(mut supply: Supply) -> bool {
+    let start = supply.at
+    for _ in 0..supply.stacks.len() {
+        if supply.peek() is .Some(_) { return true }
+        let _ = supply.next()
+    }
+    supply.at = start
+    false
+}
+
+/// Which slots of a slot source count.
+priv enum Sieve {
+    Only(predicates.ItemTest)
+    First { left: u64 }
+}
+
+/// The slots that a slot source names, or those whose items it looks into.
+priv struct SlotLayer {
+    /// Where the slots of the layer before this one are, in the items of this one.
+    holder: Option<drops.Holding>
+    /// The last one asks first.
+    sieves: Vec<Sieve> = []
+}
+
+/// How many slots a command looks at, at most. A few files of a pack that name each other twice could ask for
+/// billions.
+priv const MOST_LOOKS: u32 = 200_000
+
+pub struct SlotWalk {
+    /// `.None` for new stacks from `supply`.
+    change: Option<drops.Modifier>
+    supply: Supply
+    /// Who runs the command.
+    source: Source
+    run: drops.Run
+    /// First the slots that change, then the items around them, from the inside out.
+    layers: Vec<SlotLayer>
+    /// The files that lead to where the walk is. None may lead to itself.
+    open: Vec<str> = []
+    left: u32 = MOST_LOOKS
+    /// How many slots were there to change, and how many did.
+    found: u64 = 0
+    changed: u64 = 0
+    /// What was in the slots, the last change at the end.
+    before: Vec<(ItemPlace, Option<items.ItemStack>)> = []
+    /// Items on the ground that are left with nothing. They vanish at the end, because that cannot be undone.
+    gone: Vec<ItemPlace> = []
+}
+
+/// A walk that puts stacks into slots, or changes with a modifier what is in them.
+pub fn SlotWalk.new(source: Source, change: Option<drops.Modifier>, supply: Supply, move run: drops.Run) -> SlotWalk {
+    SlotWalk { change: change.clone(), supply: supply.clone(), source, run, layers: [SlotLayer { holder: .None }] }
+}
+
+priv fn SlotWalk.has_next(walk: SlotWalk) -> bool { walk.change is .Some(_) || walk.supply.has_next() }
+
+/// Whether the walk has to stop, for good or until a map is found.
+priv fn SlotWalk.is_over(walk: SlotWalk) -> bool { walk.left == 0 || walk.run.charts.missing is .Some(_) }
+
+/// Whether a slot of a layer is one of those that count.
+priv fn SlotWalk.takes(mut walk: SlotWalk, layer: u64, slot: Option<items.ItemStack>) -> bool {
+    let count = walk.layers[layer].sieves.len()
+    for i in 0..count {
+        let at = count - 1 - i
+        match walk.layers[layer].sieves[at] {
+            .Only(rule) => if !rule.matches_slot(slot) { return false }
+            .First { left } => {
+                if left == 0 { return false }
+                walk.layers[layer].sieves[at] = .First { left: left - 1 }
+            }
+        }
+    }
+    if layer == 0 { walk.found += 1 }
+    true
+}
+
+/// Goes through the slots of `slots` in what the command looks into: an entity, or else a block. Answers how
+/// many changed.
+pub fn Game.walk_slots(
+    mut game: Game, slots: drops.SlotSource, target: Option<Target>, pos: Option<world.BlockPos>, mut walk: SlotWalk,
+) -> u64 fails { Refusal } {
+    let before = walk.changed
+    // Each gets the same stacks.
+    walk.supply.at = 0
+    game.walk_source(slots, target, pos, mut walk)?
+    walk.changed - before
+}
+
+priv fn Game.walk_source(
+    mut game: Game, slots: drops.SlotSource, target: Option<Target>, pos: Option<world.BlockPos>, mut walk: SlotWalk,
+) fails { Refusal } {
+    if walk.is_over() { return }
+    walk.left -= 1
+    let top = walk.layers.len() - 1
+    match slots {
+        .Nothing => ()
+        .Named(name) => {
+            if walk.open.contains(name) { return }
+            let .Some(found) = game.runs.library.loot.slot_source(name) else { return }
+            walk.open.push(name.clone())
+            game.walk_source(found, target, pos, mut walk)?
+            let _ = walk.open.try_pop()
+        }
+        .Range { owner, slots: name } => {
+            let known = command.Slots { name: name.clone(), numbers: command.slots_named(name) ?? [] }
+            let places = match owner {
+                .Container => match target {
+                    .Some(each) => game.places_of(each, known)
+                    .None => match pos { .Some(at) => game.places_in(at, known, "target")?, .None => [] }
+                }
+                .From(.Party(.This)) => match walk.source.who { .Some(who) => game.places_of(who, known), .None => [] }
+                // A command knows of nobody else.
+                .From(_) => []
+            }
+            for place in places { game.walk_place(place, mut walk) }
+        }
+        .Inside { holder, slots: outer } => {
+            walk.layers.push(SlotLayer { holder: .Some(holder) })
+            game.walk_source(outer.view(), target, pos, mut walk)?
+            let _ = walk.layers.try_pop()
+        }
+        .Filtered { rule, slots: all } => {
+            walk.layers[top].sieves.push(.Only(rule.clone()))
+            game.walk_source(all.view(), target, pos, mut walk)?
+            let _ = walk.layers[top].sieves.try_pop()
+        }
+        .Limited { limit, slots: all } => {
+            walk.layers[top].sieves.push(.First { left: limit })
+            game.walk_source(all.view(), target, pos, mut walk)?
+            let _ = walk.layers[top].sieves.try_pop()
+        }
+        .Group(terms) => for term in terms { game.walk_source(term, target, pos, mut walk)? }
+    }
+}
+
+/// Looks at a slot of an entity or a block.
+priv fn Game.walk_place(mut game: Game, place: ItemPlace, mut walk: SlotWalk) {
+    let top = walk.layers.len() - 1
+    if walk.is_over() || top == 0 && !walk.has_next() { return }
+    let before = game.stack_at(place)
+    if !walk.takes(top, before) { return }
+    if top == 0 {
+        let after = game.next_stack(before, mut walk)
+        if !walk.is_over() && game.change_place(place, before, after, mut walk) { walk.changed += 1 }
+    } else {
+        let after = game.walk_inside(before, top, mut walk)
+        if before is .Some(_) { let _ = game.change_place(place, before, after, mut walk) }
+    }
+}
+
+/// What comes into a slot.
+priv fn Game.next_stack(mut game: Game, before: Option<items.ItemStack>, mut walk: SlotWalk) -> Option<items.ItemStack> {
+    let .Some(change) = walk.change.clone() else { return walk.supply.next() }
+    let source = walk.source
+    game.modified(source, change, before, mut walk.run)
+}
+
+/// Answers whether the slot takes it.
+priv fn Game.change_place(
+    mut game: Game, place: ItemPlace, before: Option<items.ItemStack>, after: Option<items.ItemStack>, mut walk: SlotWalk,
+) -> bool {
+    if place is .Dropped(_) && after is .None {
+        walk.gone.push(place)
+        return true
+    }
+    // The bags of an animal go with its chest, so they have to come back after it.
+    let bags: Vec<(ItemPlace, Option<items.ItemStack>)> = []
+    if place is .Chest(id) && after is .None {
+        for slot in 0..game.bag_count(id) {
+            let bag = ItemPlace.Bag { id, slot }
+            bags.push((bag, game.stack_at(bag)))
+        }
+    }
+    if !game.write_at(place, after) { return false }
+    walk.before.append_move(bags)
+    walk.before.push((place, before.clone()))
+    true
+}
+
+/// Goes through the slots inside of an item in a slot of a layer. Answers what it became.
+priv fn Game.walk_inside(
+    mut game: Game, slot: Option<items.ItemStack>, layer: u64, mut walk: SlotWalk,
+) -> Option<items.ItemStack> {
+    let .Some(holder) = walk.layers[layer].holder else { return slot.clone() }
+    // As in vanilla, an empty slot takes part, but what happens in it is lost.
+    let stack = slot.clone() ?? items.ItemStack.new(gamedata.item.AIR)
+    let contents = drops.Contents.of(stack, holder)
+    let is_last = layer == 1
+    for i in 0..contents.len() {
+        if walk.is_over() { return slot.clone() }
+        walk.left -= 1
+        if is_last && !walk.has_next() { break }
+        let before = contents.slot(i)
+        if !walk.takes(layer - 1, before) { continue }
+        if !is_last {
+            if game.walk_inside(before, layer - 1, mut walk) is .Some(after) { contents.touch(i, after) }
+            continue
+        }
+        let after = game.next_stack(before, mut walk)
+        if walk.is_over() { return slot.clone() }
+        // A modifier counts what it changed even if a bundle has no room for that.
+        if contents.put(i, after) || walk.change is .Some(_) { walk.changed += 1 }
+    }
+    if is_last && walk.change is .None { walk.add_slots(mut contents) }
+    contents.store(mut stack)
+    if slot is .Some(_) { .Some(stack) } else { .None }
+}
+
+/// Puts what is left of the supply into new slots, as many as there may be.
+priv fn SlotWalk.add_slots(mut walk: SlotWalk, mut contents: drops.Contents) {
+    while !walk.is_over() && walk.supply.has_next() && contents.can_grow() && walk.takes(0, .None) {
+        walk.left -= 1
+        if !contents.can_have_gaps() && !walk.supply.skip_gaps() { return }
+        if !contents.add(walk.supply.peek()) { return }
+        let _ = walk.supply.next()
+        walk.changed += 1
+    }
+}
+
+/// Puts everything back as it was before the walk.
+pub fn Game.undo_walk(mut game: Game, mut walk: SlotWalk) {
+    while walk.before.try_pop() is .Some((place, before)) { let _ = game.write_at(place, before, true) }
+}
+
+/// Lets the game know what changed.
+pub fn Game.finish_walk(mut game: Game, walk: SlotWalk) {
+    for (place, _) in walk.before { if place is .Carried { who, .. } { game.notice_items(who) } }
+    for place in walk.gone { let _ = game.put_at(place, .None) }
+}
