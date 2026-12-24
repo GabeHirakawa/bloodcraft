@@ -11,6 +11,8 @@ pub struct Mob {
     pub parent_rest: u32
     /// Ticks for which it looks for a partner.
     pub love: u32
+    /// The player who fed it last, as an entity id. Saves do not keep this.
+    pub fed_by: Option<u32>
     /// By how many ticks food made it grow up earlier.
     pub fed: u32
     /// Ticks until a chicken lays an egg, or 0 if that is not settled yet.
@@ -101,6 +103,7 @@ pub fn Game.spawn_mob(mut game: Game, kind: gamedata.EntityType, at: world.Vec3,
         youth: if is_baby { CHILDHOOD } else { 0 }
         parent_rest: 0
         love: 0
+        fed_by: .None
         fed: 0
         laying: 0
         shorn: false
@@ -224,12 +227,13 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     let before = game.entities.list[at].body.position
     let way = game.traits(me).way
     if game.entities.mobs[me.slot].is_still { return game.note_changes(me) }
-    if game.entities.list[at].vehicle is .Some(_) {
+    if game.entities.list[at].vehicle is .Some(vehicle) {
         // Riders look around and fight, but go nowhere by themselves.
         if way is .Walks { game.think(me, depth) } else if way is .Clings { game.cling(me, depth) }
         game.entities.mobs[me.slot].legs.rest()
         game.entities.list[at].body.velocity = physics.ZERO
         game.entities.mobs[me.slot].life.fallen = 0.0
+        if depth.eyes_in_water && game.floats_off(vehicle) { game.dismount(game.entities.list[at].id) }
         game.note_changes(me)
         return
     }
@@ -446,6 +450,7 @@ priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physic
         game.finish_rules(rules)
     }
     if gamedata.entity_tag.FALL_DAMAGE_IMMUNE.contains(kind.id) { return }
+    game.jolt_riders(me.at, fallen)
     let landing = game.landing(body.position, fallen, game.mob_attribute(me, gamedata.attribute.SAFE_FALL_DISTANCE, 3.0))
     if landing.amount == 0.0 { return }
     let sound = if landing.amount > 4.0 {
@@ -461,16 +466,18 @@ priv fn Game.mob_falls(mut game: Game, me: Me, before: world.Vec3, depth: physic
 priv fn Game.make_room(mut game: Game, me: Me) {
     let body = game.entities.list[me.at].body
     let box = body.bounds()
-    // Those on ladders push others but are not pushed.
-    let yields = game.gives_way(me.at)
+    let root = game.root_of(game.entities.list[me.at].id)
+    // What carries someone is not pushed around, and those on ladders push others but are not pushed.
+    let yields = game.gives_way(me.at) && game.entities.list[me.at].riders.is_empty()
     let name = game.member_name(me.at)
     let others = 0u64
     for other in game.entities.touching(box) {
         if other == me.at || !game.gives_way(other) || !game.pushes(name, game.member_name(other)) { continue }
+        if game.root_of(game.entities.list[other].id) == root { continue }
         if game.entities.list[other].vehicle is .None { others += 1 }
         let push = push_between(body.position, game.entities.list[other].body.position)
         if yields { game.nudge(me.at, physics.scale(push, -1.0)) }
-        game.nudge(other, push)
+        if game.entities.list[other].riders.is_empty() { game.nudge(other, push) }
     }
     for who in 0..game.players.len() {
         if !game.players[who].is_present() { continue }
@@ -603,6 +610,8 @@ priv fn Game.take_health(mut game: Game, me: Me, damage: Damage) -> bool {
     }
     if is_dead { game.kill_mob(me, damage) }
     game.note_changes(me)
+    let blow = predicates.Hurt { dealt: damage.amount, taken: damage.amount, blocked: false }
+    game.note_blow(game.entities.list[me.at].id, damage, blow)
     true
 }
 
@@ -615,6 +624,12 @@ pub fn Game.knock_mob_back(mut game: Game, me: Me, power: f64, toward: world.Vec
     let pushed = game.pushed(body.velocity, body.on_ground, force, toward)
     game.entities.list[me.at].body.velocity = pushed
     game.entities.list[me.at].needs_sync = true
+}
+
+/// Who gets a mob's kill: a player that hit it a moment ago, even if a fall finished it.
+pub fn Game.killer_of(game: Game, me: Me, damage: Damage) -> Option<u32> {
+    let mob = game.entities.mobs[me.slot]
+    if mob.player_hit_at is .Some(at) && game.age - at <= CREDIT_LASTS { mob.player_hit_by } else { damage.cause }
 }
 
 /// Throws a player or a mob up, on top of how it moves already.
@@ -661,9 +676,9 @@ priv fn Game.kill_mob(mut game: Game, me: Me, damage: Damage) {
             game.entities.worth(kind, is_monster, is_baby)
         }) }
     }
-    // Whoever hit it a moment ago gets the kill, even if a fall finished it.
-    let credited = if by_player { game.entities.mobs[me.slot].player_hit_by } else { damage.cause }
+    let credited = game.killer_of(me, damage)
     game.count_kill(credited, "${game.entities.list[me.at].uuid}", false)
+    game.note_kill(credited, id, damage)
     let packets = game.packets()
     packets.entity_event(id, .Death)
     game.send_to_watchers(id, packets)
