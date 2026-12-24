@@ -25,13 +25,16 @@ umask 077
 directory=${XDG_CONFIG_HOME:-$HOME/.config}/bloodcraft
 key=$directory/signing-key
 mkdir -p "$directory"
-rm -f "$key" "$key.pub"
-if ! printf %s "$BLOODCRAFT_SIGNING_KEY" | base64 -di >"$key" 2>/dev/null ||
-    ! ssh-keygen -y -P '' -f "$key" >"$key.pub" 2>/dev/null; then
-    rm -f "$key" "$key.pub"
+# Checked before it replaces the key of an earlier run, which this clone may still sign with.
+new=$(mktemp "$key.XXXXXX")
+trap 'rm -f "$new" "$new.pub"' EXIT
+if ! printf %s "$BLOODCRAFT_SIGNING_KEY" | base64 -di >"$new" 2>/dev/null ||
+    ! ssh-keygen -y -P '' -f "$new" >"$new.pub" 2>/dev/null; then
     echo "BLOODCRAFT_SIGNING_KEY is not a base64 encoded SSH key without a passphrase: signing is unchanged" >&2
     exit 1
 fi
+mv -f "$new" "$key"
+mv -f "$new.pub" "$key.pub"
 
 git -C "$root" config gpg.format ssh
 git -C "$root" config gpg.ssh.program ssh-keygen
