@@ -501,6 +501,8 @@ are. `Me` holds both places for the length of a tick.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
   `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
   Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
+- `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
+  (`Mob.fins`). A worker looks for the wreck or ruin that a fed one leads to, for one dolphin at a time.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
   players take them off with shears. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot`
   says what fits whom.
