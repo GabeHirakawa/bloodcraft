@@ -516,6 +516,8 @@ are. `Me` holds both places for the length of a tick.
 - `company.blood` has what villagers do with others (`Mob.company`): they gossip, share food, have children, call
   golems, hide when a bell rings, and show players what they would sell or give. `farming.blood` has the work of
   farmers, and what villagers eat. `pouches.blood` has the slots that villagers and piglins carry goods in.
+- `cures.blood` turns villagers that a zombie kills into zombies (`Game.turn_undead`), and heals them again
+  (`Mob.cure`). `golems.blood` says who hunts villagers and golems (`Game.find_quarry`).
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
