@@ -44,7 +44,8 @@ pub fn Shop.new() -> Shop {
 
 /// A right click on a villager. False if that means something else.
 pub fn Game.visit_shop(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
-    if game.entities.list[me.at].kind != gamedata.entity.VILLAGER || game.entities.mobs[me.slot].shop.customer is .Some(_) {
+    let kind = game.entities.list[me.at].kind
+    if !is_trader(kind) || game.entities.mobs[me.slot].shop.customer is .Some(_) {
         return false
     }
     if game.entities.mobs[me.slot].routine.bed is .Some(_) { return false }
@@ -63,7 +64,10 @@ pub fn Game.visit_shop(mut game: Game, who: u64, me: Me, hand: protocol.Hand) ->
         game.shake_head(me)
         return true
     }
-    game.entities.mobs[me.slot].shop.set_prices(game.reputation_of(me, who), game.discount_of(who))
+    // Traders from afar make no exceptions.
+    if kind == gamedata.entity.VILLAGER {
+        game.entities.mobs[me.slot].shop.set_prices(game.reputation_of(me, who), game.discount_of(who))
+    }
     let id = game.entities.list[me.at].id
     game.open_window(who, .Merchant, gamedata.menu.MERCHANT, game.shop_name(me).to_nbt(), .Merchant(id))
     game.entities.mobs[me.slot].shop.customer = .Some(game.players[who].entity)
@@ -78,7 +82,8 @@ priv fn Game.shake_head(mut game: Game, me: Me) {
 
 /// Villagers go by their profession.
 priv fn Game.shop_name(game: Game, me: Me) -> protocol.Text {
-    if game.entities.list[me.at].name is .Some(_) { return game.entities.list[me.at].bare_name() }
+    let is_villager = game.entities.list[me.at].kind == gamedata.entity.VILLAGER
+    if !is_villager || game.entities.list[me.at].name is .Some(_) { return game.entities.list[me.at].bare_name() }
     let profession = gamedata.registry.VILLAGER_PROFESSION.entry_name(game.entities.mobs[me.slot].trade.profession)
     protocol.Text.translated("entity.minecraft.villager.${profession.replace("minecraft:", "")}")
 }
@@ -96,6 +101,14 @@ pub fn Game.set_of_offers(game: Game, me: Me, level: u32) -> str {
 
 /// Adds the offers of the level that it is at now. Those with maps come once a worker found what they show.
 priv fn Game.add_offers(mut game: Game, me: Me) {
+    if game.entities.list[me.at].kind == gamedata.entity.WANDERING_TRADER {
+        let clothes = game.entities.mobs[me.slot].trade.clothes
+        for name in ["buying", "uncommon", "common"] {
+            let full = "minecraft:wandering_trader/$name"
+            game.add_to_shop(me, trading.new_offers(full, clothes, { _wanted => .None }, mut game.entities.random))
+        }
+        return
+    }
     let Trade { clothes, level, .. } = game.entities.mobs[me.slot].trade
     let wanted = trading.maps_in(game.set_of_offers(me, level), clothes)
     if !wanted.is_empty() {
@@ -142,9 +155,11 @@ priv fn Shop.set_prices(mut shop: Shop, reputation: i32, discount: f64) {
 priv fn Game.show_offers(mut game: Game, who: u64, me: Me) {
     let Mob { shop, trade, .. } = game.entities.mobs[me.slot]
     let .Some(offers) = shop.offers else { return }
+    let is_villager = game.entities.list[me.at].kind == gamedata.entity.VILLAGER
+    let level = if is_villager { trade.level } else { 1 }
     game.players[who].out.merchant_offers(
         game.players[who].window.number, offers
-        protocol.Merchant { level: trade.level, xp: shop.xp, shows_progress: true, restocks: true }
+        protocol.Merchant { level, xp: shop.xp, shows_progress: is_villager, restocks: is_villager }
     )
 }
 
@@ -188,7 +203,7 @@ pub fn Game.settle_shop(mut game: Game, who: u64, id: u32) {
     let sales = game.players[who].window.menu.take_sales()
     if pleased is .Some(yes) && game.entities.mobs[me.slot].voice > HUMS_AGAIN - game.traits(me).silence {
         game.entities.mobs[me.slot].voice = -game.traits(me).silence
-        game.mob_sound(me, .Some(if yes { gamedata.sound.ENTITY_VILLAGER_YES } else { gamedata.sound.ENTITY_VILLAGER_NO }))
+        game.mob_sound(me, sound_of(voice_of(game.entities.list[me.at].kind), if yes { "yes" } else { "no" }))
     }
     let level = game.entities.mobs[me.slot].trade.level
     for sale in sales { game.learn_from_sale(who, me, sale) }
@@ -212,10 +227,11 @@ priv fn Game.learn_from_sale(mut game: Game, who: u64, me: Me, sale: u64) {
     }
     let worth = 3 + game.entities.random.below(4).to_u32()
     game.entities.mobs[me.slot].voice = -game.traits(me).silence
-    game.entities.mobs[me.slot].shop.xp = game.entities.mobs[me.slot].shop.xp.saturating_add(xp)
+    let is_villager = game.entities.list[me.at].kind == gamedata.entity.VILLAGER
+    if is_villager { game.entities.mobs[me.slot].shop.xp = game.entities.mobs[me.slot].shop.xp.saturating_add(xp) }
     game.entities.mobs[me.slot].shop.sold_to = .Some(game.players[who].profile.id)
     let level = game.entities.mobs[me.slot].trade.level
-    let is_ready = level >= 1 && level.to_u64() <= LESSONS.len()
+    let is_ready = is_villager && level >= 1 && level.to_u64() <= LESSONS.len()
         && game.entities.mobs[me.slot].shop.xp >= LESSONS[level.to_u64() - 1]
     if is_ready {
         game.entities.mobs[me.slot].trade.level = level + 1
@@ -253,12 +269,7 @@ pub fn Game.tick_villager(mut game: Game, me: Me) {
         game.entities.mobs[me.slot].shop.faded_at = game.clock()
         game.entities.mobs[me.slot].shop.rumors.fade()
     }
-    if game.entities.mobs[me.slot].shop.customer is .Some(customer) {
-        // They may have left the game or this dimension.
-        let stays = game.find_player(customer) is .Some(who)
-            && game.players[who].window.source == .Merchant(game.entities.list[me.at].id)
-        if !stays { game.entities.mobs[me.slot].shop.close() }
-    }
+    game.miss_customer(me)
     let .Some(buyer) = game.entities.mobs[me.slot].shop.sold_to.take() else { return }
     game.entities.mobs[me.slot].shop.rumors.add(buyer, .Trading, 2)
     let id = game.entities.list[me.at].id
@@ -267,10 +278,24 @@ pub fn Game.tick_villager(mut game: Game, me: Me) {
     game.send_to_watchers(id, packets)
 }
 
-/// Whether it has to serve someone.
+/// Notes when a customer is gone.
+pub fn Game.miss_customer(mut game: Game, me: Me) {
+    if game.entities.mobs[me.slot].shop.customer is .Some(customer) {
+        // They may have left the game or this dimension.
+        let stays = game.find_player(customer) is .Some(who)
+            && game.players[who].window.source == .Merchant(game.entities.list[me.at].id)
+        if !stays { game.entities.mobs[me.slot].shop.close() }
+    }
+}
+
+/// Sends the customer away.
+pub fn Game.close_shop(mut game: Game, me: Me) { game.entities.mobs[me.slot].shop.close() }
+
+/// Whether it has to serve someone. A blow puts it off for a moment.
 pub fn Game.has_customer(game: Game, me: Me) -> bool {
     let .Some(id) = game.entities.mobs[me.slot].shop.customer else { return false }
-    game.entities.list[me.at].body.on_ground && game.gap(me, id) is .Some(gap) && gap <= 16.0
+    let is_calm = game.entities.list[me.at].body.on_ground && !game.entities.mobs[me.slot].life.is_flinching()
+    is_calm && game.gap(me, id) is .Some(gap) && gap <= 16.0
 }
 
 /// Whether the villager may fill its shop up now, and has something to fill up.
@@ -325,12 +350,16 @@ pub fn Game.update_prices(mut game: Game, me: Me) {
     game.show_offers(who, me)
 }
 
-pub fn Shop.add_fields(shop: Shop, mut out: nbt.Compound) {
+pub fn Shop.add_offers_field(shop: Shop, mut out: nbt.Compound) {
     if shop.offers is .Some(offers) {
         let recipes = nbt.Compound.new()
         recipes.insert("Recipes", trading.offers_to_nbt(offers))
         out.insert("Offers", .Compound(recipes))
     }
+}
+
+pub fn Shop.add_fields(shop: Shop, mut out: nbt.Compound) {
+    shop.add_offers_field(mut out)
     out.insert("Xp", .Int(shop.xp.to_i32()))
     out.insert("LastGossipDecay", .Long(shop.faded_at.to_i64()))
     out.insert("LastRestock", .Long(shop.restocked_at.to_i64()))

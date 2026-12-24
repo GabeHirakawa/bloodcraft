@@ -1,5 +1,5 @@
 /// Data packs: reading them from the world's `datapacks` folder, which holds folders and zip archives.
-/// Of what vanilla finds in them, functions, their tags, advancements and what loot is made of count so far.
+/// Of what vanilla finds in them, functions, their tags, advancements, what loot is made of and buildings count so far.
 namespace bloodcraft
 
 /// The files of one pack, as `data/minecraft/...` with what they hold.
@@ -8,7 +8,26 @@ pub struct Pack {
     pub name: str
     /// What it says about itself, in the form of `protocol.read_markup`.
     pub description: nbt.Tag = .String("")
-    pub files: Vec<(str, str)>
+    pub files: Vec<(str, str)> = []
+    /// Its structure files, by the names of the buildings.
+    pub buildings: Vec<(str, Vec<u8>)> = []
+    /// Whether what the game has itself goes before what is in here.
+    pub is_under: bool = false
+}
+
+/// Vanilla reads some of a pack only when the server starts, and the rest at every `/reload` too.
+@derive(Copy, Eq)
+pub enum PackPart {
+    Reloaded
+    /// What structures and features are made of, but for structure files.
+    Worldgen
+}
+
+/// A structure file from a pack.
+pub struct PackBuilding {
+    pub packed: Vec<u8>
+    /// See `Pack`.
+    pub is_under: bool
 }
 
 /// The functions of all packs, ready to run.
@@ -25,6 +44,8 @@ pub struct Library {
     pub catalog: Option<advancements.Catalog>
     /// Loot tables, item modifiers, predicates and what they are made of.
     pub loot: drops.Library
+    /// By their names. `Buildings` takes them out of here.
+    pub buildings: std.BTreeMap<str, PackBuilding>
 }
 
 pub struct KnownPack { pub name: str, pub description: nbt.Tag }
@@ -41,7 +62,7 @@ pub const FUNCTION_LEVEL: u8 = 2
 priv const LARGEST_FILE: u64 = 16 << 20
 priv const LARGEST_ARCHIVE: u64 = 256 << 20
 
-pub fn Library.new() -> Library { Library { scripts: [], places: std.BTreeMap.new(), tags: std.BTreeMap.new(), packs: [], taken: [], catalog: .None, loot: drops.Library.new() } }
+pub fn Library.new() -> Library { Library { scripts: [], places: std.BTreeMap.new(), tags: std.BTreeMap.new(), packs: [], taken: [], catalog: .None, loot: drops.Library.new(), buildings: std.BTreeMap.new() } }
 
 /// Reads the advancements of `packs`, by name. Of files with the same name only the last counts, so a
 /// broken one, which is `.None` here, takes the one it replaces along. Adds to `problems` what is wrong.
@@ -216,16 +237,40 @@ pub fn choose_packs(found: Vec<str>, enabled: Vec<str>, disabled: Vec<str>) -> V
 pub fn load_library(
     dir: str, enabled: Vec<str>, disabled: Vec<str>, mut problems: Vec<str>,
 ) -> Library needs { std.sys.Fs } {
-    let packs = read_packs(dir, mut problems)
-    let chosen: Vec<Pack> = []
-    for name in choose_packs([pack.name.clone() for pack in packs], enabled, disabled) {
-        if packs.find_index({ pack => pack.name == name }) is .Some(at) { chosen.push(packs[at].clone()) }
-    }
+    let packs = read_packs(dir, .Reloaded, mut problems)
+    let chosen = chosen_packs(packs, enabled, disabled)
     // Nothing to read is common, and the tree of commands takes a moment.
     let library = if chosen.is_empty() { Library.new() } else { load_chosen(chosen, mut problems) }
     library.packs = [KnownPack { name: pack.name.clone(), description: pack.description.clone() } for pack in packs]
     library.taken = names_in_folder(dir) catch { std.sys.IoError { .. } => [] }
     library
+}
+
+/// Those that count, in their order.
+priv fn chosen_packs(packs: [Pack], enabled: Vec<str>, disabled: Vec<str>) -> Vec<Pack> {
+    let names = choose_packs([pack.name.clone() for pack in packs], enabled, disabled)
+    let own = names.find_index({ name => name == "vanilla" }) ?? 0
+    let chosen: Vec<Pack> = []
+    for i in 0..names.len() {
+        if packs.find_index({ pack => pack.name == names[i] }) is .Some(at) { chosen.push(Pack { is_under: i < own, ..packs[at].clone() }) }
+    }
+    chosen
+}
+
+/// Adds what the packs of the world in `dir` say about world generation to `data`. Call it once, when the server
+/// starts: as in vanilla, `/reload` does not look at it again.
+pub fn add_pack_worldgen(
+    dir: str, enabled: Vec<str>, disabled: Vec<str>, mut data: terrain.WorldgenData, mut problems: Vec<str>,
+) needs { std.sys.Fs } {
+    for pack in chosen_packs(read_packs(dir, .Worldgen, mut problems), enabled, disabled) {
+        for (path, text) in pack.files {
+            for directory in terrain.PACK_DIRECTORIES {
+                if name_in(path, "worldgen/$directory", ".json") is .Some(name) {
+                    data.add_from_pack(directory, name, std.bytes.of_str(text), pack.is_under)
+                }
+            }
+        }
+    }
 }
 
 priv fn load_chosen(packs: [Pack], mut problems: Vec<str>) -> Library {
@@ -234,6 +279,11 @@ priv fn load_chosen(packs: [Pack], mut problems: Vec<str>) -> Library {
     for name in orphans { problems.push("the advancement $name is left out, as it has no parent") }
     let library = Library.build(packs, Commands.new(catalog).tree, mut problems)
     if !own.is_empty() { library.catalog = .Some(catalog) }
+    for pack in packs {
+        for (name, packed) in pack.buildings {
+            library.buildings.insert(name.clone(), PackBuilding { packed: packed.clone(), is_under: pack.is_under })
+        }
+    }
     library
 }
 
@@ -261,8 +311,8 @@ priv fn names_in_folder(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.s
     names
 }
 
-/// Reads all packs of the world in `dir`, in the order of their names. Adds to `problems` what cannot be read.
-pub fn read_packs(dir: str, mut problems: Vec<str>) -> Vec<Pack> needs { std.sys.Fs } {
+/// Reads this part of all packs of the world in `dir`, in the order of their names. Adds to `problems` what cannot be read.
+pub fn read_packs(dir: str, part: PackPart, mut problems: Vec<str>) -> Vec<Pack> needs { std.sys.Fs } {
     let folder = std.path.join(dir, "datapacks")
     let packs: Vec<Pack> = []
     let names = names_in_folder(dir) catch {
@@ -273,12 +323,12 @@ pub fn read_packs(dir: str, mut problems: Vec<str>) -> Vec<Pack> needs { std.sys
     }
     for name in names {
         let path = std.path.join(folder, name)
-        let files: Vec<(str, str)> = []
+        let pack = Pack { name: "file/$name" }
         let about: Option<str> = {
             if name.ends_with(".zip") {
-                read_archive(path, mut files)?
+                read_archive(path, part, mut pack)?
             } else if std.sys.Fs.exists(std.path.join(path, "pack.mcmeta"))? {
-                read_folder(std.path.join(path, "data"), "data", mut files, 0)?
+                read_folder(std.path.join(path, "data"), "data", part, mut pack, 0)?
                 .Some(std.text.from_utf8_lossy(
                     std.sys.Fs.read_regular_bounded(std.path.join(path, "pack.mcmeta"), LARGEST_FILE)?.view_of(),
                 ))
@@ -297,7 +347,8 @@ pub fn read_packs(dir: str, mut problems: Vec<str>) -> Vec<Pack> needs { std.sys
         }
         let .Some(text) = about else { continue }
         if describe(text) is .Some(description) {
-            packs.push(Pack { name: "file/$name", description, files })
+            pack.description = description
+            packs.push(pack)
         } else {
             problems.push("the pack.mcmeta in $path is not valid")
         }
@@ -313,14 +364,26 @@ priv fn describe(text: str) -> Option<nbt.Tag> {
     protocol.read_markup(fields.get_compound_view("pack")?.get_view("description")?, { _ => false })
 }
 
-/// Only what `load_chosen` looks at.
-priv fn matters(path: str) -> bool {
-    name_in(path, "function", ".mcfunction") is .Some(_) || name_in(path, "tags/function", ".json") is .Some(_)
+/// Only what `load_chosen` or `add_pack_worldgen` looks at.
+priv fn matters(path: str, part: PackPart) -> bool {
+    if part == .Worldgen {
+        return terrain.PACK_DIRECTORIES.any({ directory => name_in(path, "worldgen/$directory", ".json") is .Some(_) })
+    }
+    name_in(path, "structure", ".nbt") is .Some(_) || name_in(path, "function", ".mcfunction") is .Some(_) || name_in(path, "tags/function", ".json") is .Some(_)
         || name_in(path, "advancement", ".json") is .Some(_)
         || drops.FOLDERS.any({ folder => name_in(path, folder, ".json") is .Some(_) })
 }
 
-priv fn read_archive(path: str, mut files: Vec<(str, str)>) -> Option<str>
+/// Adds a file to the pack.
+priv fn Pack.keep(mut pack: Pack, path: str, move bytes: Vec<u8>) {
+    if name_in(path, "structure", ".nbt") is .Some(name) {
+        pack.buildings.push((name, move bytes))
+    } else {
+        pack.files.push((path.clone(), std.text.from_utf8_lossy(bytes.view_of())))
+    }
+}
+
+priv fn read_archive(path: str, part: PackPart, mut pack: Pack) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, zip.Error }
 {
     let bytes = std.sys.Fs.read_regular_bounded(path, LARGEST_ARCHIVE)?
@@ -331,22 +394,23 @@ priv fn read_archive(path: str, mut files: Vec<(str, str)>) -> Option<str>
         if entry.name == "pack.mcmeta" {
             about = .Some(std.text.from_utf8_lossy(entry.read(bytes.view_of(), LARGEST_FILE)?))
         }
-        if !matters(entry.name) { continue }
-        files.push((entry.name.clone(), std.text.from_utf8_lossy(entry.read(bytes.view_of(), LARGEST_FILE)?)))
+        if matters(entry.name, part) { pack.keep(entry.name, entry.read(bytes.view_of(), LARGEST_FILE)?) }
     }
     about
 }
 
-priv fn read_folder(dir: str, inside: str, mut files: Vec<(str, str)>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_folder(
+    dir: str, inside: str, part: PackPart, mut pack: Pack, depth: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     // Links could lead around in circles.
     if depth > 32 || !std.sys.Fs.exists(dir)? { return }
     for entry in std.sys.Fs.list(dir)? {
         let path = std.path.join(dir, entry.name)
         let name = "$inside/${entry.name}"
         if std.sys.Fs.stat(path)?.kind is .Dir {
-            read_folder(path, name, mut files, depth + 1)?
-        } else if matters(name) {
-            files.push((name, std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(path, LARGEST_FILE)?.view_of())))
+            read_folder(path, name, part, mut pack, depth + 1)?
+        } else if matters(name, part) {
+            pack.keep(name, std.sys.Fs.read_regular_bounded(path, LARGEST_FILE)?.view_of().to_vec())
         }
     }
 }
