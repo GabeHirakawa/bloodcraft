@@ -421,6 +421,10 @@ are. `Me` holds both places for the length of a tick.
   out what comes from eggs, spawn, dried ghasts and portals. `pkg/blocks` asks for both in `rules.effects`.
 - `endermen.blood` has whom endermen notice, how they teleport and the blocks that they carry (`Mob.haunt`).
   `witches.blood` has the potions that witches throw and drink (`Mob.brew`).
+- `blazes.blood` has how blazes and ghasts hover, aim and shoot (`Mob.embers`). `grudges.blood` has the
+  anger of zombified piglins, which outlives a restart (`Mob.grudge`), and what bites and blades pass on.
+- `shulkers.blood` has how shulkers open, hold on and teleport (`Mob.shell`, `Entity.stretch` for the lid).
+  `bullets.blood` flies what they shoot. `vermin.blood` has silverfish, which hide in stone, and endermites.
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
@@ -447,6 +451,8 @@ are. `Me` holds both places for the length of a tick.
 - `projectiles.blood` has what they share: how a shot starts and strays, whom it meets on its way, and
   when it may hit whoever shot it. `pkg/physics` finds the block that it hits.
 - `arrows.blood` and `thrown.blood` fly them. `bows.blood` and `archers.blood` shoot for players and mobs.
+- `fireballs.blood` flies what ghasts, blazes, dispensers and the Ender Dragon shoot. Nothing pulls it down, and a blow turns
+  it around.
 - What a hit does to a block is up to `Rules.take_shot` in `pkg/blocks`.
 - A thrown trident is an `Arrow` too. `tridents.blood` has what sets it apart: it hits once, belongs to
   someone and may come back.

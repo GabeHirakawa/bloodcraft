@@ -1,0 +1,209 @@
+/// The bullets of shulkers, which follow their target along the axes and let it float.
+namespace bloodcraft
+
+pub struct Bullet {
+    pub shooter: Shooter
+    pub target: Option<std.Uuid>
+    /// Where it goes now, for how many more ticks, and how fast it wants to be.
+    heading: Option<world.Face>
+    steps: u32
+    push: world.Vec3
+}
+
+priv const BULLET_SPEED: f64 = 0.15
+priv const BULLET_GRAVITY: f64 = 0.04
+priv const BULLET_HARM: f32 = 4.0
+priv const FLOATS_FOR: i32 = 200
+
+/// Shoots at `target`, but first in another direction than along `axis`.
+pub fn Game.shoot_bullet(mut game: Game, shooter: u32, from_: world.Vec3, target: u32, axis: world.Axis) {
+    let bullet = Bullet {
+        shooter: Shooter { id: .Some(shooter), is_past: false }
+        target: game.uuid_of(.Some(target))
+        heading: .Some(.Up)
+        steps: 0
+        push: physics.ZERO
+    }
+    game.turn_off(from_, mut bullet, .Some(axis), game.being(target))
+    let _ = game.add_entity(gamedata.entity.SHULKER_BULLET, from_, physics.ZERO, .Bullet(bullet))
+}
+
+pub fn Game.tick_bullet(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Bullet(bullet) {
+        game.home_in(at, mut bullet)
+        game.entities.list[at].what = .Bullet(bullet)
+    }
+}
+
+priv fn Game.home_in(mut game: Game, at: u64, mut bullet: Bullet) {
+    let body = game.entities.list[at].body
+    if game.difficulty is .Peaceful || !game.chunks.is_loaded(body.position.block().chunk()) {
+        game.entities.list[at].gone = true
+        return
+    }
+    let goal: Option<Being> = match game.with_uuid(bullet.target) {
+        .Some(id) => game.being(id),
+        .None => .None,
+    }
+    let way = body.velocity
+    if goal is .Some(_) {
+        bullet.push = world.Vec3 {
+            x: std.f64.clamp(bullet.push.x * 1.025, -1.0, 1.0)
+            y: std.f64.clamp(bullet.push.y * 1.025, -1.0, 1.0)
+            z: std.f64.clamp(bullet.push.z * 1.025, -1.0, 1.0)
+        }
+        way = physics.add(way, physics.scale(physics.subtract(bullet.push, way), 0.2))
+    } else {
+        way.y -= BULLET_GRAVITY
+    }
+    game.leave_shooter(at, mut bullet.shooter)
+    let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
+    let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
+    let met = game.in_the_way(at, bullet.shooter, physics.subtract(end, body.position))
+    game.entities.list[at].body.velocity = way
+    game.entities.list[at].body.position = physics.add(body.position, way)
+    if !met.is_empty() {
+        game.entities.list[at].gone = true
+        game.land_bullet(at, bullet, met[0].id)
+        return
+    }
+    if hit is .Some(block) {
+        game.entities.list[at].gone = true
+        game.shoot_block(block, at, bullet.shooter, false, false)
+        game.puff(block.at, gamedata.particle.EXPLOSION, 2)
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_SHULKER_BULLET_HIT, source: .Hostile, at: block.at })
+        return
+    }
+    game.entities.list[at].turn_along(way)
+    let .Some(being) = goal else { return }
+    if bullet.steps > 0 {
+        bullet.steps -= 1
+        if bullet.steps == 0 { game.turn_off(game.entities.list[at].body.position, mut bullet, axis_of(bullet.heading), goal) }
+    }
+    game.entities.list[at].needs_sync = true
+    let .Some(heading) = bullet.heading else { return }
+    let pos = game.entities.list[at].body.position.block()
+    let there = being.position.block()
+    let is_level = match heading.axis() {
+        .X => pos.x == there.x,
+        .Y => pos.y == there.y,
+        .Z => pos.z == there.z,
+    }
+    let is_blocked = game.chunks.block(pos.neighbor(heading)) is .Some(state) && blocks.is_sturdy(state, .Up)
+    if is_level || is_blocked { game.turn_off(game.entities.list[at].body.position, mut bullet, .Some(heading.axis()), goal) }
+}
+
+priv fn axis_of(face: Option<world.Face>) -> Option<world.Axis> {
+    match face {
+        .Some(way) => .Some(way.axis()),
+        .None => .None,
+    }
+}
+
+/// Picks where to go next: along any axis but `avoid`, nearer to the target if nothing is in the way.
+priv fn Game.turn_off(mut game: Game, position: world.Vec3, mut bullet: Bullet, avoid: Option<world.Axis>, goal: Option<Being>) {
+    let pos = position.block()
+    let half: f64 = 0.5
+    let there = pos.neighbor(.Down)
+    if goal is .Some(being) {
+        half = (being.box.max.y - being.box.min.y) / 2.0
+        there = world.Vec3 { y: being.position.y + half, ..being.position }.block()
+    }
+    let aim = in_block(there, 0.5, half, 0.5)
+    let heading: Option<world.Face> = .None
+    if physics.distance_squared(in_block(there, 0.5, 0.5, 0.5), position) >= 4.0 {
+        let options: Vec<world.Face> = []
+        let ways: [(i32, world.Face, world.Face); 3] = [
+            (there.x - pos.x, .East, .West), (there.y - pos.y, .Up, .Down), (there.z - pos.z, .South, .North),
+        ]
+        for (gap, ahead, back) in ways {
+            if gap == 0 || avoid == .Some(ahead.axis()) { continue }
+            let face = if gap > 0 { ahead } else { back }
+            if game.is_empty_at(pos.neighbor(face)) { options.push(face) }
+        }
+        let face = world.FACES[game.entities.random.below(6)]
+        if options.is_empty() {
+            for _ in 0..5 {
+                if game.is_empty_at(pos.neighbor(face)) { break }
+                face = world.FACES[game.entities.random.below(6)]
+            }
+        } else {
+            face = options[game.entities.random.below(options.len())]
+        }
+        heading = .Some(face)
+        aim = physics.add(position, unit(face))
+    }
+    bullet.heading = heading
+    bullet.push = physics.scale(physics.normalize(physics.subtract(aim, position)), BULLET_SPEED)
+    bullet.steps = 10 + game.entities.random.below(5).to_u32() * 10
+}
+
+priv fn Game.is_empty_at(game: Game, pos: world.BlockPos) -> bool {
+    game.chunks.block(pos) is .Some(state) && state.is_air()
+}
+
+priv fn Game.land_bullet(mut game: Game, at: u64, bullet: Bullet, victim: u32) {
+    let hit = Damage {
+        kind: gamedata.damage.MOB_PROJECTILE
+        amount: BULLET_HARM
+        cause: bullet.shooter.id
+        direct: .Some(game.entities.list[at].id)
+        from_: .Some(game.entities.list[at].body.position)
+    }
+    if !game.hurt(victim, hit) { return }
+    game.after_blow(victim, hit)
+    let .Some(body) = game.patient(victim) else { return }
+    let _ = game.add_effect(body, items.Effect { id: gamedata.effect.LEVITATION, amplifier: 0, ticks: FLOATS_FOR })
+}
+
+/// Whatever hits a bullet ends it.
+pub fn Game.pop_bullet(mut game: Game, at: u64) -> bool {
+    if game.entities.list[at].gone { return false }
+    game.entities.list[at].gone = true
+    let place = game.entities.list[at].body.position
+    game.puff(place, gamedata.particle.CRIT, 15)
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_SHULKER_BULLET_HURT, source: .Hostile, at: place })
+    true
+}
+
+priv fn Game.puff(mut game: Game, at: world.Vec3, kind: u16, count: u32) {
+    game.show_particles(protocol.ParticleCloud {
+        particle: protocol.Particle { kind, options: .Plain }
+        at
+        spread: world.Vec3 { x: 0.2, y: 0.2, z: 0.2 }
+        speed: 0.0
+        count
+        force: false
+    })
+}
+
+pub fn Bullet.add_fields(bullet: Bullet, mut out: nbt.Compound) {
+    if bullet.target is .Some(target) { out.insert("Target", anvil.uuid_tag(target)) }
+    if bullet.heading is .Some(face) { out.insert("Dir", .Byte(face.index().to_i8())) }
+    out.insert("Steps", .Int(bullet.steps.to_i32()))
+    out.insert("TXD", .Double(bullet.push.x))
+    out.insert("TYD", .Double(bullet.push.y))
+    out.insert("TZD", .Double(bullet.push.z))
+    add_shooter_fields(mut out)
+}
+
+pub fn Bullet.from_nbt(saved: nbt.Compound) -> Bullet {
+    Bullet {
+        shooter: Shooter { id: .None, is_past: true }
+        target: saved_uuid(saved, "Target")
+        heading: saved_face(saved, "Dir")
+        steps: (saved_number(saved, "Steps", 0.0, 1000.0) ?? 0.0).to_u32()
+        push: world.Vec3 {
+            x: saved_number(saved, "TXD", -1.0, 1.0) ?? 0.0
+            y: saved_number(saved, "TYD", -1.0, 1.0) ?? 0.0
+            z: saved_number(saved, "TZD", -1.0, 1.0) ?? 0.0
+        }
+    }
+}
+
+/// A direction by its number, if the save has one there.
+pub fn saved_face(saved: nbt.Compound, name: str) -> Option<world.Face> {
+    let number = saved_number(saved, name, -1.0, 6.0)?
+    if number < 0.0 || number >= 6.0 { .None } else { .Some(world.FACES[number.to_u64()]) }
+}
