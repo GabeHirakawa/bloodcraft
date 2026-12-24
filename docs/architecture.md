@@ -29,6 +29,7 @@ A package may depend only on packages above it in this table.
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
 | `pkg/admin` | What the owner of a server writes down: `server.properties`, operators, whitelist, bans, and who may join | none | Add commands and server administration |
 | `pkg/scores` | The teams, objectives and scores of a world, with their form in the save | none | Add commands and server administration |
+| `pkg/signing` | Signed chat: checks the keys and signatures of players, and keeps count of what each client saw | none | Add commands and server administration |
 | `pkg/stats` | What a player has done, counted, with its form in the save | none | Add commands and server administration |
 | `pkg/predicates` | Conditions of data packs, asked of whatever implements `Scene`: items, places, entities, damage | none | Add advancements |
 | `pkg/drops` | Loot tables, item modifiers and numbers of data packs, rolled for whatever implements `World` | none | Add commands and server administration |
@@ -631,6 +632,19 @@ clients check and complete commands as the player types.
   Selectors and relative coordinates stay as typed, because they mean something else for each stage.
 - A `SyntaxError` holds vanilla's own translation key and place, so players read the usual message.
 - The answers are compared with those of the official server, so keep its wording and its oddities.
+
+## Signed chat
+
+The client of a real account signs what its player writes, with a key that Mojang vouches for. Other clients check that
+again, so the server passes on every signature with exactly what was signed. `pkg/signing` does the cryptography and
+the counting; `signed_chat.blood` puts it between the packets and the players.
+
+- `Game.ask_for_keys` has the lookup task get Mojang's own keys at the start and once a day. Until they are here, and
+  in offline mode, nobody has to sign.
+- `Game.say` and `Game.let_hear` take a `Remark`. With a `Spoken`, clients show it as a player's words; without, as the
+  server's. `Game.remark` finds what the player signed for an argument of the command that runs.
+- A client names messages that it saw by their places in lists that both sides keep. So each message to a client has to
+  go through `Game.let_hear`, or the lists differ and the client disconnects.
 
 ## How the server runs
 

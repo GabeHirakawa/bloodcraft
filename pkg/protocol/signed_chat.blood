@@ -1,0 +1,162 @@
+/// The packets of signed chat as they are on the wire. Whether a signature is right is for others to say.
+namespace protocol
+
+/// The size of a signature of a message.
+pub const SIGNATURE_SIZE: u64 = 256
+/// How many messages a client names that it saw, at most.
+priv const SEEN_PLACES: u64 = 20
+priv const MAX_KEY: u64 = 512
+/// Of Mojang's signature for a key.
+priv const MAX_KEY_SIGNATURE: u64 = 4096
+priv const MAX_SIGNED_ARGUMENTS: u64 = 8
+priv const MAX_ARGUMENT_NAME: u64 = 16
+
+/// Which messages a client saw since it last said so.
+@derive(Copy, Eq, Show)
+pub struct SeenUpdate {
+    /// How many of the oldest it no longer names.
+    pub skipped: u32 = 0
+    /// A bit for each of the 20 that come then.
+    pub places: u32 = 0
+    /// Of their signatures, or 0.
+    pub sum: u8 = 0
+}
+
+/// What a player wrote in the chat.
+@derive(Eq, Show)
+pub struct ChatLine {
+    pub text: str
+    /// In milliseconds since 1970, by the client's clock.
+    pub time: i64 = 0
+    pub salt: i64 = 0
+    /// 256 bytes.
+    pub signature: Option<Vec<u8>> = .None
+    pub seen: SeenUpdate = SeenUpdate {}
+}
+
+/// The signature of a message that is an argument of a command.
+@derive(Eq, Show)
+pub struct SignedArgument { pub name: str, pub signature: Vec<u8> }
+
+/// A command that says something.
+@derive(Eq, Show)
+pub struct SignedCommand {
+    pub line: str
+    pub time: i64 = 0
+    pub salt: i64 = 0
+    pub arguments: Vec<SignedArgument> = []
+    pub seen: SeenUpdate = SeenUpdate {}
+}
+
+/// The key that a client signs with, and Mojang's word for it.
+@derive(Eq, Show)
+pub struct ChatSession {
+    pub id: std.Uuid
+    /// In milliseconds since 1970.
+    pub expires: i64
+    pub key: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// A message that a sender had seen: one that the client remembers, by its number there, or its signature.
+@derive(Eq, Show)
+pub enum SeenMessage { Known(u32), Unknown(Vec<u8>) }
+
+/// What a player says, with all that clients need to check it.
+pub struct SignedChat {
+    /// Counts what this client gets.
+    pub index: u32
+    pub sender: std.Uuid
+    /// Counts what the sender says.
+    pub number: u32
+    /// `.None` for players who do not sign.
+    pub signature: Option<Vec<u8>>
+    pub text: str
+    pub time: i64
+    pub salt: i64
+    pub seen: Vec<SeenMessage>
+    /// What to show instead of `text`, which is what was signed.
+    pub shown: Option<Text>
+}
+
+priv fn read_chat_line(mut d: wire.Decoder) -> ChatLine fails { Error } {
+    let text = d.text(MAX_CHAT)?
+    let time = d.long()?
+    let salt = d.long()?
+    let signature: Option<Vec<u8>> = if d.boolean()? { .Some(d.take(SIGNATURE_SIZE)?.to_vec()) } else { .None }
+    ChatLine { text, time, salt, signature, seen: read_seen(mut d)? }
+}
+
+priv fn read_signed_command(mut d: wire.Decoder) -> SignedCommand fails { Error } {
+    let line = d.text(MAX_COMMAND)?
+    let time = d.long()?
+    let salt = d.long()?
+    let arguments: Vec<SignedArgument> = []
+    for _ in 0..d.length(MAX_SIGNED_ARGUMENTS)? {
+        let name = d.text(MAX_ARGUMENT_NAME)?
+        arguments.push(SignedArgument { name, signature: d.take(SIGNATURE_SIZE)?.to_vec() })
+    }
+    SignedCommand { line, time, salt, arguments, seen: read_seen(mut d)? }
+}
+
+priv fn read_seen(mut d: wire.Decoder) -> SeenUpdate fails { Error } {
+    let skipped = d.var_u32()?
+    let places: u32 = 0
+    for i in 0u32..3 { places |= d.byte()?.to_u32() << i * 8 }
+    if places >> SEEN_PLACES.to_u32() != 0 { fail .BadValue }
+    SeenUpdate { skipped, places, sum: d.byte()? }
+}
+
+priv fn read_chat_session(mut d: wire.Decoder) -> ChatSession fails { Error } {
+    let id = d.uuid()?
+    let expires = d.long()?
+    let key_size = d.length(MAX_KEY)?
+    let key = d.take(key_size)?.to_vec()
+    let signature_size = d.length(MAX_KEY_SIGNATURE)?
+    ChatSession { id, expires, key, signature: d.take(signature_size)?.to_vec() }
+}
+
+/// Tells how to check what a player in the list says from now on.
+pub fn Packets.list_session(mut out: Packets, player: std.Uuid, session: ChatSession) {
+    begin(mut out, id.PlayClientbound.PlayerInfoUpdate.index())
+    out.body.push(LIST_CHAT)
+    push_length(mut out.body, 1)
+    push_uuid(mut out.body, player)
+    push_bool(mut out.body, true)
+    push_uuid(mut out.body, session.id)
+    out.body.push_u64_be(session.expires.cast_unsigned())
+    push_length(mut out.body, session.key.len())
+    out.body.push_bytes(session.key)
+    push_length(mut out.body, session.signature.len())
+    out.body.push_bytes(session.signature)
+    end(mut out)
+}
+
+/// Shows what a player says. `name` and `target` are as in `Packets.chat`.
+pub fn Packets.player_chat(mut out: Packets, said: SignedChat, kind: ChatKind, name: Text, target: Option<Text>) {
+    begin(mut out, id.PlayClientbound.PlayerChat.index())
+    push_var(mut out.body, said.index)
+    push_uuid(mut out.body, said.sender)
+    push_var(mut out.body, said.number)
+    push_bool(mut out.body, said.signature is .Some(_))
+    if said.signature is .Some(signature) { out.body.push_bytes(signature) }
+    push_text(mut out.body, said.text)
+    out.body.push_u64_be(said.time.cast_unsigned())
+    out.body.push_u64_be(said.salt.cast_unsigned())
+    push_length(mut out.body, said.seen.len())
+    for each in said.seen {
+        match each {
+            .Known(number) => push_var(mut out.body, number + 1),
+            .Unknown(signature) => {
+                push_var(mut out.body, 0)
+                out.body.push_bytes(signature)
+            }
+        }
+    }
+    push_bool(mut out.body, said.shown is .Some(_))
+    if said.shown is .Some(text) { push_rich_text(mut out.body, text) }
+    let nothing_filtered: u32 = 0
+    push_var(mut out.body, nothing_filtered)
+    push_chat_kind(mut out.body, kind, name, target)
+    end(mut out)
+}
