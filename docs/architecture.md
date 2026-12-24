@@ -387,6 +387,8 @@ make a conduit's frame. The game does the rest:
   menu, and it falls to the ground when the window closes.
 - `conduits.blood` gives Conduit Power and hunts monsters. Clients draw the target, so they hear of
   every change to it.
+- `geysers.blood` ticks potent sulfur (`ChunkSystems.geysers`): its gas, when it erupts, and what it throws up.
+  `pkg/blocks` chooses its state. Clients show the plume and throw up their own player.
 
 ## Mining
 
