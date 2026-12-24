@@ -37,7 +37,7 @@ others with `--jar none`. Without the option, `players` plays them all.
 
 `operators` makes two players operators: the one in the scenarios about commands, and the caretaker,
 who removes every item and animal after each scenario. `pack` writes the data pack that `pack_buildings`,
-`pack_pools` and `pack_structures` build from.
+`pack_pools`, `pack_structures` and `pack_terrain` build from.
 
 [`official.sh`](official.sh) plays on Mojang's own server, which checks the players themselves. It
 downloads the server into the directory that you name (keep that outside the repository), and needs
