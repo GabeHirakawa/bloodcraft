@@ -1,0 +1,244 @@
+/// Blocks, items and texts that hang in the air wherever map makers put them, in any size and at any angle.
+namespace bloodcraft
+
+/// The entities `block_display`, `item_display` and `text_display`. The names of the fields are close to those
+/// in saves, which commands change.
+pub struct Display {
+    pub shape: Transformation = Transformation {}
+    /// Ticks until clients start to blend the last look into this one, and how long that takes.
+    pub blends_after: i32 = 0
+    pub blends_for: i32 = 0
+    /// How many ticks clients take to move it somewhere else.
+    pub glides_for: i32 = 0
+    /// The place in `BILLBOARDS`.
+    pub turns: u8 = 0
+    pub view_range: f32 = 1.0
+    pub shadow_radius: f32 = 0.0
+    pub shadow_strength: f32 = 1.0
+    /// Clients draw it while they see any of this box. 0 stands for always.
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub glow: i32 = -1
+    /// Light from blocks and from the sky, in place of what is around it.
+    pub light: Option<(u8, u8)> = .None
+    pub shows: Exhibit
+}
+
+pub enum Exhibit {
+    Block { state: world.BlockState }
+    /// `pose` is the place in `ITEM_POSES`.
+    Item { stack: Option<items.ItemStack>, pose: u8 }
+    Text { text: nbt.Tag, line_width: i32, background: i32, opacity: u8, style: u8 }
+}
+
+/// Along which axes it turns to whoever looks at it.
+priv const BILLBOARDS: [str; 4] = ["fixed", "vertical", "horizontal", "center"]
+/// Which of the poses in its model an item takes.
+priv const ITEM_POSES: [str; 10] = [
+    "none", "thirdperson_lefthand", "thirdperson_righthand", "firstperson_lefthand", "firstperson_righthand", "head"
+    "gui", "ground", "fixed", "on_shelf"
+]
+priv const ALIGNMENTS: [str; 3] = ["center", "left", "right"]
+/// The bits of `style`, by the names of their fields. Those for the alignment come after them.
+priv const STYLES: [(str, u8); 3] = [("shadow", 1), ("see_through", 2), ("default_background", 4)]
+priv const ALIGNMENT_BITS: [u8; 3] = [0, 8, 16]
+priv const LONGEST_GLIDE: f64 = 59.0
+priv const LINE_WIDTH: i32 = 200
+priv const BACKGROUND: i32 = 0x40000000
+priv const BRIGHTEST: i64 = 15
+
+pub fn is_display(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.BLOCK_DISPLAY || kind == gamedata.entity.ITEM_DISPLAY || kind == gamedata.entity.TEXT_DISPLAY
+}
+
+priv fn saved_whole(saved: nbt.Compound, name: str, usual: i32) -> i32 {
+    (saved_number(saved, name, -2147483648.0, 2147483647.0) ?? return usual).to_i32()
+}
+
+priv fn saved_real(saved: nbt.Compound, name: str, usual: f32) -> f32 {
+    (saved_number(saved, name, -ANY_SIZE, ANY_SIZE) ?? return usual).to_f32()
+}
+
+/// The place of a saved name among those that count, or 0, which is the usual.
+priv fn choice(saved: nbt.Compound, name: str, choices: [str]) -> u64 {
+    let word = saved.get_str_view(name) ?? return 0
+    for i in 0..choices.len { if choices[i] == word { return i } }
+    0
+}
+
+/// Reads what is saved. Anything that makes no sense is as in a new one.
+pub fn Display.from_nbt(kind: gamedata.EntityType, saved: nbt.Compound) -> Display {
+    let shape: Option<Transformation> = if saved.get_view("transformation") is .Some(tag) { Transformation.from_nbt(tag) } else { .None }
+    Display {
+        shape: shape ?? Transformation {}
+        blends_after: saved_whole(saved, "start_interpolation", 0)
+        blends_for: saved_whole(saved, "interpolation_duration", 0)
+        glides_for: (saved_number(saved, "teleport_duration", 0.0, LONGEST_GLIDE) ?? 0.0).to_i32()
+        turns: choice(saved, "billboard", BILLBOARDS).to_u8()
+        view_range: saved_real(saved, "view_range", 1.0)
+        shadow_radius: saved_real(saved, "shadow_radius", 0.0)
+        shadow_strength: saved_real(saved, "shadow_strength", 1.0)
+        width: saved_real(saved, "width", 0.0)
+        height: saved_real(saved, "height", 0.0)
+        glow: saved_whole(saved, "glow_color_override", -1)
+        light: saved_light(saved)
+        shows: if kind == gamedata.entity.BLOCK_DISPLAY {
+            block_shown(saved)
+        } else if kind == gamedata.entity.ITEM_DISPLAY {
+            item_shown(saved)
+        } else {
+            text_shown(saved)
+        }
+    }
+}
+
+priv fn saved_light(saved: nbt.Compound) -> Option<(u8, u8)> {
+    let light = saved.get_compound_view("brightness")?
+    let (block, sky) = (light.get_i64("block")?, light.get_i64("sky")?)
+    if block < 0 || block > BRIGHTEST || sky < 0 || sky > BRIGHTEST { return .None }
+    .Some((block.to_u8(), sky.to_u8()))
+}
+
+priv fn block_shown(saved: nbt.Compound) -> Exhibit {
+    .Block(saved_state(saved, "block_state") ?? world.AIR)
+}
+
+priv fn item_shown(saved: nbt.Compound) -> Exhibit {
+    let stack: Option<items.ItemStack> = if saved.get_compound_view("item") is .Some(item) { shown_stack(item) } else { .None }
+    .Item { stack, pose: choice(saved, "item_display", ITEM_POSES).to_u8() }
+}
+
+priv fn text_shown(saved: nbt.Compound) -> Exhibit {
+    let style = ALIGNMENT_BITS[choice(saved, "alignment", ALIGNMENTS)]
+    for (name, bit) in STYLES { if saved.get_bool(name) ?? false { style |= bit } }
+    .Text {
+        text: finished_words(saved) ?? nbt.Tag.String("")
+        line_width: saved_whole(saved, "line_width", LINE_WIDTH)
+        background: saved_whole(saved, "background", BACKGROUND)
+        opacity: (saved_whole(saved, "text_opacity", -1) & 0xFF).to_u8()
+        style
+    }
+}
+
+/// The text as written, with its selectors.
+priv fn words_in(saved: nbt.Compound) -> Option<nbt.Tag> {
+    protocol.read_markup(saved.get_view("text")?, { selector => command.is_selector(selector) })
+}
+
+/// The text, unless `Game.resolve_display` has yet to put names in place of its selectors.
+priv fn finished_words(saved: nbt.Compound) -> Option<nbt.Tag> {
+    let text = words_in(saved)?
+    if protocol.look_ups_in(text).is_empty() { .Some(text) } else { .None }
+}
+
+/// What a display becomes with new data. Only the text stays as it was if the new one makes no sense.
+pub fn What.edited(what: What, saved: nbt.Compound, before: What) -> What {
+    if what is .Display(display) && display.shows is .Text { line_width, background, opacity, style, .. }
+        && finished_words(saved) is .None && before is .Display(old) && old.shows is .Text { text, .. } {
+        let shows: Exhibit = .Text { text: text.clone(), line_width, background, opacity, style }
+        return .Display(Display { shows, ..display.clone() })
+    }
+    what.clone()
+}
+
+pub fn Display.add_fields(display: Display, mut out: nbt.Compound) {
+    out.insert("transformation", .Compound(display.shape.to_nbt()))
+    out.insert("billboard", .String(BILLBOARDS[display.turns.to_u64()]))
+    out.insert("interpolation_duration", .Int(display.blends_for))
+    out.insert("teleport_duration", .Int(display.glides_for))
+    let _ = out.remove("start_interpolation")
+    for (name, value) in [
+        ("view_range", display.view_range), ("shadow_radius", display.shadow_radius)
+        ("shadow_strength", display.shadow_strength), ("width", display.width), ("height", display.height)
+    ] { out.insert(name.clone(), .Float(value)) }
+    out.insert("glow_color_override", .Int(display.glow))
+    let _ = out.remove("brightness")
+    if display.light is .Some((block, sky)) {
+        let light = nbt.Compound.new()
+        light.insert("block", .Int(block.to_i32()))
+        light.insert("sky", .Int(sky.to_i32()))
+        out.insert("brightness", .Compound(light))
+    }
+    display.shows.add_fields(mut out)
+}
+
+priv fn Exhibit.add_fields(exhibit: Exhibit, mut out: nbt.Compound) {
+    match exhibit {
+        .Block(state) => out.insert("block_state", anvil.block_state_tag(state.id)),
+        .Item { stack, pose } => {
+            let _ = out.remove("item")
+            if stack is .Some(item) { out.insert("item", .Compound(item.to_nbt())) }
+            out.insert("item_display", .String(ITEM_POSES[pose.to_u64()]))
+        }
+        .Text { text, line_width, background, opacity, style } => {
+            out.insert("text", text.clone())
+            out.insert("line_width", .Int(line_width))
+            out.insert("background", .Int(background))
+            out.insert("text_opacity", .Byte((if opacity < 128 { opacity.to_i32() } else { opacity.to_i32() - 256 }).to_i8()))
+            for (name, bit) in STYLES { out.insert(name.clone(), nbt.Tag.from_bool(style & bit != 0)) }
+            let side: u64 = if style & ALIGNMENT_BITS[1] != 0 { 1 } else if style & ALIGNMENT_BITS[2] != 0 { 2 } else { 0 }
+            out.insert("alignment", .String(ALIGNMENTS[side]))
+        }
+    }
+}
+
+/// How clients pack the light of blocks and of the sky into one number.
+priv fn packed_light(light: Option<(u8, u8)>) -> i32 {
+    let .Some((block, sky)) = light else { return -1 }
+    block.to_i32() << 4 | sky.to_i32() << 20
+}
+
+/// All that clients draw it by, in the order of their indexes, which count up from `protocol.DISPLAY_FIRST`.
+pub fn Display.data(display: Display) -> Vec<protocol.EntityData> {
+    let shape = display.shape
+    let values: Vec<protocol.DataValue> = [
+        .Int(display.blends_after.cast_unsigned()), .Int(display.blends_for.cast_unsigned())
+        .Int(display.glides_for.cast_unsigned()), .Vector(shape.translation), .Vector(shape.scale)
+        .Quaternion(shape.left), .Quaternion(shape.right), .Byte(display.turns)
+        .Int(packed_light(display.light).cast_unsigned()), .Float(display.view_range), .Float(display.shadow_radius)
+        .Float(display.shadow_strength), .Float(display.width), .Float(display.height), .Int(display.glow.cast_unsigned())
+    ]
+    match display.shows {
+        .Block(state) => values.push(.BlockState(state)),
+        .Item { stack, pose } => {
+            values.push(.Item(stack.clone()))
+            values.push(.Byte(pose))
+        }
+        .Text { text, line_width, background, opacity, style } => {
+            values.push(.Component(text.clone()))
+            values.push(.Int(line_width.cast_unsigned()))
+            values.push(.Int(background.cast_unsigned()))
+            values.push(.Byte(opacity))
+            values.push(.Byte(style))
+        }
+    }
+    let data: Vec<protocol.EntityData> = []
+    for value in move values {
+        let index = protocol.DISPLAY_FIRST + data.len().to_u8()
+        data.push(protocol.EntityData { index, value })
+    }
+    data
+}
+
+/// Puts names and scores in place of the selectors in the text that `saved` has for a display, seen from
+/// `from_`. If that fails, the display keeps its text, and a new one is empty.
+pub fn Game.resolve_display(mut game: Game, id: u32, saved: nbt.Compound, from_: world.Vec3) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let .Display(display) = game.entities.list[at].what.clone() else { return }
+    let .Text { line_width, background, opacity, style, .. } = display.shows else { return }
+    let .Some(written) = words_in(saved) else { return }
+    if protocol.look_ups_in(written).is_empty() { return }
+    let source = Source {
+        typist: .None, who: .Some(.Thing(id)), level: FUNCTION_LEVEL, dimension: game.here
+        position: from_, rotation: game.entities.list[at].rotation, from_eyes: false, eye_height: 0.0, silent: true
+    }
+    let text = game.resolved_markup(source, written) catch { Refusal { .. } => return }
+    let shows: Exhibit = .Text { text, line_width, background, opacity, style }
+    game.entities.list[at].what = .Display(Display { shows, ..display })
+    game.entities.list[at].changed = true
+}
+
+/// The item that a display shows, for `/item` and the like.
+pub fn Display.item(display: Display) -> Option<items.ItemStack> {
+    if display.shows is .Item { stack, .. } { stack.clone() } else { .None }
+}
