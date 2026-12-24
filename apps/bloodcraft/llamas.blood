@@ -1,0 +1,161 @@
+/// Llamas: how strong they are, what they carry, and how they spit.
+namespace bloodcraft
+
+/// How much a llama likes riders before it accepts any.
+priv const LLAMA_TAMEST: u32 = 30
+priv const MOST_STRENGTH: u8 = 5
+priv const LLAMA_LOOKS: u64 = 4
+/// One in four of the distance at which others see is how near a wolf has to come.
+priv const WOLF_RANGE_SHARE: f64 = 0.25
+/// Looks for each of which one in so many makes a llama look for wolves.
+priv const WOLF_WATCH: u64 = 8
+/// Ticks of seeing its target before a llama stops walking up to it.
+priv const SPITS_AFTER: i32 = 5
+priv const SPIT_POWER: f64 = 1.5
+priv const SPIT_GRAVITY: f64 = 0.06
+priv const SPIT_DRAG: f64 = 0.99
+
+/// What a llama spat. It vanishes with whatever it meets.
+@derive(Copy)
+pub struct Spit { pub shooter: Shooter }
+
+pub fn is_llama(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.LLAMA || kind == gamedata.entity.TRADER_LLAMA
+}
+
+/// The temper at which a horse or a llama is sure to accept its rider.
+pub fn tamest(kind: gamedata.EntityType) -> u32 { if is_llama(kind) { LLAMA_TAMEST } else { TAMEST } }
+
+/// Gives a new llama its looks, and the strength by which it carries and scares wolves.
+pub fn Game.dress_llama(mut game: Game, me: Me) {
+    let most: u64 = if game.entities.random.unit_f32() < 0.04 { MOST_STRENGTH.to_u64() } else { 3 }
+    game.entities.mobs[me.slot].pet.steed.strength = 1 + game.entities.random.below(most).to_u8()
+    game.entities.mobs[me.slot].pet.variant = game.entities.random.below(LLAMA_LOOKS).to_u16()
+}
+
+/// Gives a young llama the looks of a parent, and a strength up to that of the stronger one.
+pub fn Game.inherit_llama(mut game: Game, child: Me, me: Me, partner: Me) {
+    let mine = game.entities.mobs[me.slot].pet
+    let theirs = game.entities.mobs[partner.slot].pet
+    let strength = 1 + game.entities.random.below(std.num.max(mine.steed.strength, theirs.steed.strength).to_u64()).to_u8()
+    if game.entities.random.unit_f32() < 0.03 { strength += 1 }
+    game.entities.mobs[child.slot].pet.steed.strength = std.num.min(strength, MOST_STRENGTH)
+    game.entities.mobs[child.slot].pet.variant = if game.entities.random.below(2) == 0 { mine.variant } else { theirs.variant }
+}
+
+/// Settles whom a llama spits at: once at whoever hurt it, and at wild wolves that come near.
+pub fn Game.choose_llama_target(mut game: Game, me: Me) {
+    let quarrel = game.entities.mobs[me.slot].mind.quarrel
+    if !(quarrel is .None) {
+        let is_done = quarrel is .Avenge && game.entities.mobs[me.slot].pet.steed.spat
+        if is_done { game.entities.mobs[me.slot].pet.steed.spat = false }
+        let is_far = quarrel is .Foe && game.entities.mobs[me.slot].target is .Some(target)
+            && game.gap(me, target) is .Some(gap) && gap > game.wolf_range(me) * game.wolf_range(me)
+        if is_done || is_far || !game.stays_angry(me) { game.end_quarrel(me) }
+    }
+    if game.takes_offense(me) || !(game.entities.mobs[me.slot].mind.quarrel is .None) { return }
+    if game.entities.random.below(WOLF_WATCH) != 0 { return }
+    if game.wolf_near(me) is .Some(id) { game.pick_quarrel(me, id, .Foe) }
+}
+
+priv fn Game.wolf_range(game: Game, me: Me) -> f64 { game.traits(me).sight * WOLF_RANGE_SHARE }
+
+/// The nearest wolf without an owner that a llama would spit at, even if it does not see it.
+priv fn Game.wolf_near(game: Game, me: Me) -> Option<u32> {
+    let body = game.entities.list[me.at].body
+    let range = game.wolf_range(me)
+    let nearest = range * range
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: range, y: 4.0, z: range })) {
+        let Entity { id, kind, .. } = game.entities.list[at]
+        if kind != gamedata.entity.WOLF { continue }
+        let .Some(wolf) = game.mob_of(id) else { continue }
+        if game.entities.mobs[wolf.slot].pet.owner is .Some(_) { continue }
+        let .Some(gap) = game.gap(me, id) else { continue }
+        if gap < nearest {
+            nearest = gap
+            found = .Some(id)
+        }
+    }
+    found
+}
+
+/// A tick of walking up to its target and spitting at it every `wait` ticks.
+pub fn Game.take_spit(mut game: Game, me: Me, pace: f64, wait: i32, range: f64) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let sees = game.sees_being(me, being)
+    let aim = game.entities.mobs[me.slot].mind.aim
+    aim.seen = if sees { aim.seen + 1 } else { 0 }
+    let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    if gap <= range * range && aim.seen >= SPITS_AFTER {
+        game.entities.mobs[me.slot].legs.rest()
+    } else {
+        let _ = game.go_to(me, being.position.block(), 1, pace)
+    }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, FIGHT_TURN)
+    aim.wait -= 1
+    if aim.wait == 0 {
+        if sees {
+            game.spit_at(me, being)
+            aim.wait = wait
+        }
+    } else if aim.wait < 0 {
+        aim.wait = wait
+    }
+    game.entities.mobs[me.slot].mind.aim = aim
+}
+
+priv fn Game.spit_at(mut game: Game, me: Me, target: Being) {
+    let entity = game.entities.list[me.at]
+    let id = entity.id
+    let position = entity.body.position
+    let yaw = radians(entity.rotation.yaw)
+    let ahead = (entity.body.width + 1.0) * 0.5
+    let mouth = world.Vec3 {
+        x: position.x - ahead * yaw.sin()
+        y: position.y + entity.eye_height() - HAND_BELOW_EYES
+        z: position.z + ahead * yaw.cos()
+    }
+    let belly = target.box.min.y + (target.box.max.y - target.box.min.y) / 3.0
+    let way = world.Vec3 { x: target.position.x - position.x, y: belly - mouth.y, z: target.position.z - position.z }
+    way.y += (way.x * way.x + way.z * way.z).sqrt() * 0.2
+    let velocity = game.shot_velocity(way, SPIT_POWER, 10.0)
+    let _ = game.launch(gamedata.entity.LLAMA_SPIT, mouth, velocity, .Spit(Spit { shooter: Shooter { id: .Some(id), is_past: false } }))
+    let pitch = 1.0 + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_LLAMA_SPIT, source: .Neutral, at: position, volume: 1.0, pitch })
+    game.entities.mobs[me.slot].pet.steed.spat = true
+}
+
+pub fn Game.tick_spit(mut game: Game, at: u64) {
+    let .Spit(spit) = game.entities.list[at].what else { return }
+    let shooter = spit.shooter
+    let Entity { id, body, .. } = game.entities.list[at]
+    game.leave_shooter(at, mut shooter)
+    let way = body.velocity
+    let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
+    let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
+    let met = game.in_the_way(at, shooter, physics.subtract(end, body.position))
+    if !met.is_empty() {
+        let victim = met[0].id
+        let from_: Option<world.Vec3> = match game.being(victim) {
+            .Some(being) => .Some(physics.subtract(being.position, world.Vec3 { y: 0.0, ..way })),
+            .None => .None,
+        }
+        if shooter.id is .Some(owner) {
+            let _ = game.hurt(victim, Damage {
+                kind: gamedata.damage.SPIT, amount: 1.0, cause: .Some(owner), direct: .Some(id), from_
+            })
+        }
+    } else if hit is .Some(block) {
+        game.shoot_block(block, at, shooter, false, false)
+    }
+    let is_over = !met.is_empty() || hit is .Some(_) || body.depth(game.chunks, 0.0).water > 0.0
+    game.entities.list[at].what = .Spit(Spit { shooter })
+    game.entities.list[at].body.position = end
+    game.entities.list[at].turn_along(way)
+    game.entities.list[at].body.velocity = world.Vec3 {
+        x: way.x * SPIT_DRAG, y: way.y * SPIT_DRAG - SPIT_GRAVITY, z: way.z * SPIT_DRAG
+    }
+    if is_over { game.entities.list[at].gone = true }
+}
