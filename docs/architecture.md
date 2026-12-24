@@ -20,10 +20,10 @@ A package may depend only on packages above it in this table.
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
-| `pkg/trials` | Vaults: who had their reward, what is still to come out, their form in saves | none | Add trial spawners and vaults |
+| `pkg/trials` | Trial spawners and vaults: their settings, who takes part or had a reward, what comes next, their form in saves | none | Add trial spawners and vaults |
 | `pkg/zip` | Reads zip archives, such as Mojang's jars | none | Generate natural Minecraft terrain |
 | `pkg/terrain` | World generation: `(seed, ChunkPos) -> Generated`, a chunk and what its blocks hold | none | Generate natural Minecraft terrain |
-| `pkg/anvil` | Region files, `level.dat`, player data | files | Save and load Minecraft worlds |
+| `pkg/anvil` | Region files, `level.dat`, player data, structure files | files | Save and load Minecraft worlds |
 | `pkg/chunks` | The loaded chunks of a dimension, and what to load, save and send | none | Save and load Minecraft worlds |
 | `pkg/protocol` | Packets, framing, compression, encryption | none | Let players join the server |
 | `pkg/command` | Reading commands: the tree of all commands, arguments, target selectors, errors | none | Add commands and server administration |
@@ -34,7 +34,7 @@ A package may depend only on packages above it in this table.
 | `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot`, `trading` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot`, `trading`, `advancements` and `trials` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 | `site` | [The website](../site/README.md), bloodcraft.dev | none | Design the Bloodcraft website |
@@ -177,6 +177,9 @@ operator downloads. `--server-jar` names it; without one the world is flat.
   in the world. `Generated.restless` lists them, together with water that will bubble over magma, but without
   those that are shut in. The list travels in the chunk's field `PostProcessing`, as in saves of the
   official server, and `blocks.Rules.start_block` starts each one.
+- `Generated.structures` lists the structures over the chunk, each with its whole box and the boxes of its
+  rooms, at the height where they stand: vanilla settles that of igloos, wrecks and others only while it builds
+  them. `structures_in` finds the same for a chunk that was made before.
 - `inhabitants.blood` moves in those who live in structures, and minecarts, item frames and End crystals.
   They stand where vanilla's do, but what vanilla rolls when a mob spawns, such as the profession of a
   villager or the color of a cat, isn't done. The app gets them as saved entities, which it wakes with the chunk.
@@ -194,6 +197,10 @@ server and the official one. Older or newer saves are refused with `WrongVersion
   `write_region_chunk` store those bytes. One worker does all writes to a dimension's region files.
 - `read_level`, `read_player`, `read_data` and their `write_` partners do the same for `level.dat`,
   players and the files in `data`.
+- A chunk says which structures are over it, and where all their rooms are, in a field of our own,
+  `bloodcraft:structures`. Minecraft writes only references, and the rooms in the chunk where a structure starts.
+  `recall_structures` reads those from its saves. `savecheck structures WORLD JAR` compares such a world with
+  what our generator says.
 - What this server does not understand is kept in a `rest` field and written back. A system that
   starts to understand a field takes it out of `rest`.
 
@@ -208,6 +215,10 @@ they have flown past.
 which keeps heightmaps and light right, marks the chunk to be saved, and notes what to tell players in
 `take_changes`. Systems that keep part of a chunk in their own form, such as containers, take it out with
 `take_field` and give it back through `LiveData`.
+
+`ChunkStore.structures_near` in the app gives the structures over a place, and `StructureHere.has_room_at` tells
+whether it is inside one, as vanilla means it. A chunk that was saved without them finds them out when it loads,
+from Minecraft's fields or else from the generator, and is then saved with them.
 
 A chunk is ready once its eight neighbors are loaded too, because light crosses borders. Only ready
 chunks go to players and take changes.
@@ -335,7 +346,17 @@ it from hoppers, comparators and commands that count slots.
 
 - It is always awake, because it has to notice who comes near.
 - Clients get only the `shared_data` of its save. Who had a reward, and what else will come out, stays secret.
-- `trials.blood` has what vaults will share with trial spawners.
+
+## Trial spawners
+
+A trial spawner is such a container without slots too. `trial_spawners.blood` finds the players, brings the
+mobs and gives the rewards, and `trials.blood` has what it shares with vaults.
+
+- Its two settings, normal and ominous, are names or written out. The ones with names are generated as text,
+  so that `SpawnerConfig.from_nbt` reads both.
+- Mobs come through `Game.bring`, as from monster spawners. The spawner knows them by their UUIDs, so that
+  they still count after a restart, and forgets those that are gone or far away.
+- `item_spawners.blood` has the items that hang in the air in an ominous trial and then fall or fly down.
 
 ## Blocks with words and looks
 
@@ -394,8 +415,7 @@ says what happened:
 
 `pkg/predicates` answers whether a condition holds for an `Occasion`: who was there, where, with which
 tool. It reads the world through the `Scene` trait, which `scene.blood` implements for the game. Vanilla
-uses the same conditions in loot tables and commands. A condition about a structure never holds yet,
-because loaded chunks do not know their structures.
+uses the same conditions in loot tables and commands.
 
 ## Entities
 
@@ -638,6 +658,8 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Items in slots by name | `command_slots.blood` | `/item` and `execute if items`. What mobs wear and hold has no place there yet |
 | Chunks kept without players | `forced_chunks.blood`, `spreading.blood` | `Game.keep_chunk` wants a chunk and has it loaded; `game.chunks.release` lets go. `/forceload` keeps its own in `game.forced`, and `/spreadplayers` answers once the ground is there |
 | Results of commands | `stores.blood` | `/execute store`. A command that counts or finds something out says so with `Game.counted` or `game.result`, as in vanilla. Otherwise its result is 1 |
+| Command blocks and their minecart | `command_blocks.blood` | `Game.power_command_block` hears of power, `Game.start_command` of a new or changed block and `Game.tick_command_block` runs it; `Game.run_command_carts` once a tick for the minecarts. They run commands like everyone else, with a `Source` of their own |
+| Structure blocks, jigsaw blocks, `/place` | `structure_blocks.blood`, `jigsaws.blood`, `command_place.blood`, `buildings.blood`, `pkg/anvil/structures.blood`, `pkg/terrain/placing.blood` | `Game.copy_building` and `Game.place_building` turn a part of the world into a structure file and back; `Game.build_structure`, `build_from_pool` and `build_feature` have the terrain generator build in finished chunks. That needs vanilla's data (`--server-jar`), read for each dimension on first use |
 | Random sequences | `random_sequences.blood` | The numbers of `/random`, the same as in vanilla. Loot tables should draw from them too |
 | Console | `console.blood`, `wording.blood` | `Game.log` prints a line; texts that a system adds need a wording there, because the server may not ship Mojang's |
 | Time and weather | `clocks.blood` | `game.clocks`, `game.weather`; one call in step 2 |
@@ -648,6 +670,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Crowds | `crowds.blood` | `Game.push_players` in step 2; mobs push players with `Game.drift_player`. Players' own clients work a push out, so only those who see them hear of it |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
 | Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `treasure.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Vaults, trial spawners | `vaults.blood`, `trial_spawners.blood`, `item_spawners.blood`, `trials.blood`, `pkg/trials` | `Machine` variants without slots in `containers.blood`, always awake; `What.ItemSpawner` in the entities. See "Vaults" and "Trial spawners" |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |

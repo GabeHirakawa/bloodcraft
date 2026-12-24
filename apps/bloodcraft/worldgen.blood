@@ -5,8 +5,8 @@ namespace bloodcraft
 pub struct ChunkSource {
     /// By the index of the dimension. A dimension without one is flat, which needs no files.
     generators: Vec<Option<terrain.WorldGenerator>>
-    /// Vanilla's structure files, by their names without `minecraft:`.
-    templates: Map<str, Vec<u8>>
+    /// What vanilla's world generation says, for commands that build. Empty without `server.jar`.
+    data: terrain.WorldgenData
     pub structures: StructureNames
 }
 
@@ -35,7 +35,7 @@ priv const SPAWN_SEARCH_CHUNKS: i32 = 121
 
 /// Flat land in every dimension: vanilla's classic superflat, and something to stand on in the others.
 pub fn ChunkSource.flat() -> ChunkSource {
-    ChunkSource { generators: [.None, .None, .None], templates: [], structures: StructureNames {} }
+    ChunkSource { generators: [.None, .None, .None], data: terrain.WorldgenData.new(), structures: StructureNames {} }
 }
 
 /// Terrain like vanilla's for `seed`. In a `flat` world, only the overworld is flat. The numbers that shape it come from Mojang's `server.jar`,
@@ -50,7 +50,8 @@ pub fn ChunkSource.from_server_jar(jar: [u8], seed: i64, flat: bool) -> ChunkSou
             .Some(terrain.WorldGenerator.load(data, "minecraft:normal", dimension.name(), seed, dimension.height())?)
         })
     }
-    ChunkSource { generators, templates: data.packed_templates(), structures: StructureNames.from_data(data)? }
+    let structures = StructureNames.from_data(data)?
+    ChunkSource { generators, data, structures }
 }
 
 pub fn ChunkSource.maker(source: ChunkSource) -> ChunkMaker {
@@ -68,12 +69,48 @@ pub fn ChunkSource.make(
 ) -> terrain.Generated {
     let nth = dimension.index()
     let .Some(generator) = source.generators[nth] else {
-        return terrain.Generated { chunk: flat_chunk(dimension, pos), block_entities: [], entities: [], restless: [] }
+        return terrain.Generated { chunk: flat_chunk(dimension, pos), block_entities: [], entities: [], restless: [], structures: [] }
     }
     let scratch = maker.scratches[nth].take() ?? generator.new_scratch()
     let made = generator.generate(pool, mut scratch, pos)
     maker.scratches[nth] = .Some(scratch)
     made
+}
+
+/// The structures that a chunk of a save belongs to. Most saves say so themselves. Otherwise it is what Minecraft
+/// wrote about them, or what the chunk would get if it was made now.
+pub fn ChunkSource.recall_structures(
+    source: ChunkSource,
+    dimension: world.Dimension,
+    pool: Vec<std.sync.Mutex<terrain.PoolBucket>>,
+    mut maker: ChunkMaker,
+    regions: str,
+    saved: anvil.SavedChunk,
+) -> Vec<world.StructureHere>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if saved.structures is .Some(_) { return [] }
+    let nth = dimension.index()
+    // Where another chunk cannot be read, this one is as good as without a word about them.
+    let known = anvil.recall_structures(regions, saved) { name =>
+        if source.generators[nth] is .Some(generator) { generator.structure_margin(name) } else { 0 }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot read $path, so the structures there are made out anew")
+            .None
+        }
+        damage => {
+            let (x, z) = (saved.chunk.pos.x, saved.chunk.pos.z)
+            std.sys.Stdio.eprintln("bloodcraft: a chunk near $x $z is damaged, so its structures are made out anew: $damage")
+            .None
+        }
+    }
+    if known is .Some(found) { return found }
+    let .Some(generator) = source.generators[nth] else { return [] }
+    let scratch = maker.scratches[nth].take() ?? generator.new_scratch()
+    let found = generator.structures_in(pool, mut scratch, saved.chunk.pos)
+    maker.scratches[nth] = .Some(scratch)
+    found
 }
 
 /// Where in the overworld vanilla's world with this seed has its spawn point: the first place to stand near the chunk

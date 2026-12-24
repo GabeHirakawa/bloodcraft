@@ -248,10 +248,12 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
         game.entities.list[at].gone = true
         return
     }
-    if game.entities.mobs[me.slot].youth > 0 && !stays_young(game.entities.list[at].kind) {
+    let kind = game.entities.list[at].kind
+    if game.entities.mobs[me.slot].youth > 0 && !stays_young(kind) && !is_dead_horse(kind) {
         game.entities.mobs[me.slot].youth -= 1
         if game.entities.mobs[me.slot].youth == 0 { game.fit_body(me) }
     }
+    if game.springs_trap(me) { return }
     game.tick_animal(me)
     if game.entities.mobs[me.slot].life.protection > 0 { game.entities.mobs[me.slot].life.protection -= 1 }
     if game.entities.list[at].kind == gamedata.entity.CREEPER && game.swell(me) { return }
@@ -271,6 +273,7 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     if is_feline(game.entities.list[at].kind) { game.tick_feline(me) }
     if game.entities.list[at].kind == gamedata.entity.PARROT { game.tick_parrot(me) }
     if is_steed(game.entities.list[at].kind) { game.tick_steed(me) }
+    if is_happy(kind) { game.tick_happy(me) }
     if is_fox(game.entities.list[at].kind) { game.tick_fox(me, depth) }
     if game.entities.list[at].kind == gamedata.entity.VILLAGER { game.tick_villager(me) }
     if game.entities.mobs[me.slot].life.is_dead() || game.soak(me, depth) { return }
@@ -293,9 +296,9 @@ pub fn Game.tick_mob(mut game: Game, at: u64) {
     }
     let is_free = game.entities.list[at].kind != gamedata.entity.CREAKING || game.tick_creaking(me)
     if game.entities.list[at].vehicle is .Some(vehicle) {
-        // Riders look around and fight, but go nowhere by themselves.
+        // Riders look around and fight, but go nowhere on their own legs.
         if way is .Walks && is_free { game.think_or_stand(me, depth) } else if way is .Clings { game.cling(me, depth) }
-        game.entities.mobs[me.slot].legs.rest()
+        game.sit_still(me)
         game.entities.list[at].body.velocity = physics.ZERO
         game.entities.mobs[me.slot].life.fallen = 0.0
         if depth.eyes_in_water && game.floats_off(vehicle) { game.dismount(game.entities.list[at].id) }
@@ -375,7 +378,9 @@ priv fn Game.speak(mut game: Game, me: Me) {
     game.entities.mobs[me.slot].voice = voice + 1
     if game.entities.random.below(1000).to_i32() >= voice { return }
     let traits = game.traits(me)
-    game.entities.mobs[me.slot].voice = -traits.silence
+    // One that carries people keeps quieter.
+    let is_ridden = is_happy(game.entities.list[me.at].kind) && !game.entities.list[me.at].riders.is_empty()
+    game.entities.mobs[me.slot].voice = -traits.silence * (if is_ridden { 6 } else { 1 })
     if game.is_shut(me) || game.is_busy_strider(me) || game.entities.mobs[me.slot].routine.bed is .Some(_) { return }
     let kind = game.entities.list[me.at].kind
     let sound: Option<u16> = if kind == gamedata.entity.ENDERMAN && game.entities.mobs[me.slot].target is .Some(_) {
@@ -416,7 +421,8 @@ priv fn Game.voice_here(game: Game, me: Me, what: str, usual: Option<u16>) -> Op
 pub fn Game.mob_sound(mut game: Game, me: Me, sound: Option<u16>) {
     let .Some(id) = sound else { return }
     let base = if game.entities.mobs[me.slot].youth > 0 { 1.5 } else { 1.0 }
-    let pitch = base + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+    let varied = base + (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2
+    let pitch = if is_happy(game.entities.list[me.at].kind) { 1.0 } else { varied }
     game.play_sound(protocol.Sound {
         sound: id
         source: if game.traits(me).is_monster { .Hostile } else { .Neutral }
@@ -688,26 +694,30 @@ priv fn Game.take_health(mut game: Game, me: Me, damage: Damage) -> bool {
         .Full(all) => (all, true),
     }
     let traits = game.traits(me)
-    if !gamedata.damage_tag.BYPASSES_ARMOR.contains(damage.kind) {
-        dealt = combat.after_armor(dealt, (game.mob_attribute(me, gamedata.attribute.ARMOR, traits.armor) + game.cover_of(me)).to_f32(), game.mob_attribute(me, gamedata.attribute.ARMOR_TOUGHNESS, traits.toughness).to_f32(), damage.breach)
+    if !game.armor_absorbs(me, Damage { amount: dealt, ..damage }) {
+        if !gamedata.damage_tag.BYPASSES_ARMOR.contains(damage.kind) {
+            let armor = game.mob_attribute(me, gamedata.attribute.ARMOR, traits.armor) + game.cover_of(me)
+            let toughness = game.mob_attribute(me, gamedata.attribute.ARMOR_TOUGHNESS, traits.toughness)
+            dealt = combat.after_armor(dealt, armor.to_f32(), toughness.to_f32(), damage.breach)
+        }
+        let resisted = dealt
+        dealt = game.entities.mobs[me.slot].effects.after_resistance(damage.kind, dealt)
+        resisted -= dealt
+        dealt = combat.after_protection(dealt, game.entities.mobs[me.slot].gear.protection(damage.kind), damage.kind)
+        if kind == gamedata.entity.WITCH { dealt = game.after_witchcraft(me, damage, dealt) }
+        let cracked = cracks(game.entities.mobs[me.slot].life)
+        let golden = game.entities.mobs[me.slot].life.absorption
+        if is_camel(kind) { game.jump_up(me) }
+        if game.entities.mobs[me.slot].life.lose(dealt) > 0.0 {
+            let Entity { id, body, .. } = game.entities.list[me.at]
+            game.emit(gamedata.game_event.ENTITY_DAMAGE, body.position, .Some(id))
+        }
+        game.count_absorbed(.None, damage.cause, resisted, golden - game.entities.mobs[me.slot].life.absorption)
+        if kind == gamedata.entity.IRON_GOLEM && cracks(game.entities.mobs[me.slot].life) != cracked {
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_IRON_GOLEM_DAMAGE))
+        }
+        game.entities.mobs[me.slot].love = 0
     }
-    let resisted = dealt
-    dealt = game.entities.mobs[me.slot].effects.after_resistance(damage.kind, dealt)
-    resisted -= dealt
-    dealt = combat.after_protection(dealt, game.entities.mobs[me.slot].gear.protection(damage.kind), damage.kind)
-    if kind == gamedata.entity.WITCH { dealt = game.after_witchcraft(me, damage, dealt) }
-    let cracked = cracks(game.entities.mobs[me.slot].life)
-    let golden = game.entities.mobs[me.slot].life.absorption
-    if is_camel(kind) { game.jump_up(me) }
-    if game.entities.mobs[me.slot].life.lose(dealt) > 0.0 {
-        let Entity { id, body, .. } = game.entities.list[me.at]
-        game.emit(gamedata.game_event.ENTITY_DAMAGE, body.position, .Some(id))
-    }
-    game.count_absorbed(.None, damage.cause, resisted, golden - game.entities.mobs[me.slot].life.absorption)
-    if kind == gamedata.entity.IRON_GOLEM && cracks(game.entities.mobs[me.slot].life) != cracked {
-        game.mob_sound(me, .Some(gamedata.sound.ENTITY_IRON_GOLEM_DAMAGE))
-    }
-    game.entities.mobs[me.slot].love = 0
     if damage.cause is .Some(id) {
         if !gamedata.damage_tag.NO_ANGER.contains(damage.kind) {
             game.entities.mobs[me.slot].hurt_by = .Some((id, game.age))
@@ -729,13 +739,14 @@ priv fn Game.take_health(mut game: Game, me: Me, damage: Damage) -> bool {
             let toward = physics.subtract(from_, game.entities.list[me.at].body.position)
             game.knock_mob_back(me, MOB_KNOCKBACK, toward)
         }
-        game.mob_sound(me, if is_dead {
+        let cry = if is_dead {
             game.voice_here(me, "death", traits.death_sound)
         } else if game.is_shut(me) {
-            .Some(gamedata.sound.ENTITY_SHULKER_HURT_CLOSED)
+            Option.Some(gamedata.sound.ENTITY_SHULKER_HURT_CLOSED)
         } else {
             game.voice_here(me, "hurt", traits.hurt_sound)
-        })
+        }
+        game.mob_sound(me, if game.is_shielded(me, damage.kind) { Option.Some(gamedata.sound.ITEM_WOLF_ARMOR_DAMAGE) } else { cry })
     }
     if is_dead {
         game.kill_mob(me, damage)
