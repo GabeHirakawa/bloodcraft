@@ -356,6 +356,8 @@ says what happened:
   right after the event, from the system where it happens. Triggers that nobody calls yet are harmless:
   their advancements can only be granted by command.
 - Working out the facts may take time. If so, ask `game.awaits(who, kind)` first, which is quick.
+- `feats.blood` puts together the facts for triggers that need more than one, such as `Game.note_blow` or
+  `Game.note_breeding`. Look there first, and add new ones there.
 - `Game.tick_advancements` looks by itself at items, places and blocks that players touch, and then tells
   each client once what is new.
 
