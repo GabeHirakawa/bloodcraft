@@ -12,6 +12,7 @@ A package may depend only on packages above it in this table.
 | `pkg/physics` | Boxes that move among blocks: collisions, steps, friction, depth in fluids, boats that float, minecarts on rails, blasts | none | Add mobs and combat |
 | `pkg/pathing` | Finding a way on foot through blocks, and what each block means to a walker | none | Add mobs and combat |
 | `pkg/combat` | Health, hunger, damage, melee, enchantments and status effects: what a blow, a fall or a potion does to a body | none | Add mobs and combat |
+| `pkg/trading` | What villagers and wandering traders sell: offers, prices that rise and fall, levels, their form in saves | none | Add mobs and combat |
 | `pkg/light` | Sky and block light: a new chunk's, and changes to it | none | Save and load Minecraft worlds |
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/maps` | The maps that players draw: colors, markers, their form in saves | none | Add inventories and crafting |
@@ -557,6 +558,21 @@ are. `Me` holds both places for the length of a tick.
   farmers, and what villagers eat. `pouches.blood` has the slots that villagers and piglins carry goods in.
 - `cures.blood` turns villagers that a zombie kills into zombies (`Game.turn_undead`), and heals them again
   (`Mob.cure`). `golems.blood` says who hunts villagers and golems (`Game.find_quarry`).
+- `wanderers.blood` has wandering traders: when they come and go, where they walk, and their llamas (`Mob.visit`).
+- `lancers.blood` has mobs that run at their target with a spear, turn aside and come back.
+- `patrols.blood` has illagers and their beasts as a band (`Mob.band`): the captain, where a patrol goes next, and how
+  they go to war together. `pillagers.blood` has crossbows in the hands of any mob, `spells.blood` the magic of evokers
+  and illusioners (`Mob.magic`), `fangs.blood` and `vexes.blood` what evokers call, and `ravagers.blood` how ravagers
+  bite, roar and are stunned (`Mob.rampage`).
+- `raids.blood` has raids (`Game.raids`): their waves, bar, captains and saves. They happen in the overworld only.
+  `raiders.blood` has what raiders do besides fighting (`Mob.muster`), and `sieges.blood` what villagers do meanwhile,
+  and bells that show raiders (`Game.bells`).
+- `hordes.blood` has zombies that call others for help, and their leaders. `doors.blood` has who breaks doors or opens
+  them: the way goes through a closed door for those (`pathing.Walker.opens_doors`).
+- `freezing.blood` has the cold of powder snow and of frostbites, and what the cold turns mobs into (`Mob.cold`).
+  How snow slows is in `clingy.blood`.
+- `livestock.blood` has the looks and voices of cows, pigs and chickens by biome. `mooshrooms.blood` has stew, shears
+  and lightning for mooshrooms, and the mushrooms on bogged.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -778,6 +794,10 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Data packs, functions | `packs.blood`, `functions.blood`, `pkg/command/script.blood` | The disk task reads `datapacks` and sends `PacksLoaded`; `game.runs` holds the functions and those that run; one call in step 2. Functions and their tags, loot tables, item modifiers, predicates, numbers, structure files and the tags of blocks, items, entities and the like count so far, and vanilla's own data stays built in. `add_pack_worldgen` reads pools, processors, features, structures, their sets, biomes, dimensions, noises and the tags of biomes and structures once at the start, as vanilla does. It runs before the terrain generators are made, so new chunks and `/locate` know them too. New chunks use the structure files that packs had at the start |
 | Beds, sleeping, respawn points and anchors | `sleep.blood`, `respawn.blood`, `start_places.blood` | `Posture.bed` and `Player.respawn`; one call in step 2 before time moves on. `Game.go_home` takes someone back to life, or home from the End, once the chunks there are loaded |
 | Mobs | `mobs.blood`, `minds.blood`, `walking.blood`, `species.blood`, `eggs.blood`, `creepers.blood`, `archers.blood`, `husbandry.blood`, `pets.blood`, `wolves.blood`, `cats.blood`, `parrots.blood`, `horses.blood`, `llamas.blood`, `camels.blood`, `happy_ghasts.blood`, `goats.blood`, `breezes.blood`, `allays.blood`, `porters.blood`, `spawning.blood` | `What.Mob` in the entities; `Game.tick_entities` calls `Game.tick_mob`, and `Game.spawn_mobs` runs before it |
+| Mobs that come in groups | `patrols.blood`, `pillagers.blood`, `spells.blood`, `fangs.blood`, `vexes.blood`, `ravagers.blood`, `raids.blood`, `raiders.blood`, `sieges.blood` | `Game.raids` and `Game.tick_raids`; `Mob.band`, `Mob.magic` and `Mob.rampage` hold what each does. Captains leave ominous bottles, and `trial_spawners.blood` holds the omens |
+| Zombies and their kin | `hordes.blood`, `doors.blood`, `cures.blood`, `drowned.blood`, `freezing.blood` | `Game.become` in `lightning.blood` turns one kind of mob into another; `Game.change_into` also keeps its gear |
+| Villagers and traders | `villagers.blood`, `shops.blood`, `points.blood`, `belongings.blood`, `routines.blood`, `farming.blood`, `company.blood`, `pouches.blood`, `wanderers.blood` | `Mob.shop`, `Mob.routine` and `Mob.farming`; what they sell comes from `pkg/trading` |
+| Other mobs | `golems.blood`, `tribes.blood`, `piglins.blood`, `hoglins.blood`, `striders.blood`, `spawners.blood`, `phantoms.blood`, `guardians.blood`, `foxes.blood`, `vermin.blood`, `bullets.blood`, `shulkers.blood`, `gaits.blood`, `gear.blood`, `lancers.blood`, `livestock.blood`, `mooshrooms.blood` | `Game.tick_mob` calls what is special about a kind |
 | Riding, saddles and leads | `riding.blood`, `steering.blood`, `jockeys.blood`, `barding.blood`, `bags.blood`, `leads.blood` | `Entity.riders`, `Player.vehicle`, `Entity.leash` and `Mob.gear`; `Game.interact` in `husbandry.blood` for clicks, `Game.tick_riders` for those who get off, and dispensers |
 | Health, hunger, combat, death | `vitals.blood`, `combat.blood`, `shields.blood`, `enchantments.blood`, `maces.blood`, `spears.blood`, `boots.blood`, `hazards.blood`, `using.blood`, `death.blood` | `Player.vitals`, `Game.tick_players` in step 2, and the packets for attacks, eating and respawning |
 
