@@ -27,9 +27,27 @@ pub fn Game.roll_table(mut game: Game, name: str, cause: Cause) -> Vec<items.Ite
 /// Like `roll_table`, with random numbers of its own.
 pub fn Game.rolled(mut game: Game, name: str, cause: Cause, mut random: std.rand.Rng) -> Vec<items.ItemStack> {
     if !game.runs.library.loot.has("loot_table", name) { return roll_own(name, cause.own, cause.held, mut random) }
-    let run = drops.Run.new(std.rand.seeded(random.next()))
+    game.roll_in(name, cause, mut drops.Run.new(drops.Charts.none(random.next())))
+}
+
+/// Rolls a table in a run that may turn out to miss a map.
+pub fn Game.roll_in(mut game: Game, name: str, cause: Cause, mut run: drops.Run) -> Vec<items.ItemStack> {
     let event = game.full_event(cause)
+    if !game.runs.library.loot.has("loot_table", name) {
+        return roll_own_in(name, cause.own, cause.held, event.occasion.origin, mut run)
+    }
     game.runs.library.loot.roll(name, game, event, mut run) ?? []
+}
+
+/// Like `roll_table`, for loot that lands at `place`. Loot with maps that a worker has to find first lands there later,
+/// and is not in the answer.
+pub fn Game.roll_for(mut game: Game, name: str, cause: Cause, place: DigPlace) -> Vec<items.ItemStack> {
+    if !game.runs.library.loot.has("loot_table", name) { return game.roll_table(name, cause) }
+    let run = drops.Run.new(game.new_charts(game.entities.random.next()))
+    let stacks = game.roll_in(name, cause, mut run)
+    if run.charts.missing is .None { return stacks }
+    game.dig_again(place, Unrolled { charts: run.charts.clone(), table: .Some((name.clone(), cause.clone())) })
+    []
 }
 
 /// Rolls a table that is built into the server.
@@ -39,6 +57,32 @@ priv fn roll_own(name: str, event: loot.Event, held: Option<Storage>, mut random
     let loot = table.roll(event, mut random)
     for drop in loot.drops { stacks.push(finished(drop, event.block, held, mut random)) }
     if loot.sherds && held is .Some(pot) { stacks.append_move(pot_sides(pot.rest)) }
+    stacks
+}
+
+/// Like `roll_own`, but with the maps.
+priv fn roll_own_in(
+    name: str, event: loot.Event, held: Option<Storage>, origin: Option<world.Vec3>, mut run: drops.Run,
+) -> Vec<items.ItemStack> {
+    let .Some(table) = loot.Table.from_name(name) else { return [] }
+    let stacks: Vec<items.ItemStack> = []
+    for drop in table.roll(event, mut run.random).drops {
+        let stack = finished(drop, event.block, held, mut run.random)
+        let is_lost = false
+        for finish in drop.finishes {
+            match finish {
+                .Map(target) => if origin is .Some(at) {
+                    run.draw(mut stack, drops.MapWish {
+                        destination: "#${target.structures}", decoration: target.decoration, zoom: target.zoom
+                        radius: TREASURE_STEPS.to_u32(), skips_known: target.skip_known_chunks
+                    }, at)
+                }
+                .DiscardWithoutMap => is_lost = stack.components.get_view(gamedata.component.MAP_ID) is .None,
+                _ => ()
+            }
+        }
+        if !is_lost { stacks.push(stack) }
+    }
     stacks
 }
 
@@ -132,14 +176,14 @@ impl drops.World for Game {
     }
 
     /// The table of a pack may lead to one of the game's own.
-    fn roll_own(game: Game, table: str, event: drops.Event, mut random: std.rand.Rng) -> Option<Vec<items.ItemStack>> {
+    fn roll_own(game: Game, table: str, event: drops.Event, mut run: drops.Run) -> Option<Vec<items.ItemStack>> {
         if loot.Table.from_name(table) is .None { return .None }
         let own = game.own_event(event)
         let held: Option<Storage> = .None
         if event.held is .Some(found) && event.occasion.block is .Some(at) && storage_kind(gamedata.block_of(at.state)) is .Some(kind) {
             held = .Some(Storage.from_saved(found.data, kind))
         }
-        .Some(roll_own(table, own, held, mut random))
+        .Some(roll_own_in(table, own, held, event.occasion.origin, mut run))
     }
 
     fn score_of(game: Game, entity: u32, objective: str) -> Option<i32> {
@@ -187,9 +231,6 @@ impl drops.World for Game {
         }
         protocol.fill_in(text, found)
     }
-
-    // Looking for a structure takes longer than a tick, so tables of packs give no maps to them yet.
-    fn draw_map(_: Game, mut _: items.ItemStack, _: drops.MapWish, _: world.Vec3) -> bool { false }
 
     fn special(_: Game, name: str, event: drops.Event) -> Vec<items.ItemStack> {
         let .Some(held) = event.held else { return [] }

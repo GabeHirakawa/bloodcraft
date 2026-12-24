@@ -131,6 +131,147 @@ test "hoppers wait too, so that they take no room from the loot" {
     assert stored(game, hopper, 0) is .None
 }
 
+/// The shipwreck, with a pack in which the chest and stone give two maps, each with a name.
+priv fn with_treasure_pack() -> Game {
+    let game = shipwreck()
+    let draw = "{\"type\":\"exploration_map\",\"destination\":\"#on_treasure_maps\",\"decoration\":\"red_x\",\"zoom\":1}"
+    let keep = "{\"type\":\"filtered\",\"item_filter\":{\"predicates\":{\"map_id\":{}}},\"on_fail\":{\"type\":\"discard\"}}"
+    let table = "{\"pools\":[{\"rolls\":2,\"entries\":[{\"type\":\"item\",\"name\":\"filled_map\",\"modifier\":[$draw,$keep]}]}]}"
+    let problems: Vec<str> = []
+    let pack = Pack { name: "file/test", files: [
+        ("data/minecraft/loot_table/chests/shipwreck_map.json", table.clone()), ("data/minecraft/loot_table/blocks/stone.json", table)
+        ("data/t/item_modifier/way.json", draw.clone()), ("data/t/item_modifier/two.json", "[{\"type\":\"set_count\",\"count\":2},$draw]")
+        ("data/t/item_modifier/while_stone.json", "{\"type\":\"set_item\",\"item\":\"dirt\",\"condition\":{\"type\":\"entity_properties\",\"entity\":\"this\",\"predicate\":{\"equipment\":{\"mainhand\":{\"items\":\"stone\"}}}}}")
+    ] }
+    game.runs.library = Library.build([pack], game.commands.tree, mut problems)
+    assert problems.is_empty()
+    game
+}
+
+/// Answers the only search that waits with a place `x` blocks from the middle of the world, or with none.
+priv fn finds(mut game: Game, x: Option<i32>) -> bool {
+    let asked = hunts(mut game)
+    if asked.len() != 1 { return false }
+    answers_hunt(mut game, asked[0], if x is .Some(there) { .Some(world.BlockPos { x: there, y: 0, z: 0 }) } else { .None })
+    true
+}
+
+/// Where the maps in these slots lead.
+priv fn marks_in(slots: [Option<items.ItemStack>]) -> Vec<i32> {
+    let found: Vec<i32> = []
+    for slot in slots {
+        let .Some(stack) = slot else { continue }
+        let .Some(.MapMarks(marks)) = stack.components.get_view(gamedata.component.MAP_DECORATIONS) else { continue }
+        for mark in marks { found.push(mark.x.to_i32()) }
+    }
+    found.sort()
+    found
+}
+
+test "a chest with a pack's table waits for each of its maps" {
+    let game = with_treasure_pack()
+    plays(mut game, [uses(2, TARGET)])
+    assert finds(mut game, .Some(100)) && game.players[0].window.number == 0
+    assert finds(mut game, .Some(200)) && hunts(mut game).is_empty()
+    assert game.players[0].window.source == .Block(TARGET)
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    assert marks_in(storage.slots) == [100, 200] && game.atlas.count == 2
+}
+
+test "blocks drop a pack's maps once they are there" {
+    let game = with_treasure_pack()
+    game.drop_rolled("minecraft:blocks/stone", TARGET, Cause { own: loot.Event { block: .Some(gamedata.state.STONE) } })
+    assert lying(game).is_empty()
+    assert finds(mut game, .Some(100)) && finds(mut game, .None)
+    assert lying(game) == [(gamedata.item.FILLED_MAP, 1u8)]
+}
+
+test "/loot and /item modify wait for maps" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    game.players[0].mode = .Creative
+    game.run_command(0, "loot replace entity @s hotbar.0 loot chests/shipwreck_map")
+    assert finds(mut game, .Some(100)) && marks_in(game.players[0].inventory).is_empty()
+    assert finds(mut game, .Some(200)) && marks_in(game.players[0].inventory) == [100, 200]
+    game.run_command(0, "item modify entity @s hotbar.0 t:way")
+    assert finds(mut game, .Some(300)) && marks_in(game.players[0].inventory) == [200, 300]
+    // The server's own tables have maps too, and leave out those that lead nowhere.
+    game.runs.library = Library.new()
+    game.run_command(0, "loot replace entity @s hotbar.0 2 loot chests/shipwreck_map")
+    assert finds(mut game, .Some(400)) && marks_in(game.players[0].inventory) == [400]
+    game.run_command(0, "loot replace entity @s hotbar.0 2 loot chests/shipwreck_map")
+    assert finds(mut game, .None) && marks_in(game.players[0].inventory).is_empty()
+    assert game.runs.paused.is_empty() && game.treasures.digs.is_empty()
+}
+
+test "/item modify looks at the slots that it changed before" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    for i in 0u64..2 { game.players[0].inventory[menus.HOTBAR_START + i] = holding(gamedata.item.STONE, 1) }
+    game.run_command(0, "item modify entity @s hotbar.* t:while_stone")
+    let held = [slot_item(game, menus.HOTBAR_START + i) for i in 0u64..2]
+    assert held == [.Some(gamedata.item.DIRT), .Some(gamedata.item.STONE)]
+}
+
+test "/item modify undoes what it changed while it waits for a map" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    for i in 0u64..2 { game.players[0].inventory[menus.HOTBAR_START + i] = holding(gamedata.item.STONE, 1) }
+    game.run_command(0, "item modify entity @s hotbar.* t:two")
+    assert finds(mut game, .Some(100)) && marks_in(game.players[0].inventory).is_empty()
+    assert game.players[0].inventory[menus.HOTBAR_START] is .Some(stack) && stack.count == 1
+    // Nor did advancements see any of it.
+    assert !(game.players[0].noticed[menus.HOTBAR_START] is .Some(noticed) && noticed.count == 2)
+    assert finds(mut game, .Some(200)) && marks_in(game.players[0].inventory) == [100, 200]
+    assert game.players[0].inventory[menus.HOTBAR_START] is .Some(after) && after.count == 2
+}
+
+priv fn slot_item(game: Game, slot: u64) -> Option<gamedata.Item> {
+    if game.players[0].inventory[slot] is .Some(stack) { .Some(stack.item) } else { .None }
+}
+
+test "a reward for someone who left falls where they were" {
+    let game = with_treasure_pack()
+    let cause = Cause { origin: .Some(game.players[0].position) }
+    assert game.roll_for("minecraft:blocks/stone", cause, .Hands(game.players[0].entity)).is_empty()
+    plays(mut game, [.Left(ConnectionId { raw: 2 })])
+    assert finds(mut game, .Some(100)) && finds(mut game, .Some(200))
+    assert lying(game).len() == 2 && game.treasures.digs.is_empty()
+}
+
+test "brushing gets nowhere until the maps in the sand are there" {
+    let game = brusher(gamedata.state.SUSPICIOUS_SAND, [("LootTable", .String(SHIPWRECK))])
+    game.structures.names.push("minecraft:buried_treasure")
+    game.structures.tags.insert("minecraft:on_treasure_maps", ["minecraft:buried_treasure"])
+    plays(mut game, [uses(2, SANDY)])
+    for _ in 0..60 { plays(mut game, []) }
+    assert dusted(game) == .Some("0")
+    let asked = hunts(mut game)
+    assert asked.len() == 1
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    let .Some(data) = game.chunks.systems.containers.data_at(SANDY) else { assert false; return }
+    assert !data.contains("LootTable")
+    let .Some(saved) = data.get_compound_view("item") else { assert false; return }
+    assert items.ItemStack.from_nbt(saved) is .Some(stack) && map_number(stack) == .Some(0)
+    for _ in 0..100 { plays(mut game, []) }
+    assert game.chunks.block(SANDY) == .Some(gamedata.state.SAND)
+}
+
+test "sand that is gone takes along the map that it waited for" {
+    let game = brusher(gamedata.state.SUSPICIOUS_SAND, [("LootTable", .String(SHIPWRECK))])
+    game.structures.names.push("minecraft:buried_treasure")
+    game.structures.tags.insert("minecraft:on_treasure_maps", ["minecraft:buried_treasure"])
+    plays(mut game, [uses(2, SANDY)])
+    for _ in 0..20 { plays(mut game, []) }
+    let _ = game.change_block(SANDY, world.AIR)
+    let _ = game.change_block(SANDY, gamedata.state.SUSPICIOUS_SAND)
+    let other = nbt.Compound.new()
+    other.insert("LootTable", .String("minecraft:archaeology/desert_well"))
+    game.chunks.systems.containers.put_data(SANDY, gamedata.block_entity.BRUSHABLE_BLOCK, other)
+    assert finds(mut game, .Some(100)) && lying(game).is_empty()
+    assert game.chunks.systems.containers.data_at(SANDY) is .Some(data) && !data.contains("item")
+}
+
 /// A cartographer beside Alice, in a world with the structures of these tags.
 priv fn chartroom(level: u32, tags: [str]) -> (Game, u32) {
     let (game, id) = market("cartographer", level)

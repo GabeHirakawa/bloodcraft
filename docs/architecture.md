@@ -279,6 +279,9 @@ carries it what is new.
 - Finding what a treasure map leads to can take seconds. So `treasure.blood` lets a worker find it and draw the
   map (`Chart.sketch` in `pkg/maps`). Until then the chest, boat or minecart keeps its loot table and takes no items, and
   its window waits. Ask `Game.is_digging` before you move items in or out by some new way.
+- Tables and modifiers of data packs name the structures themselves, so only the roll shows which map is missing.
+  `pkg/drops/charts.blood` stops it there. Once the map is drawn, `treasure.blood` rolls again with the same random
+  numbers. Loot that nobody holds yet waits as a `DigPlace`: roll it with `Game.roll_for`. Commands wait with `Game.await_maps`.
 - The structures that maps lead to already are saved with the world, because a loot table can ask for a new one.
 
 ## Item frames and paintings
@@ -501,6 +504,7 @@ are. `Me` holds both places for the length of a tick.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
   `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
   Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
+- `fish.blood` has the looks of fish, and how they and tadpoles get into buckets and out again
 - `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
   (`Mob.fins`). A worker looks for the wreck or ruin that a fed one leads to, for one dolphin at a time.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
