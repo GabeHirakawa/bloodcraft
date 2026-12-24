@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from .servers import Settings, Vanilla
+from .servers import PORT, Settings, Vanilla
 
 # `execute if blocks` compares at most 32,768 blocks, and `forceload add` takes at most 256 chunks.
 TILE = 176
@@ -19,7 +19,7 @@ ROWS = 10  # Of ten mobs of each kind.
 UNLOADED = r"force loaded|force loading"
 
 
-def prepare(directory: Path, name: str) -> Path:
+def prepare(directory: Path, name: str, cpus: str = "", port: int = PORT) -> Path:
     """The saved world of that name, made if it is not there yet."""
     world = directory / "lands" / name
     done = directory / "lands" / f"{name}.done"
@@ -27,8 +27,8 @@ def prepare(directory: Path, name: str) -> Path:
         print(f"making the world {name}", file=sys.stderr)
         shutil.rmtree(world, ignore_errors=True)
         world.parent.mkdir(parents=True, exist_ok=True)
-        source = None if name == "land" else prepare(directory, "land")
-        server = Vanilla(directory / "maker", Settings("normal", saved=source))
+        source = None if name == "land" else prepare(directory, "land", cpus, port)
+        server = Vanilla(directory / "maker", Settings("normal", saved=source, cpus=cpus, port=port))
         server.start()
         try:
             if name == "land":
