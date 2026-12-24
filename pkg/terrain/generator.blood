@@ -51,11 +51,14 @@ pub enum BiomeSource {
     Nearest { tree: BiomeTree, all: Vec<world.Biome> }
     /// The End: one biome in the middle, and others by how much land there is.
     End
+    Fixed { biome: world.Biome }
+    /// Squares of `1 << shift` cells of 4x4 blocks.
+    Checkerboard { biomes: Vec<world.Biome>, shift: i32 }
 }
 
-/// Whether a place can have each biome, by id.
-pub fn BiomeSource.possible(b: BiomeSource) -> Vec<bool> {
-    let possible = Vec.filled(gamedata.registry.BIOME.len().to_u64(), false)
+/// Whether a place can have each biome, by id. `count` is how many there are.
+pub fn BiomeSource.possible(b: BiomeSource, count: u64) -> Vec<bool> {
+    let possible = Vec.filled(count, false)
     for biome in b.all() { possible[biome.id.to_u64()] = true }
     possible
 }
@@ -65,15 +68,25 @@ priv fn BiomeSource.all(b: BiomeSource) -> Vec<world.Biome> {
     match b {
         .End => std.slice.to_vec(END_BIOMES)
         .Nearest { all, .. } => all.clone()
+        .Fixed(only) => [only]
+        .Checkerboard { biomes, .. } => biomes.clone()
     }
 }
 
 /// Loads the dimension called `dimension`, such as `minecraft:overworld`, as `preset` describes it.
-/// The usual preset is `minecraft:normal`.
+/// The usual preset is `minecraft:normal`. A pack's own description of the dimension goes first.
 pub fn WorldGenerator.load(
     data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height,
 ) -> WorldGenerator fails { DataError } {
-    load_dimension(data, preset, dimension, seed, height, false)?
+    load_dimension(data, preset, local_name(dimension), seed, height, false)?
+}
+
+/// The dimension as a pack describes it. Nothing if none does.
+pub fn WorldGenerator.from_pack(data: WorldgenData, dimension: str, seed: i64, height: world.Height) -> Option<WorldGenerator> fails { DataError } {
+    let name = local_name(dimension)
+    let file = "$DIMENSION_DIRECTORY/$name"
+    if !data.has(file) { return .None }
+    .Some(load_own_dimension(data, file, name, seed, height, false)?)
 }
 
 /// Like `load`, for commands that put structures and features anywhere, whatever the biome: with all structures there
@@ -82,62 +95,10 @@ pub fn WorldGenerator.load(
 pub fn WorldGenerator.load_for_commands(
     data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height, flat_top: Option<i32> = .None,
 ) -> WorldGenerator fails { DataError } {
-    let made = load_dimension(data, preset, dimension, seed, height, true)?
+    let made = load_dimension(data, preset, local_name(dimension), seed, height, true)?
     if flat_top is .Some(_) { made.seas.sea_level = FLAT_SEA }
     made.flat_top = flat_top
     made
-}
-
-/// Where packs shape the land in a way that cannot be used, the game's own shapes count, and `problems` says so.
-priv fn load_dimension(
-    data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height, for_commands: bool,
-) -> WorldGenerator fails { DataError } {
-    let file = "world_preset/${local_name(preset)}"
-    let root = data.open(file)?
-    let (settings, biomes) = try { read_dimension(root, dimension)? } catch {
-        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
-        e => fail in_file(e, file)
-    }
-    try { load_settings(data, settings, biomes.clone(), seed, height, for_commands)? } catch { problem => {
-        let .Some(own) = with_own_shapes(data) else { fail problem }
-        let made = load_settings(own, settings, move biomes, seed, height, for_commands)?
-        made.decorations.problems.push(problem)
-        made
-    } }
-}
-
-/// The sea level of every flat world.
-const FLAT_SEA: i32 = -63
-
-/// Finds a dimension's settings file and its source of biomes.
-priv fn read_dimension(root: std.json.Cursor, dimension: str) -> (str, BiomeSource) fails { std.json.Bad, DataError } {
-    let generator = root.field("dimensions")?.field("minecraft:${local_name(dimension)}")?.field("generator")?
-    if local_name(generator.field("type")?.as_str()?) != "noise" { fail unsupported("only noise generators are supported") }
-    let source = generator.field("biome_source")?
-    let kind = local_name(source.field("type")?.as_str()?)
-    let settings = "noise_settings/${local_name(generator.field("settings")?.as_str()?)}"
-    if kind == "the_end" { return (settings, .End) }
-    if kind != "multi_noise" { fail unsupported("unknown biome source $kind") }
-    let list = match local_name(source.field("preset")?.as_str()?) {
-        "overworld" => overworld_biomes()
-        "nether" => nether_biomes()
-        _ => fail unsupported("unknown biome preset")
-    }
-    let entries: Vec<(ClimateBox, world.Biome)> = []
-    entries.reserve(list.len())
-    // The list names each of a few dozen biomes many times.
-    let known: Map<str, world.Biome> = Map.new()
-    let all: Vec<world.Biome> = []
-    for (at, name) in list {
-        let biome = known.lookup(name) ?? {
-            let found = biome_named(name)?
-            known.insert(name.clone(), found)
-            all.push(found)
-            found
-        }
-        entries.push((at, biome))
-    }
-    (settings, .Nearest { tree: BiomeTree.new(entries), all })
 }
 
 priv fn load_settings(
@@ -160,7 +121,7 @@ priv fn load_settings(
     let rule = try { root.field("material_rule")? } catch { std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected) }
     let materials = load_materials(mut l, data, file, rule)?
     let surface = load_surface(mut l, data)?
-    let possible = biomes.possible()
+    let possible = biomes.possible(biome_count(data).to_u64())
     let decorations = if for_commands { Decorations {} } else { load_decorations(data, heights, biomes.all())? }
     let grown = if for_commands { Grown { features: Map.new(), flowers: [] } } else {
         let own: Option<WorldgenData> = if decorations.has_own_order { with_own_shapes(data) } else { .None }
@@ -264,8 +225,8 @@ priv fn read_functions(
 
 priv fn read_temperatures(data: WorldgenData) -> Vec<BiomeTemperature> fails { DataError } {
     let all: Vec<BiomeTemperature> = []
-    for id in 0..gamedata.registry.BIOME.len() {
-        let file = "biome/${local_name(gamedata.registry.BIOME.entry_name(id))}"
+    for id in 0..biome_count(data) {
+        let file = file_of_biome(data, id)
         let root = data.open(file)?
         all.push(try {
             BiomeTemperature {
@@ -362,6 +323,10 @@ priv fn biome_cells(t: WorldGenerator, mut s: Scratch, pos: world.ChunkPos) -> V
     let ids = Vec.filled(volume.len(), 0u16)
     match t.biomes {
         .End => each_block(volume) { (i: u64, x: i32, y: i32, z: i32) -> () => ids[i] = end_biome(t, mut s, x, y, z).id }
+        .Fixed(only) => std.slice.fill(mut ids, only.id)
+        .Checkerboard { biomes, shift } => {
+            each_block(volume) { (i: u64, x: i32, _: i32, z: i32) -> () => ids[i] = on_board(biomes, shift, x, z).id }
+        }
         .Nearest { tree, .. } => {
             let c = t.climate
             let values: Vec<Vec<f32>> = []
@@ -391,6 +356,12 @@ priv fn biome_cells(t: WorldGenerator, mut s: Scratch, pos: world.ChunkPos) -> V
         }
     }
     ids
+}
+
+/// The biome of a square of a checkerboard.
+priv fn on_board(biomes: Vec<world.Biome>, shift: i32, x: i32, z: i32) -> world.Biome {
+    // Vanilla shifts the cells, which the CPU does by the last five bits of `scale + 2` only.
+    biomes[floor_mod(((x >> 2) >> (shift & 31)) + ((z >> 2) >> (shift & 31)), biomes.len().to_i32()).to_u64()]
 }
 
 priv fn end_biome(t: WorldGenerator, mut s: Scratch, x: i32, y: i32, z: i32) -> world.Biome {
