@@ -58,8 +58,9 @@ pub enum Quarrel {
     Avenge
     /// An animal that a fox smells.
     Catch
-    /// A player to attack, an animal to eat, or a monster that its kind hates.
+    /// A player to attack, a villager, golem or the like, an animal to eat, or a monster that its kind hates.
     Hunt
+    Quarry
     Prey
     Foe
     /// A player stared at an enderman, which never forgets.
@@ -73,7 +74,7 @@ pub fn Quarrel.rank(quarrel: Quarrel) -> u32 {
         .Assist => 2,
         .Avenge => 3,
         .Hunt | .Stare => 4,
-        .Prey | .Catch => 5,
+        .Prey | .Catch | .Quarry => 5,
         .Foe => 6,
         .None => 7,
     }
@@ -82,7 +83,7 @@ pub fn Quarrel.rank(quarrel: Quarrel) -> u32 {
 /// Looks for which a mob goes on without seeing its target, or `.None` if it needs not see it.
 priv fn Quarrel.memory(quarrel: Quarrel) -> Option<u32> {
     match quarrel {
-        .None | .Hunt => .Some(HUNT_MEMORY),
+        .None | .Hunt | .Quarry => .Some(HUNT_MEMORY),
         .Avenge => .Some(GRUDGE_MEMORY),
         .Prey => .Some(0),
         .Defend | .Assist | .Foe | .Stare | .Catch => .None,
@@ -206,7 +207,8 @@ pub fn Game.goals(game: Game, me: Me) -> view Vec<Goal> from { game } {
 priv fn Game.choose_goals(mut game: Game, me: Me, depth: physics.Depth) {
     let count = game.goals(me).len()
     // Whoever steers it decides where it goes and looks.
-    let is_steered = game.jockey_of(me.at) is .Some(_)
+    let is_steered = game.jockey_of(me.at) is .Some(jockey) && !(game.entities.list[me.at].kind == gamedata.entity.RAVAGER
+        && is_raider_kind(game.entities.list[jockey.at].kind))
     for nth in 0..count {
         let bit = 1u32 << nth.to_u32()
         if game.entities.mobs[me.slot].mind.running & bit == 0 { continue }
@@ -349,6 +351,13 @@ priv fn Game.may_start(mut game: Game, me: Me, kind: GoalKind, depth: physics.De
         }
         .Graze => game.wants_grass(me),
         .Shoot { .. } => game.entities.mobs[me.slot].target is .Some(_) && game.has_bow(me),
+        .Volley { .. } => game.entities.mobs[me.slot].target is .Some(_) && game.has_crossbow(me),
+        .HoldGround { .. } => game.holds_ground(me),
+        .March { .. } => game.is_marching(me),
+        .Conjure => game.entities.mobs[me.slot].magic.left > 0,
+        .Cast(spell) => game.wants_to_cast(me, spell),
+        .Charge => game.may_charge(me),
+        .Flit => !game.entities.mobs[me.slot].gait.is_under_way() && game.entities.random.below(4) == 0,
         .Lob { .. } => {
             game.entities.mobs[me.slot].target is .Some(_)
                 && (game.entities.list[me.at].kind != gamedata.entity.DROWNED || game.has_trident(me))
@@ -418,7 +427,11 @@ priv fn Game.wishes(mut game: Game, me: Me, place: Option<world.BlockPos>) -> bo
 
 priv fn Game.goes_on(mut game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
     match kind {
-        .Float | .Swell | .Freeze | .Blaze | .Snipe | .Shoulder | .Serve | .Travel { .. } => game.may_start(me, kind, depth),
+        .Float | .Swell | .Freeze | .Blaze | .Snipe | .Shoulder | .Serve | .Travel { .. } | .Volley { .. }
+            | .HoldGround { .. } | .March { .. } | .Conjure => game.may_start(me, kind, depth),
+        .Cast(spell) => game.goes_on_casting(me, spell),
+        .Charge => game.goes_on_charging(me),
+        .Flit => false,
         .Peek => game.entities.mobs[me.slot].target is .None && game.entities.mobs[me.slot].shell.peek_left > 0,
         .Shoot { .. } | .Lob { .. } | .Spit { .. } => {
             if kind is .Shoot { .. } && !game.has_bow(me) { return false }
@@ -543,6 +556,14 @@ priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
             game.entities.mobs[me.slot].mind.arms_up = true
         }
         .Shoot { .. } => game.entities.mobs[me.slot].mind.arms_up = true,
+        .HoldGround { .. } => {
+            game.stop_walking(me)
+            game.rally(me, false)
+        }
+        .Conjure => game.stop_walking(me),
+        .Cast(spell) => game.start_casting(me, spell),
+        .Charge => game.start_charge(me),
+        .Flit => game.flit_somewhere(me),
         .Graze => game.start_grazing(me),
         .Blaze => game.entities.mobs[me.slot].embers.volley = 0,
         .Snipe => game.show_fight(me),
@@ -560,7 +581,7 @@ priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
         }
         .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.start_bee(me, kind),
         .Float | .Ram | .LeapFar | .Breed { .. } | .Stalk | .Cuddle | .Shoulder | .Spit { .. } | .JoinCaravan
-            | .Travel { .. } => (),
+            | .Travel { .. } | .Volley { .. } | .March { .. } => (),
     }
 }
 
@@ -571,6 +592,11 @@ priv fn Game.stop_goal(mut game: Game, me: Me, bit: u32, kind: GoalKind) {
             game.stop_walking(me)
         }
         .Snipe => game.open_shell(me, 0),
+        .Volley { .. } => game.lower_crossbow(me),
+        .HoldGround { .. } => game.rally(me, true),
+        .Conjure => game.entities.mobs[me.slot].magic.shown = .None,
+        .Cast(spell) => if spell is .Wololo { game.entities.mobs[me.slot].magic.sheep = .None },
+        .Charge => game.entities.mobs[me.slot].spirit.charges = false,
         .Peek => if game.entities.mobs[me.slot].target is .None { game.open_shell(me, 0) },
         .Avoid { .. } => game.entities.mobs[me.slot].mind.scared_of = .None,
         .Serve => game.close_shop(me),
@@ -631,7 +657,8 @@ priv fn Game.stop_goal(mut game: Game, me: Me, bit: u32, kind: GoalKind) {
         }
         .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.stop_bee(me, kind),
         .Float | .Panic { .. } | .FleeSun { .. } | .SeekLava { .. } | .SeekWater { .. }
-            | .SeekBeach { .. } | .Leap | .LookAround | .Swell | .Freeze | .Buck { .. } | .Rear | .Shoulder | .Kneel => (),
+            | .SeekBeach { .. } | .Leap | .LookAround | .Swell | .Freeze | .Buck { .. } | .Rear | .Shoulder | .Kneel
+            | .March { .. } | .Flit => (),
     }
 }
 
@@ -672,8 +699,14 @@ priv fn Game.pursue(mut game: Game, me: Me, kind: GoalKind) {
         .Swell => game.mind_fuse(me),
         .Breed { pace } => game.court(me, pace),
         .Graze => game.graze(me),
-        .Shoot { wait, hard_wait } => {
-            game.take_aim(me, if game.difficulty is .Hard { hard_wait } else { wait })
+        .Volley { pace, range } => game.fight_with_crossbow(me, pace, range),
+        .HoldGround { range } => game.hold_ground(me, range),
+        .March { pace, lead } => game.march(me, pace, lead),
+        .Conjure => game.eye_victim(me),
+        .Cast(spell) => game.cast_on(me, spell),
+        .Charge => game.charge_on(me),
+        .Shoot { pace, wait, hard_wait } => {
+            game.take_aim(me, pace, if game.difficulty is .Hard { hard_wait } else { wait })
         }
         .Lob { pace, wait } => game.lob(me, pace, wait),
         .Blaze => game.blaze_away(me),
@@ -704,7 +737,7 @@ priv fn Game.pursue(mut game: Game, me: Me, kind: GoalKind) {
         }
         .Panic { .. } => game.catch_up(me),
         .FleeSun { .. } | .Leap { .. } | .Stroll { .. } | .Burrow { .. } | .Sit | .SeekWater { .. } | .Rear | .FlyAbout { .. } | .Kneel
-            | .Serve | .HeadHome { .. } => (),
+            | .Serve | .HeadHome { .. } | .Flit => (),
         .Travel { pace, .. } => game.head_on(me, pace),
         .Avoid { pace, hurry, .. } => game.keep_away(me, pace, hurry),
         .Stalk => game.stalk(me),
@@ -787,7 +820,11 @@ priv fn is_in_reach(body: gamedata.Box, reach: f64, victim: Being) -> bool {
 
 pub fn Game.can_strike(game: Game, me: Me, victim: Being) -> bool {
     let body = game.entities.list[me.at].body.bounds()
-    if game.entities.mobs[me.slot].spear() is .None { return is_in_reach(body, ARM, victim) }
+    if game.entities.mobs[me.slot].spear() is .None {
+        // Ravagers have to come a little nearer.
+        let shorter = if game.entities.list[me.at].kind == gamedata.entity.RAVAGER { 0.05 } else { 0.0 }
+        return is_in_reach(body, ARM - shorter, victim)
+    }
     let (nearest, farthest) = combat.SPEAR_REACH_MOBS
     is_in_reach(body, farthest, victim) && !is_in_reach(body, nearest, victim)
 }
@@ -796,6 +833,7 @@ pub fn Game.strike(mut game: Game, me: Me, target: u32) {
     // They have another way to hurt.
     if game.entities.list[me.at].kind == gamedata.entity.CREEPER { return }
     let id = game.entities.list[me.at].id
+    if game.entities.list[me.at].kind == gamedata.entity.RAVAGER { game.bite_down(me) }
     let packets = game.packets()
     packets.swing(id, .Main)
     game.send_to_watchers(id, packets)
@@ -864,7 +902,9 @@ pub fn Game.choose_target(mut game: Game, me: Me) {
         if alerts && game.entities.mobs[me.slot].target is .Some(id) { game.call_for_help(me, id) }
         return
     }
-    if !(game.entities.mobs[me.slot].mind.quarrel is .None) { return }
+    if game.entities.list[me.at].kind == gamedata.entity.VEX && !(game.entities.mobs[me.slot].mind.quarrel is .Avenge) && game.serves_owner(me) { return }
+    // Players matter more than villagers and golems.
+    if !(game.entities.mobs[me.slot].mind.quarrel is .None | .Quarry) { return }
     if game.find_offender(me) is .Some(id) {
         game.pick_quarrel(me, id, .Hunt)
         return
@@ -877,8 +917,14 @@ pub fn Game.choose_target(mut game: Game, me: Me) {
         .Never => .None,
         _ => game.find_prey(me),
     }
-    if prey is .None && !(hunts is .Monsters) { prey = game.find_quarry(me) }
-    if prey is .Some(id) { game.pick_quarrel(me, id, .Hunt) }
+    if prey is .Some(id) {
+        game.pick_quarrel(me, id, .Hunt)
+        return
+    }
+    if hunts is .Monsters || !(game.entities.mobs[me.slot].mind.quarrel is .None) { return }
+    prey = game.find_quarry(me)
+    if prey is .None && game.is_johnny(me) { prey = game.find_anybody(me) }
+    if prey is .Some(id) { game.pick_quarrel(me, id, .Quarry) }
 }
 
 /// Turns a mob against whoever hurt it just now. Answers whether anybody did.
@@ -912,10 +958,38 @@ pub fn Game.is_fair_game(game: Game, id: u32) -> bool {
     true
 }
 
+/// Whether it is a vindicator that attacks everybody, as its name says.
+priv fn Game.is_johnny(mut game: Game, me: Me) -> bool {
+    if game.entities.list[me.at].kind != gamedata.entity.VINDICATOR { return false }
+    if game.entities.list[me.at].name is .Some(.String(name)) && name == "Johnny" { game.entities.mobs[me.slot].hates_all = true }
+    game.entities.mobs[me.slot].hates_all
+}
+
+/// The nearest mob that this one sees, whatever it is.
+priv fn Game.find_anybody(game: Game, me: Me) -> Option<u32> {
+    let sight = game.traits(me).sight
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: sight, y: 4.0, z: sight })
+    let nearest = sight * sight
+    let found: Option<u32> = .None
+    for at in game.entities.touching(around) {
+        let id = game.entities.list[at].id
+        if at == me.at || game.mob_at(at) is .None { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+        if gap >= nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
 /// Whether a golem would never strike back: players are safe from those that they built.
 priv fn Game.is_friend(game: Game, me: Me, id: u32) -> bool {
     if game.entities.mobs[me.slot].built && game.find_player(id) is .Some(_) { return true }
-    let is_shulker = game.entities.list[me.at].kind == gamedata.entity.SHULKER
+    let own = game.entities.list[me.at].kind
+    let bears_with_raiders = is_raider_kind(own) || own == gamedata.entity.VEX
+    if bears_with_raiders && game.kind_of(id) is .Some(theirs) && is_raider_kind(theirs) { return true }
+    let is_shulker = own == gamedata.entity.SHULKER
     if is_shulker && game.kind_of(id) == .Some(gamedata.entity.SHULKER) { return true }
     game.kind_of(id) is .Some(theirs) && spares(game.entities.list[me.at].kind, theirs)
 }
@@ -934,7 +1008,8 @@ pub fn Game.stays_angry(mut game: Game, me: Me) -> bool {
         return true
     }
     game.entities.mobs[me.slot].mind.unseen += 1
-    let .Some(memory) = game.entities.mobs[me.slot].mind.quarrel.memory() else { return true }
+    let .Some(usual) = game.entities.mobs[me.slot].mind.quarrel.memory() else { return true }
+    let memory = if casts_spells(game.entities.list[me.at].kind) { GRUDGE_MEMORY } else { usual }
     game.entities.mobs[me.slot].mind.unseen <= memory
 }
 

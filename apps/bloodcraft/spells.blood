@@ -1,0 +1,228 @@
+/// The magic of evokers and illusioners.
+namespace bloodcraft
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Spell { Vexes, Fangs, Wololo, Mirror, Blindness }
+
+/// What a spellcaster is busy with.
+@derive(Copy)
+pub struct Magic {
+    /// Ticks for which it still stands there with its arms up.
+    pub left: u32
+    /// What clients see it cast.
+    pub shown: Option<Spell>
+    /// Looks until the spell works.
+    warm_up: u32
+    /// For each spell, how old it has to be to cast it again.
+    next: [u32; 5]
+    /// The sheep that it means to paint.
+    sheep: Option<u32>
+    /// Whom it blinded last.
+    blinded: Option<u32>
+}
+
+pub fn Magic.new() -> Magic { Magic { left: 0, shown: .None, warm_up: 0, next: [0; 5], sheep: .None, blinded: .None } }
+
+priv const VEXES_AT_ONCE: u32 = 3
+/// How far away an evoker counts its vexes and sees blue sheep.
+priv const MAGIC_REACH: f64 = 16.0
+priv const FANGS_IN_LINE: u32 = 16
+priv const FANGS_APART: f64 = 1.25
+/// The square of how near the target has to be for fangs in circles.
+priv const FANGS_CIRCLE_WITHIN: f64 = 9.0
+priv const BLUE_WOOL: u8 = 11
+priv const RED_WOOL: u8 = 14
+priv const HIDDEN_FOR: i32 = 1200
+priv const BLIND_FOR: i32 = 400
+
+/// By which clients know it.
+pub fn Spell.id(spell: Spell) -> u8 { std.arena.Ordinal.index(spell).to_u8() + 1 }
+
+/// How long the caster stands there, and until when it cannot cast the same again.
+priv fn Spell.times(spell: Spell) -> (u32, u32) {
+    match spell {
+        .Vexes => (100, 340),
+        .Fangs => (40, 100),
+        .Wololo => (60, 140),
+        .Mirror => (20, 340),
+        .Blindness => (20, 180),
+    }
+}
+
+priv fn Spell.prelude(spell: Spell) -> u16 {
+    match spell {
+        .Vexes => gamedata.sound.ENTITY_EVOKER_PREPARE_SUMMON,
+        .Fangs => gamedata.sound.ENTITY_EVOKER_PREPARE_ATTACK,
+        .Wololo => gamedata.sound.ENTITY_EVOKER_PREPARE_WOLOLO,
+        .Mirror => gamedata.sound.ENTITY_ILLUSIONER_PREPARE_MIRROR,
+        .Blindness => gamedata.sound.ENTITY_ILLUSIONER_PREPARE_BLINDNESS,
+    }
+}
+
+pub fn casts_spells(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.EVOKER || kind == gamedata.entity.ILLUSIONER
+}
+
+pub fn Game.wants_to_cast(mut game: Game, me: Me, spell: Spell) -> bool {
+    let Mob { magic, target, .. } = game.entities.mobs[me.slot]
+    if magic.left > 0 || game.entities.list[me.at].ticks < magic.next[std.arena.Ordinal.index(spell)] { return false }
+    match spell {
+        .Vexes => target is .Some(_) && game.entities.random.below(8) + 1 > game.vexes_near(me),
+        .Fangs => target is .Some(_),
+        .Mirror => target is .Some(_) && !game.entities.mobs[me.slot].effects.has(gamedata.effect.INVISIBILITY),
+        .Blindness => target is .Some(_) && target != magic.blinded && game.harshness() > 2.0,
+        .Wololo => {
+            if target is .Some(_) || !game.rules.on(.MobGriefing) { return false }
+            let sheep = game.sheep_to_paint(me)
+            game.entities.mobs[me.slot].magic.sheep = sheep
+            sheep is .Some(_)
+        }
+    }
+}
+
+priv fn Game.vexes_near(game: Game, me: Me) -> u64 {
+    let around = world.Vec3 { x: MAGIC_REACH, y: MAGIC_REACH, z: MAGIC_REACH }
+    let from_ = game.entities.list[me.at].body.position
+    game.entities.touching(physics.inflated(game.entities.list[me.at].body.bounds(), around)).count { at =>
+        game.entities.list[at].kind == gamedata.entity.VEX
+            && physics.distance_squared(game.entities.list[at].body.position, from_) <= MAGIC_REACH * MAGIC_REACH
+    }
+}
+
+/// Some blue sheep that an evoker sees.
+priv fn Game.sheep_to_paint(mut game: Game, me: Me) -> Option<u32> {
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: MAGIC_REACH, y: 4.0, z: MAGIC_REACH })
+    let from_ = game.entities.list[me.at].body.position
+    let blue: Vec<u32> = []
+    for at in game.entities.touching(around) {
+        if game.entities.list[at].kind != gamedata.entity.SHEEP { continue }
+        let .Some(sheep) = game.mob_at(at) else { continue }
+        if game.entities.mobs[sheep.slot].color != BLUE_WOOL || !game.sees_mob(me, sheep) { continue }
+        if physics.distance_squared(game.entities.list[at].body.position, from_) > MAGIC_REACH * MAGIC_REACH { continue }
+        blue.push(game.entities.list[at].id)
+    }
+    if blue.is_empty() { return .None }
+    .Some(blue[game.entities.random.below(blue.len())])
+}
+
+pub fn Game.goes_on_casting(game: Game, me: Me, spell: Spell) -> bool {
+    let Mob { magic, target, .. } = game.entities.mobs[me.slot]
+    magic.warm_up > 0 && if spell is .Wololo { magic.sheep is .Some(_) } else { target is .Some(_) }
+}
+
+pub fn Game.start_casting(mut game: Game, me: Me, spell: Spell) {
+    let (left, rest) = spell.times()
+    let ticks = game.entities.list[me.at].ticks
+    let nth = std.arena.Ordinal.index(spell)
+    let target = game.entities.mobs[me.slot].target
+    game.entities.mobs[me.slot].magic.warm_up = if spell is .Wololo { 20 } else { 10 }
+    game.entities.mobs[me.slot].magic.left = left
+    game.entities.mobs[me.slot].magic.next[nth] = ticks + rest
+    game.entities.mobs[me.slot].magic.shown = .Some(spell)
+    if spell is .Blindness { game.entities.mobs[me.slot].magic.blinded = target }
+    game.mob_sound(me, .Some(spell.prelude()))
+}
+
+/// A look during which the spell comes nearer to working.
+pub fn Game.cast_on(mut game: Game, me: Me, spell: Spell) {
+    let left = game.entities.mobs[me.slot].magic.warm_up
+    if left == 0 { return }
+    game.entities.mobs[me.slot].magic.warm_up = left - 1
+    if left > 1 { return }
+    match spell {
+        .Vexes => game.call_vexes(me),
+        .Fangs => game.call_fangs(me),
+        .Wololo => game.paint_sheep(me),
+        .Mirror => {
+            let _ = game.add_effect(.Mob(me), items.Effect { id: gamedata.effect.INVISIBILITY, amplifier: 0, ticks: HIDDEN_FOR })
+        }
+        .Blindness => game.blind_target(me),
+    }
+    let is_evoker = game.entities.list[me.at].kind == gamedata.entity.EVOKER
+    let sound = if is_evoker { gamedata.sound.ENTITY_EVOKER_CAST_SPELL } else { gamedata.sound.ENTITY_ILLUSIONER_CAST_SPELL }
+    game.mob_sound(me, .Some(sound))
+}
+
+/// Looks at whom the spell is for.
+pub fn Game.eye_victim(mut game: Game, me: Me) {
+    let Mob { magic, target, .. } = game.entities.mobs[me.slot]
+    let whom = if target is .Some(_) { target } else { magic.sheep }
+    if whom is .Some(id) && game.being(id) is .Some(being) { game.entities.mobs[me.slot].legs.look_at(being.eyes) }
+}
+
+priv fn Game.blind_target(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let dose = items.Effect { id: gamedata.effect.BLINDNESS, amplifier: 0, ticks: BLIND_FOR }
+    if game.find_player(target) is .Some(who) {
+        let _ = game.add_effect(.Player(who), dose)
+    } else if game.mob_of(target) is .Some(victim) {
+        let _ = game.add_effect(.Mob(victim), dose)
+    }
+}
+
+priv fn Game.paint_sheep(mut game: Game, me: Me) {
+    let sheep = game.entities.mobs[me.slot].magic.sheep
+    if sheep is .Some(id) && game.mob_of(id) is .Some(victim) {
+        game.entities.mobs[victim.slot].color = RED_WOOL
+        game.note_changes(victim)
+    }
+}
+
+priv fn Game.call_vexes(mut game: Game, me: Me) {
+    let Entity { id, uuid, body, .. } = game.entities.list[me.at]
+    let feet = body.position.block()
+    let team = game.teams.team_of("$uuid")
+    for _ in 0..VEXES_AT_ONCE {
+        let x = game.entities.random.below(5).to_i32() - 2
+        let z = game.entities.random.below(5).to_i32() - 2
+        let pos = world.BlockPos { x: feet.x + x, y: feet.y + 1, z: feet.z + z }
+        let place = middle_of(pos)
+        let .Some(vex) = game.let_out(gamedata.entity.VEX, place, 0.0, false) else { return }
+        let life = 20 * (30 + game.entities.random.below(90).to_i32())
+        game.entities.mobs[vex.slot].spirit = Spirit { owner: .Some(uuid), bound: .Some(pos), life_left: .Some(life), ..Spirit.new() }
+        if team is .Some(nth) {
+            let name = "${game.entities.list[vex.at].uuid}"
+            let _ = game.teams.join(nth, name)
+            let packets = game.packets()
+            packets.join_team(game.teams.list[nth].name, name)
+            game.show_everyone(packets)
+        }
+        game.emit(gamedata.game_event.ENTITY_PLACE, place, .Some(id))
+    }
+}
+
+/// Fangs in two circles against whoever is close, and in a line against others.
+priv fn Game.call_fangs(mut game: Game, me: Me) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    let from_ = game.entities.list[me.at].body.position
+    let low = std.f64.min(being.position.y, from_.y)
+    let high = std.f64.max(being.position.y, from_.y) + 1.0
+    let way = physics.subtract(being.position, from_)
+    let toward = std.f64.atan2(way.z, way.x)
+    if physics.length_squared(way) >= FANGS_CIRCLE_WITHIN {
+        for nth in 0..FANGS_IN_LINE { game.raise_fangs(me, toward, FANGS_APART * (nth + 1).to_f64(), (low, high), nth.to_i32()) }
+        return
+    }
+    let pi = std.f64.PI
+    for nth in 0u32..5 { game.raise_fangs(me, toward + nth.to_f64() * pi * 0.4, 1.5, (low, high), 0) }
+    for nth in 0u32..8 { game.raise_fangs(me, toward + nth.to_f64() * pi / 4.0 + pi * 0.4, 2.5, (low, high), 3) }
+}
+
+/// Has fangs come out of the floor so far away in a direction, if there is one between two heights.
+priv fn Game.raise_fangs(mut game: Game, me: Me, angle: f64, far: f64, heights: (f64, f64), delay: i32) {
+    let Entity { id, uuid, body, .. } = game.entities.list[me.at]
+    let (low, high) = heights
+    let place = world.Vec3 { x: body.position.x + angle.cos() * far, y: high, z: body.position.z + angle.sin() * far }
+    let pos = place.block()
+    let lowest = low.floor().to_i32() - 1
+    while !(game.chunks.block(pos.neighbor(.Down)) is .Some(floor) && blocks.is_sturdy(floor, .Up)) {
+        pos.y -= 1
+        if pos.y < lowest { return }
+    }
+    place.y = pos.y.to_f64() + pathing.top_of(game.chunks.block(pos) ?? world.AIR)
+    let fangs = game.add_entity(gamedata.entity.EVOKER_FANGS, place, physics.ZERO, .Fangs(Fangs { warm_up: delay, owner: .Some(uuid), ..Fangs.new() }))
+    let turn = (angle * 180.0 / std.f64.PI).to_f32()
+    game.turn_entity(fangs, world.Rotation { yaw: turn, pitch: 0.0 })
+    game.emit(gamedata.game_event.ENTITY_PLACE, place, .Some(id))
+}
