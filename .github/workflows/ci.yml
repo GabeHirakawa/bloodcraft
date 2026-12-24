@@ -55,45 +55,77 @@ jobs:
           path: *results
           key: tests-${{ env.BLOOD_VERSION }}-${{ github.sha }}
 
-  # Scripted Minecraft clients join the server that was just built. Pull requests get a short check, and
-  # `main` all of it: every scenario, and Mojang's server opening our worlds. On `main`, a newer merge
-  # replaces a run that still waits.
+  # Scripted Minecraft clients join the server that was just built. Pull requests get this short check, and
+  # `main` all of it, in the two jobs below: every scenario, and Mojang's server opening our worlds. On
+  # `main`, a newer merge replaces a run that still waits.
   play:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
+      - &checkout
+        uses: actions/checkout@v7
+      - &toolchain
+        uses: actions/cache@v6
         with:
           path: ~/.blood/toolchains
           key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Install Blood
+      - &install
+        name: Install Blood
         run: |
           curl -fsSLO --retry 5 --output-dir "$RUNNER_TEMP" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood pkg fetch
-      - run: blood build bloodcraft.main -o "$RUNNER_TEMP/bloodcraft"
-      - run: blood build players.main -o "$RUNNER_TEMP/players"
-      - if: github.event_name == 'pull_request'
-        run: apps/players/run.sh --short "$RUNNER_TEMP/players" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/play"
-      - if: github.event_name != 'pull_request'
-        run: |
+      - &fetch
+        run: blood pkg fetch
+      - &server
+        run: blood build bloodcraft.main -o "$RUNNER_TEMP/bloodcraft"
+      - &players
+        run: blood build players.main -o "$RUNNER_TEMP/players"
+      - run: apps/players/run.sh --short "$RUNNER_TEMP/players" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/play"
+
+  # Each job plays its share. When these come near their time limit, divide them into more.
+  scenarios:
+    name: scenarios (${{ matrix.share }})
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1/2, 2/2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain
+      - *install
+      - *fetch
+      - *server
+      - *players
+      - run: |
           mkdir "$RUNNER_TEMP/official"
           tools/official/download.sh "$RUNNER_TEMP/official"
           export SERVER_JAR="$RUNNER_TEMP/official/server.jar"
-          apps/players/run.sh "$RUNNER_TEMP/players" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/play"
-      - if: github.event_name != 'pull_request'
-        uses: actions/setup-java@v6
+          apps/players/run.sh "$RUNNER_TEMP/players" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/play" ${{ matrix.share }}
+
+  saves:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain
+      - *install
+      - *fetch
+      - *server
+      - *players
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 25
-      - if: github.event_name != 'pull_request'
-        run: blood build savecheck.main -o "$RUNNER_TEMP/savecheck"
+      - run: blood build savecheck.main -o "$RUNNER_TEMP/savecheck"
       # The repository owner accepted the Minecraft EULA for this use on 2026-12-23.
-      - if: github.event_name != 'pull_request'
-        run: python3 -u tests/saves/check.py "$RUNNER_TEMP/saves" "$RUNNER_TEMP/savecheck" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/players" --accept-eula
-      - if: failure() && github.event_name != 'pull_request'
+      - run: python3 -u tests/saves/check.py "$RUNNER_TEMP/saves" "$RUNNER_TEMP/savecheck" "$RUNNER_TEMP/bloodcraft" "$RUNNER_TEMP/players" --accept-eula
+      - if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: world
@@ -106,7 +138,7 @@ jobs:
 
   release:
     if: github.ref == 'refs/heads/main'
-    needs: [test, play]
+    needs: [test, scenarios, saves]
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
