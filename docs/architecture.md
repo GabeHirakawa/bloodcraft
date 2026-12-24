@@ -499,6 +499,8 @@ are. `Me` holds both places for the length of a tick.
   rearing. `llamas.blood`, `camels.blood` and `dead_horses.blood` have what sets those apart, the last one with the
   skeleton trap. `bags.blood` has their chests and windows, `caravans.blood` llamas that walk in a row.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
+  `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
+  Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
 - `barding.blood` puts saddles, armor, carpets and harnesses on animals, for players and dispensers, and lets
   players take them off with shears. They are in `Mob.gear` like what other mobs wear. `menus.barding_slot`
   says what fits whom.
@@ -522,6 +524,7 @@ are. `Me` holds both places for the length of a tick.
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
   animals of a seed start in vanilla's places. The rest differ where the blocks around them do.
+- `strays.blood` sends cats to villages and swamp huts, which vanilla does apart from other animals.
 - `spawners.blood` has monster spawners work. All that one knows stays in the saved data of its block, and
   `Containers.spawners` says where they are.
 - `riding.blood` says who rides what: `Game.mount`, `Game.dismount` for getting off onto the ground, and
