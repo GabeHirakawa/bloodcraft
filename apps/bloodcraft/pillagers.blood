@@ -70,42 +70,99 @@ pub fn Game.wind_crossbow(mut game: Game, me: Me, move weapon: items.ItemStack) 
     let whole = ((LOADING_TIME_OF_CROSSBOW - QUICK_CHARGE_SAVES * quick.to_f32()) * 20.0).to_u32()
     game.entities.mobs[me.slot].mood.loading += 1
     let ticks = game.entities.mobs[me.slot].mood.loading
-    if ticks == whole / 5 { game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_START)) }
-    if quick == 0 && ticks == whole / 2 { game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_MIDDLE)) }
+    if ticks == whole / 5 { game.crossbow_sound(me, gamedata.sound.ITEM_CROSSBOW_LOADING_START, 0.5, 1.0, .Players) }
+    if quick == 0 && ticks == whole / 2 { game.crossbow_sound(me, gamedata.sound.ITEM_CROSSBOW_LOADING_MIDDLE, 0.5, 1.0, .Players) }
     if ticks < whole { return }
     game.entities.mobs[me.slot].mood.loading = 0
     game.entities.mobs[me.slot].mood.shot_wait = 20 + game.entities.random.below(20).to_u32()
-    weapon.components.set(.ChargedProjectiles([items.ItemStack.new(gamedata.item.ARROW)]))
+    weapon.components.set(.ChargedProjectiles(game.draw_bolts(me, weapon)))
     game.put_on_mob(me, .Mainhand, .Some(weapon))
-    game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_LOADING_END))
+    let pitch = 1.0 / (game.entities.random.unit_f32() * 0.5 + 1.0) + 0.2
+    game.crossbow_sound(me, gamedata.sound.ITEM_CROSSBOW_LOADING_END, 1.0, pitch)
+}
+
+/// What a mob loads into its crossbow: an arrow or a rocket out of its other hand, or else a plain arrow, of which
+/// it has as many as it wants.
+priv fn Game.draw_bolts(mut game: Game, me: Me, weapon: items.ItemStack) -> Vec<items.ItemStack> {
+    let bolt = items.ItemStack.new(gamedata.item.ARROW)
+    if game.entities.mobs[me.slot].gear.copy_of(.Offhand) is .Some(held)
+        && (held.item == gamedata.item.FIREWORK_ROCKET || gamedata.item_tag.ARROWS.contains(held.item.id))
+    {
+        bolt = items.ItemStack { count: 1, ..held.clone() }
+        let left: Option<items.ItemStack> = if held.count > 1 { .Some(items.ItemStack { count: held.count - 1, ..held }) } else { .None }
+        game.put_on_mob(me, .Offhand, left)
+    }
+    let bolts: Vec<items.ItemStack> = [bolt]
+    if weapon.enchantment_level(gamedata.enchantment.MULTISHOT) > 0 {
+        for _ in 0..2 { bolts.push(free_arrow(bolts[0])) }
+    }
+    bolts
+}
+
+/// While it is loaded, a crossbow sounds as if a player did it.
+priv fn Game.crossbow_sound(
+    mut game: Game, me: Me, sound: u16, volume: f32, pitch: f32, source: protocol.SoundSource = protocol.SoundSource.Hostile,
+) {
+    game.play_sound(protocol.Sound { sound, source, at: game.entities.list[me.at].body.position, volume, pitch })
 }
 
 /// Shoots what is in the crossbow at somebody.
 pub fn Game.loose_bolts(mut game: Game, me: Me, target: Being, move weapon: items.ItemStack) {
+    let bolts: Vec<items.ItemStack> = match weapon.components.get_view(gamedata.component.CHARGED_PROJECTILES) {
+        .Some(.ChargedProjectiles(loaded)) => loaded.clone(),
+        _ => [],
+    }
     weapon.components.reset(gamedata.component.CHARGED_PROJECTILES)
     game.put_on_mob(me, .Mainhand, .Some(weapon.clone()))
     game.entities.mobs[me.slot].idle = 0
-    let (from_, way) = game.line_up(me, target)
     let id = game.entities.list[me.at].id
     let spread = 14.0 - game.difficulty.id().to_f64() * 4.0
-    // Multishot sends two more to the sides.
-    let angles: Vec<f64> = if weapon.enchantment_level(gamedata.enchantment.MULTISHOT) > 0 { [0.0, -10.0, 10.0] } else { [0.0] }
-    for degrees in angles {
-        let turn = degrees * std.f64.PI / 180.0
+    let fan = if weapon.enchantment_level(gamedata.enchantment.MULTISHOT) > 0 { MULTISHOT_ANGLE.to_f64() } else { 0.0 }
+    let count = bolts.len()
+    let nth: u64 = 0
+    for bolt in move bolts {
+        let is_rocket = bolt.item == gamedata.item.FIREWORK_ROCKET
+        let (from_, way) = game.line_up(me, target, if is_rocket { ROCKET_BELOW_EYES } else { HAND_BELOW_EYES })
+        let turn = fan_angle(nth, count, fan) * std.f64.PI / 180.0
         let aside = world.Vec3 {
             x: way.x * turn.cos() - way.z * turn.sin(), y: way.y, z: way.z * turn.cos() + way.x * turn.sin()
         }
-        let velocity = game.shot_velocity(aside, CROSSBOW_POWER_OF_MOBS, spread)
-        let _ = game.launch(gamedata.entity.ARROW, from_, velocity, .Arrow(Arrow {
-            shooter: Shooter { id: .Some(id), is_past: false }
-            stack: items.ItemStack.new(gamedata.item.ARROW)
-            pickup: .Nobody
-            damage: ARROW_DAMAGE
-            weapon: .Some(weapon.clone())
-            pierces: weapon.enchantment_level(gamedata.enchantment.PIERCING)
-            burns: false
-            is_critical: false
-        }))
+        if is_rocket {
+            let rocket = game.new_rocket(bolt, .Some(id))
+            game.aim_rocket(from_, aside, CROSSBOW_POWER_OF_MOBS, rocket, spread)
+        } else {
+            game.shoot_bolt(me, from_, game.shot_velocity(aside, CROSSBOW_POWER_OF_MOBS, spread), bolt, weapon)
+        }
+        let pitch = game.crossbow_pitch(nth)
+        game.crossbow_sound(me, gamedata.sound.ITEM_CROSSBOW_SHOOT, 1.0, pitch)
+        game.wear_out(me, .Mainhand, if is_rocket { ROCKET_WEAR } else { ARROW_WEAR })
+        // The other arrows are lost if the crossbow breaks.
+        if game.entities.mobs[me.slot].gear.at(.Mainhand) is .None { return }
+        nth += 1
     }
-    game.mob_sound(me, .Some(gamedata.sound.ITEM_CROSSBOW_SHOOT))
+}
+
+/// By how many degrees a crossbow with multishot turns one of its bolts aside. They spread evenly up to `fan` to
+/// either side, from the middle outward.
+priv fn fan_angle(nth: u64, count: u64, fan: f64) -> f64 {
+    if count < 2 { return 0.0 }
+    let step = 2.0 * fan / (count - 1).to_f64()
+    let first = if count % 2 == 0 { step / 2.0 } else { 0.0 }
+    first + (if nth % 2 == 0 { 1.0 } else { -1.0 }) * ((nth + 1) / 2).to_f64() * step
+}
+
+priv fn Game.shoot_bolt(
+    mut game: Game, me: Me, from_: world.Vec3, velocity: world.Vec3, move bolt: items.ItemStack, weapon: items.ItemStack,
+) {
+    bolt.components.reset(gamedata.component.INTANGIBLE_PROJECTILE)
+    let _ = game.launch(arrow_kind(bolt), from_, velocity, .Arrow(Arrow {
+        shooter: Shooter { id: .Some(game.entities.list[me.at].id), is_past: false }
+        stack: bolt
+        pickup: .Nobody
+        damage: ARROW_DAMAGE
+        weapon: .Some(weapon.clone())
+        pierces: weapon.enchantment_level(gamedata.enchantment.PIERCING)
+        burns: false
+        is_critical: false
+    }))
 }

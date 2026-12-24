@@ -564,11 +564,13 @@ are. `Me` holds both places for the length of a tick.
   they go to war together. `pillagers.blood` has crossbows in the hands of any mob, `spells.blood` the magic of evokers
   and illusioners (`Mob.magic`), `fangs.blood` and `vexes.blood` what evokers call, and `ravagers.blood` how ravagers
   bite, roar and are stunned (`Mob.rampage`).
-- `raids.blood` has raids (`Game.raids`): their waves, bar, captains and saves. They happen in the overworld only.
+- `raids.blood` has raids (`Game.raids`): their waves, bar, captains and saves. Every dimension
+  has its own (`Realm.raids`), and none start in the Nether.
   `raiders.blood` has what raiders do besides fighting (`Mob.muster`), and `sieges.blood` what villagers do meanwhile,
   and bells that show raiders (`Game.bells`).
 - `hordes.blood` has zombies that call others for help, and their leaders. `doors.blood` has who breaks doors or opens
   them: the way goes through a closed door for those (`pathing.Walker.opens_doors`).
+- `looks.blood` has what a spawn egg says about its mob, such as its variant or collar (`Game.follow_item`).
 - `freezing.blood` has the cold of powder snow and of frostbites, and what the cold turns mobs into (`Mob.cold`).
   How snow slows is in `clingy.blood`.
 - `livestock.blood` has the looks and voices of cows, pigs and chickens by biome. `mooshrooms.blood` has stew, shears
