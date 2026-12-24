@@ -423,6 +423,7 @@ are. `Me` holds both places for the length of a tick.
   anger of zombified piglins, which outlives a restart (`Mob.grudge`), and what bites and blades pass on.
 - `shulkers.blood` has how shulkers open, hold on and teleport (`Mob.shell`, `Entity.stretch` for the lid).
   `bullets.blood` flies what they shoot. `vermin.blood` has silverfish, which hide in stone, and endermites.
+- `gear.blood` has what mobs hold and wear (`Mob.gear`): what they come with, pick up, and leave behind.
 - `pets.blood` is what animals with an owner have in common: `Mob.pet`, taming, sitting, following and
   teleporting to the owner, joining their fights, what the young inherit, and the save. `is_tamable`
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
