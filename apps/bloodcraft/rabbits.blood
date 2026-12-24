@@ -1,0 +1,291 @@
+/// Rabbits: they hop instead of walking, have the colors of their biome, and eat carrots off fields. The killer
+/// bunny, which only commands bring, attacks people.
+namespace bloodcraft
+
+/// What only rabbits keep.
+@derive(Copy)
+pub struct Rabbit {
+    /// The number of its color, as saves and clients have it.
+    pub coat: u32
+    hop: Bound
+    /// Until it is hungry for carrots again.
+    fullness: u32
+    /// Looks until it searches for a field again, and the soil under the carrots that it found.
+    field_wait: u32
+    field: Option<world.BlockPos>
+}
+
+/// How far it is with a hop.
+@derive(Copy)
+priv struct Bound {
+    /// It is in one, and for how many ticks.
+    hops: bool
+    ticks: u32
+    /// Ticks for which it has to sit after the last one.
+    rest: u32
+    was_on_ground: bool
+    /// How fast it goes now, and how fast it wants to go in the next hop, as shares of its speed.
+    pace: f64
+    wished: f64
+}
+
+priv const BROWN: u32 = 0
+priv const WHITE: u32 = 1
+priv const BLACK: u32 = 2
+priv const SPLOTCHED: u32 = 3
+priv const GOLD: u32 = 4
+priv const SALT: u32 = 5
+priv const KILLER: u32 = 99
+
+/// Ticks after which a hop is over, even in the air.
+priv const HOP_LASTS: u32 = 15
+/// Ticks between two hops, and when it runs for its life.
+priv const SITS_FOR: u32 = 10
+priv const SITS_FLEEING: u32 = 3
+priv const FLEEING: f64 = 2.2
+/// How fast it swims, as a share of its speed.
+priv const PADDLES: f64 = 1.5
+/// How fast it goes up: usually, when it strolls, and when something is in the way.
+priv const HOPS_UP: f64 = 0.3
+priv const STROLLS_UP: f64 = 0.2
+priv const CLIMBS_UP: f64 = 0.5
+priv const STROLLING: f64 = 0.6
+/// How far it kicks itself off, and how much of that goes up rather than forward.
+priv const KICK: f64 = 0.1
+priv const KICKS_UP: f64 = 1.5
+priv const KITS_KICK_UP: f64 = 0.5
+/// The square of how near the killer bunny has to be to jump at its victim.
+priv const LUNGES_WITHIN: f64 = 16.0
+priv const KILLER_ARMOR: f64 = 8.0
+priv const KILLER_DAMAGE: f64 = 5.0
+/// How far away it finds carrots.
+priv const SEES_FIELDS: i32 = 16
+/// How long carrots keep it.
+priv const CARROTS_LAST: u32 = 40
+/// Looks after which it searches again when it just ate.
+priv const LOOKS_AGAIN: u32 = 10
+
+pub fn Rabbit.new() -> Rabbit {
+    Rabbit {
+        coat: BROWN
+        hop: Bound { hops: false, ticks: 0, rest: 0, was_on_ground: false, pace: 0.0, wished: 0.0 }
+        fullness: 0
+        field_wait: 0
+        field: .None
+    }
+}
+
+pub fn is_rabbit(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.RABBIT }
+
+pub fn Rabbit.is_killer(rabbit: Rabbit) -> bool { rabbit.coat == KILLER }
+
+pub fn Rabbit.add_fields(rabbit: Rabbit, mut out: nbt.Compound) {
+    out.insert("RabbitType", .Int(rabbit.coat.to_i32()))
+    out.insert("MoreCarrotTicks", .Int(rabbit.fullness.to_i32()))
+}
+
+pub fn Rabbit.from_nbt(saved: nbt.Compound) -> Rabbit {
+    let coat = (saved_number(saved, "RabbitType", 0.0, KILLER.to_f64()) ?? 0.0).to_u32()
+    let fullness = (saved_number(saved, "MoreCarrotTicks", 0.0, 1.0e6) ?? 0.0).to_u32()
+    Rabbit { coat: if coat <= SALT || coat == KILLER { coat } else { BROWN }, fullness, ..Rabbit.new() }
+}
+
+/// What makes the killer bunny one, on top of what commands and saves say about its attributes.
+pub fn Mob.arm_rabbit(mut mob: Mob) {
+    if !mob.rabbit.is_killer() { return }
+    mob.attributes.set_base(gamedata.attribute.ARMOR, .Some(KILLER_ARMOR))
+}
+
+/// How much harder than usual it bites, whatever `/attribute` or a save says about the base value.
+pub fn Mob.killer_damage(mob: Mob) -> f64 { if mob.rabbit.is_killer() { KILLER_DAMAGE } else { 0.0 } }
+
+/// The color of a rabbit that comes into the world here.
+priv fn Game.coat_for(mut game: Game, pos: world.BlockPos) -> u32 {
+    let biome = game.chunks.biome(pos)
+    let roll = game.entities.random.below(100)
+    if gamedata.biome_tag.SPAWNS_WHITE_RABBITS.contains(biome) { return if roll < 80 { WHITE } else { SPLOTCHED } }
+    if gamedata.biome_tag.SPAWNS_GOLD_RABBITS.contains(biome) { return GOLD }
+    if roll < 50 { BROWN } else if roll < 90 { SALT } else { BLACK }
+}
+
+pub fn Game.dress_rabbit(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].rabbit.coat = game.coat_for(game.entities.list[me.at].body.position.block())
+}
+
+/// A kit looks like one of its parents, and now and then like the others that live here.
+pub fn Game.raise_rabbit(mut game: Game, child: Me, me: Me, partner: Me) {
+    let stranger = game.coat_for(game.entities.list[me.at].body.position.block())
+    let coat = if game.entities.random.below(20) == 0 {
+        stranger
+    } else if game.entities.random.below(2) == 0 {
+        game.entities.mobs[partner.slot].rabbit.coat
+    } else {
+        game.entities.mobs[me.slot].rabbit.coat
+    }
+    game.entities.mobs[child.slot].rabbit.coat = coat
+    game.entities.mobs[child.slot].arm_rabbit()
+}
+
+pub fn Game.tick_rabbit(mut game: Game, me: Me) {
+    let Rabbit { fullness, .. } = game.entities.mobs[me.slot].rabbit
+    if fullness > 0 {
+        let less = game.entities.random.below(3).to_u32()
+        game.entities.mobs[me.slot].rabbit.fullness = std.u32.saturating_sub(fullness, less)
+    }
+    if game.entities.mobs[me.slot].rabbit.is_killer() && game.entities.list[me.at].name is .None {
+        game.entities.list[me.at].name = .Some(protocol.Text.translated("entity.minecraft.killer_bunny").to_nbt())
+        game.entities.list[me.at].changed = true
+    }
+}
+
+/// The killer bunny goes for whoever hurt it, and for players and wolves. Others never fight.
+pub fn Game.choose_rabbit_target(mut game: Game, me: Me) {
+    if !game.entities.mobs[me.slot].rabbit.is_killer() { return }
+    if !(game.entities.mobs[me.slot].mind.quarrel is .None) && !game.stays_angry(me) { game.end_quarrel(me) }
+    if game.takes_offense(me) {
+        if game.entities.mobs[me.slot].target is .Some(id) { game.call_for_help(me, id) }
+        return
+    }
+    if !(game.entities.mobs[me.slot].mind.quarrel is .None) || game.entities.random.below(5) != 0 { return }
+    let prey = game.find_prey(me)
+    if prey is .None { prey = game.nearest_of_kind(me, gamedata.entity.WOLF) }
+    if prey is .Some(id) { game.pick_quarrel(me, id, .Hunt) }
+}
+
+/// Moves on by hops: it goes nowhere while it sits on the ground.
+pub fn Game.steer_rabbit(mut game: Game, me: Me, depth: physics.Depth) {
+    let body = game.entities.list[me.at].body
+    let Legs { heading, pace, wanted, wants_jump, .. } = game.entities.mobs[me.slot].legs
+    let is_going = heading is .To
+    let hop = game.entities.mobs[me.slot].rabbit.hop
+    if is_going && pace > 0.0 { hop.wished = if depth.water > 0.0 { PADDLES } else { pace } }
+    let starts = false
+    if hop.rest > 0 { hop.rest -= 1 }
+    if body.on_ground {
+        if !hop.was_on_ground {
+            hop.hops = false
+            hop.rest = if hop.pace < FLEEING { SITS_FOR } else { SITS_FLEEING }
+        }
+        if hop.rest == 0 && game.lunge_at(me) is .Some(victim) {
+            game.hop_towards(me, victim)
+            starts = true
+        } else if hop.rest == 0 && is_going {
+            game.hop_towards(me, wanted)
+            starts = true
+        }
+    }
+    hop.was_on_ground = body.on_ground
+    if starts { game.start_hop(me, mut hop) }
+    if body.on_ground && !hop.hops {
+        hop.pace = 0.0
+    } else if heading is .To | .Jumping {
+        hop.pace = hop.wished
+    }
+
+    // Its legs are as fast as this hop, while the path keeps its own pace for the next.
+    game.entities.mobs[me.slot].legs.change_pace(hop.pace)
+    game.entities.mobs[me.slot].legs.wants_jump = false
+    game.head_for(me, depth)
+    game.entities.mobs[me.slot].legs.change_pace(pace)
+    // It wants up a step, or out of the water.
+    if wants_jump || game.entities.mobs[me.slot].legs.wants_jump { game.start_hop(me, mut hop) }
+    game.entities.mobs[me.slot].legs.wants_jump = hop.hops
+    if hop.hops {
+        hop.ticks += 1
+        if hop.ticks > HOP_LASTS { hop.hops = false }
+    }
+    game.entities.mobs[me.slot].rabbit.hop = hop
+}
+
+priv fn Game.start_hop(mut game: Game, me: Me, mut hop: Bound) {
+    hop.hops = true
+    hop.ticks = 0
+    let varied = (game.entities.random.unit_f32() - game.entities.random.unit_f32()) * 0.2 + 1.0
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.ENTITY_RABBIT_JUMP
+        source: .Neutral
+        at: game.entities.list[me.at].body.position
+        volume: game.loudness(me)
+        pitch: varied * 0.8
+    })
+}
+
+/// Where the killer bunny jumps, once its victim is near.
+priv fn Game.lunge_at(game: Game, me: Me) -> Option<world.Vec3> {
+    if !game.entities.mobs[me.slot].rabbit.is_killer() { return .None }
+    let being = game.being(game.entities.mobs[me.slot].target?)?
+    let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    if gap < LUNGES_WITHIN { .Some(being.position) } else { .None }
+}
+
+priv fn Game.hop_towards(mut game: Game, me: Me, place: world.Vec3) {
+    let way = physics.subtract(place, game.entities.list[me.at].body.position)
+    game.entities.list[me.at].rotation.yaw = yaw_of(way)
+}
+
+/// How fast it goes up when it hops now.
+pub fn Game.spring_of_rabbit(game: Game, me: Me) -> f64 {
+    let body = game.entities.list[me.at].body
+    let Rabbit { hop, .. } = game.entities.mobs[me.slot].rabbit
+    let Legs { wanted, .. } = game.entities.mobs[me.slot].legs
+    let is_going = !game.entities.mobs[me.slot].legs.has_arrived()
+    if body.hit_side || is_going && wanted.y > body.position.y + 0.5 { return CLIMBS_UP }
+    if hop.pace <= STROLLING { STROLLS_UP } else { HOPS_UP }
+}
+
+/// The kick that comes with a hop. Clients draw the hop.
+pub fn Game.kick_off(mut game: Game, me: Me, mut velocity: world.Vec3) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .Hops)
+    game.send_to_watchers(id, packets)
+    let is_slow = velocity.x * velocity.x + velocity.z * velocity.z < 0.01
+    if game.entities.mobs[me.slot].rabbit.hop.pace <= 0.0 || !is_slow { return }
+    let up = if game.is_grown(me) { KICKS_UP } else { KITS_KICK_UP }
+    let kick = physics.scale(physics.normalize(world.Vec3 { x: 0.0, y: up, z: 1.0 }), KICK)
+    let yaw = radians(game.entities.list[me.at].rotation.yaw)
+    velocity = physics.add(velocity, world.Vec3 { x: -yaw.sin() * kick.z, y: kick.y, z: yaw.cos() * kick.z })
+}
+
+/// Whether it is hungry and there are ripe carrots around, which it notes.
+pub fn Game.finds_field(mut game: Game, me: Me) -> bool {
+    let Rabbit { field_wait, fullness, .. } = game.entities.mobs[me.slot].rabbit
+    if field_wait > 0 {
+        game.entities.mobs[me.slot].rabbit.field_wait = field_wait - 1
+        return false
+    }
+    if !game.rules.on(.MobGriefing) { return false }
+    game.entities.mobs[me.slot].rabbit.field_wait = 100 + game.entities.random.below(100).to_u32()
+    if fullness > 0 { return false }
+    let feet = game.entities.list[me.at].body.position.block()
+    let field = search_rings(feet, [-1, 0, -2], SEES_FIELDS, { pos => game.has_ripe_carrots(pos) })
+    game.entities.mobs[me.slot].rabbit.field = field
+    field is .Some(_)
+}
+
+priv fn Game.has_ripe_carrots(game: Game, soil: world.BlockPos) -> bool {
+    let under = gamedata.block_of(game.chunks.block(soil) ?? world.AIR)
+    if !gamedata.block_tag.SUPPORTS_CROPS.contains(under.id) { return false }
+    let crop = game.chunks.block(soil.neighbor(.Up)) ?? world.AIR
+    gamedata.block_of(crop) == gamedata.block.CARROTS && gamedata.property(crop, "age") == .Some("7")
+}
+
+/// Sets out for the carrots, or eats if it sits in them. In vanilla the goal ends right away and the rabbit still
+/// goes there, so that it eats when it thinks of carrots the next time.
+pub fn Game.raid_field(mut game: Game, me: Me) {
+    let .Some(soil) = game.entities.mobs[me.slot].rabbit.field else { return }
+    let crop = soil.neighbor(.Up)
+    game.entities.mobs[me.slot].legs.look_at(middle_of(crop))
+    if physics.distance_squared(center_of(crop), game.entities.list[me.at].body.position) >= 1.0 { return }
+    game.entities.mobs[me.slot].rabbit.field = .None
+    game.entities.mobs[me.slot].rabbit.field_wait = LOOKS_AGAIN
+    if !game.has_ripe_carrots(soil) { return }
+    let .Some(ripe) = game.chunks.block(crop) else { return }
+    let .Some(bitten) = gamedata.with_property(ripe, "age", "6") else { return }
+    let _ = game.place_state(crop, bitten, false)
+    game.emit(gamedata.game_event.BLOCK_CHANGE, vibrations.middle(crop), .Some(game.entities.list[me.at].id))
+    let packets = game.packets()
+    packets.block_break_effect(crop, ripe)
+    game.send_to_viewers(crop.chunk(), packets)
+    game.entities.mobs[me.slot].rabbit.fullness = CARROTS_LAST
+}
