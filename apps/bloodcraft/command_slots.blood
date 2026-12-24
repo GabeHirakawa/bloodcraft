@@ -9,13 +9,13 @@ pub enum ItemPlace {
     Cursor { who: u64 }
     Block { pos: world.BlockPos, slot: u64 }
     Dropped { id: u32 }
-    /// The saddle or the armor of an animal.
+    /// What a mob or an armor stand holds or wears, saddles and the armor of animals too.
     Worn { id: u32, slot: gamedata.EquipmentSlot }
     /// The chest that an animal carries, and a slot in it.
     Chest { id: u32 }
     Bag { id: u32, slot: u64 }
-    /// Something could be there, but this server does not know it yet, as with what mobs wear.
-    Missing
+    /// Vanilla has it, but nothing ever fits: the saddle of a player.
+    Unused
 }
 
 /// A player's slot for one of the numbers in `command.Slots`.
@@ -32,7 +32,7 @@ priv fn Game.place_on(game: Game, who: u64, number: u32) -> Option<ItemPlace> {
     if number >= command.ARMOR_SLOT && number < command.BODY_SLOT - 1 {
         return .Some(.Carried { who, slot: menus.ARMOR_END - 1 - (number - command.ARMOR_SLOT).to_u64() })
     }
-    if number == command.BODY_SLOT || number == command.SADDLE_SLOT { return .Some(.Missing) }
+    if number == command.BODY_SLOT || number == command.SADDLE_SLOT { return .Some(.Unused) }
     if number >= command.ENDER_SLOT && n < command.ENDER_SLOT.to_u64() + CHEST_SLOTS {
         return .Some(.Ender { who, slot: (number - command.ENDER_SLOT).to_u64() })
     }
@@ -43,10 +43,21 @@ priv fn Game.place_on(game: Game, who: u64, number: u32) -> Option<ItemPlace> {
     .None
 }
 
-/// An animal's slot for one of the numbers in `command.Slots`, if it has that one.
-priv fn Game.place_on_animal(game: Game, id: u32, number: u32) -> Option<ItemPlace> {
-    if number == command.BODY_SLOT { return .Some(.Worn { id, slot: .Body }) }
-    if number == command.SADDLE_SLOT { return .Some(.Worn { id, slot: .Saddle }) }
+/// The part of a body that one of the numbers in `command.Slots` means.
+priv fn body_part(number: u32) -> Option<gamedata.EquipmentSlot> {
+    if number == command.HAND_SLOT { return .Some(.Mainhand) }
+    if number == command.HAND_SLOT + 1 { return .Some(.Offhand) }
+    if number == command.BODY_SLOT { return .Some(.Body) }
+    if number == command.SADDLE_SLOT { return .Some(.Saddle) }
+    if number < command.ARMOR_SLOT || number > command.ARMOR_SLOT + 3 { return .None }
+    // From the feet up.
+    let parts: [gamedata.EquipmentSlot; 4] = [.Feet, .Legs, .Chest, .Head]
+    .Some(parts[(number - command.ARMOR_SLOT).to_u64()])
+}
+
+/// A mob's slot for one of the numbers in `command.Slots`, if it has that one.
+priv fn Game.place_on_mob(game: Game, id: u32, number: u32) -> Option<ItemPlace> {
+    if body_part(number) is .Some(slot) { return .Some(.Worn { id, slot }) }
     let there = game.entities_around(id)?
     let entity = there.list[there.place_of(id)?]
     let .Mob { slot: mob } = entity.what else { return .None }
@@ -62,17 +73,14 @@ pub fn Game.places_of(game: Game, target: Target, slots: command.Slots) -> Vec<I
     for number in slots.numbers {
         let found: Option<ItemPlace> = match target {
             .Player(who) => game.place_on(who, number),
-            .Thing(id) => if game.thing(id) is .Some(entity) && entity.what is .Mob { .. } {
-                if game.place_on_animal(id, number) is .Some(place) {
-                    places.push(place)
-                    continue
-                }
-                let is_worn = number >= command.HAND_SLOT && number <= command.SADDLE_SLOT
-                if is_worn { .Some(.Missing) } else { .None }
-            } else if number == 0 && game.thing(id) is .Some(entity) && entity.what is .Item(_) {
-                .Some(.Dropped(id))
-            } else {
-                .None
+            .Thing(id) => match game.thing(id) {
+                .Some(entity) => match entity.what {
+                    .Mob { .. } => game.place_on_mob(id, number),
+                    .Stand(_) => if body_part(number) is .Some(slot) { .Some(.Worn { id, slot }) } else { .None },
+                    .Item(_) if number == 0 => .Some(.Dropped(id)),
+                    _ => .None,
+                },
+                .None => .None,
             },
         }
         if found is .Some(place) { places.push(place) }
@@ -106,7 +114,7 @@ priv fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStac
     stack
 }
 
-/// What is in a slot. Finds those of animals only in the game's dimension.
+/// What is in a slot. Finds those of mobs and stands only in the game's dimension.
 pub fn Game.stack_here(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
     match place {
         .Carried { who, slot } => game.players[who].inventory[slot].clone(),
@@ -120,14 +128,17 @@ pub fn Game.stack_here(game: Game, place: ItemPlace) -> Option<items.ItemStack> 
             let entity = game.thing(id)?
             if entity.what is .Item(item) { .Some(item.stack.clone()) } else { .None }
         }
-        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => game.stack_on_animal(id, place),
-        .Missing => .None,
+        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => game.stack_on_body(id, place),
+        .Unused => .None,
     }
 }
 
-priv fn Game.stack_on_animal(game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
+priv fn Game.stack_on_body(game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
     let there = game.entities_around(id)?
     let entity = there.list[there.place_of(id)?]
+    if entity.what is .Stand(stand) {
+        return if place is .Worn { slot, .. } { stand.wears(slot) } else { .None }
+    }
     let .Mob { slot: mob } = entity.what else { return .None }
     let animal: view Mob = there.mobs[mob]
     match place {
@@ -138,20 +149,55 @@ priv fn Game.stack_on_animal(game: Game, id: u32, place: ItemPlace) -> Option<it
     }
 }
 
-/// `put_at` for the slots of an animal, in whichever dimension it is.
-priv fn Game.put_in_animal(mut game: Game, id: u32, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
+/// Whether hands and heads take anything, and the other parts of a body only what is made for them.
+priv fn goes_on(slot: gamedata.EquipmentSlot, stack: Option<items.ItemStack>) -> bool {
+    if slot is .Mainhand | .Offhand | .Head { return true }
+    stack is .None || stack is .Some(new) && new.item.equipment_slot() == .Some(slot)
+}
+
+/// Whether a mob can wear something there now. Most animals take their saddle or armor only when they are
+/// grown, and some only when they are tame. As in vanilla, a few kinds of horses do not care in commands.
+priv fn Game.uses_slot(game: Game, me: Me, slot: gamedata.EquipmentSlot) -> bool {
+    let kind = game.entities.list[me.at].kind
+    let is_patient = kind == gamedata.entity.HORSE || kind == gamedata.entity.ZOMBIE_HORSE
+        || kind == gamedata.entity.SKELETON_HORSE || is_llama(kind)
+    if is_patient { return true }
+    let is_limited = match slot {
+        .Saddle => is_steed(kind) || lure_of(kind) is .Some(_),
+        .Body => is_happy(kind),
+        _ => false,
+    }
+    !is_limited || game.entities.mobs[me.slot].takes_saddle(kind)
+}
+
+/// `write_at` for what an armor stand has.
+priv fn Game.put_on_stand_at(
+    mut game: Game, at: u64, slot: gamedata.EquipmentSlot, stack: Option<items.ItemStack>, is_undo: bool,
+) -> bool {
+    if !is_undo && !goes_on(slot, stack) { return false }
+    let .Stand(stand) = game.entities.list[at].what else { return false }
+    let is_open = slot is .Mainhand | .Offhand | .Head || slot is .Feet | .Legs | .Chest && !stand.is_closed(slot)
+    if stack is .Some(_) && !is_open && !is_undo { return false }
+    if !(slot is .Body | .Saddle) { game.put_on_stand(at, slot, stack.clone()) }
+    true
+}
+
+/// `write_at` for the slots of a mob or a stand, in whichever dimension it is.
+priv fn Game.put_on_body(
+    mut game: Game, id: u32, place: ItemPlace, stack: Option<items.ItemStack>, is_undo: bool,
+) -> bool {
     let back = game.here
     game.visit(.Thing(id))
     defer game.enter(back)
+    if place is .Worn { slot, .. } && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Stand(_) {
+        return game.put_on_stand_at(at, slot, stack, is_undo)
+    }
     let .Some(me) = game.mob_of(id) else { return false }
     match place {
         .Worn { slot, .. } => {
-            if stack is .Some(new) && new.item.equipment_slot() != .Some(slot) { return false }
-            // Of these kinds, vanilla has commands saddle foals and wild ones too.
-            let kind = game.entities.list[me.at].kind
-            let is_patient = kind == gamedata.entity.HORSE || kind == gamedata.entity.ZOMBIE_HORSE
-                || kind == gamedata.entity.SKELETON_HORSE || is_llama(kind)
-            if stack is .Some(_) && slot is .Saddle && !is_patient && !game.entities.mobs[me.slot].takes_saddle(kind) { return false }
+            if !is_undo && !goes_on(slot, stack) { return false }
+            let needs_use = !is_undo && stack is .Some(_) && !(slot is .Mainhand | .Offhand | .Head)
+            if needs_use && !game.uses_slot(me, slot) { return false }
             game.wear_on_animal(me, slot, stack.clone())
         }
         .Chest(_) => {
@@ -175,8 +221,9 @@ pub fn Game.put_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemSta
     is_done
 }
 
-/// The same, but no advancement notices yet.
-priv fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
+/// The same, but no advancement notices yet. Every slot takes back what it had, so `is_undo` skips the
+/// rules of mobs and stands: a locked stand gives its armor away, but takes none.
+priv fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>, is_undo: bool = false) -> bool {
     match place {
         .Carried { who, slot } => {
             if !fits(slot, stack) { return false }
@@ -204,8 +251,8 @@ priv fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.Item
             game.entities.list[at].what = .Item(DroppedItem { stack: new.clone(), ..item })
             game.entities.list[at].changed = true
         }
-        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => return game.put_in_animal(id, place, stack),
-        .Missing => return false,
+        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => return game.put_on_body(id, place, stack, is_undo),
+        .Unused => return stack is .None,
     }
     true
 }
@@ -294,7 +341,7 @@ pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) f
     }
     if run.charts.missing is .Some(_) {
         // It starts over once the map is there, so nothing may have changed.
-        while modified.before.try_pop() is .Some((place, before)) { let _ = game.write_at(place, before) }
+        while modified.before.try_pop() is .Some((place, before)) { let _ = game.write_at(place, before, true) }
         game.await_maps(run.charts)?
     }
     for (place, _) in modified.before { if place is .Carried { who, .. } { game.notice_items(who) } }
