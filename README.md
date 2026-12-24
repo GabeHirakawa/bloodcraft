@@ -46,6 +46,10 @@ Type commands in the server's terminal, without the slash. `op NAME` makes a pla
 can then use commands in the game. `stop` saves the world and ends the server. To copy a world in use,
 type `save-off` and `save-all` first and `save-on` afterwards.
 
+As in the original, `enable-rcon` with an `rcon.password` lets programs run commands from outside, and
+`enable-query` lets server lists ask who is playing. Both are off by default. RCON is not encrypted, so
+don't open its port to the internet.
+
 Without `--seed`, the server picks one and prints it. A world keeps the seed it began with, and a flat
 world stays flat.
 
