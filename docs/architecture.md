@@ -341,6 +341,17 @@ components a kind of block keeps, and under which names Mojang's format saves th
 - `signs.blood` has what players do to signs. Only one player writes on a sign at a time, and
   `Player.writing` says who; text from anybody else is ignored.
 
+## Beacons and conduits
+
+`beacon.blood` of `pkg/blocks` knows how a beam climbs, how many layers a pyramid has and which blocks
+make a conduit's frame. The game does the rest:
+
+- `beacons.blood` scans the beams a few blocks each tick and gives the powers. The chosen powers live in
+  the block's saved data; everything else is found again after a restart. A payment is a slot of the
+  menu, and it falls to the ground when the window closes.
+- `conduits.blood` gives Conduit Power and hunts monsters. Clients draw the target, so they hear of
+  every change to it.
+
 ## Mining
 
 `apps/bloodcraft/mining.blood` decides when a survival player has broken a block. The client only says
