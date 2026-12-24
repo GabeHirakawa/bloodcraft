@@ -83,6 +83,83 @@ priv fn load_template(data: WorldgenData, name: str, use: Joints = .Keep) -> Tem
     read_template(decoded.value, use) catch { e => fail in_file(e, file) }
 }
 
+/// Unpacks a structure file, whoever made it. `.None` if it is damaged or far too large.
+pub fn unpack_template(packed: [u8]) -> Option<nbt.Compound> {
+    let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(packed, MOST_TEMPLATE)
+    let .Ok(decoded) = (try nbt.decode_named(unpacked?)) else { return .None }
+    .Some(decoded.value)
+}
+
+/// The building in an unpacked structure file, with its jigsaw blocks as they are.
+pub fn read_building(root: nbt.Compound) -> Template fails { DataError } { read_template(root, .Keep)? }
+
+/// A block of a building that is about to be saved, seen from the building's lowest corner.
+pub struct CopiedBlock {
+    at: world.BlockPos
+    state: u16
+    /// What it keeps, without its place.
+    data: Option<nbt.Compound> = .None
+}
+
+/// The other way around: what a structure file holds for these blocks, but for the version of the game.
+/// `entities` are already as in the file.
+pub fn write_template(size: world.BlockPos, blocks: Vec<CopiedBlock>, move entities: Vec<nbt.Tag>) -> nbt.Compound {
+    let groups: [Vec<u64>; 3] = [[], [], []]
+    for i in 0..blocks.len() {
+        let group: u64 = if blocks[i].data is .Some(_) { 2 } else if is_laid_first(blocks[i].state) { 0 } else { 1 }
+        groups[group].push(i)
+    }
+    let numbers: Map<u16, i32> = []
+    let palette: Vec<nbt.Tag> = []
+    let list: Vec<nbt.Tag> = []
+    for g in 0..groups.len {
+        groups[g].sort_by_key { i => (blocks[i].at.y, blocks[i].at.x, blocks[i].at.z) }
+        for i in groups[g] {
+            let state = blocks[i].state
+            let number = numbers.get_cloned(state) ?? palette.len().to_i32()
+            if number.to_u64() == palette.len() {
+                numbers.insert(state, number)
+                palette.push(palette_entry(world.BlockState { id: state }))
+            }
+            let entry = nbt.Compound.new()
+            entry.push("pos", place_tag(blocks[i].at))
+            entry.push("state", .Int(number))
+            if blocks[i].data is .Some(data) { entry.push("nbt", .Compound(data.clone())) }
+            list.push(.Compound(entry))
+        }
+    }
+    let root = nbt.Compound.new()
+    root.push("blocks", .List(list))
+    root.push("palette", .List(palette))
+    root.push("entities", .List(entities))
+    root.push("size", place_tag(size))
+    root
+}
+
+/// An entity as structure files have it. `at` and `block` are seen from the building's lowest corner.
+pub fn template_entity(at: world.Vec3, block: world.BlockPos, move data: nbt.Compound) -> nbt.Tag {
+    let entry = nbt.Compound.new()
+    entry.push("pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)]))
+    entry.push("blockPos", place_tag(block))
+    entry.push("nbt", .Compound(data))
+    .Compound(entry)
+}
+
+priv fn place_tag(at: world.BlockPos) -> nbt.Tag { .List([.Int(at.x), .Int(at.y), .Int(at.z)]) }
+
+priv fn palette_entry(state: world.BlockState) -> nbt.Tag {
+    let block = gamedata.block_of(state)
+    let entry = nbt.Compound.new()
+    entry.push("id", .String(block.name().clone()))
+    let properties = nbt.Compound.new()
+    for i in 0..block.property_count() {
+        let name = block.property_at(i).name()
+        if gamedata.property(state, name) is .Some(value) { properties.push(name.clone(), .String(value.clone())) }
+    }
+    if !properties.is_empty() { entry.push("properties", .Compound(properties)) }
+    .Compound(entry)
+}
+
 priv fn read_template(root: nbt.Compound, use: Joints) -> Template fails { DataError } {
     let (width, height, depth) = read_place(root, "size")?
     let palettes: Vec<Vec<u16>> = []
@@ -402,7 +479,7 @@ priv fn settle_blocks(placed: Vec<world.BlockPos>, mut land: Region) {
 }
 
 /// Whether placing the block draws a number for what it holds.
-priv fn draws_loot(state: u16) -> bool {
+pub fn draws_loot(state: u16) -> bool {
     let block = gamedata.block_of(world.BlockState { id: state })
     LOOT_HOLDERS.any { holder => holder == block } || gamedata.block_tag.SHULKER_BOXES.contains(block.id)
         || gamedata.block_tag.COPPER_CHESTS.contains(block.id)
@@ -413,22 +490,27 @@ const LOOT_HOLDERS: [gamedata.Block; 8] = [
     gamedata.block.DROPPER, gamedata.block.HOPPER, gamedata.block.CRAFTER, gamedata.block.DECORATED_POT
 ]
 
-priv fn is_source(state: u16) -> bool { gamedata.facts(world.BlockState { id: state }).fluid_level == SOURCE_LEVEL }
+pub fn is_source(state: u16) -> bool { gamedata.facts(world.BlockState { id: state }).fluid_level == SOURCE_LEVEL }
 
 /// Whether water can get into a block, as far as the block is concerned.
-priv fn takes_water(state: u16) -> bool {
+pub fn takes_water(state: u16) -> bool {
     blocks.has_prop(world.BlockState { id: state }, .Waterlogged)
 }
 
-/// Lets the fluid of `from` into a block that can hold it: only water from a source gets in.
-priv fn let_water_in(mut land: Region, at: world.BlockPos, from: u16) {
-    if !is_source(from) || !gamedata.fluid_tag.WATER.contains(gamedata.facts(world.BlockState { id: from }).fluid.to_u16()) { return }
-    let state = world.BlockState { id: land.block(at) }
-    if !blocks.has_prop(state, .Waterlogged) || gamedata.property(state, "type") is .Some("double") { return }
-    state = blocks.with_on(state, .Waterlogged, true)
+/// A block that can hold water once the fluid of `from` got in. `.None` if it does not: only water from a
+/// source does.
+pub fn with_water(state: u16, from: u16) -> Option<u16> {
+    if !is_source(from) || !gamedata.fluid_tag.WATER.contains(gamedata.facts(world.BlockState { id: from }).fluid.to_u16()) { return .None }
+    let dry = world.BlockState { id: state }
+    if !blocks.has_prop(dry, .Waterlogged) || gamedata.property(dry, "type") is .Some("double") { return .None }
+    let wet = blocks.with_on(dry, .Waterlogged, true)
     // Water puts out candles and campfires.
-    if blocks.has_prop(state, .Lit) { state = blocks.with_on(state, .Lit, false) }
-    land.set(at, state.id)
+    .Some((if blocks.has_prop(wet, .Lit) { blocks.with_on(wet, .Lit, false) } else { wet }).id)
+}
+
+priv fn let_water_in(mut land: Region, at: world.BlockPos, from: u16) {
+    let .Some(wet) = with_water(land.block(at), from) else { return }
+    land.set(at, wet)
     land.stir_fluid(at)
 }
 

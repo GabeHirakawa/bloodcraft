@@ -1,0 +1,229 @@
+/// Buildings from structure files in a running world: where they come from, saving part of the world as one,
+/// and putting one down. Chunks that are new get theirs from the terrain generator instead.
+namespace bloodcraft
+
+/// All structure files, by their full names. They are all in memory, since redstone may ask for one at any time.
+pub struct Buildings {
+    /// Those of vanilla, by their names without `minecraft:`.
+    pub built_in: Map<str, Vec<u8>>
+    /// Those that structure blocks of this world saved, which go before vanilla's.
+    priv on_disk: std.BTreeMap<str, Vec<u8>>
+    /// Those that were saved since the last reload, which go first. The disk need not have them.
+    priv held: std.BTreeMap<str, Held>
+}
+
+/// A building in the form of its file.
+pub struct Held {
+    pub root: nbt.Compound
+    /// Who saved it. Files do not say.
+    pub author: str
+}
+
+/// The author of a building from a file, as vanilla puts it.
+priv const UNKNOWN: str = "?"
+
+/// How a building goes down.
+@derive(Copy)
+pub struct Layout {
+    pub stance: terrain.Stance = terrain.Stance {}
+    /// How much of it stays, from 0 to 1.
+    pub integrity: f32 = 1.0
+    /// What chooses the blocks that go. 0 is another one each time.
+    pub seed: i64 = 0
+    /// Whether nothing reacts to the blocks, nor they to what is beside them.
+    pub strict: bool = false
+    pub entities: bool = true
+}
+
+pub fn Buildings.new() -> Buildings {
+    Buildings { built_in: [], on_disk: std.BTreeMap.new(), held: std.BTreeMap.new() }
+}
+
+pub fn Buildings.find(all: Buildings, name: str) -> Option<Held> {
+    if all.held.get_view(name) is .Some(held) { return .Some(held.to_owned()) }
+    let packed: Option<Vec<u8>> = if all.on_disk.get_view(name) is .Some(file) {
+        .Some(file.to_owned())
+    } else if name.starts_with("minecraft:") {
+        all.built_in.get_cloned(name[10..name.len()].clone())
+    } else {
+        .None
+    }
+    .Some(Held { root: terrain.unpack_template(packed?.view_of())?, author: UNKNOWN.clone() })
+}
+
+pub fn Buildings.hold(mut all: Buildings, name: str, move held: Held) { all.held.insert(name.clone(), held) }
+
+/// Goes back to what the file has.
+pub fn Buildings.release(mut all: Buildings, name: str) { let _ = all.held.remove(name) }
+
+/// Call it before the disk task reads the files again.
+pub fn Buildings.forget(mut all: Buildings) { all.held = std.BTreeMap.new() }
+
+pub fn Buildings.install(mut all: Buildings, files: Vec<(str, Vec<u8>)>) {
+    all.on_disk = std.BTreeMap.new()
+    for (name, packed) in files { all.on_disk.insert(name.clone(), packed.clone()) }
+}
+
+pub fn Buildings.note_saved(mut all: Buildings, name: str, packed: Vec<u8>) { all.on_disk.insert(name.clone(), packed.clone()) }
+
+/// The part of the world from `low` on as a building. Structure voids stay out of it, and so do players.
+pub fn Game.copy_building(game: Game, low: world.BlockPos, size: world.BlockPos, with_entities: bool) -> nbt.Compound {
+    let copied: Vec<terrain.CopiedBlock> = []
+    let entities: Vec<nbt.Tag> = []
+    if size.x < 1 || size.y < 1 || size.z < 1 {
+        return terrain.write_template(world.BlockPos { x: 0, y: 0, z: 0 }, copied, entities)
+    }
+    for y in 0..size.y {
+        for x in 0..size.x {
+            for z in 0..size.z {
+                let at = world.BlockPos { x, y, z }
+                let pos = moved_by(low, at)
+                let state = game.chunks.block(pos) ?? continue
+                let block = gamedata.block_of(state)
+                if block == gamedata.block.STRUCTURE_VOID { continue }
+                let data: Option<nbt.Compound> = if block.block_entity() is .Some(_) { game.contents_of(pos) } else { .None }
+                copied.push(terrain.CopiedBlock { at, state: state.id, data })
+            }
+        }
+    }
+    if with_entities {
+        let box = gamedata.Box { min: physics.corner(low), max: physics.corner(moved_by(low, size)) }
+        for at in game.entities.touching(box) {
+            // Nothing saves lightning.
+            if game.entities.list[at].what is .Bolt(_) { continue }
+            let data = game.entities.saved(at)
+            let from_ = game.entities.list[at].body.position
+            let seen = world.Vec3 { x: from_.x - low.x.to_f64(), y: from_.y - low.y.to_f64(), z: from_.z - low.z.to_f64() }
+            let block = if game.entities.list[at].kind == gamedata.entity.PAINTING && block_in(data, "block_pos") is .Some(hook) {
+                world.BlockPos { x: hook.x - low.x, y: hook.y - low.y, z: hook.z - low.z }
+            } else {
+                seen.block()
+            }
+            entities.push(terrain.template_entity(seen, block, data))
+        }
+    }
+    terrain.write_template(size, copied, entities)
+}
+
+/// What a block keeps, without its place.
+priv fn Game.contents_of(game: Game, pos: world.BlockPos) -> Option<nbt.Compound> {
+    let data = game.data_of_block(pos)?
+    for name in ["x", "y", "z"] { let _ = data.remove(name) }
+    .Some(data)
+}
+
+/// Puts down a building with its corner at `at`, before turning. False if there is nothing to it. All of the
+/// chunks that it reaches have to be there.
+pub fn Game.place_building(mut game: Game, building: terrain.Template, how: Layout, at: world.BlockPos) -> bool {
+    if building.palettes.is_empty() || building.width < 1 || building.height < 1 || building.depth < 1 { return false }
+    let wears = how.integrity < 1.0
+    let dice = if wears { game.building_dice(how.seed) } else { terrain.place_random(at) }
+    let blocks_ = building.palettes[dice.next_below(building.palettes.len().to_i32()).to_u64()]
+    if blocks_.is_empty() && (!how.entities || building.entities.is_empty()) { return false }
+    let kept = [block for block in blocks_ if !wears || dice.next_f32() <= how.integrity]
+    let filled = game.lay_building(building, kept, how, at)
+    for pos in filled {
+        game.start_command(pos, false)
+        game.show_structure_mode(pos)
+    }
+    if how.entities { for each in building.entities { game.move_in(each, how.stance, at) } }
+    true
+}
+
+priv fn Game.building_dice(mut game: Game, seed: i64) -> terrain.Random {
+    terrain.Random.legacy(if seed == 0 { game.random.next().cast_signed() } else { seed })
+}
+
+/// Answers the places of the blocks that got data.
+priv fn Game.lay_building(
+    mut game: Game, building: terrain.Template, kept: Vec<terrain.TemplateBlock>, how: Layout, at: world.BlockPos,
+) -> Vec<world.BlockPos> {
+    let barrier = gamedata.block.BARRIER.default_state()
+    let change = if how.strict { blocks.SILENT } else { blocks.QUIET }
+    let loot = game.building_dice(how.seed)
+    let rules = game.chunks.lend_rules()
+    let placed: Vec<world.BlockPos> = []
+    let filled: Vec<world.BlockPos> = []
+    let dry: Vec<world.BlockPos> = []
+    let sources: Set<world.BlockPos> = []
+    for block in kept {
+        let pos = moved_by(at, how.stance.move_place(block.at))
+        let old = game.chunks.block(pos) ?? continue
+        let state = world.BlockState { id: how.stance.move_state(block.state) }
+        // What was there falls out only of blocks that others without data replace.
+        if block.holds is .Saved(_) || how.strict && old != state { let _ = game.chunks.systems.containers.take(pos) }
+        if block.holds is .Saved(_) { let _ = rules.set_block(mut game, pos, barrier, blocks.SILENT) }
+        if !rules.set_block(mut game, pos, state, change) { continue }
+        placed.push(pos)
+        if block.holds is .Saved { index } {
+            let data = building.contents[index.to_u64()].clone()
+            if terrain.draws_loot(state.id) {
+                let seed = loot.next_i64()
+                if data.contains("LootTable") { data.insert("LootTableSeed", .Long(seed)) }
+            }
+            let kind = gamedata.block_of(state)
+            if kind.block_entity() is .Some(entity) {
+                data.insert("id", .String(gamedata.registry.BLOCK_ENTITY_TYPE.entry_name(entity)))
+                game.chunks.systems.containers.put_saved(pos, kind, data)
+                filled.push(pos)
+            }
+        }
+        if terrain.is_source(state.id) {
+            let _ = sources.insert(pos)
+        } else if terrain.takes_water(state.id) {
+            if terrain.with_water(state.id, old.id) is .Some(wet) { game.let_water_in(mut rules, pos, wet) }
+            if !terrain.is_source(old.id) { dry.push(pos) }
+        }
+    }
+    game.soak(mut rules, move dry, sources)
+    if !how.strict {
+        for pos in placed {
+            let state = game.chunks.block(pos) ?? continue
+            let settled = rules.settle(game, pos, state)
+            if settled != state { let _ = rules.set_block(mut game, pos, settled, blocks.SILENT) }
+            rules.update_neighbors(mut game, pos, gamedata.block_of(settled))
+        }
+    }
+    for pos in filled { rules.update_comparators(mut game, pos) }
+    game.finish_rules(rules)
+    filled
+}
+
+priv fn Game.let_water_in(mut game: Game, mut rules: blocks.Rules, pos: world.BlockPos, wet: u16) {
+    let state = world.BlockState { id: wet }
+    let _ = rules.set_block(mut game, pos, state, blocks.CHANGE)
+    rules.schedule_fluid(pos, state)
+}
+
+/// Spreads water from the land through blocks of the building that can hold it, but not from water that
+/// came with the building.
+priv fn Game.soak(mut game: Game, mut rules: blocks.Rules, move dry: Vec<world.BlockPos>, sources: Set<world.BlockPos>) {
+    let sides: [world.Face; 5] = [.Up, .North, .East, .South, .West]
+    loop {
+        let left: Vec<world.BlockPos> = []
+        for pos in dry {
+            let own = (game.chunks.block(pos) ?? world.AIR).id
+            let from = own
+            for side in sides {
+                if terrain.is_source(from) { break }
+                let beside = pos.neighbor(side)
+                let near = (game.chunks.block(beside) ?? world.AIR).id
+                if terrain.is_source(near) && !sources.contains(beside) { from = near }
+            }
+            if !terrain.is_source(from) {
+                left.push(pos)
+            } else if terrain.with_water(own, from) is .Some(wet) {
+                game.let_water_in(mut rules, pos, wet)
+            }
+        }
+        if left.len() == dry.len() { return }
+        dry = left
+    }
+}
+
+/// Puts one entity of a building into the world. Those that ride it are in the building themselves.
+priv fn Game.move_in(mut game: Game, entity: terrain.TemplateEntity, stance: terrain.Stance, at: world.BlockPos) {
+    let (_, data) = entity.moved_in(stance, at)
+    let _ = data.remove("Passengers")
+    let _ = game.wake_entity(data)
+}
