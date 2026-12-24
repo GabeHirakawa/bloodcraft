@@ -1,0 +1,159 @@
+/// Creakings: they freeze while somebody looks at them, and nothing hurts those that a heart sent.
+namespace bloodcraft
+
+/// What a creaking remembers besides what every mob does.
+@derive(Copy, Eq)
+pub struct Creak {
+    /// The heart that it belongs to. Those from eggs and commands have none.
+    pub home: Option<world.BlockPos>
+    /// Whether nobody looks at it.
+    pub can_move: bool
+    /// Whether it noticed a player, and follows them.
+    pub is_active: bool
+    /// It twitches and falls apart, because its heart broke.
+    pub is_breaking: bool
+    /// Ticks for which it still sways after a blow.
+    pub sways: u32
+}
+
+pub fn Creak.new() -> Creak {
+    Creak { home: .None, can_move: true, is_active: false, is_breaking: false, sways: 0 }
+}
+
+/// How exactly someone has to look at it. Unlike with endermen, the distance does not matter.
+priv const LOOKS_AT: f64 = 0.5
+/// The square of how near a player has to be to wake it with a look.
+priv const WAKES_WITHIN: f64 = 144.0
+priv const SWAYS_FOR: u32 = 8
+/// How long it twitches before it falls apart.
+priv const BREAKS_AFTER: u32 = 45
+
+priv fn Game.creak_of(game: Game, me: Me) -> Creak { game.entities.mobs[me.slot].creak }
+
+/// Whether a heart protects it, from all but what kills everything.
+pub fn Game.has_heart(game: Game, me: Me) -> bool { game.creak_of(me).home is .Some(_) }
+
+/// A tick of watching out for looks. Answers whether it may move.
+pub fn Game.tick_creaking(mut game: Game, me: Me) -> bool {
+    let creak = game.creak_of(me)
+    game.entities.mobs[me.slot].creak.sways = std.u32.saturating_sub(creak.sways, 1)
+    let can_move = !game.is_watched(me)
+    if can_move != creak.can_move {
+        game.entities.mobs[me.slot].creak.can_move = can_move
+        game.mob_sound(me, .Some(if can_move {
+            gamedata.sound.ENTITY_CREAKING_UNFREEZE
+        } else {
+            gamedata.sound.ENTITY_CREAKING_FREEZE
+        }))
+    }
+    if !can_move {
+        game.entities.mobs[me.slot].legs.rest()
+        return false
+    }
+    if game.creak_of(me).is_active {
+        if !game.stays_angry(me) { game.end_quarrel(me) }
+        if game.entities.mobs[me.slot].target is .None && game.find_prey(me) is .Some(id) { game.pick_quarrel(me, id, .Hunt) }
+    }
+    true
+}
+
+/// Whether a look holds it in place now. The first look from nearby makes it follow that player, and it
+/// goes back to strolling once there is nobody left to follow.
+priv fn Game.is_watched(mut game: Game, me: Me) -> bool {
+    let is_active = game.creak_of(me).is_active
+    let sight = game.traits(me).sight
+    let has_prey = false
+    for who in 0..game.players.len() {
+        let id = game.players[who].entity
+        let .Some(gap) = game.gap(me, id) else { continue }
+        if gap > sight * sight || !game.is_fair_game(id) { continue }
+        has_prey = true
+        if is_active && game.players[who].is_disguised() || !game.is_in_view(me, id) { continue }
+        if is_active { return true }
+        if gap < WAKES_WITHIN {
+            game.entities.mobs[me.slot].creak.is_active = true
+            game.pick_quarrel(me, id, .Hunt)
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_CREAKING_ACTIVATE))
+            return true
+        }
+    }
+    if is_active && !has_prey {
+        game.entities.mobs[me.slot].creak.is_active = false
+        game.end_quarrel(me)
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_CREAKING_DEACTIVATE))
+    }
+    false
+}
+
+/// Whether a player looks towards its eyes, its middle or its feet, with nothing in between.
+priv fn Game.is_in_view(game: Game, me: Me, id: u32) -> bool {
+    let .Some(who) = game.find_player(id) else { return false }
+    let .Some(being) = game.being(id) else { return false }
+    let entity = game.entities.list[me.at]
+    let feet = entity.body.position
+    let eyes = entity.eye_height()
+    let look = look_along(game.players[who].rotation)
+    for height in [eyes, 0.5, eyes / 2.0] {
+        let part = world.Vec3 { y: feet.y + height, ..feet }
+        let way = physics.normalize(physics.subtract(part, being.eyes))
+        let aim = look.x * way.x + look.y * way.y + look.z * way.z
+        if aim > 1.0 - LOOKS_AT && physics.is_clear(game.chunks, being.eyes, part) { return true }
+    }
+    false
+}
+
+/// A blow that does nothing but make it sway, and its heart cry. Answers whether it noticed.
+pub fn Game.sway(mut game: Game, me: Me, damage: Damage) -> bool {
+    let .Some(home) = game.creak_of(me).home else { return false }
+    // Only who or what someone sent bothers it, not falls or fire.
+    if game.creak_of(me).sways > 0 || damage.cause is .None && damage.direct is .None { return false }
+    game.entities.mobs[me.slot].creak.sways = SWAYS_FOR
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .Sways)
+    game.send_to_watchers(id, packets)
+    if game.is_guard(me) {
+        if damage.cause is .Some(by) && game.find_player(by) is .Some(_) { game.hurt_heart(home) }
+        game.mob_sound(me, .Some(gamedata.sound.ENTITY_CREAKING_SWAY))
+    }
+    true
+}
+
+/// Has it twitch for a while and fall apart, because a player or an explosion broke its heart.
+pub fn Game.break_creaking(mut game: Game, me: Me, damage: Damage) {
+    if game.entities.mobs[me.slot].life.is_dead() { return }
+    game.entities.mobs[me.slot].creak.is_breaking = true
+    game.entities.mobs[me.slot].life.health = 0.0
+    game.kill_mob(me, damage)
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_CREAKING_TWITCH))
+    game.note_changes(me)
+}
+
+/// Whether it still twitches. After that it falls apart.
+pub fn Game.goes_on_breaking(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].life.dead_for <= BREAKS_AFTER { return true }
+    game.crumble(me)
+    false
+}
+
+/// Falls apart at once, without leaving anything.
+pub fn Game.crumble(mut game: Game, me: Me) {
+    let body = game.entities.list[me.at].body
+    let at = world.Vec3 { y: body.position.y + body.height / 2.0, ..body.position }
+    let spread = world.Vec3 { x: body.width * 0.3, y: body.height * 0.3, z: body.width * 0.3 }
+    for (state, count) in [(gamedata.state.PALE_OAK_WOOD, 100u32), (awake_heart(), 10)] {
+        let particle = protocol.Particle { kind: gamedata.particle.BLOCK_CRUMBLE, options: .Block { state } }
+        game.show_particles(protocol.ParticleCloud { particle, at, spread, speed: 0.0, count, force: false })
+    }
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_CREAKING_DEATH))
+    game.entities.list[me.at].gone = true
+}
+
+pub fn Creak.data(creak: Creak) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: 16, value: .Bool(creak.can_move) },
+        protocol.EntityData { index: 17, value: .Bool(creak.is_active) },
+        protocol.EntityData { index: 18, value: .Bool(creak.is_breaking) },
+        protocol.EntityData { index: 19, value: .OptionalBlockPos(creak.home) },
+    ]
+}
