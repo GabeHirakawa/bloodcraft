@@ -14,7 +14,8 @@ pub struct Stand {
     pub invisible: bool = false
     /// One bit for each slot that nobody may use, and further up for those that keep or refuse items.
     pub locked: u32 = 0
-    /// What a save or command changed about its attributes. Only the size does anything.
+    /// What a save or command changed about its attributes. The size, the most health,
+    /// gravity, safe falls and how far it shows on the locator bar do something.
     pub attributes: combat.Attributes
     /// The last tick in which it wobbled.
     pub hit_at: Option<u64> = Option.None
@@ -38,7 +39,7 @@ pub struct Angles { pub x: f32, pub y: f32, pub z: f32 }
 priv const WOBBLES: u64 = 5
 priv const STAND_HEALTH: f32 = 20.0
 priv const STAND_GRAVITY: f64 = 0.08
-/// Falls longer than this are heard. They do no harm.
+/// Falls longer than this are heard, unless an attribute says otherwise. They do no harm.
 priv const SAFE_FALL: f64 = 3.0
 /// `Stand.locked` has the slots that keep their items from this bit on, and those that take none.
 priv const KEEPS: u32 = 8
@@ -144,10 +145,43 @@ pub fn Entity.fit_stand(mut entity: Entity) {
 }
 
 /// How many times its usual size it is, which has nothing to do with whether it is a small one.
-pub fn Stand.scale(stand: Stand) -> f64 {
-    let value = combat.Attribute.of(stand.attributes.base(gamedata.attribute.SCALE) ?? 1.0)
-    stand.attributes.modify(gamedata.attribute.SCALE, mut value)
-    gamedata.fit_attribute(gamedata.attribute.SCALE, value.total())
+pub fn Stand.scale(stand: Stand) -> f64 { stand.attribute(gamedata.attribute.SCALE, 1.0) }
+
+/// One of its attributes with what its things and commands do. `usual` is what stands have.
+pub fn Stand.attribute(stand: Stand, attribute: u16, usual: f64) -> f64 {
+    if stand.attributes.is_empty() { return usual }
+    let value = combat.Attribute.of(stand.attributes.base(attribute) ?? usual)
+    for each in stand.modifiers_of(attribute) { value.modify(each.operation, each.amount) }
+    gamedata.fit_attribute(attribute, value.total())
+}
+
+/// All that changes one of its attributes, besides its base value.
+pub fn Stand.modifiers_of(stand: Stand, attribute: u16) -> Vec<protocol.AttributeModifier> {
+    let found: Vec<protocol.AttributeModifier> = []
+    for i in 0..WORN.len {
+        if stand.worn[i] is .Some(stack) { push_worn_modifiers(stack, WORN[i], attribute, mut found) }
+    }
+    push_modifiers(combat.Effects.new(), stand.attributes, attribute, mut found)
+    found
+}
+
+/// Gives a stand other attributes, and what follows from them. Unlike mobs, one that grows keeps its place.
+pub fn Game.retune_stand(mut game: Game, at: u64, move own: combat.Attributes) {
+    let .Some(stand) = game.entities.stand_at(at) else { return }
+    let before = stand.scale()
+    stand.attributes = own
+    let scale = stand.scale()
+    stand.limit_health()
+    game.entities.list[at].what = .Stand(stand)
+    game.entities.list[at].changed = true
+    if scale == before { return }
+    game.entities.list[at].fit_stand()
+    game.show_size(game.entities.list[at].id, scale)
+}
+
+priv fn Stand.limit_health(mut stand: Stand) {
+    stand.life.most_health = stand.attribute(gamedata.attribute.MAX_HEALTH, STAND_HEALTH.to_f64()).to_f32()
+    stand.life.health = std.f32.min(stand.life.health, stand.life.most_health)
 }
 
 /// Uses an armor stand on a block. `.None` if the item is something else, or whether one stands there
@@ -412,16 +446,20 @@ priv fn Game.move_stand(mut game: Game, at: u64, depth: physics.Depth) {
     let floor = game.chunks.block(world.Vec3 { y: feet.y - 0.500001, ..feet }.block()) ?? world.AIR
     let slide = 0.91 * (if body.on_ground { gamedata.block_of(floor).friction().to_f64() } else { 1.0 })
     // Vanilla lets things come to rest.
+    let gravity = match game.entities.list[at].what {
+        .Stand(stand) => stand.attribute(gamedata.attribute.GRAVITY, STAND_GRAVITY),
+        _ => STAND_GRAVITY,
+    }
     let v = body.velocity
     body.velocity = world.Vec3 { x: settled(v.x), y: settled(v.y), z: settled(v.z) }
     body.advance(game.chunks)
     v = body.velocity
     body.velocity = if depth.water > 0.0 {
-        world.Vec3 { x: v.x * 0.8, y: v.y * 0.8 - STAND_GRAVITY / 16.0, z: v.z * 0.8 }
+        world.Vec3 { x: v.x * 0.8, y: v.y * 0.8 - gravity / 16.0, z: v.z * 0.8 }
     } else if depth.lava > 0.0 {
-        world.Vec3 { x: v.x * 0.5, y: v.y * 0.5 - STAND_GRAVITY / 4.0, z: v.z * 0.5 }
+        world.Vec3 { x: v.x * 0.5, y: v.y * 0.5 - gravity / 4.0, z: v.z * 0.5 }
     } else {
-        world.Vec3 { x: v.x * slide, y: (v.y - STAND_GRAVITY) * 0.98, z: v.z * slide }
+        world.Vec3 { x: v.x * slide, y: (v.y - gravity) * 0.98, z: v.z * slide }
     }
     game.entities.list[at].body = body
 
@@ -429,7 +467,7 @@ priv fn Game.move_stand(mut game: Game, at: u64, depth: physics.Depth) {
     let fallen = if depth.water > 0.0 { 0.0 } else { stand.life.fallen + std.f64.max(feet.y - body.position.y, 0.0) }
     if fallen == stand.life.fallen && !body.on_ground { return }
     if fallen == 0.0 && stand.life.fallen == 0.0 { return }
-    if body.on_ground && fallen > SAFE_FALL { game.stand_sound(at, gamedata.sound.ENTITY_ARMOR_STAND_FALL) }
+    if body.on_ground && fallen > stand.attribute(gamedata.attribute.SAFE_FALL_DISTANCE, SAFE_FALL) { game.stand_sound(at, gamedata.sound.ENTITY_ARMOR_STAND_FALL) }
     let .Some(now) = game.entities.stand_at(at) else { return }
     now.life.fallen = if body.on_ground { 0.0 } else { fallen }
     game.entities.list[at].what = .Stand(now)
@@ -468,8 +506,9 @@ pub fn Stand.add_fields(stand: Stand, mut out: nbt.Compound) {
 
 pub fn Stand.from_nbt(saved: nbt.Compound) -> Stand {
     let stand = Stand.new()
-    restore_life(mut stand.life, saved)
     stand.attributes = attributes_from_nbt(saved, gamedata.entity.ARMOR_STAND)
+    stand.limit_health()
+    restore_life(mut stand.life, saved)
     if saved.get_compound_view("equipment") is .Some(worn) {
         for i in 0..WORN.len {
             if worn.get_compound_view(WORN_NAMES[i]) is .Some(tag) { stand.worn[i] = shown_stack(tag) }
