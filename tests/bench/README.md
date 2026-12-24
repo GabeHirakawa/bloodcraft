@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/GabeHirakawa/bloodcraft/main/tests/
 ```
 
 `cores.py` picks four quiet cores for the server and two for the bots there, and says which programs and
-containers keep the machine busy.
+containers keep the machine busy. It does not start then, unless you add `--anyway`.
 
 | Scenario | What happens | What it stresses |
 |---|---|---|

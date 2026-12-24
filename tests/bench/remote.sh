@@ -3,10 +3,11 @@
 # into the folder bloodcraft-bench where you start it, and goes on after you close the connection.
 #
 #     curl -fsSL https://raw.githubusercontent.com/GabeHirakawa/bloodcraft/main/tests/bench/remote.sh |
-#         sh -s -- --accept-eula [--build build-12] [--rounds 3]
+#         sh -s -- --accept-eula [--build build-12] [--rounds 3] [--anyway]
 #
 # --accept-eula says that you accept Minecraft's license, https://aka.ms/MinecraftEULA, since this downloads
-# and runs Mojang's server. Without --build it takes the newest release.
+# and runs Mojang's server. Without --build it takes the newest release. It does not start while other
+# programs keep the machine busy, unless you add --anyway.
 set -eu
 
 REPOSITORY=https://github.com/GabeHirakawa/bloodcraft
@@ -30,10 +31,11 @@ fetch() {
 
 # In a function, so that a download that breaks off runs nothing.
 main() {
-    accepted='' build='' rounds=3
+    accepted='' anyway='' build='' rounds=3
     while [ $# -gt 0 ]; do
         case $1 in
             --accept-eula) accepted=yes ;;
+            --anyway) anyway=--anyway ;;
             --build) build=${2:?--build needs a name}; shift ;;
             --rounds) rounds=${2:?--rounds needs a number}; shift ;;
             *) fail "unknown option $1" ;;
@@ -104,7 +106,7 @@ EOF
 
     echo "Looking for quiet processor cores"
     cd source
-    chosen=$("$python" -m tests.bench.cores)
+    chosen=$("$python" -m tests.bench.cores $anyway)
     server_cpus=${chosen%% *}
     port=${chosen##* }
     load_cpus=${chosen#* }

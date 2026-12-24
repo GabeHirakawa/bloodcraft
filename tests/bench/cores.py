@@ -1,9 +1,9 @@
 """Picks processors for a benchmark on a machine that also does other things.
 
-    python3 -m tests.bench.cores
+    python3 -m tests.bench.cores [--anyway]
 
-Prints the processors for the server, those for the bots, and a free port. Warnings go to the error
-output. It only looks at other programs, and never stops one.
+Prints the processors for the server, those for the bots, and a free port. If other programs
+keep the machine busy it names them and fails, unless told to go on anyway. It never stops one.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ SERVER_CORES = 4
 LOAD_CORES = 2
 TICKS = os.sysconf("SC_CLK_TCK")
 # Shares of one processor and of the whole machine.
-QUIET_CORE = 0.05
+QUIET_CORE = 0.1
 QUIET_MACHINE = 0.05
 FIRST_PORT = 25571
 
@@ -112,6 +112,8 @@ def _tell_who(before: dict[tuple[int, str], float], seconds: float) -> None:
     if any(who.startswith("container") and cores >= QUIET_CORE for who, cores in used.items()):
         print("If these containers are game servers, stop them in their panel first (Pelican or Pterodactyl name", file=sys.stderr)
         print("each container after the server's UUID). This script does not touch them.", file=sys.stderr)
+        if not names:
+            print("Their names: sudo docker ps --format '{{.ID}} {{.Names}}'", file=sys.stderr)
 
 
 def free_port() -> int:
@@ -136,12 +138,12 @@ def main() -> None:
     cores = sorted({tuple(p for p in _siblings(q) if p in allowed) for q in allowed})
     server, load = choose(cores, busy)
     total = sum(busy.values())
-    if total > QUIET_MACHINE * len(busy):
-        print(f"Warning: other programs keep {total:.1f} of {len(busy)} processors busy.", file=sys.stderr)
-        _tell_who(programs, seconds)
     chosen = [core for core in cores if core[0] in server + load]
-    if any(sum(busy.get(p, 0.0) for p in core) > QUIET_CORE for core in chosen):
-        print("Warning: the quietest cores are not quiet either.", file=sys.stderr)
+    if total > QUIET_MACHINE * len(busy) or any(sum(busy.get(p, 0.0) for p in core) > QUIET_CORE for core in chosen):
+        print(f"Other programs keep {total:.1f} of {len(busy)} processors busy:", file=sys.stderr)
+        _tell_who(programs, seconds)
+        if "--anyway" not in sys.argv[1:]:
+            raise SystemExit("Results would not mean much. Stop them and start again, or add --anyway.")
     print(",".join(map(str, server)), ",".join(map(str, load)), free_port())
 
 
