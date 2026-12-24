@@ -1,0 +1,150 @@
+/// Which settings and biomes a dimension has.
+namespace terrain
+
+/// The sea level of every flat world.
+const FLAT_SEA: i32 = -63
+
+/// Where packs shape the land in a way that cannot be used, the game's own shapes count, and `problems` says so. The same
+/// goes for a dimension that packs describe.
+priv fn load_dimension(
+    data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height, for_commands: bool,
+) -> WorldGenerator fails { DataError } {
+    let problems: Vec<DataError> = []
+    let file = "$DIMENSION_DIRECTORY/$dimension"
+    if data.has(file) {
+        match (try load_own_dimension(data, file, dimension, seed, height, for_commands)) {
+            .Ok(made) => return made
+            .Err(problem) => problems.push(problem)
+        }
+    }
+    let made = load_usual(data, "world_preset/${local_name(preset)}", dimension, seed, height, for_commands)?
+    for problem in move problems { made.decorations.problems.push(problem) }
+    made
+}
+
+/// The dimension as a pack describes it.
+priv fn load_own_dimension(
+    data: WorldgenData, file: str, dimension: str, seed: i64, height: world.Height, for_commands: bool,
+) -> WorldGenerator fails { DataError } {
+    let root = data.open(file)?
+    let (settings, biomes) = try {
+        // Another type could be higher, or without a sky.
+        if root.field("type")?.kind()? != .Str || local_name(root.field("type")?.as_str()?) != dimension {
+            fail unsupported("only the type minecraft:$dimension is supported here")
+        }
+        read_generator(data, root.field("generator")?)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    load_settings(data, settings, biomes, seed, height, for_commands)?
+}
+
+/// The dimension as `file`, a preset of the game, describes it.
+priv fn load_usual(
+    data: WorldgenData, file: str, dimension: str, seed: i64, height: world.Height, for_commands: bool,
+) -> WorldGenerator fails { DataError } {
+    let root = data.open(file)?
+    let (settings, biomes) = try {
+        read_generator(data, root.field("dimensions")?.field("minecraft:$dimension")?.field("generator")?)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    try { load_settings(data, settings, biomes.clone(), seed, height, for_commands)? } catch { problem => {
+        let .Some(own) = with_own_shapes(data) else { fail problem }
+        let made = load_settings(own, settings, move biomes, seed, height, for_commands)?
+        made.decorations.problems.push(problem)
+        made
+    } }
+}
+
+/// Finds a dimension's settings file and its source of biomes.
+priv fn read_generator(data: WorldgenData, generator: std.json.Cursor) -> (str, BiomeSource) fails { std.json.Bad, DataError } {
+    if local_name(generator.field("type")?.as_str()?) != "noise" { fail unsupported("only noise generators are supported") }
+    let settings = "noise_settings/${local_name(generator.field("settings")?.as_str()?)}"
+    let source = generator.field("biome_source")?
+    let biomes: BiomeSource = match local_name(source.field("type")?.as_str()?) {
+        "the_end" => .End
+        "fixed" => .Fixed(biome_named(data, source.field("biome")?.as_str()?)?)
+        "checkerboard" => read_checkerboard(data, source)?
+        "multi_noise" => if source.opt_field("biomes")? is .Some(list) { nearest_of(read_climates(data, list)?)? } else {
+            nearest_of(match local_name(source.field("preset")?.as_str()?) {
+                "overworld" => named_climates(overworld_biomes())?
+                "nether" => named_climates(nether_biomes())?
+                _ => fail unsupported("unknown biome preset")
+            })?
+        }
+        kind => fail unsupported("unknown biome source $kind")
+    }
+    (settings, biomes)
+}
+
+priv fn read_checkerboard(data: WorldgenData, source: std.json.Cursor) -> BiomeSource fails { std.json.Bad, DataError } {
+    let list = source.field("biomes")?
+    let scale = if source.opt_field("scale")? is .Some(told) { json_i32(told)? } else { 2 }
+    if scale < 0 || scale > 62 { fail unsupported("the scale is not from 0 to 62") }
+    let biomes: Vec<world.Biome> = []
+    if list.kind()? == .Str && list.as_str()?.starts_with("#") {
+        // Vanilla goes by the order in the tag. It shows only in which square is which.
+        let set = read_biome_set(data, list)?
+        for id in 0..set.len() { if set[id] { biomes.push(world.Biome { id: id.to_u16() }) } }
+    } else {
+        for name in read_name_list(list, "biomes")? { biomes.push(biome_named(data, name)?) }
+    }
+    if biomes.is_empty() { fail unsupported("a checkerboard needs biomes") }
+    .Checkerboard { biomes, shift: scale + 2 }
+}
+
+/// The list names each of a few dozen biomes many times.
+priv fn named_climates(list: [(ClimateBox, str)]) -> Vec<(ClimateBox, world.Biome)> fails { DataError } {
+    let known: Map<str, world.Biome> = Map.new()
+    let entries: Vec<(ClimateBox, world.Biome)> = []
+    entries.reserve(list.len())
+    for (at, name) in list {
+        let biome = known.lookup(name) ?? biome_named(WorldgenData.new(), name)?
+        known.insert(name.clone(), biome)
+        entries.push((at, biome))
+    }
+    entries
+}
+
+/// Biomes that a pack gives climates itself.
+priv fn read_climates(data: WorldgenData, list: std.json.Cursor) -> Vec<(ClimateBox, world.Biome)> fails { std.json.Bad, DataError } {
+    let entries: Vec<(ClimateBox, world.Biome)> = []
+    let rest = list
+    while rest.next_elem()? is .Some(entry) {
+        let at = entry.field("parameters")?
+        let offset = json_f32(at.field("offset")?)?
+        if !(offset >= 0.0 && offset <= 1.0) { fail unsupported("an offset is not from 0 to 1") }
+        entries.push((ClimateBox {
+            temperature: read_climate(at.field("temperature")?)?, humidity: read_climate(at.field("humidity")?)?
+            continentalness: read_climate(at.field("continentalness")?)?, erosion: read_climate(at.field("erosion")?)?
+            depth: read_climate(at.field("depth")?)?, weirdness: read_climate(at.field("weirdness")?)?, offset: quantize_climate(offset)
+        }, biome_named(data, entry.field("biome")?.as_str()?)?))
+    }
+    entries
+}
+
+/// One number, or a range as a list or by the names of its ends.
+priv fn read_climate(json: std.json.Cursor) -> ClimateRange fails { std.json.Bad, DataError } {
+    let ends: Vec<f32> = []
+    match json.kind()? {
+        .Number => ends = [json_f32(json)?, json_f32(json)?]
+        .Array => {
+            let items = json
+            while items.next_elem()? is .Some(item) { ends.push(json_f32(item)?) }
+        }
+        _ => ends = [json_f32(json.field("min")?)?, json_f32(json.field("max")?)?]
+    }
+    if ends.len() != 2 || !(ends[0] >= -2.0 && ends[0] <= ends[1] && ends[1] <= 2.0) { fail unsupported("a climate is not between -2 and 2") }
+    ClimateRange.new(ends[0], ends[1])
+}
+
+priv fn nearest_of(move entries: Vec<(ClimateBox, world.Biome)>) -> BiomeSource fails { DataError } {
+    if entries.is_empty() { fail unsupported("there have to be biomes") }
+    let all: Vec<world.Biome> = []
+    let seen: Set<u16> = []
+    for (_, biome) in entries { if seen.insert(biome.id) { all.push(biome) } }
+    .Nearest { tree: BiomeTree.new(entries), all }
+}
