@@ -1,0 +1,250 @@
+/// Firework rockets: set off on the ground, shot, or pulling a player along who flies on an elytra.
+namespace bloodcraft
+
+pub struct Rocket {
+    pub shooter: Shooter
+    /// What it was made from, which knows how it bursts.
+    pub stack: items.ItemStack
+    /// The player whom it pulls along.
+    pub pulls: Option<u32> = .None
+    /// Shot in some direction, which it keeps. The others rise faster and faster.
+    pub is_aimed: bool = false
+    /// Ticks since it was set off, and how many of them it burns.
+    pub life: i32 = 0
+    pub burns_for: i32
+}
+
+/// How far from the block that it was set off on.
+priv const OFF_THE_BLOCK: f64 = 0.15
+priv const FIRST_RISE: f64 = 0.05
+/// How far off straight up it may start.
+priv const ROCKET_SPREAD: f64 = 0.002297
+priv const ROCKET_SPEEDS_UP: f64 = 1.15
+priv const ROCKET_RISES: f64 = 0.04
+/// The speed to which a rocket pulls a player, in blocks per tick.
+priv const PULL_SPEED: f64 = 1.5
+/// Degrees from where a player looks to the hand that holds the rocket.
+priv const HAND_ANGLE: f32 = 80.0
+/// How far a burst reaches, and what it does to those in the middle: a base and more for every star.
+priv const BURST_RANGE: f64 = 5.0
+priv const BURST_HARM: f32 = 5.0
+priv const STAR_HARM: f32 = 2.0
+/// How far behind the middle of its block a dispenser's rocket comes out.
+priv const ROCKET_MUZZLE: f64 = 0.50001
+priv const DISPENSED_ROCKET_POWER: f64 = 0.5
+
+pub fn Game.new_rocket(mut game: Game, stack: items.ItemStack, shooter: Option<u32>) -> Rocket {
+    let one = items.ItemStack { count: 1, ..stack.clone() }
+    let powder = 1 + flight_of(stack).to_i32()
+    let burns_for = 10 * powder + game.entities.random.below(6).to_i32() + game.entities.random.below(7).to_i32()
+    Rocket { shooter: Shooter { id: shooter, is_past: shooter is .None }, stack: one, burns_for }
+}
+
+/// How much powder a rocket has.
+priv fn flight_of(stack: items.ItemStack) -> u8 {
+    let id = gamedata.component.FIREWORKS
+    if stack.components.get_view(id) is .Some(.Fireworks(rocket)) { return rocket.flight }
+    if stack.item == gamedata.item.FIREWORK_ROCKET && !stack.components.is_removed(id) { 1 } else { 0 }
+}
+
+/// How many stars it bursts into.
+priv fn Rocket.stars(rocket: Rocket) -> u64 {
+    match rocket.stack.components.get_view(gamedata.component.FIREWORKS) {
+        .Some(.Fireworks(works)) => works.explosions.len(),
+        _ => 0,
+    }
+}
+
+/// Puts a rocket in the world that nobody aimed.
+priv fn Game.light_rocket(mut game: Game, at: world.Vec3, move rocket: Rocket) {
+    let velocity = world.Vec3 {
+        x: game.entities.triangle(0.0, ROCKET_SPREAD), y: FIRST_RISE, z: game.entities.triangle(0.0, ROCKET_SPREAD)
+    }
+    let id = game.add_entity(gamedata.entity.FIREWORK_ROCKET, at, velocity, .Rocket(rocket))
+    let .Some(place) = game.entities.find(id) else { return }
+    game.entities.list[place].rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+    game.entities.list[place].needs_sync = true
+}
+
+/// Sets off the rocket that a player clicks on a block with. False if they hold none, or fly and mean to
+/// be pulled along instead.
+pub fn Game.set_off_rocket(mut game: Game, who: u64, stack: items.ItemStack, use_: protocol.BlockUse) -> bool {
+    if stack.item != gamedata.item.FIREWORK_ROCKET || game.players[who].vitals.glide is .Some(_) { return false }
+    let off = world.Vec3 {
+        x: use_.face.dx().to_f64() * OFF_THE_BLOCK
+        y: use_.face.dy().to_f64() * OFF_THE_BLOCK
+        z: use_.face.dz().to_f64() * OFF_THE_BLOCK
+    }
+    let at = physics.add(physics.add(physics.corner(use_.pos), use_.cursor), off)
+    let rocket = game.new_rocket(stack, .Some(game.players[who].entity))
+    game.light_rocket(at, rocket)
+    true
+}
+
+/// Has a rocket pull a player along who flies. False if they hold none or do not fly.
+pub fn Game.ride_rocket(mut game: Game, who: u64, hand: protocol.Hand) -> bool {
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    if held.item != gamedata.item.FIREWORK_ROCKET || game.players[who].vitals.glide is .None { return false }
+    if game.players[who].is_cooling(held.item, game.age) { return true }
+    let stack = held.clone()
+    let me = game.players[who].entity
+    let rocket = game.new_rocket(stack, .Some(me))
+    rocket.pulls = .Some(me)
+    game.light_rocket(game.players[who].position, rocket)
+    game.take_held(who, hand)
+    true
+}
+
+/// Has a dispenser shoot a rocket.
+pub fn Game.dispense_rocket(mut game: Game, pos: world.BlockPos, face: world.Face, stack: items.ItemStack) {
+    let way = world.Vec3 { x: face.dx().to_f64(), y: face.dy().to_f64(), z: face.dz().to_f64() }
+    let muzzle = physics.add(in_block(pos, 0.5, 0.5, 0.5), physics.scale(way, ROCKET_MUZZLE))
+    let rocket = game.new_rocket(stack, .None)
+    game.aim_rocket(muzzle, way, DISPENSED_ROCKET_POWER, rocket)
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.ENTITY_FIREWORK_ROCKET_SHOOT, source: .Blocks, at: muzzle, pitch: 1.2
+    })
+}
+
+/// Shoots a rocket in the direction `way`.
+pub fn Game.aim_rocket(mut game: Game, from_: world.Vec3, way: world.Vec3, power: f64, move rocket: Rocket) {
+    rocket.is_aimed = true
+    let velocity = game.shot_velocity(way, power, 1.0)
+    let _ = game.launch(gamedata.entity.FIREWORK_ROCKET, from_, velocity, .Rocket(rocket))
+}
+
+pub fn Game.tick_rocket(mut game: Game, at: u64) {
+    let what = std.mem.replace(mut game.entities.list[at].what, placeholder())
+    if move what is .Rocket(rocket) {
+        game.burn(at, mut rocket)
+        game.entities.list[at].what = .Rocket(rocket)
+    }
+}
+
+priv fn Game.burn(mut game: Game, at: u64, mut rocket: Rocket) {
+    game.leave_shooter(at, mut rocket.shooter)
+    if rocket.pulls is .Some(whom) {
+        if game.find_player(whom) is .Some(who) && game.players[who].is_here { game.pull_along(at, who) }
+    } else if !rocket.is_aimed {
+        let faster = if game.entities.list[at].body.hit_side { 1.0 } else { ROCKET_SPEEDS_UP }
+        let Entity { body, .. } = game.entities.list[at]
+        game.entities.list[at].body.velocity = world.Vec3 {
+            x: body.velocity.x * faster, y: body.velocity.y + ROCKET_RISES, z: body.velocity.z * faster
+        }
+    }
+    let Entity { body, .. } = game.entities.list[at]
+    let way = body.velocity
+    let hit = physics.cast(game.chunks, body.position, physics.add(body.position, way))
+    let end = if hit is .Some(met) { met.at } else { physics.add(body.position, way) }
+    let met = game.in_the_way(at, rocket.shooter, physics.subtract(end, body.position))
+    if rocket.pulls is .None {
+        // It bends around what it touches, but always wants to go on the same way.
+        body.advance(game.chunks)
+        game.entities.list[at].body = physics.Body { velocity: way, ..body }
+    }
+    game.entities.list[at].turn_along(way)
+    let bursts = !met.is_empty()
+    if !bursts && hit is .Some(block) {
+        game.shoot_block(block, rocket.shooter, false, false)
+        bursts = rocket.stars() > 0
+        game.entities.list[at].needs_sync = true
+    }
+    if rocket.life == 0 {
+        game.play_sound(protocol.Sound {
+            sound: gamedata.sound.ENTITY_FIREWORK_ROCKET_LAUNCH
+            source: .Ambient
+            at: game.entities.list[at].body.position
+            volume: 3.0
+        })
+    }
+    rocket.life += 1
+    if bursts || rocket.life > rocket.burns_for { game.burst_rocket(at, rocket) }
+}
+
+/// Pulls a player to where they look, and stays in their hand. Their client does the same by itself.
+priv fn Game.pull_along(mut game: Game, at: u64, who: u64) {
+    let place = game.players[who].position
+    if game.players[who].vitals.glide is .Some(glide) {
+        let rotation = game.players[who].rotation
+        let look = look_along(rotation)
+        let speed = glide.velocity
+        let more = physics.scale(physics.subtract(physics.scale(look, PULL_SPEED), speed), 0.5)
+        game.players[who].vitals.drift_by(physics.add(physics.scale(look, 0.1), more))
+        let turn = if game.players[who].holds_right(gamedata.item.FIREWORK_ROCKET) { HAND_ANGLE } else { -HAND_ANGLE }
+        let aside = look_along(world.Rotation { yaw: rotation.yaw + turn, pitch: 0.0 })
+        place = physics.add(place, physics.scale(aside, 0.5))
+    }
+    game.entities.list[at].body.position = place
+    game.entities.list[at].body.velocity = game.players[who].vitals.motion()
+}
+
+/// Whether the player's right hand is the one with `item`. Without any, it is the main hand's side.
+priv fn Player.holds_right(player: Player, item: gamedata.Item) -> bool {
+    let in_main = player.item_in(.Main) is .Some(held) && held.item == item
+    let in_off = player.item_in(.Off) is .Some(held) && held.item == item
+    (in_off && !in_main) == player.settings.left_handed
+}
+
+/// The end of a rocket. Its stars hurt everyone near who is not behind a wall.
+priv fn Game.burst_rocket(mut game: Game, at: u64, rocket: Rocket) {
+    let Entity { id, body, .. } = game.entities.list[at]
+    let packets = game.packets()
+    packets.entity_event(id, .RocketBursts)
+    game.send_to_watchers(id, packets)
+    game.entities.list[at].gone = true
+    let stars = rocket.stars()
+    if stars == 0 { return }
+    let blow = Damage {
+        kind: gamedata.damage.FIREWORKS
+        amount: BURST_HARM + STAR_HARM * stars.to_f32()
+        cause: rocket.shooter.id
+        direct: .Some(id)
+        from_: .Some(body.position)
+    }
+    if rocket.pulls is .Some(whom) { let _ = game.hurt(whom, blow) }
+    let range = world.Vec3 { x: BURST_RANGE, y: BURST_RANGE, z: BURST_RANGE }
+    for near in game.entities_touching(physics.inflated(body.bounds(), range)) {
+        if rocket.pulls == .Some(near) { continue }
+        let .Some(being) = game.being(near) else { continue }
+        let distance = physics.distance_squared(being.position, body.position).sqrt()
+        if distance > BURST_RANGE { continue }
+        let belly = world.Vec3 { y: (being.box.min.y + being.box.max.y) / 2.0, ..being.position }
+        let is_open = physics.is_clear(game.chunks, body.position, being.position)
+            || physics.is_clear(game.chunks, body.position, belly)
+        if !is_open { continue }
+        let share = ((BURST_RANGE - distance) / BURST_RANGE).sqrt().to_f32()
+        let _ = game.hurt(near, Damage { amount: blow.amount * share, ..blow })
+    }
+}
+
+/// What clients draw.
+pub fn Rocket.data(rocket: Rocket) -> Vec<protocol.EntityData> {
+    [
+        protocol.EntityData { index: protocol.ROCKET_ITEM, value: .Item(.Some(rocket.stack.clone())) },
+        protocol.EntityData { index: protocol.ROCKET_PULLS, value: .Entity(rocket.pulls) },
+        protocol.EntityData { index: protocol.ROCKET_IS_AIMED, value: .Bool(rocket.is_aimed) },
+    ]
+}
+
+pub fn Rocket.add_fields(rocket: Rocket, mut out: nbt.Compound) {
+    out.insert("Life", .Int(rocket.life))
+    out.insert("LifeTime", .Int(rocket.burns_for))
+    out.insert("FireworksItem", .Compound(rocket.stack.to_nbt()))
+    out.insert("ShotAtAngle", nbt.Tag.from_bool(rocket.is_aimed))
+    add_shooter_fields(mut out)
+}
+
+pub fn Rocket.from_nbt(saved: nbt.Compound) -> Rocket {
+    let most = 2147483647.0
+    let stack: Option<items.ItemStack> = match saved.get_compound_view("FireworksItem") {
+        .Some(item) => shown_stack(item),
+        .None => .None,
+    }
+    Rocket {
+        shooter: Shooter { id: .None, is_past: true }
+        stack: stack ?? items.ItemStack.new(gamedata.item.FIREWORK_ROCKET)
+        is_aimed: saved.get_bool("ShotAtAngle") ?? false
+        life: (saved_number(saved, "Life", -most, most - 1.0) ?? 0.0).to_i32()
+        burns_for: (saved_number(saved, "LifeTime", -most, most) ?? 0.0).to_i32()
+    }
+}
