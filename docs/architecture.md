@@ -392,6 +392,8 @@ make a conduit's frame. The game does the rest:
   menu, and it falls to the ground when the window closes.
 - `conduits.blood` gives Conduit Power and hunts monsters. Clients draw the target, so they hear of
   every change to it.
+- `geysers.blood` ticks potent sulfur (`ChunkSystems.geysers`): its gas, when it erupts, and what it throws up.
+  `pkg/blocks` chooses its state. Clients show the plume and throw up their own player.
 
 ## Mining
 
@@ -441,6 +443,8 @@ by chunk, without a look at them all. `Entity` has what all kinds share; `What` 
   the end of a tick, so places stay valid during it.
 - `physics.Body.advance` moves an entity by its velocity. `physics` reads blocks through the trait
   `Blocks`, so its tests need no world.
+- `Game.fit_body` gives a mob its size, and pushes it out of the blocks in which it sticks after it grew
+  (`physics.outgrown`).
 - `track_entities` sends moves at the pace that vanilla has for the kind. Set `needs_sync` when an
   entity changes course in a way that clients cannot guess, and `changed` when its data did.
 

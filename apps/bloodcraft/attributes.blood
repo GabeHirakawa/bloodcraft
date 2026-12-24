@@ -103,23 +103,45 @@ pub fn attributes_from_nbt(saved: nbt.Compound, kind: gamedata.EntityType) -> co
     own
 }
 
+/// Whose attributes a command reads or changes. Armor stands have some too, though no effect works on them.
+@derive(Copy)
+priv enum Bearer {
+    Living(Patient)
+    /// By its place in the list of entities.
+    Stand(u64)
+}
+
+priv fn Game.bearer_of(game: Game, target: Target) -> Option<Bearer> {
+    if target is .Thing(id) && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Stand(_) {
+        return .Some(.Stand(at))
+    }
+    .Some(.Living(game.patient_of(target)?))
+}
+
+priv fn Game.kind_of_bearer(game: Game, body: Bearer) -> gamedata.EntityType {
+    match body {
+        .Living(patient) => game.kind_of_patient(patient),
+        .Stand(at) => game.entities.list[at].kind,
+    }
+}
+
 pub fn Game.command_attribute(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
     let target = game.any_targets(source, stage, "target")?[0]
     game.visit(target)
     let who = game.name_text(target)
     let .Some(value) = stage.find("attribute") else { return }
     let .Entry(attribute) = value else { return }
-    let .Some(body) = game.patient_of(target) else {
+    let .Some(body) = game.bearer_of(target) else {
         fail Refusal.new("commands.attribute.failed.entity", [who])
     }
     let path = gamedata.registry.ATTRIBUTE.entry_name(attribute).replace("minecraft:", "")
     let name = protocol.Text.translated("attribute.name.$path")
-    let kind = game.kind_of_patient(body)
+    let kind = game.kind_of_bearer(body)
     let .Some(usual) = kind.attribute(attribute) else {
         fail Refusal.new("commands.attribute.failed.no_attribute", [who, name])
     }
     if stage.said("modifier") { return game.command_modifier(source, stage, body, attribute, [name, who])? }
-    let own = game.own_attributes(body)
+    let own = game.attributes_borne(body)
     let (key, shown) = if stage.said("set") {
         let base = fraction(stage, "value", usual)
         own.set_base(attribute, if base == usual { .None } else { .Some(base) })
@@ -130,39 +152,39 @@ pub fn Game.command_attribute(mut game: Game, source: Source, stage: command.Sta
     } else if stage.said("base") {
         ("base_value.get", own.base(attribute) ?? usual)
     } else {
-        ("value.get", game.attribute_of(body, attribute, usual))
+        ("value.get", game.total_of(body, attribute, usual))
     }
     if stage.said("get") {
         game.result = (shown * fraction(stage, "scale", 1.0)).to_i32()
         game.answer(source, protocol.Text.translated("commands.attribute.$key.success", [name, who, java_double(shown)]))
         return
     }
-    game.set_own_attributes(body, own)
+    game.set_attributes_borne(body, own)
     game.report(source, protocol.Text.translated("commands.attribute.$key.success", [name, who, java_double(shown)]))
 }
 
 /// `names` are those of the attribute and of whose it is.
 priv fn Game.command_modifier(
-    mut game: Game, source: Source, stage: command.Stage, body: Patient, attribute: u16, names: Vec<protocol.Text>,
+    mut game: Game, source: Source, stage: command.Stage, body: Bearer, attribute: u16, names: Vec<protocol.Text>,
 ) fails { Refusal } {
     let id = typed_text(stage, "id")
     let first: Vec<protocol.Text> = [protocol.Text.literal(id), names[0].clone(), names[1].clone()]
     let last: Vec<protocol.Text> = [names[0].clone(), names[1].clone(), protocol.Text.literal(id)]
     let there = game.modifiers_on(body, attribute)
     let at = there.find_index { each => each.id == id }
-    let own = game.own_attributes(body)
+    let own = game.attributes_borne(body)
     if stage.said("add") {
         if at is .Some(_) { fail Refusal.new("commands.attribute.failed.modifier_already_present", first) }
         let operation = operation_named(stage.words[stage.words.len() - 1]) ?? gamedata.ModifierOperation.AddValue
         let _ = own.add(combat.Modifier { attribute, id, amount: fraction(stage, "value", 0.0), operation })
-        game.set_own_attributes(body, own)
+        game.set_attributes_borne(body, own)
         game.report(source, protocol.Text.translated("commands.attribute.modifier.add.success", first))
         return
     }
     if stage.said("remove") {
         // Vanilla also takes away those of items and effects, but they come back with the next change.
         if !own.remove(attribute, id) { fail Refusal.new("commands.attribute.failed.no_modifier", last) }
-        game.set_own_attributes(body, own)
+        game.set_attributes_borne(body, own)
         game.report(source, protocol.Text.translated("commands.attribute.modifier.remove.success", first))
         return
     }
@@ -171,6 +193,23 @@ priv fn Game.command_modifier(
     game.result = (amount * fraction(stage, "scale", 1.0)).to_i32()
     first.push(java_double(amount))
     game.answer(source, protocol.Text.translated("commands.attribute.modifier.value.get.success", first))
+}
+
+priv fn Game.attributes_borne(game: Game, body: Bearer) -> combat.Attributes {
+    match body {
+        .Living(patient) => game.own_attributes(patient),
+        .Stand(at) => match game.entities.list[at].what {
+            .Stand(stand) => stand.attributes.clone(),
+            _ => combat.Attributes.new(),
+        },
+    }
+}
+
+priv fn Game.set_attributes_borne(mut game: Game, body: Bearer, move own: combat.Attributes) {
+    match body {
+        .Living(patient) => game.set_own_attributes(patient, own),
+        .Stand(at) => game.retune_stand(at, own),
+    }
 }
 
 pub fn Game.own_attributes(game: Game, body: Patient) -> combat.Attributes {
@@ -200,16 +239,24 @@ pub fn Game.set_own_attributes(mut game: Game, body: Patient, move own: combat.A
 
 /// What an attribute is with everything that changes it.
 pub fn Game.attribute_of(game: Game, body: Patient, attribute: u16, usual: f64) -> f64 {
-    let value = combat.Attribute.of(game.own_attributes(body).base(attribute) ?? usual)
+    game.total_of(.Living(body), attribute, usual)
+}
+
+priv fn Game.total_of(game: Game, body: Bearer, attribute: u16, usual: f64) -> f64 {
+    let value = combat.Attribute.of(game.attributes_borne(body).base(attribute) ?? usual)
     for each in game.modifiers_on(body, attribute) { value.modify(each.operation, each.amount) }
     gamedata.fit_attribute(attribute, value.total())
 }
 
 /// All that changes an attribute besides its base value.
-priv fn Game.modifiers_on(game: Game, body: Patient, attribute: u16) -> Vec<protocol.AttributeModifier> {
+priv fn Game.modifiers_on(game: Game, body: Bearer, attribute: u16) -> Vec<protocol.AttributeModifier> {
     let me = match body {
-        .Player(who) => return game.players[who].modifiers_of(attribute),
-        .Mob(me) => me,
+        .Living(.Player(who)) => return game.players[who].modifiers_of(attribute),
+        .Living(.Mob(me)) => me,
+        .Stand(at) => {
+            let .Stand(stand) = game.entities.list[at].what else { return [] }
+            return stand.modifiers_of(attribute)
+        }
     }
     let found: Vec<protocol.AttributeModifier> = []
     for each in game.entities.mobs[me.slot].gear.worn { push_worn_modifiers(each.stack, each.place, attribute, mut found) }
@@ -235,12 +282,16 @@ pub fn push_modifiers(
     }
 }
 
-/// The ids of modifiers that commands or saves put on players and mobs, for completion.
+/// The ids of modifiers that commands or saves put on anyone, for completion.
 pub fn Game.modifier_ids(game: Game) -> Vec<str> {
     let ids: Vec<str> = []
     for player in game.players { add_ids(player.vitals.attributes, mut ids) }
     for entity in game.entities.list {
-        if entity.what is .Mob { slot } { add_ids(game.entities.mobs[slot].attributes, mut ids) }
+        match entity.what {
+            .Mob { slot } => add_ids(game.entities.mobs[slot].attributes, mut ids),
+            .Stand(stand) => add_ids(stand.attributes, mut ids),
+            _ => {}
+        }
     }
     ids
 }
