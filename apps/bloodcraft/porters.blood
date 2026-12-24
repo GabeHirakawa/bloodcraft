@@ -1,0 +1,588 @@
+/// Copper golems: they carry things from copper chests to wooden ones, rust, and turn into statues in the end.
+/// Like allays, they follow what they have on their minds instead of a fixed list of goals.
+namespace bloodcraft
+
+/// What only copper golems keep. The numbers without another unit are ticks that count down to 0.
+@derive(Copy)
+pub struct Porter {
+    pub act: PorterAct
+    stage: PorterStage
+    /// The chest that it is about, and which block that was.
+    chest: Option<(world.BlockPos, gamedata.Block)>
+    /// What it does there, and for how long it has.
+    plan: PorterAct
+    busy_for: u32
+    /// The chest that it holds open.
+    opens: Option<world.BlockPos>
+    /// Until it looks for chests again.
+    rest: u32
+    /// Until when it stays away from the chests that it went to, and from those that it cannot get to.
+    visited_until: u64
+    barred_until: u64
+    panics: u32
+    idles: u32
+    gaze: Option<PorterGaze>
+    gaze_left: u32
+    glance_wait: u32
+    /// The tick of the world in which it rusts further, or one of the two numbers below.
+    rusts_at: i64
+}
+
+/// What it does with its hands, as clients show it.
+@derive(Copy, Eq, Show)
+pub enum PorterAct { Stand, Take, FindNothing, Give, KeepAll }
+
+@derive(Copy, Eq)
+priv enum PorterStage { Walks, Queues, Works }
+
+@derive(Copy)
+priv enum PorterGaze { Chest(world.BlockPos), One(u32) }
+
+/// A chest that a golem has been to for nothing, or could not get to.
+@derive(Copy)
+pub struct ShunnedChest { pos: world.BlockPos, is_barred: bool }
+
+/// What `rusts_at` is while nobody knows it yet, and with wax.
+priv const RUSTS_LATER: i64 = -1
+priv const IS_WAXED: i64 = -2
+priv const FULLY_RUSTY: u8 = 3
+priv const TICKS_TO_RUST: i64 = 504000
+priv const MORE_TICKS_TO_RUST: u64 = 48001
+/// How likely a golem that is all rust turns into a statue in each tick.
+priv const STIFFENS: f32 = 0.0058
+priv const STATUE_POSES: [str; 4] = ["standing", "sitting", "running", "star"]
+
+/// How far away it looks for chests, and how far while something carries it.
+priv const CHESTS_WITHIN: (i32, i32) = (32, 8)
+priv const CHESTS_WHILE_RIDING: (i32, i32) = (1, 1)
+/// Far enough for the corners of that space.
+priv const CHESTS_SPHERE: i32 = 46
+/// How near to a chest it has to be to use it, once its way ends, to go on, and to wait for others.
+priv const USES_FROM: f64 = 0.5
+priv const USES_FROM_END: f64 = 1.0
+priv const STAYS_WITHIN: f64 = 2.0
+priv const QUEUES_WITHIN: f64 = 3.0
+priv const HOLDS_OPEN_FOR: u32 = 60
+priv const SOUNDS_AFTER: u32 = 9
+priv const CARRIES: u8 = 16
+priv const MOST_VISITED: u64 = 10
+priv const MOST_BARRED: u64 = 50
+priv const SHUNS_FOR: u64 = 6000
+priv const IDLE_AFTER_WORK: u32 = 140
+priv const GOLEM_PANIC_PACE: f64 = 1.5
+priv const GOLEM_GLANCES_AT: f64 = 6.0
+
+pub fn Porter.new(rest: u32) -> Porter {
+    Porter {
+        act: .Stand, stage: .Walks, chest: .None, plan: .Stand, busy_for: 0, opens: .None, rest
+        visited_until: 0, barred_until: 0, panics: 0, idles: 0, gaze: .None, gaze_left: 0, glance_wait: 0
+        rusts_at: RUSTS_LATER
+    }
+}
+
+pub fn is_porter(kind: gamedata.EntityType) -> bool { kind == gamedata.entity.COPPER_GOLEM }
+
+/// For how long a new one waits before it starts to work.
+pub fn Entities.first_rest(mut entities: Entities) -> u32 { 60 + entities.random.below(40).to_u32() }
+
+pub fn PorterAct.number(act: PorterAct) -> u8 {
+    match act {
+        .Stand => 0,
+        .Take => 1,
+        .FindNothing => 2,
+        .Give => 3,
+        .KeepAll => 4,
+    }
+}
+
+pub fn Porter.add_fields(porter: Porter, mut out: nbt.Compound) { out.insert("next_weather_age", .Long(porter.rusts_at)) }
+
+pub fn Porter.restore(mut porter: Porter, saved: nbt.Compound) { porter.rusts_at = saved.get_i64("next_weather_age") ?? RUSTS_LATER }
+
+// Its body.
+
+/// Makes a copper golem as rusty as this, from 0 to 3. Its voice goes with it.
+pub fn Mob.set_rust(mut mob: Mob, stage: u8) {
+    mob.rust = stage
+    let voice = mob.porter_voice()
+    mob.traits.hurt_sound = sound_of(voice, "hurt")
+    mob.traits.death_sound = sound_of(voice, "death")
+}
+
+priv fn Mob.porter_voice(mob: Mob) -> str {
+    if mob.rust < 2 { "copper_golem" } else { "copper_golem_${RUST[mob.rust.to_u64()]}" }
+}
+
+/// Has it rust with time. Answers whether it turned into a statue.
+pub fn Game.tick_porter(mut game: Game, me: Me) -> bool {
+    let rusts_at = game.entities.mobs[me.slot].porter.rusts_at
+    let rust = game.entities.mobs[me.slot].rust
+    if rusts_at == IS_WAXED { return false }
+    let now = game.time()
+    if rusts_at == RUSTS_LATER {
+        let wait = game.ticks_to_rust()
+        game.entities.mobs[me.slot].porter.rusts_at = now + wait
+        return false
+    }
+    if rust >= FULLY_RUSTY { return game.stiffens(me) }
+    if now < rusts_at { return false }
+    game.entities.mobs[me.slot].set_rust(rust + 1)
+    let wait = game.ticks_to_rust()
+    game.entities.mobs[me.slot].porter.rusts_at = if rust + 1 == FULLY_RUSTY { 0 } else { rusts_at + wait }
+    false
+}
+
+priv fn Game.ticks_to_rust(mut game: Game) -> i64 { TICKS_TO_RUST + game.entities.random.below(MORE_TICKS_TO_RUST).to_i64() }
+
+/// Turns it into a statue where there is room for one, sooner or later.
+priv fn Game.stiffens(mut game: Game, me: Me) -> bool {
+    let Entity { body, rotation, id, .. } = game.entities.list[me.at]
+    let pos = body.position.block()
+    if !(game.chunks.block(pos) is .Some(there) && there.is_air()) || game.entities.random.unit_f32() > STIFFENS { return false }
+    let pose = STATUE_POSES[game.entities.random.below(STATUE_POSES.len)]
+    let statue = blocks.with_facing(gamedata.state.OXIDIZED_COPPER_GOLEM_STATUE, world.Face.from_yaw(rotation.yaw))
+    if !game.change_block(pos, gamedata.with_property(statue, "copper_golem_pose", pose) ?? statue) { return false }
+    if game.entities.list[me.at].name is .Some(name) {
+        let named = items.ItemStack.new(gamedata.item.OXIDIZED_COPPER_GOLEM_STATUE)
+        named.components.set(.CustomName(name.clone()))
+        game.keep_from_item(pos, named)
+    }
+    game.drop_kept_gear(me)
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_COPPER_GOLEM_BECOME_STATUE))
+    let drops = game.rules.on(.EntityDrops)
+    if game.entities.find(id) is .Some(at) { game.untie(at, drops) }
+    game.entities.list[me.at].gone = true
+    true
+}
+
+/// An axe on a statue without rust or wax. Answers whether a golem woke up.
+pub fn Game.wake_statue(mut game: Game, who: u64, use_: protocol.BlockUse) -> bool {
+    let pos = use_.pos
+    let state = game.chunks.block(pos) ?? return false
+    if gamedata.block_of(state) != gamedata.block.COPPER_GOLEM_STATUE { return false }
+    let .Some(tool) = game.players[who].item_in(use_.hand) else { return false }
+    if !gamedata.item_tag.AXES.contains(tool.item.id) { return false }
+    let name = game.name_of_statue(pos)
+    let front = blocks.facing_of(state)
+    let yaw = yaw_of(world.Vec3 { x: front.dx().to_f64(), y: 0.0, z: front.dz().to_f64() })
+    let .Some(me) = game.let_out(gamedata.entity.COPPER_GOLEM, in_block(pos, 0.5, 0.0, 0.5), yaw, false) else { return false }
+    game.entities.list[me.at].name = name
+    game.mob_sound(me, .Some(gamedata.sound.ENTITY_COPPER_GOLEM_SPAWN))
+    let is_wet = gamedata.property(state, "waterlogged") == .Some("true")
+    let _ = game.change_block(pos, if is_wet { gamedata.state.WATER } else { world.AIR })
+    game.wear_item(who, if use_.hand is .Main { .Mainhand } else { .Offhand }, 1)
+    true
+}
+
+/// A click on a copper golem. Answers whether it did something.
+pub fn Game.use_on_porter(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if !is_porter(game.entities.list[me.at].kind) { return false }
+    let porter = game.entities.mobs[me.slot].porter
+    let place = game.entities.list[me.at].body.position
+    let .Some(tool) = game.players[who].item_in(hand).to_owned() else {
+        let .Some(load) = game.entities.mobs[me.slot].gear.copy_of(.Mainhand) else { return false }
+        game.throw_from_mob(me, load, game.players[who].position, world.Vec3 { x: 0.3, y: 0.3, z: 0.3 }, 0.3)
+        game.put_on_mob(me, .Mainhand, .None)
+        game.swing_hand(who, hand)
+        return true
+    }
+    let is_waxed = porter.rusts_at == IS_WAXED
+    if tool.item == gamedata.item.HONEYCOMB && !is_waxed {
+        game.show_event(place.block(), blocks.LevelEvent.WaxOn.id())
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ITEM_HONEYCOMB_WAX_ON, source: .Blocks, at: vibrations.middle(place.block()) })
+        game.entities.mobs[me.slot].porter.rusts_at = IS_WAXED
+        game.take_held(who, hand)
+        game.swing_hand(who, hand)
+        return true
+    }
+    let rust = game.entities.mobs[me.slot].rust
+    if !gamedata.item_tag.AXES.contains(tool.item.id) || !is_waxed && rust == 0 { return false }
+    game.mob_sound(me, .Some(gamedata.sound.ITEM_AXE_SCRAPE))
+    game.show_event(place.block(), if is_waxed { blocks.LevelEvent.WaxOff.id() } else { blocks.LevelEvent.Scrape.id() })
+    game.entities.mobs[me.slot].porter.rusts_at = RUSTS_LATER
+    if !is_waxed { game.entities.mobs[me.slot].set_rust(rust - 1) }
+    game.wear_item(who, if hand is .Main { .Mainhand } else { .Offhand }, 1)
+    game.swing_hand(who, hand)
+    true
+}
+
+/// Lightning takes a stage of rust off it.
+pub fn Game.polish_porter(mut game: Game, me: Me) {
+    let rust = game.entities.mobs[me.slot].rust
+    if !is_porter(game.entities.list[me.at].kind) || rust == 0 || game.entities.mobs[me.slot].porter.rusts_at == IS_WAXED { return }
+    game.entities.mobs[me.slot].porter.rusts_at = RUSTS_LATER
+    game.entities.mobs[me.slot].set_rust(rust - 1)
+    game.note_changes(me)
+}
+
+/// Takes the flower off its head. False if it wears none.
+pub fn Game.shear_porter(mut game: Game, me: Me, source: protocol.SoundSource) -> bool {
+    let .Some(flower) = game.entities.mobs[me.slot].gear.copy_of(.Saddle) else { return false }
+    if !gamedata.item_tag.SHEARABLE_FROM_COPPER_GOLEM.contains(flower.item.id) { return false }
+    let place = game.entities.list[me.at].body.position
+    game.play_sound(protocol.Sound { sound: gamedata.sound.ENTITY_COPPER_GOLEM_SHEAR, source, at: place })
+    game.put_on_mob(me, .Saddle, .None)
+    let velocity = game.scatter()
+    let _ = game.drop_item(world.Vec3 { y: place.y + 1.5, ..place }, velocity, flower, USUAL_PICKUP_DELAY)
+    true
+}
+
+// Its mind.
+
+/// A tick of making up its mind.
+pub fn Game.live_as_porter(mut game: Game, me: Me) {
+    let porter = game.entities.mobs[me.slot].porter
+    game.entities.mobs[me.slot].porter.rest = std.u32.saturating_sub(porter.rest, 1)
+    if porter.panics == 0 && game.has_cause_to_panic(me) {
+        game.entities.mobs[me.slot].porter.panics = 100 + game.entities.random.below(21).to_u32()
+        game.entities.mobs[me.slot].legs.rest()
+    }
+    let Porter { rest, panics, stage, act, .. } = game.entities.mobs[me.slot].porter
+    if rest == 0 && panics == 0 && !game.is_tied(me.at) {
+        game.carry_on(me)
+    } else if !(stage is .Walks) || !(act is .Stand) {
+        game.set_off(me)
+    }
+    game.glance_at_player(me)
+    game.loiter(me)
+    game.panic_as_porter(me)
+    game.gaze_as_porter(me)
+}
+
+/// A tick of carrying things about.
+priv fn Game.carry_on(mut game: Game, me: Me) {
+    if !game.keeps_to_chest(me) {
+        game.leave_chest(me)
+        if game.next_chest(me) is .Some((pos, block)) {
+            game.set_off(me)
+            game.entities.mobs[me.slot].porter.chest = .Some((pos, block))
+            game.shun(me, pos, false)
+        } else {
+            game.take_a_rest(me)
+        }
+        return
+    }
+    let .Some((pos, _)) = game.entities.mobs[me.slot].porter.chest else { return }
+    if game.entities.mobs[me.slot].porter.stage is .Queues && !game.is_chest_in_use(me, pos) {
+        game.entities.mobs[me.slot].porter.stage = .Walks
+    }
+    if game.entities.mobs[me.slot].porter.stage is .Walks { game.walk_to_chest(me, pos) }
+    if game.entities.mobs[me.slot].porter.stage is .Works { game.work_at_chest(me, pos) }
+}
+
+/// Drops its hands and goes on.
+priv fn Game.set_off(mut game: Game, me: Me) {
+    let porter = game.entities.mobs[me.slot].porter
+    game.entities.mobs[me.slot].porter = Porter { act: .Stand, stage: .Walks, plan: .Stand, busy_for: 0, opens: .None, ..porter }
+}
+
+/// Thinks of no chest any more.
+priv fn Game.leave_chest(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].porter.chest = .None
+    game.entities.mobs[me.slot].porter.busy_for = 0
+    game.entities.mobs[me.slot].legs.rest()
+}
+
+priv fn Game.take_a_rest(mut game: Game, me: Me) {
+    game.leave_chest(me)
+    game.set_off(me)
+    game.entities.mobs[me.slot].porter.rest = IDLE_AFTER_WORK
+    game.entities.mobs[me.slot].shunned_chests.clear()
+}
+
+/// Remembers a chest that it need not try again for a while. After too many, it rests.
+priv fn Game.shun(mut game: Game, me: Me, pos: world.BlockPos, is_barred: bool) {
+    let shunned = std.mem.replace(mut game.entities.mobs[me.slot].shunned_chests, [])
+    shunned.retain { each => each.pos != pos }
+    shunned.push(ShunnedChest { pos, is_barred })
+    let count = shunned.count { each => each.is_barred == is_barred }
+    game.entities.mobs[me.slot].shunned_chests = shunned
+    if count > (if is_barred { MOST_BARRED } else { MOST_VISITED }) {
+        game.take_a_rest(me)
+        return
+    }
+    game.entities.mobs[me.slot].porter.visited_until = game.age + SHUNS_FOR
+    if is_barred { game.entities.mobs[me.slot].porter.barred_until = game.age + SHUNS_FOR }
+}
+
+/// Whether it can use this block: a copper chest with empty hands, else a wooden one.
+priv fn Game.is_chest_for(game: Game, me: Me, block: gamedata.Block) -> bool {
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .None { return gamedata.block_tag.COPPER_CHESTS.contains(block.id) }
+    block == gamedata.block.CHEST || block == gamedata.block.TRAPPED_CHEST
+}
+
+/// Whether the chest is still there and it can get to it.
+priv fn Game.keeps_to_chest(mut game: Game, me: Me) -> bool {
+    let .Some((pos, block)) = game.entities.mobs[me.slot].porter.chest else { return false }
+    if !game.is_chest_for(me, block) || game.block_at(pos) != .Some(block) || game.is_covered(pos) { return false }
+    if !(game.entities.mobs[me.slot].porter.stage is .Walks) || game.has_way_to_chest(me, pos) { return true }
+    game.shun(me, pos, true)
+    false
+}
+
+/// Whether it can use the chest from where its way ends. It finds one if it has none.
+priv fn Game.has_way_to_chest(mut game: Game, me: Me, pos: world.BlockPos) -> bool {
+    if game.entities.mobs[me.slot].legs.path is .None { let _ = game.go_to(me, pos, 0, 1.0) }
+    let end = game.entities.list[me.at].body.position
+    let has_path = false
+    if game.entities.mobs[me.slot].legs.path is .Some(path) {
+        has_path = true
+        if !path.stops.is_empty() { end = middle_of(path.stops[path.stops.len() - 1].pos) }
+    }
+    if !game.is_near_chest(me, pos, end, USES_FROM) { return !has_path }
+    game.sees_chest(me, pos, end)
+}
+
+/// Whether some side of the chest is in view from the middle of a golem that stands at `feet`.
+priv fn Game.sees_chest(game: Game, me: Me, pos: world.BlockPos, feet: world.Vec3) -> bool {
+    let from_ = world.Vec3 { y: feet.y + game.entities.list[me.at].body.height / 2.0, ..feet }
+    world.FACES.any { face =>
+        let side = physics.add(vibrations.middle(pos), world.Vec3 {
+            x: face.dx().to_f64() / 2.0, y: face.dy().to_f64() / 2.0, z: face.dz().to_f64() / 2.0
+        })
+        physics.cast(game.chunks, from_, side) is .Some(hit) && hit.pos == pos
+    }
+}
+
+/// Whether a golem that stands at `feet` is at most `far` from the sides of the chest.
+priv fn Game.is_near_chest(game: Game, me: Me, pos: world.BlockPos, feet: world.Vec3, far: f64) -> bool {
+    let shape = gamedata.facts(game.chunks.block(pos) ?? return false).collision
+    if shape.len() == 0 { return false }
+    let space = physics.inflated(physics.shifted(shape.box_at(0), physics.corner(pos)), world.Vec3 { x: far, y: 0.5, z: far })
+    let body = game.entities.list[me.at].body
+    physics.overlaps(space, physics.box_at(feet, body.width, body.height))
+}
+
+/// Whether someone else looks into the chest or its other half.
+priv fn Game.is_chest_in_use(game: Game, me: Me, pos: world.BlockPos) -> bool {
+    let parts = game.joined_blocks(pos)
+    if parts.any({ part => game.viewers_of(part) > 0 }) { return true }
+    for i in 0..game.entities.list.len() {
+        if i == me.at || !is_porter(game.entities.list[i].kind) { continue }
+        if game.mob_at(i) is .Some(other) && game.entities.mobs[other.slot].porter.opens is .Some(open) && parts.contains(open) { return true }
+    }
+    false
+}
+
+/// The chests that copper golems hold open, with who does.
+pub fn Game.chests_held_open(game: Game) -> Vec<(world.BlockPos, u32)> {
+    let found: Vec<(world.BlockPos, u32)> = []
+    for i in 0..game.entities.list.len() {
+        if !is_porter(game.entities.list[i].kind) || game.entities.list[i].gone { continue }
+        let .Some(me) = game.mob_at(i) else { continue }
+        let .Some(pos) = game.entities.mobs[me.slot].porter.opens else { continue }
+        for part in game.joined_blocks(pos) { found.push((part, game.entities.list[i].id)) }
+    }
+    found
+}
+
+/// The nearest chest that it could use and has not been to.
+priv fn Game.next_chest(mut game: Game, me: Me) -> Option<(world.BlockPos, gamedata.Block)> {
+    let Porter { visited_until, barred_until, .. } = game.entities.mobs[me.slot].porter
+    let now = game.age
+    let shunned = std.mem.replace(mut game.entities.mobs[me.slot].shunned_chests, [])
+    shunned.retain { each => now < (if each.is_barred { barred_until } else { visited_until }) }
+    game.entities.mobs[me.slot].shunned_chests = shunned.clone()
+    let Entity { body, vehicle, .. } = game.entities.list[me.at]
+    let feet = body.position.block()
+    let (side, up) = if vehicle is .Some(_) { CHESTS_WHILE_RIDING } else { CHESTS_WITHIN }
+    let has_load = game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(_)
+    let nearest = std.f64.INFINITY
+    let found: Option<(world.BlockPos, gamedata.Block)> = .None
+    for point in game.chunks.points.near(feet, CHESTS_SPHERE, if has_load { .Chest } else { .CopperChest }) {
+        let pos = point.pos
+        if (pos.x - feet.x).abs() > side || (pos.z - feet.z).abs() > side || (pos.y - feet.y).abs() > up { continue }
+        let gap = physics.distance_squared(vibrations.middle(pos), body.position)
+        if gap >= nearest { continue }
+        let .Some(block) = game.block_at(pos) else { continue }
+        if !game.is_chest_for(me, block) { continue }
+        let parts = game.joined_blocks(pos)
+        if parts.is_empty() || parts.any({ part => game.is_covered(part) }) || game.is_locked(pos) { continue }
+        if shunned.any({ each => parts.contains(each.pos) }) { continue }
+        nearest = gap
+        found = .Some((pos, block))
+    }
+    found
+}
+
+priv fn Game.walk_to_chest(mut game: Game, me: Me, pos: world.BlockPos) {
+    let place = game.entities.list[me.at].body.position
+    if game.is_near_chest(me, pos, place, QUEUES_WITHIN) && game.is_chest_in_use(me, pos) {
+        game.stop_in_place(me)
+        game.entities.mobs[me.slot].porter.stage = .Queues
+        return
+    }
+    // A way ends once it stands near the middle of the last block, which may leave a small gap.
+    let is_at_end = game.entities.mobs[me.slot].legs.path is .Some(path) && path.is_done()
+    if game.is_near_chest(me, pos, place, if is_at_end { USES_FROM_END } else { USES_FROM }) {
+        // Treasure maps take a moment to find.
+        for part in game.joined_blocks(pos) {
+            game.unpack_loot(part)
+            if game.is_digging(.Block(part)) { return }
+        }
+        game.entities.mobs[me.slot].porter.plan = game.plan_for_chest(me, pos)
+        game.entities.mobs[me.slot].porter.stage = .Works
+        return
+    }
+    if is_at_end { game.entities.mobs[me.slot].legs.rest() }
+    let _ = game.go_to(me, pos, 0, 1.0)
+    game.entities.mobs[me.slot].porter.gaze = .Some(.Chest(pos))
+}
+
+/// What it can do at the chest: take something, or leave what it has with others of its kind.
+priv fn Game.plan_for_chest(game: Game, me: Me, pos: world.BlockPos) -> PorterAct {
+    let load = game.entities.mobs[me.slot].gear.at(.Mainhand)
+    let is_empty = true
+    let has_same = false
+    for part in game.joined_blocks(pos) {
+        let .Some(storage) = game.chunks.systems.containers.blocks.get_view(part) else { continue }
+        for slot in storage.slots {
+            let .Some(stack) = slot else { continue }
+            is_empty = false
+            if load is .Some(held) && held.item == stack.item { has_same = true }
+        }
+    }
+    if load is .None { return if is_empty { .FindNothing } else { .Take } }
+    if is_empty || has_same { .Give } else { .KeepAll }
+}
+
+priv fn Game.work_at_chest(mut game: Game, me: Me, pos: world.BlockPos) {
+    if !game.is_near_chest(me, pos, game.entities.list[me.at].body.position, STAYS_WITHIN) {
+        game.set_off(me)
+        return
+    }
+    let Porter { plan, busy_for, .. } = game.entities.mobs[me.slot].porter
+    game.entities.mobs[me.slot].porter.busy_for = busy_for + 1
+    game.entities.mobs[me.slot].porter.gaze = .Some(.Chest(pos))
+    game.stop_in_place(me)
+    if busy_for + 1 == 1 {
+        game.entities.mobs[me.slot].porter.opens = .Some(pos)
+        game.entities.mobs[me.slot].porter.act = plan
+    }
+    if busy_for + 1 == SOUNDS_AFTER {
+        game.mob_sound(me, .Some(match plan {
+            .Take => gamedata.sound.ENTITY_COPPER_GOLEM_NO_ITEM_GET,
+            .Give => gamedata.sound.ENTITY_COPPER_GOLEM_ITEM_DROP,
+            .KeepAll => gamedata.sound.ENTITY_COPPER_GOLEM_ITEM_NO_DROP,
+            _ => gamedata.sound.ENTITY_COPPER_GOLEM_NO_ITEM_NO_GET,
+        }))
+    }
+    if busy_for + 1 < HOLDS_OPEN_FOR { return }
+    // Others may have been at the chest meanwhile.
+    let is_done = match game.plan_for_chest(me, pos) {
+        .Take => game.take_from_chest(me, pos),
+        .Give => game.put_into_chest(me, pos),
+        _ => false,
+    }
+    game.leave_chest(me)
+    if is_done { game.entities.mobs[me.slot].shunned_chests.clear() }
+    game.set_off(me)
+}
+
+/// Takes from the first slot that has something.
+priv fn Game.take_from_chest(mut game: Game, me: Me, pos: world.BlockPos) -> bool {
+    for part in game.joined_blocks(pos) {
+        let load: Option<items.ItemStack> = .None
+        let _ = game.chunks.systems.containers.blocks.modify(part) { mut storage =>
+            for slot in mut storage.slots { if load is .None { load = items.take_from(mut slot, CARRIES) } }
+        }
+        if load is .None { continue }
+        game.entities.mobs[me.slot].gear.keep(.Mainhand)
+        game.put_on_mob(me, .Mainhand, load)
+        game.slots_changed(part)
+        return true
+    }
+    false
+}
+
+/// Fills the slots in order, until one is empty. Answers whether its hands are.
+priv fn Game.put_into_chest(mut game: Game, me: Me, pos: world.BlockPos) -> bool {
+    let load = game.entities.mobs[me.slot].gear.copy_of(.Mainhand)
+    for part in game.joined_blocks(pos) {
+        let .Some(kind) = game.storage_at(part) else { continue }
+        let _ = game.chunks.systems.containers.ensure(part, kind)
+        let _ = game.chunks.systems.containers.blocks.modify(part) { mut storage =>
+            for slot in mut storage.slots { put_into_slot(mut slot, mut load) }
+        }
+        game.slots_changed(part)
+    }
+    let is_empty = load is .None
+    game.put_on_mob(me, .Mainhand, load)
+    is_empty
+}
+
+/// Moves as much of a load into a slot as fits.
+priv fn put_into_slot(mut slot: Option<items.ItemStack>, mut load: Option<items.ItemStack>) {
+    let .Some(more) = load.clone() else { return }
+    let .Some(there) = slot.clone() else {
+        std.mem.swap(mut slot, mut load)
+        return
+    }
+    if !items.can_stack(there, more) || there.count >= there.max_stack() { return }
+    let moved = std.num.min(there.max_stack() - there.count, more.count)
+    let _ = items.take_from(mut load, moved)
+    slot = .Some(items.ItemStack { count: there.count + moved, ..there })
+}
+
+priv fn Game.stop_in_place(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].legs.rest()
+    let velocity = game.entities.list[me.at].body.velocity
+    game.entities.list[me.at].body.velocity = world.Vec3 { x: 0.0, z: 0.0, ..velocity }
+}
+
+/// Now and then it looks at the nearest player.
+priv fn Game.glance_at_player(mut game: Game, me: Me) {
+    let Porter { gaze, glance_wait, .. } = game.entities.mobs[me.slot].porter
+    if gaze is .Some(_) { return }
+    let .Some(who) = game.nearest_player(game.entities.list[me.at].body.position, GOLEM_GLANCES_AT) else { return }
+    let .Some(being) = game.being(game.players[who].entity) else { return }
+    if !game.sees_being(me, being) { return }
+    if glance_wait == 0 {
+        game.entities.mobs[me.slot].porter.glance_wait = 39 + game.entities.random.below(41).to_u32()
+        return
+    }
+    game.entities.mobs[me.slot].porter.glance_wait = glance_wait - 1
+    if glance_wait == 1 { game.entities.mobs[me.slot].porter.gaze = .Some(.One(game.players[who].entity)) }
+}
+
+/// While it rests from its work, it takes a few steps or stands about.
+priv fn Game.loiter(mut game: Game, me: Me) {
+    let Porter { rest, idles, .. } = game.entities.mobs[me.slot].porter
+    if idles > 0 {
+        game.entities.mobs[me.slot].porter.idles = idles - 1
+        return
+    }
+    if rest == 0 || !game.entities.mobs[me.slot].legs.has_arrived() { return }
+    if game.entities.random.below(2) == 0 {
+        if game.random_place(me, 2, 2) is .Some(pos) { let _ = game.go_to(me, pos, 0, 1.0) }
+        return
+    }
+    game.entities.mobs[me.slot].porter.idles = 30 + game.entities.random.below(31).to_u32()
+}
+
+priv fn Game.panic_as_porter(mut game: Game, me: Me) {
+    let panics = game.entities.mobs[me.slot].porter.panics
+    if panics == 0 { return }
+    game.entities.mobs[me.slot].porter.panics = panics - 1
+    if !game.entities.mobs[me.slot].legs.has_arrived() { return }
+    let water = if game.entities.mobs[me.slot].life.burning > 0 { game.water_near(me) } else { Option<world.BlockPos>.None }
+    let refuge = if water is .Some(_) { water } else { game.random_place(me, 5, 4) }
+    if refuge is .Some(pos) { let _ = game.go_to(me, pos, 0, GOLEM_PANIC_PACE) }
+}
+
+priv fn Game.gaze_as_porter(mut game: Game, me: Me) {
+    let Porter { gaze, gaze_left, .. } = game.entities.mobs[me.slot].porter
+    let .Some(mark) = gaze else { return }
+    if gaze_left == 0 { gaze_left = 46 + game.entities.random.below(46).to_u32() }
+    game.entities.mobs[me.slot].porter.gaze_left = gaze_left - 1
+    let point: Option<world.Vec3> = if gaze_left <= 1 { .None } else { match mark {
+        .Chest(pos) => .Some(vibrations.middle(pos)),
+        .One(id) => if game.being(id) is .Some(being) { .Some(being.eyes) } else { .None },
+    } }
+    if point is .Some(there) {
+        game.entities.mobs[me.slot].legs.look_at(there)
+        return
+    }
+    game.entities.mobs[me.slot].porter.gaze = .None
+    game.entities.mobs[me.slot].porter.gaze_left = 0
+}
