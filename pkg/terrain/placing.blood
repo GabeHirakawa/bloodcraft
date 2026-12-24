@@ -1,0 +1,193 @@
+/// Structures and features that commands and jigsaw blocks put into a finished world. The generator has to come
+/// from `WorldGenerator.load_for_commands`.
+namespace terrain
+
+/// A structure that is about to be built.
+pub struct PlannedStructure {
+    priv start: StructureStart
+    /// Whether jigsaw blocks put it there, and not a structure's own rules.
+    priv is_loose: bool
+}
+
+/// What becomes of the chunks.
+pub struct Placement {
+    /// The blocks that change, each once.
+    pub writes: Vec<BlockWrite>
+    /// What some of them hold, as saves have it.
+    pub contents: Vec<nbt.Compound>
+    /// Who lives there. They have no UUID yet.
+    pub entities: Vec<nbt.Compound>
+}
+
+/// How far structures reach that start at a jigsaw block, and how many buildings away from the first they go on.
+const LOOSE_REACH: i32 = 128
+pub const MOST_LEVELS: i32 = 20
+
+/// The names of all structures, without `minecraft:`.
+pub fn WorldgenData.structures(d: WorldgenData) -> Vec<str> { d.names_in("structure/") }
+/// The names of all pools of buildings, like `structures`.
+pub fn WorldgenData.pools(d: WorldgenData) -> Vec<str> { d.names_in("template_pool/") }
+/// The names of all features, like `structures`.
+pub fn WorldgenData.features(d: WorldgenData) -> Vec<str> { d.names_in("feature/") }
+
+priv fn WorldgenData.names_in(d: WorldgenData, directory: str) -> Vec<str> {
+    [file[directory.len()..file.len()].clone() for file in d.files_in(directory)]
+}
+
+/// The structure called `name` as it would start in the chunk at `pos`, or nothing if it cannot. Biomes do not count.
+pub fn WorldGenerator.plan_structure(t: WorldGenerator, mut s: ChunkScratch, name: str, pos: world.ChunkPos) -> Option<PlannedStructure> {
+    let kind = t.structures.kinds.find_index({ kind => kind.name == local_name(name) })?.to_u32()
+    let start = match t.structures.kinds[kind.to_u64()].plan {
+        .Unknown | .Never => return .None
+        .Jigsaw { plan } => plan_jigsaw(t, mut s.densities, kind, plan, pos)?
+        _ => plan_landmark(t, mut s.densities, kind, pos)?
+    }
+    .Some(PlannedStructure { start, is_loose: false })
+}
+
+/// Buildings that connect to each other from the one on whose joint `target` is right below `at`, which is where vanilla
+/// puts it. That one comes from `pool`. Nothing if there is none, or it has no such joint.
+pub fn WorldGenerator.plan_buildings(
+    t: WorldGenerator, mut s: ChunkScratch, pool: str, target: str, levels: i32, at: world.BlockPos,
+) -> Option<PlannedStructure> {
+    let plan = JigsawPlan {
+        pool: t.structures.pool_ids.lookup(local_name(pool))?, anchor: .Some(t.structures.joint_ids.lookup(local_name(target))?)
+        depth: clamp_i32(levels, 0, MOST_LEVELS), height: .Constant { y: at.y }, from_ground: .None, leaves_room: false
+        reach: LOOSE_REACH, reach_up: LOOSE_REACH, padding: (0, 0), aliases: [], takes_water: true
+    }
+    let chunk = at.chunk()
+    let r = Random.legacy(0)
+    r.set_large_feature_seed(t.seed, chunk.x, chunk.z)
+    let everywhere = Vec.filled(gamedata.registry.BIOME.len().to_u64(), true)
+    let pieces = join_buildings(t, mut s.densities, plan, at, everywhere, mut r, false)?
+    let bounds = pieces[0].bounds
+    for piece in pieces { bounds = bounds.joined(piece.bounds) }
+    .Some(PlannedStructure { start: StructureStart { kind: 0, chunk, bounds, pieces }, is_loose: true })
+}
+
+/// The chunks that a structure can change, from the lowest to the highest.
+pub fn PlannedStructure.chunks(p: PlannedStructure) -> (world.ChunkPos, world.ChunkPos) { (p.start.bounds.min.chunk(), p.start.bounds.max.chunk()) }
+
+/// Those that its first building can change.
+pub fn PlannedStructure.first_chunks(p: PlannedStructure) -> (world.ChunkPos, world.ChunkPos) {
+    let bounds = p.start.pieces[0].bounds
+    (bounds.min.chunk(), bounds.max.chunk())
+}
+
+/// Builds a structure in `chunks`, which are those that it can change and the ones around them. Where one of
+/// them or of their neighbors is missing, that part of the structure is not built, because blocks look at what is beside them. If `keeps_joints`, jigsaw blocks stay between the buildings.
+pub fn WorldGenerator.build(
+    t: WorldGenerator, planned: PlannedStructure, move chunks: Vec<world.Chunk>, seed: i64, keeps_joints: bool = false,
+) -> Placement {
+    let held: Map<world.ChunkPos, world.Chunk> = Map.new()
+    for chunk in move chunks { held.insert(chunk.pos, chunk) }
+    let known: Set<world.ChunkPos> = []
+    for pos in held.keys() { let _ = known.insert(pos) }
+    let made = Placement { writes: [], contents: [], entities: [] }
+    let r = Random.xoroshiro(seed)
+    let parts: Vec<StructurePart> = []
+    let (low, high) = planned.chunks()
+    for z in low.z..high.z + 1 {
+        for x in low.x..high.x + 1 {
+            let pos = world.ChunkPos { x, z }
+            if !has_neighborhood(known, pos) { continue }
+            parts.clear()
+            add_parts([planned.start.clone()], pos, mut parts)
+            if parts.is_empty() || parts[0].pieces.is_empty() { continue }
+            let around: Vec<world.Chunk> = []
+            for near_x in x - 1..x + 2 {
+                for near_z in z - 1..z + 2 {
+                    let near = world.ChunkPos { x: near_x, z: near_z }
+                    if held.remove(near) is .Some(chunk) { around.push(chunk) }
+                }
+            }
+            let land = t.region_of(move around)
+            land.extra_random = Random.xoroshiro(r.next_i64())
+            if planned.is_loose {
+                build_loose(t.structures, parts[0], keeps_joints, mut land, mut r)
+            } else {
+                place_structure(t.structures, parts[0], mut land, mut r)
+            }
+            finish_land(mut land, known, mut made)
+            for bare in move land.chunks { held.insert(bare.chunk.pos, bare.chunk) }
+        }
+    }
+    made
+}
+
+priv fn has_neighborhood(known: Set<world.ChunkPos>, pos: world.ChunkPos) -> bool {
+    for x in pos.x - 1..pos.x + 2 {
+        for z in pos.z - 1..pos.z + 2 { if !known.contains(world.ChunkPos { x, z }) { return false } }
+    }
+    true
+}
+
+/// Grows the feature called `name` at `at`. `around` are the chunk of that place and those around it, by x, then z.
+/// Nothing if it finds no place there or this server cannot make it.
+pub fn WorldGenerator.build_feature(
+    t: WorldGenerator, data: WorldgenData, name: str, at: world.BlockPos, move around: Vec<world.Chunk>, seed: i64,
+) -> Option<Placement> requires around.len() == 9 {
+    let known: Set<world.ChunkPos> = []
+    for chunk in around { let _ = known.insert(chunk.pos) }
+    let .Ok(found) = (try read_named_feature(data, local_name(name), t.heights, 0)) else { return .None }
+    let land = t.region_of(move around)
+    let r = Random.xoroshiro(seed)
+    land.extra_random = Random.xoroshiro(r.next_i64())
+    if !place_feature(found?, mut land, mut r, at) { return .None }
+    let made = Placement { writes: [], contents: [], entities: [] }
+    finish_land(mut land, known, mut made)
+    .Some(made)
+}
+
+/// Collects what changed in chunks that are really there.
+priv fn finish_land(mut land: Region, known: Set<world.ChunkPos>, mut made: Placement) {
+    let _ = settle_loose(mut land)
+    for each in land.take_contents() { if known.contains(each.at.chunk()) { made.contents.push(each.data.clone()) } }
+    for each in std.mem.take(mut land.inhabitants) { if known.contains(each.at.chunk()) { made.entities.push(each.data.clone()) } }
+    for write in land.take_writes() { if known.contains(write.at.chunk()) { made.writes.push(write) } }
+}
+
+/// Like `place_structure`, for buildings that belong to no structure.
+priv fn build_loose(all: Structures, part: StructurePart, keeps_joints: bool, mut land: Region, mut r: Random) {
+    let corner = moved(land.lowest(), 16, 0, 16)
+    let chunk = Bounds { min: corner, max: moved(corner, 15, land.height.sections.to_i32() * 16 - 1, 15) }
+    for piece in part.pieces {
+        if !piece.bounds.touches(chunk) { continue }
+        let _ = place_element(all, piece.element, piece, part.middle, true, chunk, mut land, mut r)
+        if keeps_joints { put_joints_back(all, piece.element, piece, chunk, mut land) }
+    }
+}
+
+/// Puts the jigsaw blocks of a building back where they are in its file.
+priv fn put_joints_back(all: Structures, element: u32, piece: StructurePiece, chunk: Bounds, mut land: Region) {
+    match all.elements[element.to_u64()].kind {
+        .Nothing | .Feature { .. } => {}
+        .Several { parts } => for part in parts { put_joints_back(all, part, piece, chunk, mut land) }
+        .Building { template, .. } => {
+            let joints = all.templates[template.to_u64()].joints
+            if joints.is_empty() { return }
+            // As `place_template` chooses its palette.
+            let own = place_random(piece.at)
+            for joint in joints[own.next_below(joints.len().to_i32()).to_u64()] {
+                let stance = Stance { turn: piece.turn }
+                let place = stance.move_place(joint.at)
+                let there = moved(piece.at, place.x, place.y, place.z)
+                if !chunk.contains(there) { continue }
+                land.set(there, stance.move_state(joint.state))
+                land.fill_block(there, joint.saved())
+            }
+        }
+    }
+}
+
+priv fn TemplateJoint.saved(joint: TemplateJoint) -> nbt.Compound {
+    let data = nbt.Compound.new()
+    data.insert("name", .String(joint.name.clone()))
+    data.insert("target", .String(joint.target.clone()))
+    data.insert("pool", .String(joint.pool.clone()))
+    data.insert("final_state", .String(joint.final_state.clone()))
+    data.insert("joint", .String(if joint.rolls { "rollable" } else { "aligned" }))
+    data.insert("placement_priority", .Int(joint.place_order))
+    data.insert("selection_priority", .Int(joint.choice_order))
+    data
+}
