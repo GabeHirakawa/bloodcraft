@@ -16,6 +16,7 @@ A package may depend only on packages above it in this table.
 | `pkg/items` | Item stacks with their data components, and their form in saves | none | Add inventories and crafting |
 | `pkg/maps` | The maps that players draw: colors, markers, their form in saves | none | Add inventories and crafting |
 | `pkg/blocks` | What blocks do: placing, using, neighbor updates, scheduled and random ticks, fluids, redstone, pistons, fire, growth | none | Add redstone, fluids and block updates |
+| `pkg/vibrations` | What sculk hears: how loud each game event is, what wool stops, which vibration counts and when it arrives | none | Add sculk sensors and shriekers |
 | `pkg/menus` | Rules of windows with slots: clicks, dragging, crafting, where items go | none | Add inventories and crafting |
 | `pkg/machines` | Furnaces, brewing stands, campfires, jukeboxes and lecterns: what a tick of work does to their slots. Which slots hoppers reach | none | Add inventories and crafting |
 | `pkg/loot` | Loot tables and rolling them: what blocks, mobs, chests and fishing give | none | Generate blocks, items and registries |
@@ -33,7 +34,7 @@ A package may depend only on packages above it in this table.
 | `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
-| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
+| `apps/datagen` | Developer tool that writes the tables of `gamedata`, `blocks`, `loot`, `trading` and `advancements` from extracted JSON | files | Generate blocks, items and registries |
 | `apps/players` | Headless clients that join a server and check what they see; [independent of `pkg/protocol`](../apps/players/README.md) | sockets, files | Test the server with automated players |
 | `tests/bench` | [Benchmark](../tests/bench/README.md) that puts the same players on Bloodcraft, Paper and Mojang's server | sockets | Benchmark against Paper and vanilla |
 | `site` | [The website](../site/README.md), bloodcraft.dev | none | Design the Bloodcraft website |
@@ -250,6 +251,7 @@ cartography tables keep their items in the window, which gives them back when it
   adds to it. What unlocks a recipe is an advancement; the numbers that clients know its entries by are
   in `gamedata`.
 - `Menu.place_recipe` fills a grid or furnace after a click in the book.
+- With the game rule `limited_crafting`, a grid makes only what that book has and what no book can have.
 
 A map's item holds only its number. `pkg/maps` holds what is on it, and `apps/bloodcraft/maps.blood` does
 the rest: `Game.tick_maps` draws the land around players with a map in their hand and tells everyone who
@@ -261,6 +263,10 @@ carries it what is new.
   click. The map that comes out has `Component.MapWork`, and `Game.finish_maps` makes the new one.
 - An item frame with a map calls `Atlas.show` every ten ticks. Those who see the frame then hear of the
   map, and the map stays in memory.
+- Finding what a treasure map leads to can take seconds. So `treasure.blood` lets a worker find it and draw the
+  map (`Chart.sketch` in `pkg/maps`). Until then the chest, boat or minecart keeps its loot table and takes no items, and
+  its window waits. Ask `Game.is_digging` before you move items in or out by some new way.
+- The structures that maps lead to already are saved with the world, because a loot table can ask for a new one.
 
 ## Item frames and paintings
 
@@ -465,6 +471,9 @@ are. `Me` holds both places for the length of a tick.
   lists the kinds. `wolves.blood` has what only wolves do: coats and voices, grudges, prey, begging.
   `cats.blood` has cats and ocelots: whom they fear, where they sit and lie, stalking, morning gifts.
 - `foxes.blood` has foxes (`Mob.fox`): sleep, theft, berries, the pounce, and whom they trust.
+- `shops.blood` has villagers trade (`Mob.shop`). `pkg/trading` picks and prices the offers, and
+  `pkg/menus` moves the items: a merchant's window borrows the offers of its villager for each click.
+  `villagers.blood` has their looks, profession and level (`Mob.trade`).
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most
@@ -480,6 +489,7 @@ are. `Me` holds both places for the length of a tick.
   when the chunk loads. Kinds and fields that this server does not know stay in the save as they were. Riders
   are saved with what they ride, and what one player alone rides is saved with that player.
   Whoever adds state to an entity adds it there: `Entities.saved` writes it and `Game.wake_entity` reads it.
+  `Game.shape_entity` uses the same two for the `entity_data` of an item that puts an entity in the world.
 - `Game.spawn_mob` creates one, `Game.hurt_mob` hurts it. `Game.being` in `combat.blood` treats players
   and mobs alike.
 
@@ -530,6 +540,22 @@ are. `Me` holds both places for the length of a tick.
 
 `lightning.blood` picks what a thunderstorm strikes, and hurts or changes the beings there. Fire, rods
 and copper are up to `Rules.strike` and `Rules.scorch` in `pkg/blocks`.
+
+## Game events
+
+`Game.emit(event, at, by, state)` in `sculk.blood` tells sculk that something happened, with an id of
+`gamedata.game_event`. Call it wherever vanilla calls `gameEvent`; it costs nothing while no sculk is
+loaded. `by` is the entity or player who did it, since who sneaks is not heard and only players set off
+shriekers. `state` is the block that it happened to, since nobody hears wool.
+
+- What the block rules cause arrives as `Effect.Event`. `lend_rules(by)` says who acts, for these events.
+- `footfalls.blood` compares where entities are with where they were a tick ago, so steps, splashes and
+  landings of new kinds of entities need no calls.
+- `pkg/vibrations` has the `Ear` of a listener: `hear` offers it a vibration, and `tick` says when one
+  arrives. It knows no blocks, so a warden or an allay can have one too.
+- `wardens.blood` counts how often shriekers warned each player. `Game.summon_warden` answers whether a
+  warden comes, and `Game.darken_around` brings the darkness.
+- Generated sculk has no block entity until it is saved, so `ChunkStore.start_blocks` looks for the blocks.
 
 ## Commands
 
@@ -616,7 +642,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Moving, steps | `moves.blood`, `physics.reach` and `physics.enters_more` | `Move` in `Game.handle`. Clients move themselves; a move into or through blocks sends them back, with vanilla's two checks |
 | Crowds | `crowds.blood` | `Game.push_players` in step 2; mobs push players with `Game.drift_player`. Players' own clients work a push out, so only those who see them hear of it |
 | Breaking blocks, tool wear | `mining.blood` | Block actions in `Game.handle`, and one call in step 2 |
-| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
+| Inventory, crafting, containers | `inventory.blood`, `containers.blood`, `container_saves.blood`, `machines.blood`, `hoppers.blood`, `chest_loot.blood`, `treasure.blood`, `stations.blood`, `dispensers.blood`, `crafters.blood`, `bundles.blood`, `recipe_book.blood`, `maps.blood`, `block_data.blood`, `signs.blood`, `displays.blood`, `books.blood` | Slot and container packets in `Game.handle`; opening a block starts in `Game.use_item_on` |
 | Placing and using blocks | `building.blood` | `UseItemOn` and `UseItem` in `Game.handle`; what players do with their hands goes through `pkg/blocks` |
 | Redstone, fluids, block ticks, weather on blocks | `block_ticks.blood`, `redstone_saves.blood`, `growing.blood` | `Game` is the `Level` of `pkg/blocks`; `ChunkStore` keeps the `Rules` and saves their ticks with each chunk; two calls in step 2 |
 | Items on the ground, other entities | `entities.blood`, `dropped.blood`, `entity_saves.blood` | A field on `Game` for the entities, one call in step 2; `tracking.blood` shows them to players |
