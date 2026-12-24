@@ -1,0 +1,1061 @@
+/// What tables and commands do to the items they give: more of them, enchanted, named and so on.
+namespace drops
+
+/// Items of one kind, before they are split into stacks. None are left if `count` is 0 or less.
+pub struct Batch {
+    /// One of them.
+    pub item: items.ItemStack
+    pub count: i32
+}
+
+pub enum Modifier {
+    /// From a file.
+    Named(str)
+    Sequence(Vec<Modifier>)
+    One { rule: Option<Rule>, change: Change }
+}
+
+pub enum Change {
+    Sequence(Vec<Modifier>)
+    Count { count: Number, adds: bool }
+    Limit(Limits)
+    /// More for a level of the tool's enchantment.
+    Bonus { enchantment: u16, formula: BonusFormula }
+    /// More for each level of the attacker's enchantment. A limit of 0 is none.
+    CountByLevel { enchantment: u16, count: Number, limit: Number }
+    ExplosionDecay
+    Smelt { keeps_count: bool }
+    Item(gamedata.Item)
+    Discard
+    Damage { damage: Number, adds: bool }
+    Enchantments { levels: Vec<(u16, Number)>, adds: bool }
+    EnchantRandomly { options: Vec<u16>, only_fitting: bool }
+    EnchantWithLevels { levels: Number, options: Vec<u16> }
+    Components(items.Components)
+    CustomData(nbt.Compound)
+    Potion(u16)
+    RandomPotion(Vec<u16>)
+    Name { text: Option<nbt.Tag>, who: Option<predicates.Party>, component: u16 }
+    Lore { lines: Vec<nbt.Tag>, who: Option<predicates.Party>, edit: ListEdit }
+    CopyName(Source)
+    /// Without `only` it copies all components but the ones in `except`.
+    CopyComponents { from_: ComponentSource, only: Option<Vec<u16>>, except: Vec<u16> }
+    CopyState { block: gamedata.Block, properties: Vec<str> }
+    CopyData { from_: DataSource, steps: Vec<CopyStep> }
+    Attributes { modifiers: Vec<AttributeWish>, replaces: bool }
+    Stew(Vec<(u16, Number)>)
+    Instrument(Vec<u16>)
+    BottleAmplifier(Number)
+    Map(MapWish)
+    PlayerHead(predicates.Party)
+    Contents { holder: Holding, entries: Vec<Entry> }
+    ModifyContents { holder: Holding, modifier: Box<Modifier> }
+    LootTable { name: str, seed: i64 }
+    Banner { layers: Vec<nbt.Tag>, adds: bool }
+    BookCover { title: Option<nbt.Tag>, author: Option<str>, generation: Option<i64> }
+    /// Of the component with this id.
+    Pages { component: u16, pages: Vec<nbt.Tag>, edit: ListEdit }
+    Fireworks { explosions: Option<(Vec<nbt.Tag>, ListEdit)>, flight: Option<i64> }
+    /// Fields of a firework star.
+    Explosion(nbt.Compound)
+    ModelData(Vec<ModelList>)
+    Tooltips(Vec<(u16, bool)>)
+    RandomDyes(Number)
+    Filtered { rule: predicates.ItemTest, pass: Vec<Modifier>, otherwise: Vec<Modifier> }
+}
+
+pub enum BonusFormula { Ore, Uniform { most: i32 }, Binomial { extra: i32, chance: f32 } }
+
+pub enum ComponentSource { From(Source), Tool }
+
+pub enum DataSource { From(Source), Storage(str) }
+
+pub struct CopyStep { from_: nbt.Path, to: nbt.Path, way: CopyWay }
+
+@derive(Copy, Eq, Show)
+pub enum CopyWay { Replace, Append, Merge }
+
+pub struct AttributeWish { attribute: str, id: str, operation: str, amount: Number, slots: Vec<str> }
+
+/// Components that hold stacks.
+@derive(Copy, Eq, Show)
+pub enum Holding { Container, Bundle, Projectiles }
+
+/// One of the four lists of `minecraft:custom_model_data`.
+pub struct ModelList { name: str, values: ModelValues, edit: ListEdit }
+
+pub enum ModelValues { Plain(Vec<nbt.Tag>), Fractions(Vec<Number>), Wholes(Vec<Number>) }
+
+/// Where new elements of a list go. What would make the list too long changes nothing.
+@derive(Copy, Eq, Show)
+pub enum ListEdit { ReplaceAll, Append, Insert { at: u64 }, Replace { at: u64, count: Option<u64> } }
+
+priv fn ListEdit.apply(edit: ListEdit, old: [nbt.Tag], new: [nbt.Tag], most: u64) -> Vec<nbt.Tag> {
+    let start: u64 = match edit {
+        .ReplaceAll => 0
+        .Append => old.len
+        .Insert(at) => at
+        .Replace { at, .. } => at
+    }
+    if start > old.len { return old.to_vec() }
+    let end: u64 = match edit {
+        .ReplaceAll => old.len
+        .Replace { count, .. } => std.num.min(old.len, start + (count ?? new.len))
+        _ => start
+    }
+    if start + new.len + (old.len - end) > most { return old.to_vec() }
+    let out = old[0..start].to_vec()
+    for each in new { out.push(each.clone()) }
+    for each in old[end..old.len] { out.push(each.clone()) }
+    out
+}
+
+priv fn read_edit(fields: nbt.Compound) -> ListEdit fails { predicates.Malformed } {
+    let at = whole_in(fields, "offset", .Some(0))?
+    if at < 0 { fail predicates.malformed("offset cannot be negative") }
+    match predicates.read_str(need(fields, "mode")?, "mode")? {
+        "replace_all" => .ReplaceAll
+        "append" => .Append
+        "insert" => .Insert { at: at.to_u64() }
+        "replace_section" => {
+            let count: Option<u64> = .None
+            if fields.contains("size") {
+                let size = whole_in(fields, "size", .None)?
+                if size < 0 { fail predicates.malformed("size cannot be negative") }
+                count = .Some(size.to_u64())
+            }
+            .Replace { at: at.to_u64(), count }
+        }
+        other => fail predicates.malformed("there is no list mode $other")
+    }
+}
+
+/// Reads a modifier, the name of one, or a list of them.
+pub fn read_modifier(tag: nbt.Tag) -> Modifier fails { predicates.Malformed } {
+    match tag {
+        .String(name) => .Named(predicates.full_name(name))
+        .List(_) => .Sequence(read_modifiers(tag)?)
+        _ => {
+            let fields = predicates.read_compound(tag, "an item modifier")?
+            .One { rule: read_own_rule(fields)?, change: read_change(fields)? }
+        }
+    }
+}
+
+priv fn read_modifiers(tag: nbt.Tag) -> Vec<Modifier> fails { predicates.Malformed } {
+    let modifiers: Vec<Modifier> = []
+    for one in predicates.read_list(tag, "item modifiers", true)? { modifiers.push(read_modifier(one)?) }
+    modifiers
+}
+
+/// The modifiers in an optional field.
+priv fn read_modifiers_in(fields: nbt.Compound, name: str) -> Vec<Modifier> fails { predicates.Malformed } {
+    match fields.get_view(name) { .Some(tag) => read_modifiers(tag)?, .None => [] }
+}
+
+priv fn flag_in(fields: nbt.Compound, name: str, usual: bool) -> bool fails { predicates.Malformed } {
+    predicates.read_flag(fields, name)? ?? usual
+}
+
+priv fn component_named(name: str) -> u16 fails { predicates.Malformed } {
+    predicates.read_entry(.String(name.clone()), gamedata.registry.DATA_COMPONENT_TYPE)?
+}
+
+/// The ids in the field `options`, or all that the registry has.
+priv fn read_options(fields: nbt.Compound, registry: gamedata.Registry) -> Vec<u16> fails { predicates.Malformed } {
+    match fields.get_view("options") {
+        .Some(tag) => predicates.read_entries(tag, registry)?.ids()
+        .None => [id for id in 0..registry.len()]
+    }
+}
+
+priv fn read_change(fields: nbt.Compound) -> Change fails { predicates.Malformed } {
+    let name = kind_of(fields, "an item modifier")?
+    match name {
+        "sequence" => .Sequence(read_modifiers(need(fields, "functions")?)?)
+        "set_count" => .Count { count: read_whole(need(fields, "count")?)?, adds: flag_in(fields, "add", false)? }
+        "limit_count" => .Limit(read_limits(need(fields, "limit")?, true)?)
+        "apply_bonus" => .Bonus { enchantment: read_enchantment(fields)?, formula: read_formula(fields)? }
+        "enchanted_count_increase" => .CountByLevel {
+            enchantment: read_enchantment(fields)?
+            count: read_fraction(need(fields, "count")?)?
+            limit: match fields.get_view("limit") { .Some(tag) => read_whole(tag)?, .None => .Constant(0.0) }
+        }
+        "explosion_decay" => .ExplosionDecay
+        "furnace_smelt" => .Smelt { keeps_count: flag_in(fields, "use_input_count", true)? }
+        "set_item" => .Item(gamedata.Item { id: predicates.read_entry(need(fields, "item")?, gamedata.registry.ITEM)? })
+        "discard" => .Discard
+        "set_damage" => .Damage { damage: read_fraction(need(fields, "damage")?)?, adds: flag_in(fields, "add", false)? }
+        "set_enchantments" => {
+            let levels: Vec<(u16, Number)> = []
+            if fields.get_view("enchantments") is .Some(tag) {
+                for entry in predicates.read_compound(tag, "enchantments")?.entries_view() {
+                    let id = predicates.read_entry(.String(entry.name.clone()), gamedata.registry.ENCHANTMENT)?
+                    levels.push((id, read_whole(entry.tag)?))
+                }
+            }
+            .Enchantments { levels, adds: flag_in(fields, "add", false)? }
+        }
+        "enchant_randomly" => .EnchantRandomly {
+            options: read_options(fields, gamedata.registry.ENCHANTMENT)?
+            only_fitting: flag_in(fields, "only_compatible", true)?
+        }
+        "enchant_with_levels" => .EnchantWithLevels {
+            levels: read_whole(need(fields, "levels")?)?
+            options: read_options(fields, gamedata.registry.ENCHANTMENT)?
+        }
+        "set_components" => .Components(read_components(need(fields, "components")?)?)
+        "set_custom_data" => .CustomData(read_data(need(fields, "tag")?)?)
+        "set_potion" => .Potion(predicates.read_entry(need(fields, "id")?, gamedata.registry.POTION)?)
+        "set_random_potion" => .RandomPotion(read_options(fields, gamedata.registry.POTION)?)
+        "set_name" => {
+            let text: Option<nbt.Tag> = .None
+            if fields.get_view("name") is .Some(tag) { text = .Some(tag.to_owned()) }
+            let target = match fields.get_str_view("target") { .Some(found) => found.to_owned(), .None => "custom_name" }
+            .Name { text, who: optional_party(fields)?, component: match target {
+                "custom_name" => gamedata.component.CUSTOM_NAME
+                "item_name" => gamedata.component.ITEM_NAME
+                _ => fail predicates.malformed("items have no $target")
+            } }
+        }
+        "set_lore" => .Lore {
+            lines: predicates.read_list(need(fields, "lore")?, "lore")?
+            who: optional_party(fields)?
+            edit: read_edit(fields)?
+        }
+        "copy_name" => .CopyName(read_source(need(fields, "source")?)?)
+        "copy_components" => {
+            let source = predicates.read_str(need(fields, "source")?, "source")?
+            let only: Option<Vec<u16>> = .None
+            if fields.get_view("include") is .Some(tag) { only = .Some(read_component_ids(tag)?) }
+            .CopyComponents {
+                from_: if source == "tool" { .Tool } else { .From(read_source(.String(source))?) }
+                only
+                except: match fields.get_view("exclude") { .Some(tag) => read_component_ids(tag)?, .None => [] }
+            }
+        }
+        "copy_state" => {
+            let properties: Vec<str> = []
+            for one in predicates.read_list(need(fields, "properties")?, "properties")? {
+                properties.push(predicates.read_str(one, "a property")?)
+            }
+            .CopyState { block: gamedata.Block { id: predicates.read_entry(need(fields, "block")?, gamedata.registry.BLOCK)? }, properties }
+        }
+        "copy_custom_data" => .CopyData { from_: read_data_source(need(fields, "source")?)?, steps: read_copy_steps(need(fields, "ops")?)? }
+        "set_attributes" => .Attributes {
+            modifiers: read_attributes(need(fields, "modifiers")?)?
+            replaces: flag_in(fields, "replace", true)?
+        }
+        "set_stew_effect" => {
+            let effects: Vec<(u16, Number)> = []
+            if fields.get_view("effects") is .Some(tag) {
+                for one in predicates.read_list(tag, "effects")? {
+                    let effect = predicates.read_compound(one, "an effect")?
+                    let id = predicates.read_entry(need(effect, "type")?, gamedata.registry.MOB_EFFECT)?
+                    effects.push((id, read_whole(need(effect, "duration")?)?))
+                }
+            }
+            .Stew(effects)
+        }
+        "set_instrument" => .Instrument(predicates.read_entries(need(fields, "options")?, gamedata.registry.INSTRUMENT)?.ids())
+        "set_ominous_bottle_amplifier" => .BottleAmplifier(read_whole(need(fields, "amplifier")?)?)
+        "exploration_map" => .Map(read_map_wish(fields)?)
+        "fill_player_head" => .PlayerHead(read_party(fields, "entity")?)
+        "set_contents" => .Contents { holder: read_holding(fields)?, entries: read_entries_of(need(fields, "entries")?)? }
+        "modify_contents" => .ModifyContents {
+            holder: read_holding(fields)?
+            modifier: Box.new(read_modifier(need(fields, "modifier")?)?)
+        }
+        "set_loot_table" => .LootTable {
+            name: predicates.full_name(predicates.read_str(need(fields, "loot_table_id")?, "loot_table_id")?)
+            seed: fields.get_i64("seed") ?? 0
+        }
+        "set_banner_pattern" => {
+            let layers = need(fields, "patterns")?
+            let _ = read_component(gamedata.component.BANNER_PATTERNS, layers)?
+            .Banner { layers: predicates.read_list(layers, "patterns")?, adds: flag_in(fields, "append", false)? }
+        }
+        "set_book_cover" => {
+            let title: Option<nbt.Tag> = .None
+            if fields.get_view("title") is .Some(tag) { title = .Some(tag.to_owned()) }
+            let author: Option<str> = .None
+            if fields.get_view("author") is .Some(tag) { author = .Some(predicates.read_str(tag, "author")?) }
+            let generation: Option<i64> = .None
+            if fields.contains("generation") {
+                let value = whole_in(fields, "generation", .None)?
+                if value < 0 || value > 3 { fail predicates.malformed("generation has to be from 0 to 3") }
+                generation = .Some(value)
+            }
+            .BookCover { title, author, generation }
+        }
+        "set_written_book_pages" => .Pages {
+            component: gamedata.component.WRITTEN_BOOK_CONTENT
+            pages: predicates.read_list(need(fields, "pages")?, "pages")?
+            edit: read_edit(fields)?
+        }
+        "set_writable_book_pages" => .Pages {
+            component: gamedata.component.WRITABLE_BOOK_CONTENT
+            pages: predicates.read_list(need(fields, "pages")?, "pages")?
+            edit: read_edit(fields)?
+        }
+        "set_fireworks" => {
+            let explosions: Option<(Vec<nbt.Tag>, ListEdit)> = .None
+            if fields.get_view("explosions") is .Some(tag) {
+                let list = predicates.read_compound(tag, "explosions")?
+                let values = predicates.read_list(need(list, "values")?, "values")?
+                for one in values { let _ = read_component(gamedata.component.FIREWORK_EXPLOSION, one)? }
+                explosions = .Some((values, read_edit(list)?))
+            }
+            let flight: Option<i64> = .None
+            if fields.contains("flight_duration") { flight = .Some(whole_in(fields, "flight_duration", .None)? & 0xFF) }
+            .Fireworks { explosions, flight }
+        }
+        "set_firework_explosion" => {
+            let star = nbt.Compound.new()
+            for (from_, to) in [
+                ("shape", "shape"), ("colors", "colors"), ("fade_colors", "fade_colors"),
+                ("trail", "has_trail"), ("twinkle", "has_twinkle"),
+            ] {
+                if fields.get_view(from_) is .Some(tag) { star.insert(to.clone(), tag.to_owned()) }
+            }
+            let whole = star.clone()
+            if !whole.contains("shape") { whole.insert("shape", .String("small_ball")) }
+            let _ = read_component(gamedata.component.FIREWORK_EXPLOSION, .Compound(whole))?
+            .Explosion(star)
+        }
+        "set_custom_model_data" => .ModelData(read_model_lists(fields)?)
+        "toggle_tooltips" => {
+            let toggles: Vec<(u16, bool)> = []
+            for entry in predicates.read_compound(need(fields, "toggles")?, "toggles")?.entries_view() {
+                let shows = entry.tag.as_i64() ?? { fail predicates.malformed("toggles have to be true or false") }
+                toggles.push((component_named(entry.name)?, shows != 0))
+            }
+            .Tooltips(toggles)
+        }
+        "set_random_dyes" => .RandomDyes(read_whole(need(fields, "number_of_dyes")?)?)
+        "filtered" => .Filtered {
+            rule: predicates.read_item_test(need(fields, "item_filter")?)?
+            pass: read_modifiers_in(fields, "on_pass")?
+            otherwise: read_modifiers_in(fields, "on_fail")?
+        }
+        _ => fail predicates.malformed("there is no item modifier $name")
+    }
+}
+
+priv fn read_formula(fields: nbt.Compound) -> BonusFormula fails { predicates.Malformed } {
+    let formula = predicates.full_name(predicates.read_str(need(fields, "formula")?, "formula")?)
+    if formula == "minecraft:ore_drops" { return .Ore }
+    let parameters = predicates.read_compound(need(fields, "parameters")?, "parameters")?
+    match formula {
+        "minecraft:uniform_bonus_count" => .Uniform { most: whole_in(parameters, "bonusMultiplier", .None)?.to_i32() }
+        "minecraft:binomial_with_bonus_count" => .Binomial {
+            extra: whole_in(parameters, "extra", .None)?.to_i32()
+            chance: fraction_in(parameters, "probability")?
+        }
+        _ => fail predicates.malformed("there is no formula $formula")
+    }
+}
+
+priv fn optional_party(fields: nbt.Compound) -> Option<predicates.Party> fails { predicates.Malformed } {
+    if fields.contains("entity") { .Some(read_party(fields, "entity")?) } else { .None }
+}
+
+priv fn read_source(tag: nbt.Tag) -> Source fails { predicates.Malformed } {
+    let name = predicates.read_str(tag, "source")?
+    if name == "block_entity" { .Block } else { .Party(party_named(name)?) }
+}
+
+priv fn read_component_ids(tag: nbt.Tag) -> Vec<u16> fails { predicates.Malformed } {
+    let ids: Vec<u16> = []
+    for one in predicates.read_list(tag, "components")? {
+        ids.push(predicates.read_entry(one, gamedata.registry.DATA_COMPONENT_TYPE)?)
+    }
+    ids
+}
+
+priv fn read_component(id: u16, tag: nbt.Tag) -> items.Component fails { predicates.Malformed } {
+    items.Component.from_nbt(id, tag) ?? {
+        fail predicates.malformed("${gamedata.registry.DATA_COMPONENT_TYPE.entry_name(id)} has a value that makes no sense")
+    }
+}
+
+priv fn read_components(tag: nbt.Tag) -> items.Components fails { predicates.Malformed } {
+    let components = items.Components.new()
+    for entry in predicates.read_compound(tag, "components")?.entries_view() {
+        if entry.name.starts_with("!") {
+            let id = component_named(entry.name[1..entry.name.len()].clone())?
+            components.remove(id)
+        } else {
+            components.set(read_component(component_named(entry.name)?, entry.tag)?)
+        }
+    }
+    components
+}
+
+/// Reads data that is written out or, as in commands, in a string.
+priv fn read_data(tag: nbt.Tag) -> nbt.Compound fails { predicates.Malformed } {
+    if tag is .String(text) {
+        let parsed: Option<(nbt.Tag, u64)> = try nbt.read_snbt(text)
+        if parsed is .Some(found) && found.1 == text.len() && found.0 is .Compound(fields) { return fields.clone() }
+        fail predicates.malformed("the tag is no compound")
+    }
+    predicates.read_compound(tag, "tag")?
+}
+
+priv fn read_data_source(tag: nbt.Tag) -> DataSource fails { predicates.Malformed } {
+    if tag is .String(_) { return .From(read_source(tag)?) }
+    let fields = predicates.read_compound(tag, "source")?
+    match kind_of(fields, "source")? {
+        "context" => .From(read_source(need(fields, "target")?)?)
+        "storage" => .Storage(predicates.full_name(predicates.read_str(need(fields, "source")?, "source")?))
+        other => fail predicates.malformed("data cannot come from $other")
+    }
+}
+
+priv fn read_copy_steps(tag: nbt.Tag) -> Vec<CopyStep> fails { predicates.Malformed } {
+    let steps: Vec<CopyStep> = []
+    for one in predicates.read_list(tag, "ops")? {
+        let fields = predicates.read_compound(one, "an op")?
+        steps.push(CopyStep {
+            from_: read_path(predicates.read_str(need(fields, "source")?, "source")?)?
+            to: read_path(predicates.read_str(need(fields, "target")?, "target")?)?
+            way: match predicates.read_str(need(fields, "op")?, "op")? {
+                "replace" => .Replace
+                "append" => .Append
+                "merge" => .Merge
+                other => fail predicates.malformed("there is no op $other")
+            }
+        })
+    }
+    steps
+}
+
+priv fn read_attributes(tag: nbt.Tag) -> Vec<AttributeWish> fails { predicates.Malformed } {
+    let wishes: Vec<AttributeWish> = []
+    for one in predicates.read_list(tag, "modifiers")? {
+        let fields = predicates.read_compound(one, "a modifier")?
+        let attribute = predicates.read_entry(need(fields, "attribute")?, gamedata.registry.ATTRIBUTE)?
+        let operation = predicates.read_str(need(fields, "operation")?, "operation")?
+        if !["add_value", "add_multiplied_base", "add_multiplied_total"].any({ it => it == operation }) {
+            fail predicates.malformed("there is no operation $operation")
+        }
+        let slots: Vec<str> = []
+        for slot in predicates.read_list(need(fields, "slot")?, "slot", true)? {
+            let place = predicates.read_str(slot, "slot")?
+            if !SLOT_GROUPS.any({ it => it == place }) { fail predicates.malformed("there is no slot $place") }
+            slots.push(place)
+        }
+        if slots.is_empty() { fail predicates.malformed("a modifier needs a slot") }
+        wishes.push(AttributeWish {
+            attribute: gamedata.registry.ATTRIBUTE.entry_name(attribute)
+            id: predicates.full_name(predicates.read_str(need(fields, "id")?, "id")?)
+            operation
+            amount: read_fraction(need(fields, "amount")?)?
+            slots
+        })
+    }
+    wishes
+}
+
+priv const SLOT_GROUPS: [str; 11] = [
+    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body", "saddle",
+]
+
+priv fn read_map_wish(fields: nbt.Compound) -> MapWish fails { predicates.Malformed } {
+    let radius = whole_in(fields, "search_radius", .Some(50))?
+    let zoom = whole_in(fields, "zoom", .Some(2))?
+    let decoration = gamedata.registry.MAP_DECORATION_TYPE.id_of("minecraft:mansion") ?? 0
+    if fields.get_view("decoration") is .Some(tag) {
+        decoration = predicates.read_entry(tag, gamedata.registry.MAP_DECORATION_TYPE)?
+    }
+    MapWish {
+        destination: predicates.read_str(need(fields, "destination")?, "destination")?
+        decoration
+        zoom: std.num.clamp(zoom, 0, 4).to_u8()
+        radius: std.num.clamp(radius, 0, 1000).to_u32()
+        skips_known: flag_in(fields, "skip_existing_chunks", true)?
+    }
+}
+
+priv fn read_holding(fields: nbt.Compound) -> Holding fails { predicates.Malformed } {
+    match predicates.full_name(predicates.read_str(need(fields, "component")?, "component")?) {
+        "minecraft:container" => .Container
+        "minecraft:bundle_contents" => .Bundle
+        "minecraft:charged_projectiles" => .Projectiles
+        other => fail predicates.malformed("$other holds no items")
+    }
+}
+
+priv fn read_model_lists(fields: nbt.Compound) -> Vec<ModelList> fails { predicates.Malformed } {
+    let lists: Vec<ModelList> = []
+    for name in ["floats", "flags", "strings", "colors"] {
+        let .Some(tag) = fields.get_view(name) else { continue }
+        let list = predicates.read_compound(tag, name)?
+        let plain = predicates.read_list(need(list, "values")?, "values")?
+        let numbers: Vec<Number> = []
+        if name == "floats" || name == "colors" {
+            for one in plain { numbers.push(if name == "floats" { read_fraction(one)? } else { read_color(one)? }) }
+        }
+        lists.push(ModelList {
+            name: name.clone()
+            values: match name { "floats" => .Fractions(numbers), "colors" => .Wholes(numbers), _ => .Plain(plain) }
+            edit: read_edit(list)?
+        })
+    }
+    lists
+}
+
+/// A color is a number, or three from 0 to 1.
+priv fn read_color(tag: nbt.Tag) -> Number fails { predicates.Malformed } {
+    let .List(parts) = tag else { return read_whole(tag)? }
+    if parts.len() != 3 { fail predicates.malformed("a color has three parts") }
+    let rgb: i64 = 0
+    for part in parts {
+        let value = part.as_f64() ?? { fail predicates.malformed("a color is made of numbers") }
+        rgb = rgb << 8 | (std.num.clamp((value * 255.0).floor(), 0.0, 255.0)).to_i64()
+    }
+    .Constant(rgb.to_f64())
+}
+
+pub fn Modifier.apply<W: World>(
+    modifier: Modifier, mut batch: Batch, library: Library, game: W, event: Event, mut run: Run,
+) {
+    match modifier {
+        .Named(name) => {
+            let .Some(found) = library.modifiers.get_view(name) else { return }
+            if !enter(mut run, "modifier", name) { return }
+            found.apply(mut batch, library, game, event, mut run)
+            leave(mut run)
+        }
+        .Sequence(modifiers) => apply_all(modifiers, mut batch, library, game, event, mut run)
+        .One { rule, change } => {
+            if may(rule, library, game, event, mut run) { change.apply(mut batch, library, game, event, mut run) }
+        }
+    }
+}
+
+priv fn apply_all<W: World>(
+    modifiers: [Modifier], mut batch: Batch, library: Library, game: W, event: Event, mut run: Run,
+) {
+    for each in modifiers { each.apply(mut batch, library, game, event, mut run) }
+}
+
+/// The value of a component in its saved form.
+priv fn Batch.tag_of(batch: Batch, id: u16) -> Option<nbt.Tag> {
+    match batch.item.components.get_view(id) { .Some(found) => .Some(found.to_nbt()), .None => .None }
+}
+
+priv fn Batch.compound_of(batch: Batch, id: u16) -> nbt.Compound {
+    match batch.tag_of(id) { .Some(.Compound(fields)) => fields.clone(), _ => nbt.Compound.new() }
+}
+
+/// Sets a component from its saved form. One that makes no sense changes nothing.
+priv fn Batch.set_tag(mut batch: Batch, id: u16, tag: nbt.Tag) {
+    if items.Component.from_nbt(id, tag) is .Some(component) { batch.item.components.set(component) }
+}
+
+priv fn list_in(fields: nbt.Compound, name: str) -> Vec<nbt.Tag> {
+    match fields.get_list_view(name) { .Some(found) => found.to_vec(), .None => [] }
+}
+
+/// The longest lists that Minecraft allows.
+priv const MOST_LINES: u64 = 256
+priv const MOST_EXPLOSIONS: u64 = 256
+priv const MOST_WRITABLE_PAGES: u64 = 100
+/// For lists that Minecraft does not bound.
+priv const MOST_ELEMENTS: u64 = 4096
+
+priv fn Change.apply<W: World>(
+    change: Change, mut batch: Batch, library: Library, game: W, event: Event, mut run: Run,
+) {
+    match change {
+        .Sequence(modifiers) => apply_all(modifiers, mut batch, library, game, event, mut run)
+        .Count { count, adds } => {
+            let value = count.whole(library, game, event, mut run).to_i64()
+            batch.count = bounded(if adds { batch.count.to_i64() + value } else { value })
+        }
+        .Limit(limits) => {
+            if limits.min is .Some(min) { batch.count = std.num.max(batch.count, min.whole(library, game, event, mut run)) }
+            if limits.max is .Some(max) { batch.count = std.num.min(batch.count, max.whole(library, game, event, mut run)) }
+        }
+        .Bonus { enchantment, formula } => {
+            if event.occasion.tool is .None { return }
+            batch.count = formula.raise(batch.count, tool_level(event, enchantment).to_i32(), mut run)
+        }
+        .CountByLevel { enchantment, count, limit } => {
+            let level = worn_level(event, .Attacker, enchantment)
+            if level == 0 { return }
+            let more = (level.to_f32() * count.fraction(library, game, event, mut run) + 0.5).floor()
+            batch.count = bounded(batch.count.to_i64() + std.num.clamp(more, -1e9, 1e9).to_i64())
+            let most = limit.whole(library, game, event, mut run)
+            if most > 0 { batch.count = std.num.min(batch.count, most) }
+        }
+        .ExplosionDecay => {
+            let .Some(radius) = event.explosion_radius else { return }
+            let kept = 0i32
+            for _i: i32 in 0..std.num.min(batch.count, MOST_PICKS.to_i32()) {
+                if run.random.unit_f32() <= 1.0 / radius { kept += 1 }
+            }
+            batch.count = kept
+        }
+        .Smelt(keeps_count) => {
+            if batch.count <= 0 { return }
+            let .Some((made, each)) = smelted(batch.item.item) else { return }
+            let stack = items.ItemStack.new(made)
+            let count = each.to_i64() * (if keeps_count { batch.count.to_i64() } else { 1 })
+            batch.count = std.num.min(count, stack.max_stack().to_i64()).to_i32()
+            batch.item = stack
+        }
+        .Item(item) => batch.item.item = item
+        .Discard => batch.count = 0
+        .Damage { damage, adds } => {
+            let .Some(most) = batch.item.max_damage() else { return }
+            let value = damage.fraction(library, game, event, mut run)
+            let old: f32 = if adds { 1.0 - batch.item.damage().to_f32() / most.to_f32() } else { 0.0 }
+            let left = 1.0 - std.num.clamp(value + old, 0.0, 1.0)
+            batch.item.set_damage((left * most.to_f32()).floor().to_u32())
+        }
+        .Enchantments { levels, adds } => {
+            if batch.item.item == gamedata.item.BOOK { batch.item.item = gamedata.item.ENCHANTED_BOOK }
+            let is_book = batch.item.item == gamedata.item.ENCHANTED_BOOK
+            let list = if is_book { batch.item.stored_enchantments() } else { batch.item.enchantments() }
+            for (id, level) in levels {
+                let old: i64 = 0
+                if adds { for each in list { if each.id == id { old = each.level.to_i64() } } }
+                let new = std.num.clamp(old + level.whole(library, game, event, mut run).to_i64(), 0, 255).to_u8()
+                list = [each for each in list if each.id != id]
+                if new > 0 { list.push(items.Enchantment { id, level: new }) }
+            }
+            batch.item.set_enchantments(items.in_order(list))
+        }
+        .EnchantRandomly { options, only_fitting } => {
+            if only_fitting {
+                batch.item.enchant_randomly(options, mut run.random)
+            } else if !options.is_empty() {
+                let id = options[run.random.below(options.len())]
+                let level = run.random.below(gamedata.Enchantment { id }.max_level().to_u64()).to_u8() + 1
+                batch.item.add_enchantments([items.Enchantment { id, level }])
+            }
+        }
+        .EnchantWithLevels { levels, options } => {
+            let count = std.num.clamp(levels.whole(library, game, event, mut run), 0, 1_000_000).to_u32()
+            batch.item.enchant_with_levels(count, options, mut run.random)
+        }
+        .Components(components) => {
+            for each in components.changed_view() { batch.item.components.set(each.clone()) }
+            for id in components.removed_view() { batch.item.components.remove(id) }
+        }
+        .CustomData(tag) => {
+            let data = batch.compound_of(gamedata.component.CUSTOM_DATA)
+            data.merge(tag)
+            batch.set_custom_data(data)
+        }
+        .Potion(id) => batch.set_potion(id)
+        .RandomPotion(options) => if !options.is_empty() { batch.set_potion(options[run.random.below(options.len())]) }
+        .Name { text, who, component } => {
+            if text is .Some(name) { batch.set_tag(component, fill_in(name, who, game, event)) }
+        }
+        .Lore { lines, who, edit } => {
+            let old: Vec<nbt.Tag> = match batch.tag_of(gamedata.component.LORE) {
+                .Some(.List(found)) => found.clone()
+                _ => []
+            }
+            let new = [fill_in(line, who, game, event) for line in lines]
+            batch.item.components.set(.Lore(edit.apply(old, new, MOST_LINES)))
+        }
+        .CopyName(source) => batch.copy_name(source, game, event)
+        .CopyComponents { from_, only, except } => {
+            let found = components_of(from_, event)
+            for each in found.changed_view() {
+                let id = each.id()
+                let is_wanted = match only { .Some(ids) => ids.contains(id), .None => true }
+                if is_wanted && !except.contains(id) { batch.item.components.set(each.clone()) }
+            }
+        }
+        .CopyState { block, properties } => {
+            let .Some(at) = event.occasion.block else { return }
+            if gamedata.block_of(at.state) != block { return }
+            let state = batch.compound_of(gamedata.component.BLOCK_STATE)
+            for name in properties {
+                if gamedata.property(at.state, name) is .Some(value) { state.insert(name.clone(), .String(value)) }
+            }
+            batch.set_tag(gamedata.component.BLOCK_STATE, .Compound(state))
+        }
+        .CopyData { from_, steps } => batch.copy_data(from_, steps, game, event)
+        .Attributes { modifiers, replaces } => {
+            let list: Vec<nbt.Tag> = if replaces { [] } else { batch.attribute_modifiers() }
+            for wish in modifiers {
+                let slot = wish.slots[run.random.below(wish.slots.len())]
+                let made = nbt.Compound.new()
+                made.push("type", .String(wish.attribute.clone()))
+                made.push("id", .String(wish.id.clone()))
+                made.push("amount", .Double(wish.amount.fraction(library, game, event, mut run).to_f64()))
+                made.push("operation", .String(wish.operation.clone()))
+                made.push("slot", .String(slot.clone()))
+                list = [each.clone() for each in list if !is_modifier(each, wish.attribute, wish.id)]
+                list.push(.Compound(made))
+            }
+            batch.set_tag(gamedata.component.ATTRIBUTE_MODIFIERS, .List(list))
+        }
+        .Stew(effects) => {
+            if batch.item.item != gamedata.item.SUSPICIOUS_STEW || effects.is_empty() { return }
+            let at = run.random.below(effects.len())
+            let id = effects[at].0
+            let ticks = std.num.clamp(effects[at].1.whole(library, game, event, mut run), 0, 100_000_000).to_u32()
+            if !gamedata.is_instant(id) { ticks *= 20 }
+            let all: Vec<items.StewEffect> = match batch.item.components.get_view(gamedata.component.SUSPICIOUS_STEW_EFFECTS) {
+                .Some(.StewEffects(found)) => found.clone()
+                _ => []
+            }
+            all.push(items.StewEffect { id, ticks })
+            batch.item.components.set(.StewEffects(all))
+        }
+        .Instrument(options) => {
+            if !options.is_empty() { batch.item.components.set(.Instrument(options[run.random.below(options.len())])) }
+        }
+        .BottleAmplifier(amplifier) => {
+            let level = std.num.clamp(amplifier.whole(library, game, event, mut run), 0, 4).to_u8()
+            batch.item.components.set(.OminousBottle(level))
+        }
+        .Map(wish) => {
+            let .Some(origin) = event.occasion.origin else { return }
+            let _ = game.draw_map(mut batch.item, wish, origin)
+        }
+        .PlayerHead(party) => {
+            if batch.item.item != gamedata.item.PLAYER_HEAD { return }
+            let .Some(id) = id_of(event, party) else { return }
+            if game.profile(id) is .Some(profile) { batch.set_tag(gamedata.component.PROFILE, profile) }
+        }
+        .Contents { holder, entries } => {
+            if batch.count <= 0 { return }
+            let found: Vec<items.ItemStack> = []
+            for entry in entries {
+                for each in expand(entry, library, game, event, mut run) { give(each, mut found, library, game, event, mut run) }
+            }
+            batch.hold(holder, found)
+        }
+        .ModifyContents { holder, modifier: inner } => {
+            if batch.count <= 0 { return }
+            let changed: Vec<Option<items.ItemStack>> = []
+            for slot in held(batch, holder) {
+                let .Some(stack) = slot else {
+                    changed.push(.None)
+                    continue
+                }
+                let part = Batch.of(stack)
+                inner.view().apply(mut part, library, game, event, mut run)
+                changed.push(part.first_stack())
+            }
+            batch.hold_slots(holder, changed)
+        }
+        .LootTable { name, seed } => {
+            if batch.count <= 0 { return }
+            let made = nbt.Compound.new()
+            made.push("loot_table", .String(name.clone()))
+            if seed != 0 { made.push("seed", .Long(seed)) }
+            batch.set_tag(gamedata.component.CONTAINER_LOOT, .Compound(made))
+        }
+        .Banner { layers, adds } => {
+            let all: Vec<nbt.Tag> = []
+            if adds && batch.tag_of(gamedata.component.BANNER_PATTERNS) is .Some(.List(old)) { all = old.clone() }
+            for each in layers { all.push(each.clone()) }
+            batch.set_tag(gamedata.component.BANNER_PATTERNS, .List(all))
+        }
+        .BookCover { title, author, generation } => {
+            let book = batch.compound_of(gamedata.component.WRITTEN_BOOK_CONTENT)
+            if title is .Some(tag) { book.insert("title", tag.clone()) }
+            if author is .Some(name) { book.insert("author", .String(name.clone())) }
+            if generation is .Some(value) { book.insert("generation", .Int(value.to_i32())) }
+            batch.set_written(book)
+        }
+        .Pages { component, pages, edit } => {
+            let book = batch.compound_of(component)
+            let is_written = component == gamedata.component.WRITTEN_BOOK_CONTENT
+            let most = if is_written { MOST_ELEMENTS } else { MOST_WRITABLE_PAGES }
+            book.insert("pages", .List(edit.apply(list_in(book, "pages"), pages, most)))
+            if is_written { batch.set_written(book) } else { batch.set_tag(component, .Compound(book)) }
+        }
+        .Fireworks { explosions, flight } => {
+            let rocket = batch.compound_of(gamedata.component.FIREWORKS)
+            if explosions is .Some((values, edit)) {
+                rocket.insert("explosions", .List(edit.apply(list_in(rocket, "explosions"), values, MOST_EXPLOSIONS)))
+            }
+            if flight is .Some(value) { rocket.insert("flight_duration", .Int(value.to_i32())) }
+            batch.set_tag(gamedata.component.FIREWORKS, .Compound(rocket))
+        }
+        .Explosion(fields) => {
+            let star = batch.compound_of(gamedata.component.FIREWORK_EXPLOSION)
+            if star.is_empty() { star.push("shape", .String("small_ball")) }
+            for entry in fields.entries_view() { star.insert(entry.name.clone(), entry.tag.clone()) }
+            batch.set_tag(gamedata.component.FIREWORK_EXPLOSION, .Compound(star))
+        }
+        .ModelData(lists) => {
+            let model = batch.compound_of(gamedata.component.CUSTOM_MODEL_DATA)
+            for list in lists {
+                let new: Vec<nbt.Tag> = match list.values {
+                    .Plain(tags) => tags.clone()
+                    .Fractions(numbers) => {
+                        let made: Vec<nbt.Tag> = []
+                        for each in numbers { made.push(.Float(each.fraction(library, game, event, mut run))) }
+                        made
+                    }
+                    .Wholes(numbers) => {
+                        let made: Vec<nbt.Tag> = []
+                        for each in numbers { made.push(.Int(each.whole(library, game, event, mut run))) }
+                        made
+                    }
+                }
+                model.insert(list.name.clone(), .List(list.edit.apply(list_in(model, list.name), new, MOST_ELEMENTS)))
+            }
+            batch.set_tag(gamedata.component.CUSTOM_MODEL_DATA, .Compound(model))
+        }
+        .Tooltips(toggles) => {
+            let tooltip: items.Tooltip = match batch.item.components.get_view(gamedata.component.TOOLTIP_DISPLAY) {
+                .Some(.Tooltip(found)) => found.clone()
+                _ => items.Tooltip {}
+            }
+            for (id, shows) in toggles {
+                tooltip.without = [each for each in tooltip.without if each != id]
+                if !shows { tooltip.without.push(id) }
+            }
+            batch.item.components.set(.Tooltip(tooltip))
+        }
+        .RandomDyes(count) => {
+            let left = std.num.min(count.whole(library, game, event, mut run), 256)
+            if left <= 0 { return }
+            let colors: Vec<u32> = []
+            if batch.item.components.get_view(gamedata.component.DYED_COLOR) is .Some(.DyedColor(rgb)) { colors.push(rgb) }
+            for _i: i32 in 0..left {
+                let dye: items.Dye = std.arena.Ordinal.of(run.random.below(items.DYE_COUNT.to_u64()))
+                colors.push(dye.color())
+            }
+            batch.item.components.set(.DyedColor(items.mix_colors(colors)))
+            // As in vanilla.
+            batch.count = 1
+        }
+        .Filtered { rule, pass, otherwise } => {
+            // A test may be about the count, of which a stack holds only so many.
+            let shown = items.ItemStack { count: std.num.clamp(batch.count, 1, 99).to_u8(), ..batch.item.clone() }
+            let fits = batch.count > 0 && rule.matches(shown)
+            apply_all(if fits { pass } else { otherwise }, mut batch, library, game, event, mut run)
+        }
+    }
+}
+
+/// So many that adding never leaves the numbers of 32 bits.
+priv fn bounded(count: i64) -> i32 { std.num.clamp(count, -1_000_000_000, 1_000_000_000).to_i32() }
+
+priv fn BonusFormula.raise(formula: BonusFormula, count: i32, level: i32, mut run: Run) -> i32 {
+    match formula {
+        .Ore => {
+            if level <= 0 { return count }
+            let more = std.num.max(run.random.below(level.to_u64() + 2).to_i64() - 1, 0)
+            bounded(count.to_i64() * (more + 1))
+        }
+        .Uniform(most) => {
+            let span = most.to_i64() * level.to_i64() + 1
+            if span <= 1 { count } else { bounded(count.to_i64() + run.random.below(span.to_u64()).to_i64()) }
+        }
+        .Binomial { extra, chance } => {
+            let more = 0i32
+            for _i: i64 in 0..std.num.min(level.to_i64() + extra.to_i64(), MOST_PICKS.to_i64()) {
+                if run.random.unit_f32() < chance { more += 1 }
+            }
+            bounded(count.to_i64() + more.to_i64())
+        }
+    }
+}
+
+/// What a furnace makes of an item, and how many.
+priv fn smelted(item: gamedata.Item) -> Option<(gamedata.Item, u8)> {
+    for i in 0..gamedata.recipe_count() {
+        let recipe = gamedata.Recipe { index: i }
+        if recipe.kind() is .Smelting && recipe.ingredient_at(0).matches(item.id) {
+            return .Some((recipe.result()?, recipe.result_count()))
+        }
+    }
+    .None
+}
+
+priv fn fill_in<W: World>(text: nbt.Tag, who: Option<predicates.Party>, game: W, event: Event) -> nbt.Tag {
+    // Without someone to speak for, it stays as it is.
+    let .Some(party) = who else { return text.clone() }
+    if subject_view(event, party) is .None { return text.clone() }
+    game.fill_in(text, id_of(event, party))
+}
+
+priv fn is_modifier(tag: nbt.Tag, attribute: str, id: str) -> bool {
+    let .Compound(fields) = tag else { return false }
+    let .Some(found) = fields.get_str_view("type") else { return false }
+    let .Some(name) = fields.get_str_view("id") else { return false }
+    predicates.full_name(found) == attribute && predicates.full_name(name) == id
+}
+
+/// The modifiers that the items have now, which are those of their kind if no component says otherwise.
+priv fn Batch.attribute_modifiers(batch: Batch) -> Vec<nbt.Tag> {
+    if batch.tag_of(gamedata.component.ATTRIBUTE_MODIFIERS) is .Some(tag) {
+        return match tag { .List(found) => found.clone(), _ => [] }
+    }
+    let list: Vec<nbt.Tag> = []
+    if batch.item.components.is_removed(gamedata.component.ATTRIBUTE_MODIFIERS) { return list }
+    for i in 0..batch.item.item.modifier_count() {
+        let own = batch.item.item.modifier_at(i)
+        let made = nbt.Compound.new()
+        made.push("type", .String(gamedata.registry.ATTRIBUTE.entry_name(own.attribute)))
+        made.push("id", .String(own.id.clone()))
+        made.push("amount", .Double(own.amount))
+        made.push("operation", .String(match own.operation {
+            .AddValue => "add_value"
+            .AddMultipliedBase => "add_multiplied_base"
+            .AddMultipliedTotal => "add_multiplied_total"
+        }))
+        made.push("slot", .String(match own.slot {
+            .Mainhand => "mainhand"
+            .Offhand => "offhand"
+            .Feet => "feet"
+            .Legs => "legs"
+            .Chest => "chest"
+            .Head => "head"
+            .Body => "body"
+            .Saddle => "saddle"
+        }))
+        list.push(.Compound(made))
+    }
+    list
+}
+
+priv fn Batch.set_potion(mut batch: Batch, id: u16) {
+    let contents = batch.compound_of(gamedata.component.POTION_CONTENTS)
+    contents.insert("potion", .String(gamedata.registry.POTION.entry_name(id)))
+    batch.set_tag(gamedata.component.POTION_CONTENTS, .Compound(contents))
+}
+
+priv fn Batch.set_custom_data(mut batch: Batch, move data: nbt.Compound) {
+    if data.is_empty() {
+        batch.item.components.remove(gamedata.component.CUSTOM_DATA)
+    } else {
+        batch.set_tag(gamedata.component.CUSTOM_DATA, .Compound(data))
+    }
+}
+
+/// A written book has all of these, whichever of them were set.
+priv fn Batch.set_written(mut batch: Batch, move book: nbt.Compound) {
+    if !book.contains("title") { book.insert("title", .String("")) }
+    if !book.contains("author") { book.insert("author", .String("")) }
+    if !book.contains("resolved") { book.insert("resolved", nbt.Tag.from_bool(true)) }
+    batch.set_tag(gamedata.component.WRITTEN_BOOK_CONTENT, .Compound(book))
+}
+
+priv fn Batch.copy_name<W: World>(mut batch: Batch, source: Source, game: W, event: Event) {
+    let name: Option<nbt.Tag> = .None
+    match source {
+        .Party(party) => {
+            let .Some(id) = id_of(event, party) else { return }
+            name = game.given_name(id)
+        }
+        .Block => {
+            let .Some(held) = event.held else { return }
+            if held.data.get_view("CustomName") is .Some(found) { name = .Some(found.to_owned()) }
+        }
+    }
+    match name {
+        .Some(text) => batch.set_tag(gamedata.component.CUSTOM_NAME, text)
+        .None => batch.item.components.reset(gamedata.component.CUSTOM_NAME)
+    }
+}
+
+priv fn components_of(source: ComponentSource, event: Event) -> items.Components {
+    match source {
+        .Tool => match event.occasion.tool { .Some(tool) => tool.components.clone(), .None => items.Components.new() }
+        .From(.Party(party)) => match subject_view(event, party) {
+            .Some(subject) => subject.components.clone()
+            .None => items.Components.new()
+        }
+        .From(.Block) => match event.held { .Some(held) => held.components.clone(), .None => items.Components.new() }
+    }
+}
+
+priv fn Batch.copy_data<W: World>(mut batch: Batch, source: DataSource, steps: [CopyStep], game: W, event: Event) {
+    let found: Option<nbt.Compound> = match source {
+        .Storage(name) => .Some(game.stored(name))
+        .From(.Party(party)) => match id_of(event, party) { .Some(id) => game.entity_data(id), .None => .None }
+        .From(.Block) => match event.held { .Some(held) => .Some(held.data.clone()), .None => .None }
+    }
+    let .Some(data) = found else { return }
+    let from_: nbt.Tag = .Compound(data)
+    let target: nbt.Tag = .Compound(batch.compound_of(gamedata.component.CUSTOM_DATA))
+    for step in steps {
+        let values = step.from_.find(from_)
+        if values.is_empty() { continue }
+        // What cannot be put there is left out.
+        match step.way {
+            .Replace => { let _: Option<u64> = try step.to.set(mut target, values[values.len() - 1]) }
+            .Append => { let _: Option<u64> = try step.to.insert(mut target, -1, values) }
+            .Merge => for value in values {
+                if value is .Compound(fields) { let _: Option<u64> = try step.to.merge(mut target, fields) }
+            }
+        }
+    }
+    if target is .Compound(fields) { batch.set_custom_data(fields.clone()) }
+}
+
+/// A batch of what is in a slot.
+pub fn Batch.of(stack: items.ItemStack) -> Batch {
+    Batch { count: stack.count.to_i32(), item: items.ItemStack { count: 1, ..stack.clone() } }
+}
+
+/// As much as fits in one slot.
+pub fn Batch.first_stack(batch: Batch) -> Option<items.ItemStack> {
+    if batch.count <= 0 || batch.item.item == gamedata.item.AIR { return .None }
+    let count = std.num.min(batch.count, batch.item.max_stack().to_i32()).to_u8()
+    .Some(items.ItemStack { count, ..batch.item.clone() })
+}
+
+/// Adds everything to `out`, in stacks no larger than a slot holds.
+priv fn split(batch: Batch, mut out: Vec<items.ItemStack>, mut run: Run) {
+    let rest = Batch { item: batch.item.clone(), count: batch.count }
+    while rest.first_stack() is .Some(stack) {
+        if run.left == 0 { return }
+        run.left -= 1
+        rest.count -= stack.count.to_i32()
+        out.push(stack)
+    }
+}
+
+/// The slots of a component that holds stacks.
+priv fn held(batch: Batch, holder: Holding) -> Vec<Option<items.ItemStack>> {
+    match batch.item.components.get_view(holder.component()) {
+        .Some(.Container(slots)) => slots.clone()
+        .Some(.BundleContents(stacks)) => [.Some(stack.clone()) for stack in stacks]
+        .Some(.ChargedProjectiles(stacks)) => [.Some(stack.clone()) for stack in stacks]
+        _ => []
+    }
+}
+
+priv fn Holding.component(holder: Holding) -> u16 {
+    match holder {
+        .Container => gamedata.component.CONTAINER
+        .Bundle => gamedata.component.BUNDLE_CONTENTS
+        .Projectiles => gamedata.component.CHARGED_PROJECTILES
+    }
+}
+
+/// How many slots the component `minecraft:container` has at most.
+priv const MOST_SLOTS: u64 = 256
+
+priv fn Batch.hold(mut batch: Batch, holder: Holding, stacks: [items.ItemStack]) {
+    let slots: Vec<Option<items.ItemStack>> = []
+    for stack in stacks { slots.push(.Some(stack.clone())) }
+    batch.hold_slots(holder, slots)
+}
+
+priv fn Batch.hold_slots(mut batch: Batch, holder: Holding, slots: [Option<items.ItemStack>]) {
+    let kept = slots[0..std.num.min(slots.len, MOST_SLOTS)]
+    let stacks: Vec<items.ItemStack> = []
+    for slot in kept { if slot is .Some(stack) { stacks.push(stack.clone()) } }
+    batch.item.components.set(match holder {
+        .Container => .Container(kept.to_vec())
+        .Bundle => .BundleContents(stacks)
+        .Projectiles => .ChargedProjectiles(stacks)
+    })
+}

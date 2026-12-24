@@ -1,0 +1,182 @@
+/// Conditions of loot. `predicates` answers those that are questions about the world, and this file those
+/// that need dice, numbers or the event.
+namespace drops
+
+pub enum Rule {
+    /// From a file.
+    Named(str)
+    Not(Box<Rule>)
+    Any(Vec<Rule>)
+    All(Vec<Rule>)
+    Plain(predicates.Condition)
+    Chance(Number)
+    /// A chance that depends on the level of an enchantment of the attacker.
+    ChanceByLevel { enchantment: u16, without: f32, with_: LevelValue }
+    /// A chance for each level of an enchantment of the tool.
+    ChanceByTool { enchantment: u16, chances: Vec<f32> }
+    ToolLevel { enchantment: u16, least: u8 }
+    SurvivesExplosion
+    KilledByPlayer
+    Scores { who: predicates.Party, scores: Vec<(str, Limits)> }
+    Time { clock: str, period: Option<i64>, limits: Limits }
+    Value { number: Number, whole: bool, limits: Limits }
+    /// Nothing that this server rolls has enchantments that are active or not.
+    Never
+}
+
+/// Reads a condition, or the name of one. A list of them all have to hold.
+pub fn read_rule(tag: nbt.Tag) -> Rule fails { predicates.Malformed } {
+    match tag {
+        .String(name) => return .Named(predicates.full_name(name))
+        .List(_) => return .All(read_rules(tag)?)
+        _ => ()
+    }
+    let fields = predicates.read_compound(tag, "a condition")?
+    match kind_of(fields, "a condition")? {
+        "inverted" => .Not(Box.new(read_rule(need(fields, "term")?)?))
+        "any_of" => .Any(read_rules(need(fields, "terms")?)?)
+        "all_of" => .All(read_rules(need(fields, "terms")?)?)
+        "random_chance" => .Chance(read_fraction(need(fields, "chance")?)?)
+        "random_chance_with_enchanted_bonus" => .ChanceByLevel {
+            enchantment: read_enchantment(fields)?
+            without: fraction_in(fields, "unenchanted_chance")?
+            with_: read_level_value(need(fields, "enchanted_chance")?)?
+        }
+        "table_bonus" => {
+            let chances: Vec<f32> = []
+            for one in predicates.read_list(need(fields, "chances")?, "chances")? {
+                chances.push(checked(one.as_f64() ?? { fail predicates.malformed("chances have to be numbers") }, false)?.to_f32())
+            }
+            if chances.is_empty() { fail predicates.malformed("there have to be chances") }
+            .ChanceByTool { enchantment: read_enchantment(fields)?, chances }
+        }
+        "survives_explosion" => .SurvivesExplosion
+        "killed_by_player" => .KilledByPlayer
+        "enchantment_active_check" => .Never
+        "entity_scores" => {
+            let scores: Vec<(str, Limits)> = []
+            for entry in predicates.read_compound(need(fields, "scores")?, "scores")?.entries_view() {
+                scores.push((entry.name.clone(), read_limits(entry.tag, true)?))
+            }
+            .Scores { who: read_party(fields, "entity")?, scores }
+        }
+        "time_check" => {
+            let period: Option<i64> = .None
+            if fields.contains("period") {
+                let ticks = fields.get_i64("period") ?? 0
+                if ticks <= 0 { fail predicates.malformed("period has to be a positive number") }
+                period = .Some(ticks)
+            }
+            .Time {
+                clock: predicates.full_name(predicates.read_str(need(fields, "clock")?, "clock")?)
+                period
+                limits: read_limits(need(fields, "value")?, true)?
+            }
+        }
+        "int_value_check" => .Value {
+            number: read_whole(need(fields, "value")?)?, whole: true, limits: read_limits(need(fields, "test")?, true)?
+        }
+        "float_value_check" => .Value {
+            number: read_fraction(need(fields, "value")?)?, whole: false, limits: read_limits(need(fields, "test")?, false)?
+        }
+        _ => .Plain(predicates.read_condition(tag)?)
+    }
+}
+
+priv fn read_rules(tag: nbt.Tag) -> Vec<Rule> fails { predicates.Malformed } {
+    let rules: Vec<Rule> = []
+    for one in predicates.read_list(tag, "conditions", true)? { rules.push(read_rule(one)?) }
+    rules
+}
+
+/// The condition in the field `condition`, if there is one.
+priv fn read_own_rule(fields: nbt.Compound) -> Option<Rule> fails { predicates.Malformed } {
+    match fields.get_view("condition") { .Some(tag) => .Some(read_rule(tag)?), .None => .None }
+}
+
+priv fn read_party(fields: nbt.Compound, name: str) -> predicates.Party fails { predicates.Malformed } {
+    party_named(predicates.read_str(need(fields, name)?, name)?)?
+}
+
+priv fn party_named(name: str) -> predicates.Party fails { predicates.Malformed } {
+    match name {
+        "this" => .This
+        "attacker" => .Attacker
+        "direct_attacker" => .DirectAttacker
+        "attacking_player" => .AttackingPlayer
+        "target_entity" => .Target
+        "interacting_entity" => .Interacting
+        _ => fail predicates.malformed("$name is nobody")
+    }
+}
+
+priv fn read_enchantment(fields: nbt.Compound) -> u16 fails { predicates.Malformed } {
+    predicates.read_entry(need(fields, "enchantment")?, gamedata.registry.ENCHANTMENT)?
+}
+
+pub fn Rule.holds<W: World>(rule: Rule, library: Library, game: W, event: Event, mut run: Run) -> bool {
+    match rule {
+        .Named(name) => {
+            let .Some(found) = library.rules.get_view(name) else { return false }
+            if !enter(mut run, "condition", name) { return false }
+            let holds = found.holds(library, game, event, mut run)
+            leave(mut run)
+            holds
+        }
+        .Not(term) => !term.view().holds(library, game, event, mut run)
+        .Any(terms) => {
+            for term in terms { if term.holds(library, game, event, mut run) { return true } }
+            false
+        }
+        .All(terms) => {
+            for term in terms { if !term.holds(library, game, event, mut run) { return false } }
+            true
+        }
+        .Plain(condition) => game.agrees(condition, event.occasion)
+        .Chance(chance) => {
+            let limit = chance.fraction(library, game, event, mut run)
+            run.random.unit_f32() < limit
+        }
+        .ChanceByLevel { enchantment, without, with_ } => {
+            let level = worn_level(event, .Attacker, enchantment)
+            run.random.unit_f32() < (if level > 0 { with_.at(level.to_i32()) } else { without })
+        }
+        .ChanceByTool { enchantment, chances } => {
+            let level = tool_level(event, enchantment).to_u64()
+            run.random.unit_f32() < chances[std.num.min(level, chances.len() - 1)]
+        }
+        .ToolLevel { enchantment, least } => tool_level(event, enchantment) >= least
+        .SurvivesExplosion => match event.explosion_radius {
+            .Some(radius) => run.random.unit_f32() <= 1.0 / radius
+            .None => true
+        }
+        .KilledByPlayer => event.killed_by_player
+        .Scores { who, scores } => {
+            let .Some(id) = id_of(event, who) else { return false }
+            for (objective, limits) in scores {
+                let .Some(score) = game.score_of(id, objective) else { return false }
+                if !have(limits, score.to_f64(), true, library, game, event, mut run) { return false }
+            }
+            true
+        }
+        .Time { clock, period, limits } => {
+            let .Some(ticks) = game.clock(clock) else { return false }
+            if period is .Some(length) { ticks = ticks % length }
+            have(limits, ticks.to_u32().to_i32().to_f64(), true, library, game, event, mut run)
+        }
+        .Value { number, whole, limits } => {
+            let value = if whole {
+                number.whole(library, game, event, mut run).to_f64()
+            } else {
+                number.fraction(library, game, event, mut run).to_f64()
+            }
+            have(limits, value, whole, library, game, event, mut run)
+        }
+        .Never => false
+    }
+}
+
+/// Whether an optional condition holds.
+priv fn may<W: World>(rule: Option<Rule>, library: Library, game: W, event: Event, mut run: Run) -> bool {
+    match rule { .Some(wanted) => wanted.holds(library, game, event, mut run), .None => true }
+}
