@@ -1,0 +1,104 @@
+namespace terrain
+
+test "it snows where minecraft.wiki says that it does" {
+    let weather = BiomeBook.new()
+    let sea: i32 = 63
+    let low = world.BlockPos { x: 100, y: 70, z: -40 }
+    let high = world.BlockPos { y: 200, ..low }
+    assert weather.is_freezing(gamedata.biome.SNOWY_PLAINS.id, low, sea)
+    assert weather.is_freezing(gamedata.biome.FROZEN_PEAKS.id, low, sea)
+    // Only up in the mountains.
+    for biome in [gamedata.biome.TAIGA, gamedata.biome.WINDSWEPT_HILLS, gamedata.biome.STONY_SHORE] {
+        assert !weather.is_freezing(biome.id, low, sea)
+        assert weather.is_freezing(biome.id, high, sea)
+    }
+    assert !weather.is_freezing(gamedata.biome.PLAINS.id, high, sea)
+}
+
+test "deserts are dry and forests are not" {
+    let weather = BiomeBook.new()
+    assert !weather.is_wet(gamedata.biome.DESERT.id) && !weather.is_wet(gamedata.biome.SAVANNA.id)
+    assert weather.is_wet(gamedata.biome.FOREST.id) && weather.is_wet(gamedata.biome.SNOWY_PLAINS.id)
+    assert !weather.is_wet(65535)
+}
+
+priv const CHANGED: str = """
+    {
+        "temperature": -0.5, "temperature_modifier": "frozen", "downfall": 1, "has_precipitation": true, "carvers": [], "features": [[]],
+        "effects": {"water_color": "#ff8000", "grass_color": 8323199},
+        "attributes": {
+            "visual/sky_color": "#800080", "minecraft:visual/fog_end_distance": {"modifier": "multiply", "argument": 0.5},
+            "minecraft:visual/ambient_particles": {"modifier": "append", "argument": [{"particle": {"type": "ash"}, "probability": 0.5}]},
+            "minecraft:audio/ambient_sounds": {"loop": {"sound_id": "a:hum"}, "additions": {"sound": "ambient.cave", "tick_chance": 0.1}},
+            "minecraft:gameplay/snow_golem_melts": {"modifier": "xor", "argument": true},
+            "minecraft:gameplay/creature_world_gen_spawn_probability": {"modifier": "multiply", "argument": 2},
+            "minecraft:gameplay/natural_mob_spawns": {
+                "spawns_by_category": {"monster": [
+                    {"type": "zombie", "weight": 3, "count": {"type": "uniform", "min_inclusive": 2, "max_inclusive": 5}},
+                    {"type": "oak_boat", "weight": 1, "count": 1}
+                ]},
+                "spawn_costs": {"zombie": {"energy_budget": 0.2, "charge": 0.7}}
+            }
+        }
+    }
+    """
+
+/// The biomes with this in the place of the plains, and what is wrong with it.
+priv fn with_plains(json: str) -> (BiomeBook, str) {
+    let data = WorldgenData.new()
+    data.add("biome/plains", b"own".to_vec())
+    data.add_from_pack("biome", "minecraft:plains", std.bytes.of_str(json))
+    let problems: Vec<DataError> = []
+    let book = BiomeBook.from_data(mut data, mut problems)
+    let wrong = if problems.is_empty() { "" } else {
+        match problems[0] { .Missing { file } => "missing $file", .Invalid { file, reason } => "$file: $reason" }
+    }
+    assert (wrong == "") == data.is_from_pack("biome/plains") && data.has("biome/plains")
+    (book, wrong)
+}
+
+test "a pack changes one biome of the game" {
+    let (book, wrong) = with_plains(CHANGED)
+    assert wrong == ""
+    let plains = gamedata.biome.PLAINS.id
+    assert book.is_wet(plains) && book.is_freezing(plains, world.BlockPos { x: 0, y: 200, z: 0 }, 63)
+    assert book.spawn_weight(plains, .Monster) == 4 && book.spawn_weight(plains, .Creature) == 0
+    let .Some(zombies) = book.pick_spawner(plains, .Monster, 2) else { assert false }
+    assert zombies.kind == gamedata.entity.ZOMBIE && zombies.least == 2 && zombies.most == 5
+    // As in vanilla, what is no mob becomes a pig.
+    assert book.pick_spawner(plains, .Monster, 3) is .Some(pigs) && pigs.kind == gamedata.entity.PIG
+    assert book.animal_chance(plains) == 0.2
+    assert book.crowding(plains, gamedata.entity.ZOMBIE) is .Some(crowding) && crowding.charge == 0.7 && crowding.most == 0.2
+    assert book.has(plains, .SnowGolemsMelt, false) && !book.has(plains, .SnowGolemsMelt, true)
+
+    let shown = book.shown()
+    assert shown.len() == 1 && shown[0].0 == plains
+    let read = nbt.decode_network(shown[0].1) catch { _ => assert false }
+    assert nbt.Tag.Compound(read.value).to_snbt() == """
+        {attributes:{"minecraft:audio/ambient_sounds":{additions:{sound:"ambient.cave",tick_chance:0.1d},loop:{sound_id:"a:hum"}},
+        "minecraft:visual/ambient_particles":{argument:[{particle:{type:"ash"},probability:0.5d}],modifier:"append"},
+        "minecraft:visual/fog_end_distance":{argument:0.5d,modifier:"multiply"},"minecraft:visual/sky_color":"#800080"},
+        downfall:1.0f,effects:{grass_color:8323199,water_color:"#ff8000"},has_precipitation:1b,temperature:-0.5f,
+        temperature_modifier:"frozen"}
+        """.replace("\n", "")
+    // The others stay as they are.
+    let forest = gamedata.biome.FOREST.id
+    assert book.spawn_weight(forest, .Monster) == BiomeBook.new().spawn_weight(forest, .Monster)
+    assert book.spawn_weight(65535, .Monster) == 0
+}
+
+test "a biome that clients or the game could not use stays as it was" {
+    for (part, instead, reason) in [
+        ("\"temperature\": -0.5,", "", "byte "), ("\"#ff8000\"", "\"#ff80\"", "is not a color"), ("\"#ff8000\"", "\"orange!\"", "is not a color")
+        ("visual/sky_color", "visual/sky_colour", "no attribute"), ("\"ash\"", "\"soot\"", "unknown particle"), ("\"ash\"", "\"dust\"", "lacks what")
+        ("ambient.cave", "ambient.attic", "unknown sound"), ("a:hum", "a hum", "is no name"), ("\"xor\"", "\"add\"", "cannot add")
+        ("0.5}]", "1.5}]", "is not from"), ("\"monster\"", "\"monsters\"", "unknown category"), ("\"zombie\", ", "\"zombies\", ", "unknown entity")
+        ("\"count\": 1", "\"count\": -1", "below 0"), ("\"frozen\"", "\"icy\"", "unknown temperature_modifier"), ("[[]]", "[[1]]", "byte ")
+        ("gameplay/snow_golem_melts", "gameplay/fast_lava", "no attribute"), ("-0.5, \"temperature_m", "\"cold\", \"temperature_m", "byte ")
+    ] {
+        assert CHANGED.contains(part)
+        let (book, wrong) = with_plains(CHANGED.replace(part, instead))
+        assert wrong.starts_with("biome/plains: ") && wrong.contains(reason) && book.shown().is_empty()
+        assert book.spawn_weight(gamedata.biome.PLAINS.id, .Monster) == 515
+    }
+}
