@@ -22,7 +22,7 @@ pub struct Damage {
 }
 
 /// How hard every hit knocks its victim back.
-priv const KNOCKBACK: f64 = 0.4
+pub const KNOCKBACK: f64 = 0.4
 /// How far players reach with a weapon. Vanilla grants another three blocks for moves on their way.
 priv const REACH_LEEWAY: f64 = 3.0
 /// The square of the fastest walk that still sweeps, in blocks per tick.
@@ -205,6 +205,12 @@ pub fn Game.hurt(mut game: Game, target: u32, damage: Damage) -> bool {
 /// Whether this is the entity id of a mob.
 pub fn Game.is_mob(game: Game, id: u32) -> bool { game.entities.find(id) is .Some(at) && game.mob_at(at) is .Some(_) }
 
+/// Whether this is a player, a mob or an armor stand, dead or alive.
+pub fn Game.is_living(game: Game, id: u32) -> bool {
+    game.find_player(id) is .Some(_) || game.is_mob(id)
+        || game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Stand(_)
+}
+
 /// Pushes a player, a mob or an armor stand away from `toward`.
 pub fn Game.knock(mut game: Game, target: u32, power: f64, toward: world.Vec3) {
     if game.find_player(target) is .Some(who) {
@@ -251,6 +257,8 @@ pub fn Game.being(game: Game, id: u32) -> Option<Being> {
 /// A player hits something with what they hold.
 pub fn Game.attack(mut game: Game, who: u64, target: u32) {
     if !game.players[who].is_active() { return }
+    // Spears only stab.
+    if game.players[who].item_in(.Main) is .Some(held) && combat.spear_of(held.item) is .Some(_) { return }
     let is_thing = game.entities.find(target) is .Some(at) && game.entities.list[at].what is .Item(_) | .Experience(_)
     if is_thing || target == game.players[who].entity {
         // Clients never offer to attack items, orbs or themselves.
@@ -258,11 +266,9 @@ pub fn Game.attack(mut game: Game, who: u64, target: u32) {
         return
     }
     if game.entities.find(target) is .Some(at) && game.entities.list[at].what is .Hanging(hanging) {
-        // However hard the blow is, it does the same.
-        if !game.players[who].can_hit(hanging.bounds()) || !game.is_open_to(who, hanging.pos) { return }
-        let _ = game.hurt_hanging(at, Damage {
-            kind: gamedata.damage.PLAYER_ATTACK, amount: 0.0, cause: .Some(game.players[who].entity)
-        })
+        let is_near = game.players[who].can_hit(hanging.bounds())
+        let pos = hanging.pos
+        if is_near { game.strike_hanging(who, at, pos) }
         return
     }
     if game.entities.find(target) is .Some(at) && game.entities.list[at].what is .Stand(_)
@@ -275,6 +281,15 @@ pub fn Game.attack(mut game: Game, who: u64, target: u32) {
     let is_pulled = player.vitals.spin is .Some(_)
     let damage = if is_pulled { TRIDENT_DAMAGE } else { player.attribute(gamedata.attribute.ATTACK_DAMAGE, 1.0).to_f32() }
     game.land_blow(who, target, box, damage, game.enchanted_extra(who, target))
+    game.lunge(who)
+}
+
+/// A player hits a painting or a frame. However hard the blow is, it does the same.
+pub fn Game.strike_hanging(mut game: Game, who: u64, at: u64, pos: world.BlockPos) {
+    if !game.is_open_to(who, pos) { return }
+    let _ = game.hurt_hanging(at, Damage {
+        kind: gamedata.damage.PLAYER_ATTACK, amount: 0.0, cause: .Some(game.players[who].entity)
+    })
 }
 
 /// A blow of so much damage lands, with `enchanted` more from the weapon's enchantments.
@@ -297,11 +312,7 @@ pub fn Game.land_blow(mut game: Game, who: u64, target: u32, box: gamedata.Box, 
         from_: .Some(game.players[who].position)
         breach
     }
-    // Whoever hits a part of the dragon hits the dragon.
-    let whole = match game.entities.dragon_part(target) {
-        .Some((nth, _)) => game.entities.dragons[nth].id,
-        .None => target,
-    }
+    let whole = game.whole_of(target)
     let health = game.health_of(whole)
     // Asked now, as the blow may kill.
     let is_alive = game.being(whole) is .Some(_)
@@ -310,18 +321,8 @@ pub fn Game.land_blow(mut game: Game, who: u64, target: u32, box: gamedata.Box, 
         return
     }
     game.players[who].vitals.struck = .Some((target, game.age))
-    let yaw = radians(game.players[who].rotation.yaw)
-    let ahead = world.Vec3 { x: yaw.sin(), y: 0.0, z: -yaw.cos() }
-    let level = match weapon {
-        .Some(weapon) => weapon.enchantment_level(gamedata.enchantment.KNOCKBACK),
-        .None => 0,
-    }
-    let extra = (game.players[who].attribute(gamedata.attribute.ATTACK_KNOCKBACK, 0.0) + level.to_f64()) / 2.0
-        + (if blow.charging { 0.5 } else { 0.0 })
-    if extra > 0.0 {
-        game.knock(target, extra, ahead)
-        game.set_posture(who, protocol.Posture { sprinting: false, ..game.players[who].posture })
-    }
+    let ahead = game.players[who].toward_self()
+    game.knock_ahead(who, target, game.players[who].extra_knockback(weapon) + (if blow.charging { 0.5 } else { 0.0 }))
     if blow.charging { game.attack_sound(who, gamedata.sound.ENTITY_PLAYER_ATTACK_KNOCKBACK) }
     if blow.sweeping {
         let ratio = game.players[who].attribute(gamedata.attribute.SWEEPING_DAMAGE_RATIO, 0.0).to_f32()
@@ -356,15 +357,45 @@ pub fn Game.land_blow(mut game: Game, who: u64, target: u32, box: gamedata.Box, 
     game.players[who].exhaust(0.1)
 }
 
+/// The direction from what a player looks at to them, on the ground.
+priv fn Player.toward_self(player: Player) -> world.Vec3 {
+    let yaw = radians(player.rotation.yaw)
+    world.Vec3 { x: yaw.sin(), y: 0.0, z: -yaw.cos() }
+}
+
+/// How much farther than usual a player's blows with a weapon throw their victims.
+pub fn Player.extra_knockback(player: Player, weapon: Option<items.ItemStack>) -> f64 {
+    let level = match weapon {
+        .Some(weapon) => weapon.enchantment_level(gamedata.enchantment.KNOCKBACK),
+        .None => 0,
+    }
+    (player.attribute(gamedata.attribute.ATTACK_KNOCKBACK, 0.0) + level.to_f64()) / 2.0
+}
+
+/// A player throws someone back the way they look, which takes the player's own run out of them.
+pub fn Game.knock_ahead(mut game: Game, who: u64, target: u32, power: f64) {
+    if power <= 0.0 { return }
+    game.knock(target, power, game.players[who].toward_self())
+    game.set_posture(who, protocol.Posture { sprinting: false, ..game.players[who].posture })
+}
+
+/// The dragon whose part this is, or the same entity if it is no part.
+pub fn Game.whole_of(game: Game, target: u32) -> u32 {
+    match game.entities.dragon_part(target) {
+        .Some((nth, _)) => game.entities.dragons[nth].id,
+        .None => target,
+    }
+}
+
 /// The health of a player or mob, and 0 for anything else.
-priv fn Game.health_of(game: Game, id: u32) -> f32 {
+pub fn Game.health_of(game: Game, id: u32) -> f32 {
     if game.find_player(id) is .Some(who) { return game.players[who].vitals.life.health }
     let .Some(at) = game.entities.find(id) else { return 0.0 }
     if game.mob_at(at) is .Some(me) { game.entities.mobs[me.slot].life.health } else { 0.0 }
 }
 
 /// Sparks for everyone who sees the attacker, since nobody tracks the parts of a dragon.
-priv fn Game.show_sparks(mut game: Game, who: u64, target: u32, magic: bool) {
+pub fn Game.show_sparks(mut game: Game, who: u64, target: u32, magic: bool) {
     let packets = game.packets()
     packets.critical_hit(target, magic)
     game.show_to_all(who, packets)
