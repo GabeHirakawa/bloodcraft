@@ -2,7 +2,7 @@
 
 A Minecraft Java Edition server written in [Blood](https://github.com/anomalyco/blood).
 
-Target: Minecraft 26.4.1 (protocol 779, data version 5141). Early work in progress.
+Target: Minecraft 26.4.1 (protocol 779, data version 5141). Work in progress.
 
 Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.
 
@@ -15,16 +15,36 @@ curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/inst
 sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test
-blood build bloodcraft.main -o bloodcraft
+git clone https://github.com/GabeHirakawa/bloodcraft.git
+cd bloodcraft
+blood pkg fetch
+blood build bloodcraft.main --release -o bloodcraft
 ./bloodcraft 0.0.0.0:25565
 ```
 
-The address is optional. Players can join, move, chat, and break and place blocks in creative mode.
+The first build needs about 3 GB of free memory. It took a minute and a half on four cores. The result is
+one file of about 11 MB, which you can copy to another machine with the same system.
+
+The address is optional. The server accepts players once it prints this line, on standard error:
+
+```
+bloodcraft: Minecraft 26.4.1 server on 0.0.0.0:25565
+```
+
+## What works
+
+Players can play in survival and creative mode, with crafting, mining, hunger, combat, enchantments and
+potions. Redstone, fluids, farming, many animals and monsters, villages, the Nether, the End and its
+dragon are there, and so are most commands, data pack functions and advancements.
+
+Much is still missing, such as fishing, trading with villagers, raids, beacons, sculk sensors, flying with
+elytra, command blocks, trial spawners and RCON. Some mobs do not exist yet.
+
+## Worlds and settings
 
 The world is saved in the directory `world`, or in the one that `--world` names, in Minecraft's own
 format: the official server of the same version can open it, and Bloodcraft can open its worlds. What
-players carry is not saved yet. Stop the server with Ctrl-C or SIGTERM, so that it saves everything.
+players carry is saved with it. Stop the server with Ctrl-C or SIGTERM, so that it saves everything.
 
 The world is flat unless you give the server what it needs to make vanilla's terrain: the
 `server.jar` of the same version from [minecraft.net](https://www.minecraft.net/download/server). It

@@ -27,6 +27,8 @@ priv enum Habitat {
     Cave
     /// Deep down in some chunks, and in swamps on nights with enough of a moon.
     Slimy
+    /// Any floor, whatever the light, for one try in so many. Some do not like nether wart blocks.
+    Anywhere { one_in: u64, shuns_wart: bool }
 }
 
 /// The kinds of mobs with a limit that this server lets appear.
@@ -51,7 +53,31 @@ priv const SHALLOWS: i32 = 13
 priv const DEPTHS: i32 = 33
 
 /// How many mobs there are of each of the `CATEGORIES`: in all, and near each player.
-priv struct Census { all: [u32; 6], near: Vec<[u32; 6]> }
+priv struct Census {
+    all: [u32; 6]
+    near: Vec<[u32; 6]>
+    /// Where mobs are that keep others away, and how much each does. Only the Nether has some.
+    charges: Vec<(world.BlockPos, f64)>
+}
+
+/// How much a mob keeps others away in some biomes of the Nether, and how much of that it bears itself.
+/// This spreads the few mobs there out. The numbers are those of vanilla's biomes.
+priv fn crowding_of(kind: gamedata.EntityType, biome: u16) -> Option<(f64, f64)> {
+    if biome == gamedata.biome.WARPED_FOREST.id && kind == gamedata.entity.ENDERMAN { return .Some((1.0, 0.12)) }
+    let is_shy = kind == gamedata.entity.ENDERMAN || kind == gamedata.entity.GHAST
+        || kind == gamedata.entity.SKELETON || kind == gamedata.entity.STRIDER
+    if biome == gamedata.biome.SOUL_SAND_VALLEY.id && is_shy { .Some((0.7, 0.15)) } else { .None }
+}
+
+/// The mobs of Nether fortresses, which take the place of the biome's.
+priv const FORTRESS: [gamedata.Spawner; 5] = [
+    gamedata.Spawner { kind: gamedata.entity.BLAZE, category: .Monster, weight: 10, least: 2, most: 3 },
+    gamedata.Spawner { kind: gamedata.entity.ZOMBIFIED_PIGLIN, category: .Monster, weight: 5, least: 4, most: 4 },
+    gamedata.Spawner { kind: gamedata.entity.WITHER_SKELETON, category: .Monster, weight: 8, least: 5, most: 5 },
+    gamedata.Spawner { kind: gamedata.entity.SKELETON, category: .Monster, weight: 2, least: 5, most: 5 },
+    gamedata.Spawner { kind: gamedata.entity.MAGMA_CUBE, category: .Monster, weight: 3, least: 4, most: 4 },
+]
+priv const FORTRESS_WEIGHT: u64 = 28
 
 /// Kinds that are missing here do not appear yet, because they cannot do yet what makes them special.
 priv fn habitat_of(kind: gamedata.EntityType, biome: world.Biome) -> Option<Habitat> {
@@ -60,10 +86,16 @@ priv fn habitat_of(kind: gamedata.EntityType, biome: world.Biome) -> Option<Habi
         || kind == gamedata.entity.CAVE_SPIDER || kind == gamedata.entity.CREEPER
         || kind == gamedata.entity.SKELETON || kind == gamedata.entity.BOGGED
         || kind == gamedata.entity.ENDERMAN || kind == gamedata.entity.WITCH
+        || kind == gamedata.entity.WITHER_SKELETON
     {
         return .Some(.Dark)
     }
     if kind == gamedata.entity.SLIME { return .Some(.Slimy) }
+    if kind == gamedata.entity.GHAST { return .Some(.Anywhere { one_in: 20, shuns_wart: false }) }
+    if kind == gamedata.entity.BLAZE || kind == gamedata.entity.MAGMA_CUBE {
+        return .Some(.Anywhere { one_in: 1, shuns_wart: false })
+    }
+    if kind == gamedata.entity.ZOMBIFIED_PIGLIN { return .Some(.Anywhere { one_in: 1, shuns_wart: true }) }
     if kind == gamedata.entity.BAT { return .Some(.Cave) }
     if kind == gamedata.entity.GLOW_SQUID { return .Some(.Depths) }
     if kind == gamedata.entity.SQUID || kind == gamedata.entity.COD || kind == gamedata.entity.SALMON
@@ -111,6 +143,7 @@ priv fn largest_cluster(kind: gamedata.EntityType) -> u32 {
     {
         return 8
     }
+    if kind == gamedata.entity.GHAST { return 1 }
     if kind == gamedata.entity.SALMON { 5 } else if is_horse(kind) || kind == gamedata.entity.CAMEL { 6 } else { 4 }
 }
 
@@ -173,14 +206,38 @@ priv fn Game.survey(mut game: Game) {
 }
 
 priv fn Game.count_mobs(game: Game) -> Census {
-    let census = Census { all: [0; 6], near: Vec.filled(game.players.len(), [0; 6]) }
+    let census = Census { all: [0; 6], near: Vec.filled(game.players.len(), [0; 6]), charges: [] }
     for entity in game.entities.list {
         let .Mob { slot } = entity.what else { continue }
         // Those in chunks that nobody loads stand still and are not around.
         if entity.gone || game.entities.mobs[slot].is_kept() || !game.chunks.is_loaded(entity.chunk) { continue }
         if category_index(entity.kind) is .Some(category) { game.count(mut census, category, entity.chunk) }
+        if game.here is .Nether { game.note_crowding(mut census, entity.kind, entity.body.position.block()) }
     }
     census
+}
+
+priv fn Game.note_crowding(game: Game, mut census: Census, kind: gamedata.EntityType, pos: world.BlockPos) {
+    if crowding_of(kind, game.chunks.biome(pos)) is .Some((charge, _)) { census.charges.push((pos, charge)) }
+}
+
+/// Whether the others that are around leave room for one more of the kind at `pos`.
+priv fn Game.is_uncrowded(game: Game, census: Census, kind: gamedata.EntityType, pos: world.BlockPos) -> bool {
+    if !(game.here is .Nether) { return true }
+    let .Some((charge, most)) = crowding_of(kind, game.chunks.biome(pos)) else { return true }
+    let felt: f64 = 0.0
+    for (other, theirs) in census.charges {
+        let gap = physics.distance_squared(physics.corner(other), physics.corner(pos)).sqrt()
+        felt += if gap == 0.0 { std.f64.INFINITY } else { theirs / gap }
+    }
+    felt * charge <= most
+}
+
+/// Whether the mobs of a fortress appear at `pos`. Vanilla also asks for the fortress itself, which this
+/// server forgets once its blocks are placed.
+priv fn Game.is_in_fortress(game: Game, pos: world.BlockPos) -> bool {
+    game.here is .Nether && game.chunks.block(pos.neighbor(.Down)) is .Some(floor)
+        && gamedata.block_of(floor) == gamedata.block.NETHER_BRICKS
 }
 
 priv fn category_index(kind: gamedata.EntityType) -> Option<u64> {
@@ -242,6 +299,7 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
         let pos = start
         let chosen: Option<gamedata.Spawner> = .None
         let has_babies = false
+        let in_fortress = CATEGORIES[category] is .Monster && game.is_in_fortress(start)
         let tries = game.entities.random.below(4).to_u32() + 1
         let group: u32 = 0
         let i: u32 = 0
@@ -252,17 +310,27 @@ priv fn Game.spawn_in(mut game: Game, chunk: world.ChunkPos, category: u64, mut 
             let place = floor_of(pos)
             if !game.is_apart(place, near, reach_of(CATEGORIES[category])) { continue }
             if chosen is .None {
+                // Land that is not there has no biome of its own.
+                if !game.chunks.is_loaded(pos.chunk()) { continue }
                 let biome = world.Biome { id: game.chunks.biome(pos) }
-                let .Some(spawner) = game.choose_spawner(biome, CATEGORIES[category]) else { break }
+                let choice = if in_fortress {
+                    game.choose_guard()
+                } else {
+                    game.choose_spawner(biome, CATEGORIES[category])
+                }
+                let .Some(spawner) = choice else { break }
                 chosen = .Some(spawner)
                 tries = game.group_size(spawner)
                 has_babies = is_zombie(spawner.kind) && game.entities.random.unit_f32() < BABY_CHANCE
             }
             let .Some(gamedata.Spawner { kind, .. }) = chosen else { break }
+            if CATEGORIES[category] is .Monster && game.is_in_fortress(pos) != in_fortress { continue }
+            if !game.is_uncrowded(census, kind, pos) { continue }
             if !game.suits(kind, pos) || !game.has_space(kind, place) { continue }
             let is_baby = has_babies || !is_zombie(kind) && group > 0 && game.has_baby(kind)
             if game.spawn_mob(kind, place, is_baby) is .None { return }
             game.count(mut census, category, pos.chunk())
+            if game.here is .Nether { game.note_crowding(mut census, kind, pos) }
             group += 1
             appeared += 1
             if appeared >= largest_cluster(kind) { return }
@@ -302,6 +370,15 @@ priv fn Game.is_apart(game: Game, place: world.Vec3, near: [u64], reach: f64) ->
         if distance <= reach * reach { is_watched = true }
     }
     is_watched
+}
+
+priv fn Game.choose_guard(mut game: Game) -> Option<gamedata.Spawner> {
+    let roll = game.entities.random.below(FORTRESS_WEIGHT).to_u32()
+    for spawner in FORTRESS {
+        if roll < spawner.weight { return .Some(spawner) }
+        roll -= spawner.weight
+    }
+    .None
 }
 
 priv fn Game.choose_spawner(
@@ -377,6 +454,11 @@ priv fn Game.has_right_light(mut game: Game, habitat: Habitat, pos: world.BlockP
                 && gamedata.block_tag.BATS_SPAWNABLE_ON.contains(gamedata.block_of(floor).id)
         }
         .Slimy => game.is_slimy(pos),
+        .Anywhere { one_in, shuns_wart } => {
+            let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
+            !(shuns_wart && gamedata.block_of(floor) == gamedata.block.NETHER_WART_BLOCK)
+                && (one_in == 1 || game.entities.random.below(one_in) == 0)
+        }
         .Bright { on, .. } => {
             let floor = game.chunks.block(pos.neighbor(.Down)) ?? world.AIR
             on.contains(gamedata.block_of(floor).id)
@@ -437,7 +519,10 @@ priv fn Game.is_empty_for_mobs(game: Game, pos: world.BlockPos) -> bool {
 
 priv fn Game.is_dark_enough(mut game: Game, pos: world.BlockPos) -> bool {
     let sky = game.chunks.light(.Sky, pos).to_i32()
+    // The Nether has a rule of its own, and the End does not mind its own light.
+    if game.here is .Nether { return game.chunks.light(.Block, pos) <= 7 }
     if game.chunks.light(.Block, pos) > 0 || sky > game.entities.random.below(32).to_i32() { return false }
+    if game.here is .End { return true }
     let dimming = if game.here is .Overworld && game.weather.is_thundering() { 10 } else { game.darkness().to_i32() }
     sky - dimming <= game.entities.random.below(8).to_i32()
 }
