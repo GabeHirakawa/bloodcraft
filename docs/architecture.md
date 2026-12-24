@@ -514,6 +514,7 @@ are. `Me` holds both places for the length of a tick.
   `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
   Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
 - `fish.blood` has the looks of fish and axolotls, and how they and tadpoles get into buckets and out again
+- `pufferfish.blood` has how pufferfish swell, shrink and sting (`Mob.puff`)
 - `axolotls.blood` has how axolotls hunt, play dead, thank players and dry out (`Mob.gills`), as goals of the usual engine
 - `amphibians.blood` moves animals that swim smoothly and also walk, along one path through water and over land
 - `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
