@@ -1,0 +1,214 @@
+/// Brushes, and the sand and gravel that hide something.
+namespace bloodcraft
+
+/// For how long a player can go on without another click.
+priv const BRUSHING_TICKS: u32 = 200
+/// A stroke takes this long, and it counts in its middle.
+priv const BRUSH_STROKE: u32 = 10
+priv const MID_STROKE: u32 = 5
+/// Strokes that uncover what is inside.
+priv const STROKES_NEEDED: u32 = 10
+/// Ticks until sand that nobody brushes begins to close again, and from one step of that to the next.
+priv const CLOSES_AFTER: u64 = 40
+priv const CLOSES_EVERY: u64 = 4
+priv const CLOSES_BY: u32 = 2
+/// Several players at once are no faster than one.
+priv const REST_BETWEEN_STROKES: u64 = 10
+/// How often a block that was brushed looks whether it should close.
+priv const WAKES_EVERY: u64 = 2
+/// The dust and the sound of a block that gives away what it hides.
+priv const UNCOVERED: i32 = 3008
+/// What a brush loses on an armadillo.
+priv const SCUTE_WEAR: u32 = 16
+
+/// How far a block is brushed. Vanilla does not save this either.
+@derive(Copy)
+pub struct Brushing {
+    strokes: u32
+    closes_at: u64
+    rests_until: u64
+}
+
+/// How much of the inside shows after so many strokes, as in the property `dusted`.
+priv fn dusted_after(strokes: u32) -> u32 {
+    match strokes {
+        0 => 0,
+        1 | 2 => 1,
+        3 | 4 | 5 => 2,
+        _ => 3,
+    }
+}
+
+/// Begins to brush, if the player still looks at a block.
+pub fn Game.start_brushing(mut game: Game, who: u64, hand: protocol.Hand) {
+    if game.players[who].vitals.using is .Some(_) || game.block_in_view(who) is .None { return }
+    game.start_using(who, Use { hand, item: gamedata.item.BRUSH, ticks_left: BRUSHING_TICKS })
+}
+
+/// The block that a player looks at, unless an entity is in front of it.
+priv fn Game.block_in_view(game: Game, who: u64) -> Option<physics.Hit> {
+    let player = game.players[who]
+    let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+    let reach = player.reach(gamedata.attribute.BLOCK_INTERACTION_RANGE, 4.5)
+    let hit = physics.cast(game.chunks, eyes, physics.add(eyes, physics.scale(look_along(player.rotation), reach)))?
+    let way = physics.subtract(hit.at, eyes)
+    let line = gamedata.Box { min: eyes, max: eyes }
+    let vehicle = game.vehicle_of(player.entity)
+    for id in game.entities_touching(physics.swept(line, way)) {
+        if id == player.entity || vehicle == .Some(id) { continue }
+        if game.find_player(id) is .Some(other) && game.players[other].mode is .Spectator { continue }
+        if game.target_box(id) is .Some(box) && physics.way_to_box(box, eyes, way) is .Some(_) { return .None }
+    }
+    .Some(hit)
+}
+
+/// A tick of brushing.
+pub fn Game.keep_brushing(mut game: Game, who: u64, use_: Use) {
+    let .Some(hit) = game.block_in_view(who) else {
+        game.stop_using(who)
+        return
+    }
+    if (BRUSHING_TICKS - use_.ticks_left + 1) % BRUSH_STROKE == MID_STROKE { game.brush_over(who, use_.hand, hit) }
+    if use_.ticks_left > 1 {
+        game.players[who].vitals.using = .Some(Use { ticks_left: use_.ticks_left - 1, ..use_ })
+        return
+    }
+    game.players[who].out.entity_event(game.players[who].entity, .FinishedUsing)
+    game.stop_using(who)
+}
+
+/// The brush goes over a block once. The player's own client makes the dust and the sound.
+priv fn Game.brush_over(mut game: Game, who: u64, hand: protocol.Hand, hit: physics.Hit) {
+    let .Some(state) = game.chunks.block(hit.pos) else { return }
+    let hides = gamedata.block_of(state).block_entity() == .Some(gamedata.block_entity.BRUSHABLE_BLOCK)
+    let sound = if !hides {
+        gamedata.sound.ITEM_BRUSH_BRUSHING_GENERIC
+    } else if gamedata.block_of(state) == gamedata.block.SUSPICIOUS_SAND {
+        gamedata.sound.ITEM_BRUSH_BRUSHING_SAND
+    } else {
+        gamedata.sound.ITEM_BRUSH_BRUSHING_GRAVEL
+    }
+    game.play_block_sound(hit.pos, sound, 1.0, 1.0, .Some(who))
+    if hides && game.may_change(who, hit.pos) && game.brush(who, hit.pos, hit.face, state) {
+        game.wear_item(who, worn_slot(hand), 1)
+    }
+}
+
+/// Uncovers a bit more of what a block hides. Answers whether that was the last of it.
+priv fn Game.brush(mut game: Game, who: u64, pos: world.BlockPos, face: world.Face, state: world.BlockState) -> bool {
+    let data = game.chunks.systems.containers.data_at(pos) ?? nbt.Compound.new()
+    let is_first = !data.contains("hit_direction")
+    if is_first { data.insert("hit_direction", .Byte(face.index().to_i8())) }
+    let brushing = game.chunks.systems.containers.brushed.lookup(pos) ?? Brushing { strokes: 0, closes_at: 0, rests_until: 0 }
+    brushing.closes_at = game.age + CLOSES_AFTER
+    let counts = game.age >= brushing.rests_until
+    let is_unpacked = counts && game.unpack_find(who, mut data)
+    if counts {
+        brushing.strokes += 1
+        brushing.rests_until = game.age + REST_BETWEEN_STROKES
+    }
+    if brushing.strokes >= STROKES_NEEDED {
+        game.uncover(pos, state, data)
+        return true
+    }
+    if is_first || is_unpacked { game.chunks.systems.containers.put_data(pos, gamedata.block_entity.BRUSHABLE_BLOCK, data) }
+    game.chunks.systems.containers.brushed.insert(pos, brushing)
+    if counts {
+        game.look_again(pos, state)
+        game.show_dusted(pos, state, brushing.strokes)
+    }
+    false
+}
+
+/// Decides what is inside a block that still has a loot table. Answers whether it had one.
+priv fn Game.unpack_find(mut game: Game, who: u64, mut data: nbt.Compound) -> bool {
+    if !data.contains("LootTable") { return false }
+    let roll = game.roll_chest(data, .Some(who))
+    forget_table(mut data)
+    let _ = data.remove("item")
+    if roll is .Some(found) && !found.stacks.is_empty() { data.insert("item", .Compound(found.stacks[0].to_nbt())) }
+    true
+}
+
+/// The block turns into plain sand or gravel, and what it hid comes out on the side that was brushed.
+priv fn Game.uncover(mut game: Game, pos: world.BlockPos, state: world.BlockState, data: nbt.Compound) {
+    if data.get_compound_view("item") is .Some(saved) && items.ItemStack.from_nbt(saved) is .Some(stack) {
+        let find: Option<items.ItemStack> = .Some(stack)
+        let side = world.FACES[std.num.clamp(data.get_i64("hit_direction") ?? 1, 0, 5).to_u64()]
+        let height = gamedata.entity.ITEM.height().to_f64()
+        let at = physics.add(physics.corner(pos.neighbor(side)), world.Vec3 { x: 0.5, y: 0.5 + height / 2.0, z: 0.5 })
+        // A stack is larger than this only if a map maker put it there. Vanilla loses the rest.
+        let count = 10 + game.entities.random.below(21).to_u8()
+        if items.take_from(mut find, count) is .Some(part) { let _ = game.drop_item(at, physics.ZERO, part, 0) }
+    }
+    game.show_event(pos, UNCOVERED, state.id.to_i32())
+    let plain = match blocks.turns_into(state) { .Some(block) => block.default_state(), .None => world.AIR }
+    let _ = game.change_block(pos, plain)
+}
+
+/// A block that hides something wakes up. If nobody brushes it any more, it closes bit by bit.
+pub fn Game.close_dust(mut game: Game, pos: world.BlockPos) {
+    let .Some(state) = game.chunks.block(pos) else { return }
+    if gamedata.block_of(state).block_entity() != .Some(gamedata.block_entity.BRUSHABLE_BLOCK) { return }
+    let left: u32 = 0
+    if game.chunks.systems.containers.brushed.lookup(pos) is .Some(brushing) {
+        if game.age >= brushing.closes_at {
+            brushing.strokes -= std.num.min(brushing.strokes, CLOSES_BY)
+            brushing.closes_at = game.age + CLOSES_EVERY
+            game.chunks.systems.containers.brushed.insert(pos, brushing)
+            game.show_dusted(pos, state, brushing.strokes)
+        }
+        left = brushing.strokes
+    }
+    if left > 0 {
+        game.look_again(pos, state)
+        return
+    }
+    let _ = game.chunks.systems.containers.brushed.remove(pos)
+    if game.chunks.systems.containers.data_at(pos) is .Some(data) && data.remove("hit_direction") is .Some(_) {
+        game.chunks.systems.containers.put_data(pos, gamedata.block_entity.BRUSHABLE_BLOCK, data)
+    }
+}
+
+priv fn Game.look_again(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let rules = game.chunks.lend_rules()
+    rules.schedule(pos, state, WAKES_EVERY)
+    game.finish_rules(rules)
+}
+
+priv fn Game.show_dusted(mut game: Game, pos: world.BlockPos, state: world.BlockState, strokes: u32) {
+    let dusted = gamedata.with_property(state, "dusted", "${dusted_after(strokes)}") ?? state
+    if dusted != state { let _ = game.change_block(pos, dusted) }
+}
+
+/// Brushes a scute off an armadillo. Young ones have none to spare.
+priv fn Game.brush_off_scute(mut game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].youth > 0 { return false }
+    let at = game.entities.list[me.at].body.position
+    for stack in move game.gifts(me, "minecraft:brush/armadillo") {
+        let velocity = game.scatter()
+        let _ = game.drop_item(at, velocity, stack, USUAL_PICKUP_DELAY)
+    }
+    game.sound_at(me, gamedata.sound.ENTITY_ARMADILLO_BRUSH)
+    true
+}
+
+/// Has a player brush an armadillo. Answers whether a scute came off.
+pub fn Game.brush_armadillo(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    if !game.brush_off_scute(me) { return false }
+    game.wear_item(who, worn_slot(hand), SCUTE_WEAR)
+    true
+}
+
+/// Has a dispenser brush an armadillo in a block. Answers how much that wears the brush, or `.None` if
+/// there is nothing to take.
+pub fn Game.brush_at(mut game: Game, pos: world.BlockPos) -> Option<u32> {
+    let corner = physics.corner(pos)
+    let block = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    for at in game.entities.touching(block) {
+        let .Some(me) = game.mob_at(at) else { continue }
+        if game.entities.list[at].kind != gamedata.entity.ARMADILLO || game.entities.mobs[me.slot].life.is_dead() { continue }
+        if game.brush_off_scute(me) { return .Some(SCUTE_WEAR) }
+    }
+    .None
+}
