@@ -513,6 +513,9 @@ are. `Me` holds both places for the length of a tick.
   workplace and a bell. `game.chunks.points` (`points.blood`) knows those of every chunk that was loaded, and
   who holds them. Workers find them while they load a chunk, and `ChunkStore.set_block` follows changes. The
   holders are not saved: villagers save what is theirs and claim it again when they wake.
+- `company.blood` has what villagers do with others (`Mob.company`): they gossip, share food, have children, call
+  golems, hide when a bell rings, and show players what they would sell or give. `farming.blood` has the work of
+  farmers, and what villagers eat. `pouches.blood` has the slots that villagers and piglins carry goods in.
 - `spawning.blood` lets mobs appear: around players in every tick up to a limit for each category, and
   animals once on new land. Which mobs a biome has comes from `gamedata.pick_spawner`; where a kind can
   stand comes from its `Habitat`. New land draws the same numbers as vanilla, so most

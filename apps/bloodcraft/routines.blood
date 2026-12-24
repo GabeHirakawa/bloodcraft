@@ -3,7 +3,7 @@ namespace bloodcraft
 
 /// What a villager is up to by the time of the day, or because something scares it.
 @derive(Copy, Eq, Show)
-pub enum Duty { Idle, Work, Meet, Rest, Play, Panic }
+pub enum Duty { Idle, Work, Meet, Rest, Play, Panic, Hide }
 
 /// Where a villager wants to go, or to whom. It is there once the steps that are left are no more than `near`.
 @derive(Copy)
@@ -55,6 +55,9 @@ priv struct Hop { bed: world.BlockPos, patience: u32, jumps: u32, wait: u32 }
 
 /// Ticks between looks at who is around, and at the time.
 priv const VILLAGER_LOOKS_EVERY: u32 = 20
+priv const LOOKS_FOR_FIELDS_EVERY: u32 = 40
+priv const LOOKS_FOR_GOLEM_EVERY: u32 = 200
+priv const CALLS_GOLEM_EVERY: u64 = 100
 priv const VILLAGER_PACE: f64 = 0.5
 priv const VILLAGER_HURRY: f64 = 0.75
 priv const TAG_PACE: f64 = 0.6
@@ -105,27 +108,48 @@ pub fn Game.live_as_villager(mut game: Game, me: Me, depth: physics.Depth) {
         game.entities.mobs[me.slot].routine.foe = game.villain_near(me)
         game.settle_rivalry(me)
         game.pass_on_hope(me)
+        game.look_for_food(me)
+        game.look_for_hero(me)
     }
+    if (ticks + id) % LOOKS_FOR_FIELDS_EVERY == 0 { game.look_for_fields(me) }
+    if (ticks + id) % LOOKS_FOR_GOLEM_EVERY == 0 { game.look_for_golem(me) }
+    let before = game.entities.mobs[me.slot].routine.duty
     game.mind_fear(me)
+    let duty = game.entities.mobs[me.slot].routine.duty
+    if duty != before { game.end_duty(me) }
     if !(game.entities.mobs[me.slot].routine.duty is .Rest) { game.wake_villager(me) }
     game.check_belonging(me, .Work)
     game.check_belonging(me, .Hope)
     if game.has_customer(me) { game.serve(me) }
+    // Whoever is in danger thinks of food only when there is nowhere to go.
+    if !(duty is .Panic | .Hide) { game.fetch_food(me) }
     game.seek_belongings(me)
     game.hurry_to_hope(me)
     game.start_work(me)
     game.forget_trade(me)
-    match game.entities.mobs[me.slot].routine.duty {
+    if duty is .Idle | .Work | .Meet {
+        game.show_goods(me, looks)
+        game.thank_hero(me)
+    }
+    match duty {
         .Idle => game.idle_about(me),
         .Work => game.work_about(me),
         .Meet => game.meet_others(me),
         .Rest => game.go_to_rest(me),
         .Play => game.play_about(me),
         .Panic => game.run_scared(me),
+        .Hide => game.hide_away(me),
     }
+    if duty is .Panic | .Hide { game.fetch_food(me) }
     game.follow_way(me)
     game.use_doors(me)
     game.watch_on(me)
+}
+
+/// Drops what belongs to what it was up to.
+priv fn Game.end_duty(mut game: Game, me: Me) {
+    game.end_chore(me)
+    game.leave_company(me)
 }
 
 /// Turns to whatever the time of the day asks for, if the villager has the place for it.
@@ -166,7 +190,13 @@ priv fn Game.villain_near(game: Game, me: Me) -> Option<u32> {
 priv fn Game.mind_fear(mut game: Game, me: Me) {
     let Mob { harm, hurt_by, routine, .. } = game.entities.mobs[me.slot]
     let (foe, duty) = (routine.foe, routine.duty)
+    if game.entities.mobs[me.slot].is_alarmed() {
+        game.entities.mobs[me.slot].routine.duty = .Hide
+        return
+    }
     let is_hurt = harm is .Some((_, at)) && game.age - at <= HURTS_FOR
+    // In danger, three of them are enough to call a golem.
+    if (is_hurt || foe is .Some(_)) && game.age % CALLS_GOLEM_EVERY == 0 { game.call_golem(me, 3) }
     if is_hurt || foe is .Some(_) {
         if duty is .Panic { return }
         game.entities.mobs[me.slot].routine.duty = .Panic
@@ -180,6 +210,8 @@ priv fn Game.mind_fear(mut game: Game, me: Me) {
         if hurt_by is .Some((id, _)) && game.gap(me, id) is .Some(gap) && gap <= VILLAGER_SCARE * VILLAGER_SCARE { return }
         game.entities.mobs[me.slot].routine.duty_at = 0
     }
+    // It comes out of hiding when it does not hear the bell any more.
+    if duty is .Hide { game.entities.mobs[me.slot].routine.duty_at = 0 }
     game.check_time(me)
 }
 
@@ -200,25 +232,25 @@ priv fn Game.run_scared(mut game: Game, me: Me) {
 }
 
 /// Wants to go somewhere from now on.
-priv fn Game.set_way(mut game: Game, me: Me, to: world.BlockPos, pace: f64, near: i32, whom: Option<u32> = .None) {
+pub fn Game.set_way(mut game: Game, me: Me, to: world.BlockPos, pace: f64, near: i32, whom: Option<u32> = .None) {
     game.entities.mobs[me.slot].routine.way = .Some(Errand { to, whom, pace, near })
 }
 
-priv fn Game.is_going(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].routine.way is .Some(_) }
+pub fn Game.is_going(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].routine.way is .Some(_) }
 
 /// Wants to go to somebody, and looks at them.
-priv fn Game.go_up_to(mut game: Game, me: Me, id: u32, pace: f64, near: i32) {
+pub fn Game.go_up_to(mut game: Game, me: Me, id: u32, pace: f64, near: i32) {
     let .Some(being) = game.being(id) else { return }
     game.set_way(me, being.position.block(), pace, near, .Some(id))
     game.watch(me, id)
 }
 
-priv fn Game.watch(mut game: Game, me: Me, id: u32) {
+pub fn Game.watch(mut game: Game, me: Me, id: u32) {
     game.entities.mobs[me.slot].mind.watched = .Some(id)
     game.entities.mobs[me.slot].mind.watch_left = 45 + game.entities.random.below(46).to_u32()
 }
 
-priv fn Game.stop_way(mut game: Game, me: Me) {
+pub fn Game.stop_way(mut game: Game, me: Me) {
     game.entities.mobs[me.slot].routine.way = .None
     game.entities.mobs[me.slot].routine.goal = .None
     game.entities.mobs[me.slot].legs.rest()
@@ -369,7 +401,10 @@ priv fn Game.friend_near(game: Game, me: Me, kind: gamedata.EntityType, range: f
 /// Goes up to someone of a kind. False if there is none in sight.
 priv fn Game.call_on(mut game: Game, me: Me, kind: gamedata.EntityType) -> bool {
     let (friend, any) = game.friend_near(me, kind, VILLAGER_SIGHT)
-    if friend is .Some(id) { game.go_up_to(me, id, VILLAGER_PACE, 2) }
+    if friend is .Some(id) {
+        game.go_up_to(me, id, VILLAGER_PACE, 2)
+        if kind == gamedata.entity.VILLAGER { game.talk_to(me, id) }
+    }
     any
 }
 
@@ -393,8 +428,10 @@ priv fn Game.is_lazy(mut game: Game, me: Me) -> bool {
 
 priv fn Game.idle_about(mut game: Game, me: Me) {
     game.look_about(me, true)
+    game.mingle(me)
+    game.love(me)
     if game.is_hopping(me) || game.is_lazy(me) || game.is_going(me) { return }
-    for each in game.entities.shuffled([2, 1, 1, 1, 1, 1]) {
+    for each in game.entities.shuffled([2, 1, 1, 1, 1, 1, 1]) {
         let does = match each {
             0 => game.call_on(me, gamedata.entity.VILLAGER),
             1 => game.call_on(me, gamedata.entity.CAT),
@@ -404,6 +441,7 @@ priv fn Game.idle_about(mut game: Game, me: Me) {
             }
             3 => game.visit_watched(me),
             4 => game.wants_to_hop(me),
+            5 => game.courts(me),
             _ => {
                 game.entities.mobs[me.slot].routine.lazy_left = 30 + game.entities.random.below(30).to_u32()
                 true
@@ -423,10 +461,15 @@ priv fn Game.work_about(mut game: Game, me: Me) {
         game.entities.mobs[me.slot].routine.work_left = if gap < WORKS_WITHIN { left - 1 } else { 0 }
         return
     }
-    for each in game.entities.shuffled([7, 2, 5]) {
+    if game.is_at_chore(me) { return }
+    let farms = is_farmer(game.entities.mobs[me.slot])
+    for each in game.entities.shuffled(if farms { [7, 2, 5, 5, 2, 4] } else { [7, 2, 5, 0, 0, 0] }) {
         let does = match each {
             0 => game.works_at(me, pos, gap),
             1 => game.strolls_around(me, pos, 4.0),
+            3 => game.strolls_to_field(me, gap),
+            4 => game.starts_chore(me, false),
+            5 => game.starts_chore(me, true),
             _ => {
                 if gap >= 10.0 { continue }
                 if game.age > game.entities.mobs[me.slot].routine.stroll_to_at {
@@ -461,17 +504,22 @@ priv fn Game.works_at(mut game: Game, me: Me, pos: world.BlockPos, gap: f64) -> 
     game.entities.mobs[me.slot].legs.look_at(physics.add(middle_of(pos), world.Vec3 { x: 0.0, y: 0.5, z: 0.0 }))
     let profession = gamedata.registry.VILLAGER_PROFESSION.entry_name(game.entities.mobs[me.slot].trade.profession)
     game.mob_sound(me, sound_of("villager", "work_${profession.replace("minecraft:", "")}"))
+    if is_farmer(game.entities.mobs[me.slot]) { game.use_composter(me, pos) }
     if game.should_restock(me) { game.restock(me) }
     true
 }
 
 priv fn Game.meet_others(mut game: Game, me: Me) {
     game.look_about(me, true)
+    game.mingle(me)
     game.check_belonging(me, .Bell)
     let .Some(pos) = game.own_place(me, .Bell) else { return }
     let strolls = game.entities.random.below(2) == 0 && game.strolls_around(me, pos, 40.0)
     if !strolls && game.entities.random.below(100) == 0 && game.away_from(me, pos) < 4.0 {
-        if game.friend_near(me, gamedata.entity.VILLAGER, 5.66).0 is .Some(id) { game.go_up_to(me, id, 0.3, 1) }
+        if game.friend_near(me, gamedata.entity.VILLAGER, 5.66).0 is .Some(id) {
+            game.go_up_to(me, id, 0.3, 1)
+            game.talk_to(me, id)
+        }
     }
     game.return_to(me, .Bell, 6, 100, 200)
 }
