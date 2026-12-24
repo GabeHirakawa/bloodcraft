@@ -1,0 +1,252 @@
+/// Spears: stabs, charges and the enchantment Lunge.
+namespace bloodcraft
+
+/// How long a player can keep a spear lowered.
+priv const LOWERED_FOR: u32 = 72_000
+/// Lunge needs a player who is not hungry.
+priv const LUNGE_FOOD: u32 = 7
+priv const LUNGE_POWER: f64 = 0.458
+priv const LUNGE_EXHAUSTION: f32 = 4.0
+/// Ticks for which a touch of the ground does not end an earlier leap.
+priv const LUNGE_GRACE: u32 = 10
+
+/// A thrust that hits someone.
+@derive(Copy)
+priv struct Thrust {
+    hand: protocol.Hand
+    amount: f32
+    /// How much of the damage by enchantments counts.
+    magic: f32
+    impact: combat.Impact
+}
+
+/// A player stabs with the spear in their main hand, and hits everyone on its way.
+pub fn Game.stab(mut game: Game, who: u64) {
+    if !game.players[who].is_active() { return }
+    let .Some(held) = game.players[who].item_in(.Main) else { return }
+    let item = held.item
+    let .Some(spear) = combat.spear_of(item) else { return }
+    let speed = game.players[who].attribute(gamedata.attribute.ATTACK_SPEED, 4.0)
+    let rested = game.players[who].vitals.rested
+    if !combat.may_stab(rested, speed) { return }
+    let recovered = combat.recovery(rested, speed)
+    let damage = game.players[who].attribute(gamedata.attribute.ATTACK_DAMAGE, 1.0).to_f32()
+    let thrust = Thrust {
+        hand: .Main
+        amount: damage * (0.2 + recovered * recovered * 0.8)
+        magic: recovered
+        impact: combat.Impact { dismounts: false, knocks: true, hurts: true }
+    }
+    let hits = false
+    for target in game.on_the_spear(who) { if game.thrust_into(who, target, thrust) { hits = true } }
+    game.players[who].vitals.rested = 0
+    game.lunge(who)
+    let is_wooden = item == gamedata.item.WOODEN_SPEAR
+    if hits {
+        game.attack_sound(who, if is_wooden { gamedata.sound.ITEM_SPEAR_WOOD_HIT } else { gamedata.sound.ITEM_SPEAR_HIT })
+    }
+    game.own_spear_sound(who, if is_wooden { gamedata.sound.ITEM_SPEAR_WOOD_ATTACK } else { gamedata.sound.ITEM_SPEAR_ATTACK })
+    let packets = game.packets()
+    packets.swing(game.players[who].entity, .Main, .Stab, spear.swing)
+    game.send_to_watchers(game.players[who].entity, packets)
+}
+
+/// A player lowers a spear for a charge.
+pub fn Game.lower_spear(mut game: Game, who: u64, hand: protocol.Hand, item: gamedata.Item) {
+    game.players[who].vitals.charged = []
+    game.start_using(who, Use { hand, item, ticks_left: LOWERED_FOR })
+    let is_wooden = item == gamedata.item.WOODEN_SPEAR
+    game.own_spear_sound(who, if is_wooden { gamedata.sound.ITEM_SPEAR_WOOD_USE } else { gamedata.sound.ITEM_SPEAR_USE })
+}
+
+/// The player's own client makes this sound by itself.
+priv fn Game.own_spear_sound(mut game: Game, who: u64, sound: u16) {
+    game.play_sound(protocol.Sound { sound, source: .Players, at: game.players[who].position }, .Some(who))
+}
+
+/// A tick with a lowered spear, which hits those whom the player runs or rides into.
+pub fn Game.keep_charging(mut game: Game, who: u64, use_: Use, spear: combat.Spear) {
+    if use_.ticks_left == 0 {
+        game.stop_using(who)
+        return
+    }
+    game.players[who].vitals.using = .Some(Use { ticks_left: use_.ticks_left - 1, ..use_ })
+    let ticks = LOWERED_FOR - use_.ticks_left
+    let look = look_along(game.players[who].rotation)
+    let speed = along(look, game.motion_of(game.players[who].entity)) * 20.0
+    let base = game.players[who].vitals.attributes.base(gamedata.attribute.ATTACK_DAMAGE) ?? 1.0
+    let hits = false
+    for part in game.on_the_spear(who) {
+        // However many of its parts a dragon runs into the spear, it counts once.
+        let target = game.whole_of(part)
+        let closing = std.f64.max(speed - along(look, game.motion_of(target)) * 20.0, 0.0)
+        let impact = spear.impact(ticks, speed, closing)
+        if !spear.is_lowered(ticks) || !game.players[who].charges_into(target, game.age) { continue }
+        if !impact.dismounts && !impact.knocks && !impact.hurts { continue }
+        let thrust = Thrust { hand: use_.hand, amount: spear.charge_damage(base, closing), magic: 1.0, impact }
+        if game.thrust_into(who, target, thrust) { hits = true }
+    }
+    if !hits { return }
+    let packets = game.packets()
+    packets.entity_event(game.players[who].entity, .ChargeHits)
+    game.show_to_all(who, packets)
+    let count: i64 = 0
+    for (victim, _) in game.players[who].vitals.charged { if game.is_living(victim) { count += 1 } }
+    game.trigger(who, .SpearMobs, [.Number(.Count, count.to_f64())])
+}
+
+/// Notes that a charge meets someone. Answers whether the last time is long enough ago.
+priv fn Player.charges_into(mut player: Player, target: u32, age: u64) -> bool {
+    if player.vitals.charged.find_index({ each => each.0 == target }) is .Some(at) {
+        if age - player.vitals.charged[at].1 < combat.CHARGE_PAUSE { return false }
+        player.vitals.charged[at] = (target, age)
+    } else {
+        player.vitals.charged.push((target, age))
+    }
+    true
+}
+
+/// How much of a movement goes along a look.
+priv fn along(look: world.Vec3, way: world.Vec3) -> f64 { look.x * way.x + look.y * way.y + look.z * way.z }
+
+/// How far something moves in a tick. Those who ride move like what carries them all.
+priv fn Game.motion_of(game: Game, id: u32) -> world.Vec3 {
+    let root = game.root_of(id)
+    if game.find_player(root) is .Some(who) {
+        let player = game.players[who]
+        return if game.age - player.moved_at <= 1 { player.moved } else { physics.ZERO }
+    }
+    match game.entities.find(root) {
+        .Some(at) => game.entities.list[at].pace,
+        .None => physics.ZERO,
+    }
+}
+
+/// Everyone whom the spear of a player touches along its shaft, from where the point starts to a wall.
+priv fn Game.on_the_spear(game: Game, who: u64) -> Vec<u32> {
+    let player = game.players[who]
+    let own = player.entity
+    let eyes = world.Vec3 { y: player.position.y + player.eye_height(), ..player.position }
+    let look = look_along(player.rotation)
+    let (nearest, farthest) = if player.mode is .Creative { combat.SPEAR_REACH_CREATIVE } else { combat.SPEAR_REACH }
+    // Whoever moves ahead sees more of the way than we do.
+    let reach = farthest + std.f64.max(along(look, game.motion_of(own)), 0.0)
+    if physics.cast(game.chunks, eyes, physics.add(eyes, physics.scale(look, reach))) is .Some(wall) {
+        reach = physics.distance_squared(eyes, wall.at).sqrt()
+        if reach < nearest { return [] }
+    }
+    let start = physics.add(eyes, physics.scale(look, nearest))
+    let way = physics.scale(look, reach - nearest)
+    let line = gamedata.Box { min: start, max: start }
+    let space = physics.inflated(physics.swept(line, way), world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let near = game.entities_touching(space)
+    for (id, box) in game.entities.dragon_parts() { if physics.overlaps(box, space) { near.push(id) } }
+    let root = game.root_of(own)
+    let found: Vec<u32> = []
+    for id in near {
+        if id == own || game.root_of(id) == root || !game.may_fight(who, id) { continue }
+        let .Some(box) = game.pierced_box(id) else { continue }
+        if game.touches(box, start, way) { found.push(id) }
+    }
+    found
+}
+
+/// Whether the rules let a player harm someone.
+priv fn Game.may_fight(game: Game, who: u64, target: u32) -> bool {
+    let .Some(other) = game.find_player(target) else { return true }
+    game.rules.on(.Pvp) && !game.are_friends(who, other)
+}
+
+/// The box that a spear has to hit. It also turns fireballs around.
+priv fn Game.pierced_box(game: Game, id: u32) -> Option<gamedata.Box> {
+    if game.target_box(id) is .Some(box) { return .Some(box) }
+    let at = game.entities.find(id)?
+    let is_ball = gamedata.entity_tag.REDIRECTABLE_PROJECTILE.contains(game.entities.list[at].kind.id)
+    if is_ball { .Some(game.entities.list[at].bounds()) } else { .None }
+}
+
+/// Whether a line goes through a box, or passes close by without a wall in between.
+priv fn Game.touches(game: Game, box: gamedata.Box, start: world.Vec3, way: world.Vec3) -> bool {
+    if physics.distance_squared_to_box(start, box) == 0.0 || physics.way_to_box(box, start, way) is .Some(_) { return true }
+    let margin = combat.SPEAR_MARGIN
+    let wide = physics.inflated(box, world.Vec3 { x: margin, y: margin, z: margin })
+    let .Some(part) = physics.way_to_box(wide, start, way) else { return false }
+    let beside = physics.add(start, physics.scale(way, part))
+    let middle = physics.scale(physics.add(box.min, box.max), 0.5)
+    let inward = physics.subtract(middle, beside)
+    if physics.cast(game.chunks, beside, middle) is .Some(wall) { inward = physics.subtract(wall.at, beside) }
+    physics.way_to_box(box, beside, inward) is .Some(_)
+}
+
+/// A thrust reaches someone. Answers whether it did anything to them.
+priv fn Game.thrust_into(mut game: Game, who: u64, target: u32, thrust: Thrust) -> bool {
+    if game.entities.find(target) is .Some(at) {
+        if game.entities.list[at].what is .Hanging(hanging) {
+            let pos = hanging.pos
+            game.strike_hanging(who, at, pos)
+            return false
+        }
+        let is_stand = game.entities.list[at].what is .Stand(_)
+        if is_stand && !game.is_open_to(who, game.entities.list[at].body.position.block()) { return false }
+    }
+    let Thrust { hand, amount, magic, impact } = thrust
+    if impact.knocks && game.bat_away(who, target) { return true }
+    // An earlier one may have worn it out.
+    let .Some(weapon) = game.players[who].item_in(hand).to_owned() else { return false }
+    let extra: f32 = match game.kind_of(target) {
+        .Some(kind) => combat.extra_damage(weapon, kind) * magic,
+        .None => 0.0,
+    }
+    let hit = Damage {
+        kind: gamedata.damage.SPEAR
+        amount: amount + extra
+        cause: .Some(game.players[who].entity)
+        from_: .Some(game.players[who].position)
+        breach: combat.breach(weapon)
+    }
+    let whole = game.whole_of(target)
+    let health = game.health_of(whole)
+    let is_hurt = impact.hurts && game.hurt(target, hit)
+    if impact.knocks {
+        game.knock_ahead(who, target, KNOCKBACK)
+        game.knock_ahead(who, target, game.players[who].extra_knockback(.Some(weapon)))
+    }
+    let falls_off = impact.dismounts && game.vehicle_of(target) is .Some(_)
+    if falls_off { game.dismount(target) }
+    if !is_hurt && !impact.knocks && !falls_off { return false }
+    if extra > 0.0 { game.show_sparks(who, target, true) }
+    game.players[who].vitals.struck = .Some((target, game.age))
+    if is_hurt { game.after_blow(target, hit) }
+    game.count_damage(who, gamedata.custom_stat.DAMAGE_DEALT, health - game.health_of(whole))
+    if game.is_living(whole) { game.wear_item(who, worn_slot(hand), 1) }
+    game.players[who].exhaust(0.1)
+    true
+}
+
+/// After a stab or a blow, Lunge on the item in the main hand carries the player on the way they look.
+pub fn Game.lunge(mut game: Game, who: u64) {
+    let level = match game.players[who].item_in(.Main) {
+        .Some(held) => held.enchantment_level(gamedata.enchantment.LUNGE),
+        .None => 0,
+    }
+    if level == 0 || !game.may_lunge(who) { return }
+    game.wear_item(who, worn_slot(.Main), 1)
+    game.players[who].exhaust(LUNGE_EXHAUSTION * level.to_f32())
+    let push = physics.scale(world.Vec3 { y: 0.0, ..look_along(game.players[who].rotation) }, LUNGE_POWER * level.to_f64())
+    let before = game.players[who].vitals.push ?? world.Vec3 { x: 0.0, y: game.players[who].vitals.rise, z: 0.0 }
+    game.players[who].vitals.push = .Some(physics.add(before, push))
+    game.players[who].vitals.leap_lasts = std.num.max(game.players[who].vitals.leap_lasts, LUNGE_GRACE)
+    game.attack_sound(who, match level {
+        1 => gamedata.sound.ITEM_SPEAR_LUNGE_1,
+        2 => gamedata.sound.ITEM_SPEAR_LUNGE_2,
+        _ => gamedata.sound.ITEM_SPEAR_LUNGE_3,
+    })
+}
+
+priv fn Game.may_lunge(game: Game, who: u64) -> bool {
+    let player = game.players[who]
+    let kind = gamedata.entity.PLAYER
+    let depth = physics.Body.at(player.position, kind.width().to_f64(), kind.height().to_f64()).depth(game.chunks, EYE_HEIGHT)
+    let is_fed = player.mode is .Creative || player.vitals.hunger.food >= LUNGE_FOOD
+    player.vehicle is .None && player.vitals.glide is .None && depth.water <= 0.0 && is_fed
+}
