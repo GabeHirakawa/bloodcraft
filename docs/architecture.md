@@ -507,7 +507,9 @@ are. `Me` holds both places for the length of a tick.
 - `happy_ghasts.blood` has how happy ghasts drift, hold still under people and obey a rider (`Pet.glee`).
   `solids.blood` has entities that stop others like blocks: these while they hold still, boats and shulkers.
   Whatever moves by itself goes through `Game.move_body` for that, not through `Body.advance`.
-- `fish.blood` has the looks of fish, and how they and tadpoles get into buckets and out again
+- `fish.blood` has the looks of fish and axolotls, and how they and tadpoles get into buckets and out again
+- `axolotls.blood` has how axolotls hunt, play dead, thank players and dry out (`Mob.gills`), as goals of the usual engine
+- `amphibians.blood` moves animals that swim smoothly and also walk, along one path through water and over land
 - `dolphins.blood` has what dolphins are about, by urgency as in vanilla, and how they swim, leap and dry out
   (`Mob.fins`). A worker looks for the wreck or ruin that a fed one leads to, for one dolphin at a time.
 - `frogs.blood` has frogs (`Mob.frog`), which follow their most urgent concern: tongue, spawn, leaps, swimming.
