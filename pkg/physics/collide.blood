@@ -18,6 +18,8 @@ pub struct Body {
     pub height: f64
     /// The highest ledge that it walks up without a jump.
     pub step_height: f64
+    /// Lava without more lava above holds it up at half its height, as if there was a floor.
+    pub treads_lava: bool
     pub on_ground: bool
     /// Whether the last move ran into something, sideways and up or down.
     pub hit_side: bool
@@ -31,6 +33,7 @@ pub fn Body.at(position: world.Vec3, width: f64, height: f64) -> Body {
         width
         height
         step_height: 0.0
+        treads_lava: false
         on_ground: false
         hit_side: false
         hit_vertically: false
@@ -43,7 +46,7 @@ pub fn Body.bounds(body: Body) -> gamedata.Box { box_at(body.position, body.widt
 /// one, and applies what soul sand and the like do to speed.
 pub fn Body.advance<B: Blocks>(mut body: Body, blocks: B) {
     let wanted = body.velocity
-    let moved = reach(blocks, body.bounds(), wanted, body.step_height, body.on_ground)
+    let moved = reach(blocks, body.bounds(), wanted, body.step_height, body.on_ground, false, body.treads_lava)
     body.position = add(body.position, moved)
     let hit_x = (wanted.x - moved.x).abs() >= HIT_TOLERANCE
     let hit_z = (wanted.z - moved.z).abs() >= HIT_TOLERANCE
@@ -72,10 +75,12 @@ pub fn reach<B: Blocks>(
     step_height: f64,
     on_ground: bool,
     sinks: bool = false,
+    treads_lava: bool = false,
 ) -> world.Vec3 {
     if wanted == ZERO { return ZERO }
     let obstacles: Vec<gamedata.Box> = []
-    push_obstacles(blocks, swept(box, wanted), feet_of(box, sinks), mut obstacles)
+    let lava_under: Option<f64> = if treads_lava { .Some(box.min.y) } else { .None }
+    push_obstacles(blocks, swept(box, wanted), feet_of(box, sinks), lava_under, mut obstacles)
     let direct = slide(obstacles, box, wanted)
     let blocked_side = direct.x != wanted.x || direct.z != wanted.z
     let lands = direct.y != wanted.y && wanted.y < 0.0
@@ -85,7 +90,7 @@ pub fn reach<B: Blocks>(
     let space = swept(ground, world.Vec3 { x: wanted.x, y: step_height, z: wanted.z })
     if !lands { space.min.y -= 0.00001 }
     obstacles.clear()
-    push_obstacles(blocks, space, feet_of(ground, sinks), mut obstacles)
+    push_obstacles(blocks, space, feet_of(ground, sinks), lava_under, mut obstacles)
     // Every edge within reach may be the top of a step. The lowest that helps wins.
     let heights: Vec<f64> = []
     for obstacle in obstacles {
@@ -107,7 +112,7 @@ pub fn reach<B: Blocks>(
 /// Whether nothing solid is inside the box.
 pub fn is_free<B: Blocks>(blocks: B, box: gamedata.Box) -> bool {
     let obstacles: Vec<gamedata.Box> = []
-    push_obstacles(blocks, shrunk(box, EPSILON), box.min.y, mut obstacles)
+    push_obstacles(blocks, shrunk(box, EPSILON), box.min.y, .None, mut obstacles)
     obstacles.is_empty()
 }
 
@@ -115,7 +120,7 @@ pub fn is_free<B: Blocks>(blocks: B, box: gamedata.Box) -> bool {
 /// may still move, but not into another one.
 pub fn enters_more<B: Blocks>(blocks: B, from_: gamedata.Box, to: gamedata.Box, sinks: bool = false) -> bool {
     let obstacles: Vec<gamedata.Box> = []
-    push_obstacles(blocks, shrunk(to, TOUCH), feet_of(from_, sinks), mut obstacles)
+    push_obstacles(blocks, shrunk(to, TOUCH), feet_of(from_, sinks), .None, mut obstacles)
     let before = shrunk(from_, TOUCH)
     obstacles.any { part => !overlaps(part, before) }
 }
@@ -156,8 +161,18 @@ pub fn support<B: Blocks>(blocks: B, box: gamedata.Box) -> Option<world.BlockPos
     if best is .Some((pos, _)) { .Some(pos) } else { .None }
 }
 
-/// Adds the solid parts of all blocks that overlap `space`, for something whose feet are at `feet`.
-priv fn push_obstacles<B: Blocks>(blocks: B, space: gamedata.Box, feet: f64, mut out: Vec<gamedata.Box>) {
+/// The height of lava that something can stand on, in its block.
+pub const LAVA_FLOOR: f64 = 0.5
+
+/// Adds the solid parts of all blocks that overlap `space`, for something whose feet are at `feet`. Whoever
+/// can walk on lava names the height of their feet once more in `lava_under`.
+priv fn push_obstacles<B: Blocks>(
+    blocks: B,
+    space: gamedata.Box,
+    feet: f64,
+    lava_under: Option<f64>,
+    mut out: Vec<gamedata.Box>,
+) {
     let low = space.min.block()
     let high = space.max.block()
     // Fences and walls stand half a block higher than their own block.
@@ -167,6 +182,11 @@ priv fn push_obstacles<B: Blocks>(blocks: B, space: gamedata.Box, feet: f64, mut
                 let pos = world.BlockPos { x, y, z }
                 let .Some(state) = blocks.state_at(pos) else { continue }
                 if state.is_air() { continue }
+                if lava_under is .Some(level) && holds_up(blocks, pos, state, level) {
+                    let floor = gamedata.Box { min: ZERO, max: world.Vec3 { x: 1.0, y: LAVA_FLOOR, z: 1.0 } }
+                    let part = shifted(floor, corner(pos))
+                    if overlaps(part, space) { out.push(part) }
+                }
                 // Scaffolding only holds those who stand on it, and lets all others through.
                 if gamedata.block_of(state) == gamedata.block.SCAFFOLDING && feet <= y.to_f64() + 1.0 - TOUCH { continue }
                 let shape = gamedata.facts(state).collision
@@ -177,6 +197,13 @@ priv fn push_obstacles<B: Blocks>(blocks: B, space: gamedata.Box, feet: f64, mut
             }
         }
     }
+}
+
+/// Whether the lava in a block carries feet at that height.
+priv fn holds_up<B: Blocks>(blocks: B, pos: world.BlockPos, state: world.BlockState, feet: f64) -> bool {
+    // Lava that flows is too thin.
+    if state != gamedata.block.LAVA.default_state() || feet <= pos.y.to_f64() + LAVA_FLOOR - HIT_TOLERANCE { return false }
+    !(fluid_at(blocks, pos.neighbor(.Up)) is .Some(above) && above.is_lava)
 }
 
 /// Goes up or down first, then along the longer way, and stops at obstacles on each axis alone.

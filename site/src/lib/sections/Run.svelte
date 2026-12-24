@@ -1,52 +1,58 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
-	import { Button } from '@ui-sdk/svelte/button';
 	import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/svelte/collapsible';
 	import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/svelte/tabs';
+	import Copy from '#lib/Copy.svelte';
 	import Layer from '#lib/Layer.svelte';
-	import { caveats, lines, measured, results, source } from '#lib/numbers.ts';
+	import { latest, source, version } from '#lib/links.ts';
+	import { caveats, lines, measured, results } from '#lib/numbers.ts';
 
+	const download = `curl -fL -o bloodcraft ${latest}/bloodcraft-linux-$(uname -m) && chmod +x bloodcraft`;
 	const worlds = [
 		['Flat', './bloodcraft 0.0.0.0:25565'],
 		['Vanilla terrain', './bloodcraft 0.0.0.0:25565 --server-jar server.jar --seed 2026'],
 		['Survival', './bloodcraft 0.0.0.0:25565 --server-jar server.jar --survival']
 	];
-
-	let copied = $state('');
-	let timer: ReturnType<typeof setTimeout>;
-	onDestroy(() => clearTimeout(timer));
-
-	async function copy(command: string) {
-		await navigator.clipboard.writeText(command);
-		copied = command;
-		clearTimeout(timer);
-		timer = setTimeout(() => (copied = ''), 1600);
-	}
 </script>
 
 <Layer id="run" seed={6} colors={{ ground: '#060606', dark: '#0f0e0e', light: '#141313', top: '#8d8884' }}>
 	<div class="intro">
-		<h2>Run it</h2>
+		<h2>Run your own</h2>
 		<p class="soft">
-			The code and how to build it are <a href={source}>on GitHub</a>. It needs 64-bit Linux, or macOS 15 on Apple
-			silicon. For vanilla’s terrain it reads the numbers from your own copy of Mojang’s server.jar, and never runs it.
+			One file of about 11 MB for Linux, and no Java. A new one comes out after changes pass the tests, and these links
+			always give you the newest.
 		</p>
 	</div>
-	<Tabs defaultValue={worlds[0][0]} class="worlds">
+	<p class="action">
+		<a class="button" href="{latest}/bloodcraft-linux-x86_64">Linux x86-64</a>
+		<a class="button" href="{latest}/bloodcraft-linux-aarch64">Linux arm64</a>
+		<a href="{latest}/SHA256SUMS">Checksums</a>
+		<a href="{source}/releases">All builds</a>
+	</p>
+	<p class="soft needs">
+		Needs Debian 12, Ubuntu 24.04 or another Linux with glibc 2.36 or later, the package <b>ca-certificates</b>, and a processor
+		with AVX2 (most since 2013) or ARMv8.2. On a Mac, <a href={source}>build it from the code</a>.
+	</p>
+
+	<h3>Or in a terminal</h3>
+	<Copy text={download} />
+	<p class="then soft">
+		This picks the right file for your machine. If you used a button instead, rename the file to <b>bloodcraft</b> and
+		run <b>chmod +x bloodcraft</b>.
+	</p>
+
+	<h3>Then start it</h3>
+	<Tabs defaultValue={worlds[0][0]}>
 		<TabsList aria-label="Kind of world">
 			{#each worlds as [name] (name)}<TabsTab value={name}>{name}</TabsTab>{/each}
 		</TabsList>
 		{#each worlds as [name, command] (name)}
-			<TabsPanel value={name}>
-				<div class="command">
-					<code>{command}</code>
-					<Button class="button plain" onclick={() => copy(command)}>{copied === command ? 'Copied' : 'Copy'}</Button>
-				</div>
-			</TabsPanel>
+			<TabsPanel value={name}><Copy text={command} /></TabsPanel>
 		{/each}
 	</Tabs>
-	<p class="then">
-		Then add <b>localhost</b> as a server in the game.
+	<p class="then soft">
+		Add <b>localhost</b> as a server in Minecraft {version}. For vanilla’s terrain, put
+		<a href="https://www.minecraft.net/download/server">Mojang’s server.jar</a> of the same version next to it. Bloodcraft
+		only reads the numbers in it, and never runs it.
 	</p>
 
 	<div class="method">
@@ -89,26 +95,18 @@
 </Layer>
 
 <style>
-	:global(.worlds) {
-		margin-top: 32px;
+	.needs {
+		max-width: 70ch;
 	}
-	.command {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px 20px;
-		margin-top: 6px;
-		padding: 16px 16px 16px 22px;
-		background: var(--soil);
+	b {
+		white-space: nowrap;
 	}
-	code {
-		flex: 1 1 260px;
-		min-width: 0;
-		font: 500 16px/1.5 ui-monospace, Menlo, Consolas, monospace;
-		overflow-wrap: anywhere;
+	.needs + h3,
+	.then + h3 {
+		margin-top: 40px;
 	}
 	.then {
+		max-width: 70ch;
 		margin-top: 18px;
 	}
 	.method {
