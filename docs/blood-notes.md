@@ -46,3 +46,5 @@ entry when the pinned compiler no longer needs it.
 - `ld_flags: ["--allow-undefined"]`, which WebAssembly modules need for what they import, breaks the native link of
   their tests. A C file with `import_module` and `import_name` needs no flag; `pkg/plugin/server.c` does this.
 - Clang 18 also refuses the code for WebAssembly ("expected type" at `getelementptr nuw`). Clang 19 works.
+- A mistake in a test that `blood check` refuses in minutes can keep `blood test` busy for longer than 25 minutes, without a word.
+  After changing tests, run `blood check` first.

@@ -144,6 +144,8 @@ typedef struct Guest {
 } Guest;
 
 static wasm_engine_t *engine;
+// Whether a plugin runs now. The time that the server takes for its answers is not the plugin's.
+static bool running;
 
 static bool fill(Buffer *b, const uint8_t *bytes, size_t len) {
     if (len > b->room) {
@@ -165,13 +167,13 @@ static void say(char *out, size_t room, const char *text, size_t len) {
     out[len] = 0;
 }
 
-// Interrupts plugins that never return: each call may go on for a number of epochs.
+// Interrupts plugins that never return: each call may run for a number of epochs.
 static void *count_epochs(void *unused) {
     (void)unused;
     struct timespec pause = {0, EPOCH_NS};
     for (;;) {
         nanosleep(&pause, NULL);
-        api.wasmtime_engine_increment_epoch(engine);
+        if (__atomic_load_n(&running, __ATOMIC_RELAXED)) api.wasmtime_engine_increment_epoch(engine);
     }
     return NULL;
 }
@@ -390,7 +392,10 @@ int32_t bloodcraft_wasm_step(Guest *guest) {
     if (guest->broken) return FAILED;
     if (guest->error) return finish(guest);
     if (!guest->future) return DONE;
-    if (!api.wasmtime_call_future_poll(guest->future)) return ASKS;
+    __atomic_store_n(&running, true, __ATOMIC_RELAXED);
+    bool is_done = api.wasmtime_call_future_poll(guest->future);
+    __atomic_store_n(&running, false, __ATOMIC_RELAXED);
+    if (!is_done) return ASKS;
     int32_t state = finish(guest);
     if (state != DONE || !guest->starts) return state;
     guest->starts = false;
