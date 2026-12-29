@@ -53,6 +53,13 @@ CI does this when the players change, and once a day, in several jobs with `--pa
 **A new or changed scenario must pass on Mojang's server before it may fail Bloodcraft.** Try both `flat`
 and `normal`, and `flat` with `--survival` if it needs survival mode.
 
+[`plugins.sh`](plugins.sh) puts the plugins of [`examples`](../../examples) on a server and plays the scenario about
+them, which a run without `--only` leaves out:
+
+```sh
+apps/players/plugins.sh /tmp/players bloodcraft /tmp/play
+```
+
 ## Write a scenario
 
 A scenario is a function in a file of its feature, such as `scenarios_pets.blood`. Give a new feature a

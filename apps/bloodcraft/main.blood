@@ -149,7 +149,7 @@ pub fn main() -> u8
     // Only someone who runs their own session server sets another address, so they decide.
     let custom = config.session_server != Config {}.session_server
     let asking = http.ClientFetchConfig { allow_http: custom, allow_private_ips: custom }
-    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(asking) } {
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(asking), wasm.Wasmtime } {
         let outcome = try run_server(bind_to, move config, move files, source, move opened)
         match outcome {
             .Ok(_) => 0,
@@ -178,7 +178,7 @@ priv fn run_server(
 )
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
-        std.sys.Fs, std.sys.Signals, std.os.Libc, http.Client
+        std.sys.Fs, std.sys.Signals, std.os.Libc, http.Client, wasm.Wasmtime
     }
     fails { std.sys.IoError }
 {
@@ -255,6 +255,7 @@ priv fn run_server(
     game.structures = source.structures.clone()
     game.land_facts = source.land_facts()
     game.biomes = source.biomes.clone()
+    let plugins = load_plugins(mut game)
     std.sys.Stdio.eprintln("bloodcraft: Minecraft ${protocol.MINECRAFT_VERSION} server on ${bind_to.text()}")
     scope {
         let network = fork {
@@ -282,7 +283,7 @@ priv fn run_server(
                         )
                     }
                     run_game(
-                        mut game, to_game, to_network, waker, jobs, results, disk_jobs, disk_results, signals,
+                        mut game, mut plugins, to_game, to_network, waker, jobs, results, disk_jobs, disk_results, signals,
                         file_jobs, whitelists, names, found, typed, shown, remote_calls, remote_answers, player_names,
                     )
                     remote_answers.close()
@@ -323,6 +324,7 @@ priv fn run_server(
 /// players away.
 priv fn run_game(
     mut game: Game,
+    mut plugins: Plugins,
     to_game: std.sync.Channel<ToGame>,
     to_network: std.sync.Channel<ToNetwork>,
     waker: std.sys.Waker,
@@ -340,7 +342,7 @@ priv fn run_game(
     remote_calls: std.sync.Channel<RemoteCall>,
     remote_answers: std.sync.Channel<RemoteAnswer>,
     player_names: std.sync.Channel<Vec<str>>,
-) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio, wasm.Wasmtime } {
     let next = std.sys.Clock.now() + game.pace.tick_ns()
     while !to_game.is_closed() && !game.stopping {
         let now = std.sys.Clock.now()
@@ -381,7 +383,8 @@ priv fn run_game(
         for call in calls { game.run_remote(call.client, call.line) }
         let messages: Vec<ToGame> = []
         let _ = to_game.drain(mut messages)
-        game.tick(move messages, std.sys.Clock.now() / 1_000_000)
+        plugins.tick(mut game, move messages, std.sys.Clock.now() / 1_000_000)
+        plugins.tell(mut game)
 
         game.finish_tick(std.sys.Clock.now() - began)
         for job in move std.mem.replace(mut game.work, []) { let _ = jobs.try_send(move job) }
@@ -397,6 +400,7 @@ priv fn run_game(
         if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { game.stopping = true }
     }
     std.sys.Stdio.eprintln("bloodcraft: stopping and saving the world")
+    plugins.stop(mut game)
     game.stop()
     send_orders(mut game, to_network, waker, disk_jobs)
     send_news(mut game, file_jobs, shown)

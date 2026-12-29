@@ -1,0 +1,289 @@
+/// Runs the plugins of a server: the files `plugins/NAME.wasm`. The game loop calls this.
+namespace bloodcraft
+
+pub const PLUGINS: str = "plugins"
+/// Wasmtime's library, which runs them. Only servers with plugins need it.
+priv const RUNTIME: str = "plugins/libwasmtime.so"
+priv const LARGEST_PLUGIN: u64 = 64 << 20
+priv const LARGEST_SAVE: u64 = 16 << 20
+/// How much of it a plugin may keep, and in how many files.
+priv const MOST_SAVED: u64 = 64 << 20
+priv const MOST_FILES: u64 = 256
+priv const MOST_TIMERS: u64 = 10_000
+
+priv struct Timer { due: u64, token: u32 }
+
+priv struct Plugin {
+    name: str
+    guest: wasm.Guest
+    /// See `Topic.bit`.
+    topics: u32
+    timers: Vec<Timer>
+    /// What its folder holds.
+    files: Map<str, std.bytes.Bytes>
+    /// How many bytes those are.
+    kept: u64
+    /// While it handles its first event.
+    starts: bool
+    broken: bool
+}
+
+/// Every plugin of the server, by their names. One that broke keeps its place.
+pub struct Plugins { list: Vec<Plugin> }
+
+/// Starts every plugin in the folder. One that does not work is left out, and the console hears why.
+pub fn load_plugins(mut game: Game) -> Plugins needs { std.sys.Fs, std.sys.Stdio, wasm.Wasmtime } {
+    let plugins = Plugins { list: [] }
+    let names = plugin_names() catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
+            return plugins
+        }
+    }
+    if names.is_empty() { return plugins }
+    wasm.open_runtime(RUNTIME) catch {
+        wasm.NoRuntime { why } => {
+            std.sys.Stdio.eprintln("bloodcraft: plugins are off: no Wasmtime 48 at $RUNTIME (docs/plugins.md says where to get it): $why")
+            return plugins
+        }
+    }
+    for name in names {
+        let read = try {
+            let code = std.sys.Fs.read_regular_bounded("$PLUGINS/$name.wasm", LARGEST_PLUGIN)?
+            (code, read_saves("$PLUGINS/$name")?)
+        }
+        match read {
+            .Ok((code, files)) => {
+                let kept: u64 = 0
+                for saved in files.values() { kept += saved.len() }
+                let .Some(guest) = wasm.Guest.new(code) else { continue }
+                plugins.list.push(Plugin { name: name.clone(), guest, topics: 0, timers: [], files, kept, starts: true, broken: false })
+                game.plugins.names.push(name.clone())
+            }
+            .Err(std.sys.IoError { kind, path }) => std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind"),
+        }
+    }
+    game.restore_plugin_commands()
+    for i in 0..plugins.list.len() {
+        // The first run makes the plugin ready for events.
+        let _ = plugins.run(mut game, i)
+        let _ = plugins.hand(mut game, i, .Start { version: plugin_wire.VERSION })
+        plugins.list[i].starts = false
+        if !plugins.list[i].broken { std.sys.Stdio.eprintln("bloodcraft: plugin ${plugins.list[i].name} runs") }
+    }
+    plugins
+}
+
+/// The files in the folder that are plugins, without their ending.
+priv fn plugin_names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(PLUGINS)? { return [] }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(PLUGINS)? {
+        if (try std.text.strip_suffix(entry.name, ".wasm")) is .Ok(name) && is_file_name(name) { names.push(name) }
+    }
+    names.sort()
+    names
+}
+
+/// Whether plugins may use this as the name of a file. It keeps them in their own folder.
+priv fn is_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with(".") { return false }
+    for b in std.bytes.of_str(name) {
+        let fits = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.'
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn read_saves(folder: str) -> Map<str, std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Map<str, std.bytes.Bytes> = []
+    let room = MOST_SAVED
+    if !std.sys.Fs.exists(folder)? { return files }
+    for entry in std.sys.Fs.list(folder)? {
+        if !is_file_name(entry.name) || files.len() >= MOST_FILES { continue }
+        // Fails if there is more than a plugin may keep. Leaving files out would look to it as if they were lost.
+        let bytes = std.sys.Fs.read_regular_bounded("$folder/${entry.name}", std.num.min(LARGEST_SAVE, room))?
+        room -= bytes.len()
+        files.insert(entry.name.clone(), bytes)
+    }
+    files
+}
+
+/// `Game.tick`, but asks the plugins first about what players are about to do. One message at a time: after the
+/// ones before it, the player may stand elsewhere or hold something else.
+pub fn Plugins.tick(mut plugins: Plugins, mut game: Game, move messages: Vec<ToGame>, now_ms: u64) needs { wasm.Wasmtime } {
+    if game.plugins.topics & plugin_wire.REFUSABLE == 0 { return game.tick(move messages, now_ms) }
+    game.begin_tick(now_ms)
+    for message in move messages {
+        match move message {
+            .Packet { from_, packet } => {
+                if game.deed_in(from_, packet) is .Some(event) {
+                    let verdict = plugins.ask(mut game, event)
+                    game.hear(.Judged { from_, packet, verdict })
+                } else if packet is .Stab {
+                    let spared: Vec<u32> = []
+                    for (target, event) in game.stabs_in(from_, packet) {
+                        if plugins.ask(mut game, event) is .Refuse { spared.push(target) }
+                    }
+                    game.plugins.spared = spared
+                    game.hear(.Packet { from_, packet })
+                    game.plugins.spared = []
+                } else {
+                    game.hear(.Packet { from_, packet })
+                }
+            }
+            other => game.hear(move other),
+        }
+    }
+    game.end_tick()
+}
+
+/// What all plugins together say to an event. The first refusal ends it, and a changed text goes on to the rest.
+priv fn Plugins.ask(mut plugins: Plugins, mut game: Game, event: plugin_wire.Event) -> plugin_wire.Verdict
+    needs { wasm.Wasmtime }
+{
+    let bit = event.topic().bit()
+    let asked = event.clone()
+    let verdict: plugin_wire.Verdict = .Allow
+    for i in 0..plugins.list.len() {
+        if plugins.list[i].topics & bit == 0 { continue }
+        match plugins.hand(mut game, i, asked) {
+            .Allow => (),
+            .Refuse => return .Refuse,
+            .Change { text } => {
+                if !is_allowed_text(text) || text.trim().is_empty() { continue }
+                let changed: Option<plugin_wire.Event> =
+                    if asked is .Chat { who, .. } { .Some(.Chat { who: who.clone(), text: text.clone() }) } else { .None }
+                let .Some(next) = changed else { continue }
+                asked = next
+                verdict = .Change { text }
+            }
+        }
+    }
+    verdict
+}
+
+/// Tells the plugins what happened in the last tick. What they do about it, they hear of after the next one.
+pub fn Plugins.tell(mut plugins: Plugins, mut game: Game) needs { wasm.Wasmtime } {
+    if plugins.list.is_empty() { return }
+    for news in move std.mem.replace(mut game.plugins.news, []) {
+        if news.only is .Some(i) {
+            let _ = plugins.hand(mut game, i, news.event)
+        } else {
+            let _ = plugins.ask(mut game, news.event)
+        }
+    }
+    for i in 0..plugins.list.len() {
+        if !plugins.list[i].timers.is_empty() {
+            let due: Vec<Timer> = []
+            let later: Vec<Timer> = []
+            for timer in move std.mem.replace(mut plugins.list[i].timers, []) {
+                if timer.due <= game.age { due.push(move timer) } else { later.push(move timer) }
+            }
+            plugins.list[i].timers = later
+            due.sort_by_key { timer => timer.due }
+            for timer in due { let _ = plugins.hand(mut game, i, .Timer { token: timer.token }) }
+        }
+        if plugins.list[i].topics & plugin_wire.Topic.Tick.bit() != 0 { let _ = plugins.hand(mut game, i, .Tick) }
+    }
+    game.flush()
+}
+
+/// The server stops. What plugins save now still reaches the disk.
+pub fn Plugins.stop(mut plugins: Plugins, mut game: Game) needs { wasm.Wasmtime } {
+    for i in 0..plugins.list.len() { let _ = plugins.hand(mut game, i, .Stop) }
+    for plugin in move std.mem.replace(mut plugins.list, []) { wasm.Guest.release(plugin.guest) }
+}
+
+/// Lets a plugin handle an event.
+priv fn Plugins.hand(mut plugins: Plugins, mut game: Game, at: u64, event: plugin_wire.Event) -> plugin_wire.Verdict
+    needs { wasm.Wasmtime }
+{
+    if plugins.list[at].broken { return .Allow }
+    plugins.list[at].guest.begin(event.encode(), plugins.list[at].starts)
+    plugins.run(mut game, at)
+}
+
+/// Runs a plugin until it is done, and answers what it asks on the way.
+priv fn Plugins.run(mut plugins: Plugins, mut game: Game, at: u64) -> plugin_wire.Verdict needs { wasm.Wasmtime } {
+    loop {
+        match plugins.list[at].guest.step() {
+            .Done { result, answer } => {
+                return match result {
+                    1 => .Refuse,
+                    2 => .Change { text: std.text.from_utf8_lossy(answer) },
+                    _ => .Allow,
+                }
+            }
+            .Asks { request } => {
+                let reply: plugin_wire.Reply = match (try plugin_wire.Request.decode(request)) {
+                    .Ok(known) => plugins.answer(mut game, at, known),
+                    .Err(_) => .Refused { why: "the server does not know this request" },
+                }
+                plugins.list[at].guest.reply(reply.encode())
+            }
+            .Failed { why } => {
+                game.console.push("bloodcraft: plugin ${plugins.list[at].name} broke and is off: ${on_one_line(why)}")
+                plugins.list[at].broken = true
+                plugins.list[at].topics = 0
+                plugins.list[at].timers = []
+                game.plugins.retire(at)
+                plugins.count_topics(mut game)
+                return .Allow
+            }
+        }
+    }
+}
+
+/// Wasmtime's reasons go over several lines.
+priv fn on_one_line(text: str) -> str {
+    std.text.join([word.clone() for word in text.replace("\n", " ").split(" ") if !word.is_empty()], " ")
+}
+
+priv fn Plugins.count_topics(plugins: Plugins, mut game: Game) {
+    game.plugins.topics = 0
+    for plugin in plugins.list { game.plugins.topics |= plugin.topics }
+}
+
+priv fn Plugins.answer(mut plugins: Plugins, mut game: Game, at: u64, request: plugin_wire.Request) -> plugin_wire.Reply {
+    match request {
+        .Listen { topics } => {
+            plugins.list[at].topics |= topics & plugin_wire.ALL_TOPICS
+            plugins.count_topics(mut game)
+            .Done
+        }
+        .AddCommand { name, level } => {
+            // Clients get the list of commands as they join.
+            if !plugins.list[at].starts { return .Refused { why: "commands can be added only at the start" } }
+            game.add_plugin_command(at, name, level)
+        }
+        .Wait { ticks, token } => {
+            if ticks > LONGEST_WAIT { return .Refused { why: "$ticks ticks are too long a wait" } }
+            if plugins.list[at].timers.len() >= MOST_TIMERS { return .Refused { why: "too many timers" } }
+            // Not before the next tick, or a timer that sets itself again would never end.
+            let due = game.age + std.num.max(ticks, 1).to_u64()
+            plugins.list[at].timers.push(Timer { due, token })
+            .Done
+        }
+        .Load { name } => {
+            if (try plugins.list[at].files.get(name)) is .Ok(bytes) { .File { bytes: bytes.view_of().to_vec() } } else { .Missing }
+        }
+        .Save { name, bytes } => plugins.save(mut game, at, name, bytes),
+        _ => game.answer_plugin(plugins.list[at].name, request),
+    }
+}
+
+priv fn Plugins.save(mut plugins: Plugins, mut game: Game, at: u64, name: str, bytes: [u8]) -> plugin_wire.Reply {
+    if !is_file_name(name) { return .Refused { why: "$name is no name for a file: use a-z, A-Z, 0-9, _, - and ." } }
+    if bytes.len > LARGEST_SAVE { return .Refused { why: "$name is too large" } }
+    let is_new = !plugins.list[at].files.contains(name)
+    let before: u64 = if (try plugins.list[at].files.get(name)) is .Ok(old) { old.len() } else { 0 }
+    let total = plugins.list[at].kept - before + bytes.len
+    if total > MOST_SAVED || is_new && plugins.list[at].files.len() >= MOST_FILES { return .Refused { why: "the plugin keeps too much" } }
+    plugins.list[at].kept = total
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(bytes)
+    plugins.list[at].files.insert(name.clone(), kept.clone())
+    game.files.push(.Keep { folder: "$PLUGINS/${plugins.list[at].name}", name: name.clone(), bytes: kept })
+    .Done
+}

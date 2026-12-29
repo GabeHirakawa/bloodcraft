@@ -1,0 +1,488 @@
+/// Events go to plugins, requests to the server, and replies back. The first byte says which one it is.
+namespace plugin_wire
+
+/// Changes with every change that an older plugin could not live with.
+pub const VERSION: u32 = 1
+
+@derive(Eq, Show)
+pub struct Person {
+    /// The same for a player for as long as they play.
+    pub id: std.Uuid
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct Place {
+    /// Such as `minecraft:overworld`.
+    pub dimension: str
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Names a kind of event, to ask for it.
+@derive(Copy, Eq, Show)
+pub enum Topic { Start, Stop, Command, Timer, Tick, Join, Leave, Chat, Break, Place, UseBlock, UseItem, Touch, Hurt, Death }
+
+priv const TOPICS: [Topic; 15] = [
+    .Start, .Stop, .Command, .Timer, .Tick, .Join, .Leave, .Chat, .Break, .Place, .UseBlock, .UseItem, .Touch, .Hurt, .Death,
+]
+
+pub fn Topic.number(topic: Topic) -> u8 {
+    for i in 0..TOPICS.len() { if TOPICS[i] == topic { return i.to_u8() } }
+    assert false
+}
+
+/// The topic as one bit of a set.
+pub fn Topic.bit(topic: Topic) -> u32 { 1u32 << topic.number().to_u32() }
+
+/// What players are about to do, so that plugins can refuse it: the chat, breaking, clicks and blows.
+pub const REFUSABLE: u32 = 0x1D80
+
+/// Everything that a plugin may ask for. The rest comes to those whom it is about.
+pub const ALL_TOPICS: u32 = 0x7FF0
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The first event. Only now a plugin may add commands.
+    Start { version: u32 }
+    /// The last one. What the plugin saves now is still written.
+    Stop
+    /// Someone typed a command of this plugin, or, if `by` is `.None`, the console or a command block did.
+    Command { by: Option<Person>, name: str, rest: str }
+    Timer { token: u32 }
+    /// Twenty times a second.
+    Tick
+    Join { who: Person }
+    Leave { who: Person }
+    /// Refuse it, and nobody hears it. A changed text goes out as a message without a signature.
+    Chat { who: Person, text: str }
+    /// A player begins to break a block. In creative mode it breaks at once.
+    Break { who: Person, at: Place, block: str }
+    /// A block was placed. To keep players from placing, refuse `UseBlock`.
+    Placed { who: Person, at: Place, block: str }
+    /// A right click on a side of a block, perhaps to place something against it. `item` is empty for a bare hand.
+    UseBlock { who: Person, at: Place, side: str, block: str, item: str }
+    /// A right click with an item, which is also how buckets are emptied.
+    UseItem { who: Person, item: str }
+    /// A click on an entity, or a blow if `attacks`.
+    Touch { who: Person, target: std.Uuid, kind: str, attacks: bool }
+    /// A player was hurt. `amount` is the health that they lost.
+    Hurt { who: Person, amount: f64, cause: str, by: Option<Person> }
+    Death { who: Person, cause: str, by: Option<Person> }
+}
+
+pub fn Event.topic(event: Event) -> Topic {
+    match event {
+        .Start { .. } => .Start,
+        .Stop => .Stop,
+        .Command { .. } => .Command,
+        .Timer { .. } => .Timer,
+        .Tick => .Tick,
+        .Join { .. } => .Join,
+        .Leave { .. } => .Leave,
+        .Chat { .. } => .Chat,
+        .Break { .. } => .Break,
+        .Placed { .. } => .Place,
+        .UseBlock { .. } => .UseBlock,
+        .UseItem { .. } => .UseItem,
+        .Touch { .. } => .Touch,
+        .Hurt { .. } => .Hurt,
+        .Death { .. } => .Death,
+    }
+}
+
+/// What a plugin says to an event.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// Go on. What has happened already goes on whatever the answer.
+    Allow
+    Refuse
+    /// Go on with another text. Only for the chat.
+    Change { text: str }
+}
+
+/// The number that a plugin's handler returns. The text of a `Change` travels on its own.
+pub fn Verdict.number(verdict: Verdict) -> u32 {
+    match verdict { .Allow => 0, .Refuse => 1, .Change { .. } => 2 }
+}
+
+@derive(Eq, Show)
+pub enum Request {
+    /// From now on, events of these topics too. See `Topic.bit`.
+    Listen { topics: u32 }
+    /// `level` is the permission level that players need: 0 for everyone, 2 to 4 for operators.
+    AddCommand { name: str, level: u8 }
+    /// A line for the console.
+    Log { line: str }
+    /// A line in a player's chat. `is_markup` if the text is written as for `/tellraw`.
+    Tell { who: std.Uuid, text: str, is_markup: bool }
+    /// The same for everyone.
+    Announce { text: str, is_markup: bool }
+    /// Runs a command as the console would. `Reply.Ran` has its answer.
+    Run { line: str }
+    /// An event `Timer` after so many ticks.
+    Wait { ticks: u32, token: u32 }
+    Players
+    Look { who: std.Uuid }
+    GetBlock { at: Place }
+    /// Reads a file in the plugin's own folder.
+    Load { name: str }
+    /// Writes one.
+    Save { name: str, bytes: Vec<u8> }
+}
+
+/// How a player is doing.
+@derive(Eq, Show)
+pub struct Condition {
+    pub who: Person
+    pub dimension: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+    pub pitch: f64
+    pub health: f64
+    pub food: u32
+    /// Such as `survival`.
+    pub mode: str
+    pub level: u8
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    Done
+    /// It makes no sense, or comes at the wrong time.
+    Refused { why: str }
+    /// There is no such player, block or file.
+    Missing
+    Players { all: Vec<Person> }
+    Player { condition: Condition }
+    /// Such as `minecraft:oak_log[axis=y]`.
+    Block { block: str }
+    File { bytes: Vec<u8> }
+    /// What a command said. Empty for one that waits, for chunks or for Mojang.
+    Ran { output: str }
+}
+
+priv fn push_person(mut out: std.bytes.Bytes, person: Person) {
+    push_id(mut out, person.id)
+    push_text(mut out, person.name)
+}
+
+pub fn Input.person(mut input: Input) -> Person fails { Malformed } {
+    let id = input.id()?
+    Person { id, name: input.text()? }
+}
+
+priv fn push_someone(mut out: std.bytes.Bytes, person: Option<Person>) {
+    push_flag(mut out, person.is_some())
+    if person is .Some(known) { push_person(mut out, known) }
+}
+
+pub fn Input.someone(mut input: Input) -> Option<Person> fails { Malformed } {
+    if input.flag()? { .Some(input.person()?) } else { .None }
+}
+
+priv fn push_place(mut out: std.bytes.Bytes, place: Place) {
+    push_text(mut out, place.dimension)
+    push_number(mut out, place.x)
+    push_number(mut out, place.y)
+    push_number(mut out, place.z)
+}
+
+pub fn Input.place(mut input: Input) -> Place fails { Malformed } {
+    let dimension = input.text()?
+    let x = input.number()?
+    let y = input.number()?
+    Place { dimension, x, y, z: input.number()? }
+}
+
+pub fn Event.encode(event: Event) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(event.topic().number())
+    match event {
+        .Start { version } => out.push_u32_le(version),
+        .Stop | .Tick => (),
+        .Command { by, name, rest } => {
+            push_someone(mut out, by)
+            push_text(mut out, name)
+            push_text(mut out, rest)
+        }
+        .Timer { token } => out.push_u32_le(token),
+        .Join { who } | .Leave { who } => push_person(mut out, who),
+        .Chat { who, text } => {
+            push_person(mut out, who)
+            push_text(mut out, text)
+        }
+        .Break { who, at, block } | .Placed { who, at, block } => {
+            push_person(mut out, who)
+            push_place(mut out, at)
+            push_text(mut out, block)
+        }
+        .UseBlock { who, at, side, block, item } => {
+            push_person(mut out, who)
+            push_place(mut out, at)
+            push_text(mut out, side)
+            push_text(mut out, block)
+            push_text(mut out, item)
+        }
+        .UseItem { who, item } => {
+            push_person(mut out, who)
+            push_text(mut out, item)
+        }
+        .Touch { who, target, kind, attacks } => {
+            push_person(mut out, who)
+            push_id(mut out, target)
+            push_text(mut out, kind)
+            push_flag(mut out, attacks)
+        }
+        .Hurt { who, amount, cause, by } => {
+            push_person(mut out, who)
+            push_fraction(mut out, amount)
+            push_text(mut out, cause)
+            push_someone(mut out, by)
+        }
+        .Death { who, cause, by } => {
+            push_person(mut out, who)
+            push_text(mut out, cause)
+            push_someone(mut out, by)
+        }
+    }
+    out
+}
+
+pub fn Event.decode(bytes: [u8]) -> Event fails { Malformed } {
+    let input = Input.new(bytes)
+    let number = input.byte()?.to_u64()
+    if number >= TOPICS.len() { fail Malformed { at: 0 } }
+    let event: Event = match TOPICS[number] {
+        .Start => .Start { version: input.word()? },
+        .Stop => .Stop,
+        .Tick => .Tick,
+        .Command => {
+            let by = input.someone()?
+            let name = input.text()?
+            .Command { by, name, rest: input.text()? }
+        }
+        .Timer => .Timer { token: input.word()? },
+        .Join => .Join { who: input.person()? },
+        .Leave => .Leave { who: input.person()? },
+        .Chat => {
+            let who = input.person()?
+            .Chat { who, text: input.text()? }
+        }
+        .Break => {
+            let who = input.person()?
+            let at = input.place()?
+            .Break { who, at, block: input.text()? }
+        }
+        .Place => {
+            let who = input.person()?
+            let at = input.place()?
+            .Placed { who, at, block: input.text()? }
+        }
+        .UseBlock => {
+            let who = input.person()?
+            let at = input.place()?
+            let side = input.text()?
+            let block = input.text()?
+            .UseBlock { who, at, side, block, item: input.text()? }
+        }
+        .UseItem => {
+            let who = input.person()?
+            .UseItem { who, item: input.text()? }
+        }
+        .Touch => {
+            let who = input.person()?
+            let target = input.id()?
+            let kind = input.text()?
+            .Touch { who, target, kind, attacks: input.flag()? }
+        }
+        .Hurt => {
+            let who = input.person()?
+            let amount = input.fraction()?
+            let cause = input.text()?
+            .Hurt { who, amount, cause, by: input.someone()? }
+        }
+        .Death => {
+            let who = input.person()?
+            let cause = input.text()?
+            .Death { who, cause, by: input.someone()? }
+        }
+    }
+    input.end()?
+    event
+}
+
+pub fn Request.encode(request: Request) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match request {
+        .Listen { topics } => {
+            out.push_byte(0)
+            out.push_u32_le(topics)
+        }
+        .AddCommand { name, level } => {
+            out.push_byte(1)
+            push_text(mut out, name)
+            out.push_byte(level)
+        }
+        .Log { line } => {
+            out.push_byte(2)
+            push_text(mut out, line)
+        }
+        .Tell { who, text, is_markup } => {
+            out.push_byte(3)
+            push_id(mut out, who)
+            push_text(mut out, text)
+            push_flag(mut out, is_markup)
+        }
+        .Announce { text, is_markup } => {
+            out.push_byte(4)
+            push_text(mut out, text)
+            push_flag(mut out, is_markup)
+        }
+        .Run { line } => {
+            out.push_byte(5)
+            push_text(mut out, line)
+        }
+        .Wait { ticks, token } => {
+            out.push_byte(6)
+            out.push_u32_le(ticks)
+            out.push_u32_le(token)
+        }
+        .Players => out.push_byte(7),
+        .Look { who } => {
+            out.push_byte(8)
+            push_id(mut out, who)
+        }
+        .GetBlock { at } => {
+            out.push_byte(9)
+            push_place(mut out, at)
+        }
+        .Load { name } => {
+            out.push_byte(10)
+            push_text(mut out, name)
+        }
+        .Save { name, bytes } => {
+            out.push_byte(11)
+            push_text(mut out, name)
+            push_blob(mut out, bytes)
+        }
+    }
+    out
+}
+
+pub fn Request.decode(bytes: [u8]) -> Request fails { Malformed } {
+    let input = Input.new(bytes)
+    let request: Request = match input.byte()? {
+        0 => .Listen { topics: input.word()? },
+        1 => {
+            let name = input.text()?
+            .AddCommand { name, level: input.byte()? }
+        }
+        2 => .Log { line: input.text()? },
+        3 => {
+            let who = input.id()?
+            let text = input.text()?
+            .Tell { who, text, is_markup: input.flag()? }
+        }
+        4 => {
+            let text = input.text()?
+            .Announce { text, is_markup: input.flag()? }
+        }
+        5 => .Run { line: input.text()? },
+        6 => {
+            let ticks = input.word()?
+            .Wait { ticks, token: input.word()? }
+        }
+        7 => .Players,
+        8 => .Look { who: input.id()? },
+        9 => .GetBlock { at: input.place()? },
+        10 => .Load { name: input.text()? },
+        11 => {
+            let name = input.text()?
+            .Save { name, bytes: input.blob()? }
+        }
+        _ => fail Malformed { at: 0 },
+    }
+    input.end()?
+    request
+}
+
+pub fn Reply.encode(reply: Reply) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match reply {
+        .Done => out.push_byte(0),
+        .Refused { why } => {
+            out.push_byte(1)
+            push_text(mut out, why)
+        }
+        .Missing => out.push_byte(2),
+        .Players { all } => {
+            out.push_byte(3)
+            out.push_u32_le(all.len().to_u32())
+            for person in all { push_person(mut out, person) }
+        }
+        .Player { condition } => {
+            out.push_byte(4)
+            push_person(mut out, condition.who)
+            push_text(mut out, condition.dimension)
+            for number in [condition.x, condition.y, condition.z, condition.yaw, condition.pitch, condition.health] {
+                push_fraction(mut out, number)
+            }
+            out.push_u32_le(condition.food)
+            push_text(mut out, condition.mode)
+            out.push_byte(condition.level)
+        }
+        .Block { block } => {
+            out.push_byte(5)
+            push_text(mut out, block)
+        }
+        .File { bytes } => {
+            out.push_byte(6)
+            push_blob(mut out, bytes)
+        }
+        .Ran { output } => {
+            out.push_byte(7)
+            push_text(mut out, output)
+        }
+    }
+    out
+}
+
+pub fn Reply.decode(bytes: [u8]) -> Reply fails { Malformed } {
+    let input = Input.new(bytes)
+    let reply: Reply = match input.byte()? {
+        0 => .Done,
+        1 => .Refused { why: input.text()? },
+        2 => .Missing,
+        3 => {
+            let count = input.word()?
+            // Not made in advance: a wrong count ends with the bytes.
+            let all: Vec<Person> = []
+            for _ in 0..count { all.push(input.person()?) }
+            .Players { all }
+        }
+        4 => {
+            let who = input.person()?
+            let dimension = input.text()?
+            let x = input.fraction()?
+            let y = input.fraction()?
+            let z = input.fraction()?
+            let yaw = input.fraction()?
+            let pitch = input.fraction()?
+            let health = input.fraction()?
+            let food = input.word()?
+            let mode = input.text()?
+            let level = input.byte()?
+            .Player { condition: Condition { who, dimension, x, y, z, yaw, pitch, health, food, mode, level } }
+        }
+        5 => .Block { block: input.text()? },
+        6 => .File { bytes: input.blob()? },
+        7 => .Ran { output: input.text()? },
+        _ => fail Malformed { at: 0 },
+    }
+    input.end()?
+    reply
+}

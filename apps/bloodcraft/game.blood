@@ -57,6 +57,7 @@ pub struct Game {
     pub command_carts: Vec<u32>
     /// Commands from RCON and their answers.
     pub remote: RemoteRuns
+    pub plugins: PluginDesk = PluginDesk {}
     /// Lines for the console.
     pub console: Vec<str>
     /// The time in seconds since 1970. The game loop sets it before every tick.
@@ -261,24 +262,39 @@ pub fn Game.last_tick(game: Game) -> u64 { if game.age == 0 { 0 } else { game.ag
 
 /// Advances the world by a twentieth of a second. `now_ms` is any clock that only goes forward.
 pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
+    game.begin_tick(now_ms)
+    for message in move messages { game.hear(move message) }
+    game.end_tick()
+}
+
+/// The first part of a tick. `Plugins.tick` calls the parts by itself, so that plugins judge each message
+/// after the game heard the ones before it.
+pub fn Game.begin_tick(mut game: Game, now_ms: u64) {
     game.age += 1
     // The clock may show anything when the server starts.
     if game.age == 1 { game.stopwatches.start(now_ms) }
     game.clock_ms = now_ms
     game.ask_for_keys()
     game.enter(.Overworld)
-    for message in move messages {
-        match move message {
-            .Joined(player) => game.await_save(move player),
-            .Packet { from_, packet } => {
-                if game.find(from_) is .Some(who) && !game.players[who].leaving {
-                    game.enter(game.players[who].dimension)
-                    game.handle(who, move packet, now_ms)
-                }
-            }
-            .Left(who) => game.leave(who),
+}
+
+/// Handles what came from the network, between `begin_tick` and `end_tick`.
+pub fn Game.hear(mut game: Game, move message: ToGame) {
+    match move message {
+        .Joined(player) => game.await_save(move player),
+        .Packet { from_, packet } => game.receive(from_, move packet, game.clock_ms),
+        .Judged { from_, packet, verdict } => {
+            game.plugins.verdict = verdict
+            game.receive(from_, move packet, game.clock_ms)
+            game.plugins.verdict = .Allow
         }
+        .Left(who) => game.leave(who),
     }
+}
+
+/// The rest of a tick: the world moves, and everyone gets their packets.
+pub fn Game.end_tick(mut game: Game) {
+    let now_ms = game.clock_ms
     // Nobody can sleep anywhere else.
     game.enter(.Overworld)
     game.tick_sleep()
@@ -316,6 +332,13 @@ pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
     if has_chores && game.chores % TICKS_PER_SECOND == 0 { game.send_time() }
     if has_chores && game.autosaves && game.chores % SAVE_EVERY == 0 { game.save_players_and_level() }
     game.flush()
+}
+
+priv fn Game.receive(mut game: Game, from_: ConnectionId, move packet: protocol.PlayPacket, now_ms: u64) {
+    let .Some(who) = game.find(from_) else { return }
+    if game.players[who].leaving { return }
+    game.enter(game.players[who].dimension)
+    game.handle(who, move packet, now_ms)
 }
 
 /// Lets everything in the dimension that the game works on live for a tick, unless the world stands
@@ -753,6 +776,7 @@ priv fn Game.join(
     game.announce(protocol.Text.translated("multiplayer.player.joined", [protocol.Text.literal(name)])
         .with_color(.Yellow))
     game.outbox.push(.Online(game.players.len().to_u32()))
+    game.tell_plugins_of(.Join, game.players[last].profile)
     game.enter(.Overworld)
 }
 
@@ -809,6 +833,7 @@ priv fn Game.leave(mut game: Game, connection: ConnectionId) {
         for player in mut game.players { player.out.append(farewell) }
         let name = protocol.Text.literal(gone.profile.name)
         game.announce(protocol.Text.translated("multiplayer.player.left", [name]).with_color(.Yellow))
+        game.tell_plugins_of(.Leave, gone.profile)
     }
     game.outbox.push(.Online(game.players.len().to_u32()))
 }
@@ -890,7 +915,7 @@ priv fn Game.dismiss_idle(mut game: Game, now_ms: u64) {
 }
 
 /// Hands out this tick's packets, and work for the other tasks.
-priv fn Game.flush(mut game: Game) {
+pub fn Game.flush(mut game: Game) {
     game.queue_work()
     for player in mut game.players {
         if !player.out.is_empty() {

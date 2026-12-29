@@ -1,0 +1,85 @@
+/// Plugins as WebAssembly modules, on top of `host.c`.
+namespace wasm
+
+/// The functions of `host.c`. `main` provides it.
+pub extern service Wasmtime {
+    priv fn open(path: [u8], mut why: [u8]) -> i32 = "bloodcraft_wasm_open"
+    priv fn start(code: [u8], most_memory: u64, epochs: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodcraft_wasm_new"
+    priv fn begin(guest: std.ffi.MutPtr<u8>, event: [u8], epochs: u32) = "bloodcraft_wasm_begin"
+    priv fn step(guest: std.ffi.MutPtr<u8>) -> i32 = "bloodcraft_wasm_step"
+    priv fn reply(guest: std.ffi.MutPtr<u8>, bytes: [u8]) = "bloodcraft_wasm_reply"
+    priv fn result(guest: std.ffi.MutPtr<u8>) -> i32 = "bloodcraft_wasm_result"
+    priv fn read(guest: std.ffi.MutPtr<u8>, which: i32, mut out: [u8]) -> u64 = "bloodcraft_wasm_read"
+    priv fn free(guest: std.ffi.MutPtr<u8>) = "bloodcraft_wasm_free"
+}
+
+/// How long a plugin may work on one event, in hundredths of a second. Longer than any pause of the computer.
+priv const PATIENCE: u32 = 100
+/// The same for its start.
+priv const START_PATIENCE: u32 = 1000
+/// What Rust's and C's allocators, and 100,000 saved homes, are far below.
+priv const MOST_MEMORY: u64 = 256 << 20
+priv const LONGEST_REASON: u64 = 512
+
+/// Why no plugin can run.
+pub struct NoRuntime { pub why: str }
+
+/// Opens the library of Wasmtime 48. Call it once, before the first `Guest.new`.
+pub fn open_runtime(path: str) needs { Wasmtime } fails { NoRuntime } {
+    let why: Vec<u8> = Vec.filled(LONGEST_REASON, 0)
+    if Wasmtime.open(std.bytes.of_str(path), mut why) != 0 { return }
+    let end = why.find_index({ byte => byte == 0 }) ?? why.len()
+    fail NoRuntime { why: std.text.from_utf8_lossy(why[0..end]) }
+}
+
+/// A plugin that runs. It has its own memory and reaches nothing but what the server answers.
+pub struct Guest { priv raw: std.ffi.MutPtr<u8> }
+
+/// Where a plugin has got to.
+pub enum Step {
+    /// It is done with the event. `answer` holds what else it said.
+    Done { result: u32, answer: Vec<u8> }
+    /// It waits for an answer to this.
+    Asks { request: Vec<u8> }
+    /// It broke, and never runs again.
+    Failed { why: str }
+}
+
+/// Compiles a module. Call `step` until it is done, before the first event. `.None` without a runtime.
+pub fn Guest.new(code: [u8]) -> Option<Guest> needs { Wasmtime } {
+    let .Some(raw) = Wasmtime.start(code, MOST_MEMORY, START_PATIENCE) else { return .None }
+    .Some(Guest { raw })
+}
+
+/// Gives the plugin an event. `step` then runs it. The first event may take longer.
+pub fn Guest.begin(mut guest: Guest, event: [u8], is_start: bool = false) needs { Wasmtime } {
+    Wasmtime.begin(guest.raw, event, if is_start { START_PATIENCE } else { PATIENCE })
+}
+
+pub fn Guest.step(mut guest: Guest) -> Step needs { Wasmtime } {
+    match Wasmtime.step(guest.raw) {
+        0 => .Done { result: Wasmtime.result(guest.raw).cast_unsigned(), answer: guest.read(ANSWER) },
+        1 => .Asks { request: guest.read(REQUEST) },
+        _ => .Failed { why: std.text.from_utf8_lossy(guest.read(REASON)) },
+    }
+}
+
+/// Answers a `Step.Asks`.
+pub fn Guest.reply(mut guest: Guest, bytes: [u8]) needs { Wasmtime } { Wasmtime.reply(guest.raw, bytes) }
+
+/// Ends the plugin and frees its memory.
+pub fn Guest.release(move guest: Guest) needs { Wasmtime } { Wasmtime.free(guest.raw) }
+
+/// What `bloodcraft_wasm_read` can copy.
+priv const REQUEST: i32 = 0
+priv const ANSWER: i32 = 1
+priv const REASON: i32 = 2
+
+priv fn Guest.read(guest: Guest, which: i32) -> Vec<u8> needs { Wasmtime } {
+    let out: Vec<u8> = []
+    let size = Wasmtime.read(guest.raw, which, mut out)
+    if size == 0 { return out }
+    out = Vec.filled(size, 0)
+    let _ = Wasmtime.read(guest.raw, which, mut out)
+    out
+}

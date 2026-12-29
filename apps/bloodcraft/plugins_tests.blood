@@ -1,0 +1,266 @@
+/// Plays what plugins see and change, without running any.
+namespace bloodcraft
+
+/// A game with Alice (2) and Bob (3) where some plugin listens to `topics`.
+priv fn heard_players(topics: [plugin_wire.Topic]) -> Game {
+    let game = two_players()
+    for topic in topics { game.plugins.topics |= topic.bit() }
+    game.plugins.names = ["tester"]
+    game.restore_plugin_commands()
+    game
+}
+
+priv fn judged(id: u64, move packet: protocol.PlayPacket, move verdict: plugin_wire.Verdict) -> ToGame {
+    .Judged { from_: ConnectionId { raw: id }, packet, verdict }
+}
+
+priv fn news_of(mut game: Game) -> Vec<plugin_wire.Event> {
+    [news.event.clone() for news in std.mem.replace(mut game.plugins.news, [])]
+}
+
+priv fn person(name: str) -> plugin_wire.Person { plugin_wire.Person { id: protocol.offline_id(name), name: name.clone() } }
+
+priv fn starts_breaking(pos: world.BlockPos) -> protocol.PlayPacket {
+    .BlockAction { action: .StartBreaking, pos, face: .Up, sequence: 7 }
+}
+
+priv const MEADOW: world.BlockPos = world.BlockPos { x: 2, y: -61, z: 2 }
+
+test "without plugins the game makes no events and has no command for them" {
+    let game = two_players()
+    let id = ConnectionId { raw: 2 }
+    assert game.deed_in(id, .Chat(protocol.ChatLine { text: "hi" })) is .None
+    assert game.deed_in(id, starts_breaking(MEADOW)) is .None
+    step(mut game, [says(2, starts_breaking(MEADOW)), .Left(ConnectionId { raw: 3 })])
+    assert game.plugins.news.is_empty()
+    assert game.commands.tree.usage_of("plugins", 4) is .None
+}
+
+test "plugins hear what players are about to do, but not what they cannot" {
+    let game = heard_players([.Chat, .Break, .UseItem])
+    let alice = ConnectionId { raw: 2 }
+    let at = plugin_wire.Place { dimension: "minecraft:overworld", x: 2, y: -61, z: 2 }
+    assert game.deed_in(alice, starts_breaking(MEADOW))
+        == .Some(.Break { who: person("Alice"), at, block: "minecraft:grass_block[snowy=false]" })
+    // Too far, only air, nobody listens, empty hands, no words, and nobody there.
+    assert game.deed_in(alice, starts_breaking(world.BlockPos { x: 40, ..MEADOW })) is .None
+    assert game.deed_in(alice, starts_breaking(world.BlockPos { y: -50, ..MEADOW })) is .None
+    assert game.deed_in(alice, .Attack(game.players[1].entity)) is .None
+    assert game.deed_in(alice, .UseItem { hand: .Main, sequence: 1, rotation: game.players[0].rotation }) is .None
+    assert game.deed_in(alice, .Chat(protocol.ChatLine { text: "  " })) is .None
+    assert game.deed_in(ConnectionId { raw: 9 }, .Chat(protocol.ChatLine { text: "hi" })) is .None
+}
+
+test "plugins hear of a deed as it is after the messages before it" {
+    let game = heard_players([.Break, .UseBlock])
+    let alice = ConnectionId { raw: 2 }
+    let use_ = protocol.BlockUse {
+        hand: .Main, pos: MEADOW, face: .Up, cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }, inside: false, sequence: 8
+    }
+    let above = world.BlockPos { y: -60, ..MEADOW }
+    assert game.deed_in(alice, starts_breaking(above)) is .None
+    // All of this in one tick.
+    game.begin_tick(game.age * 50)
+    game.hear(says(2, .SetCreativeSlot { slot: 36, item: holding(gamedata.item.STONE, 1) }))
+    let .Some(.UseBlock { item, .. }) = game.deed_in(alice, .UseItemOn(use_)) else { assert false }
+    assert item == "minecraft:stone"
+    game.hear(says(2, .UseItemOn(use_)))
+    let .Some(.Break { block, .. }) = game.deed_in(alice, starts_breaking(above)) else { assert false }
+    assert block == "minecraft:stone"
+    game.end_tick()
+}
+
+test "what plugins refuse does not happen" {
+    let game = heard_players([.Break])
+    step(mut game, [judged(2, starts_breaking(MEADOW), .Refuse)])
+    assert game.chunks.block(MEADOW) == .Some(gamedata.state.GRASS_BLOCK)
+    // The client believes that the block is gone, so it must hear better.
+    let seen = sent_to(mut game, 2)
+    assert seen.contains(number(.BlockUpdate)) && seen.contains(number(.BlockChangedAck))
+
+    step(mut game, [judged(2, .Chat(protocol.ChatLine { text: "hello" }), .Refuse)])
+    assert !sent_to(mut game, 3).contains(number(.PlayerChat))
+    // It counts for one packet only.
+    step(mut game, [says(2, .Chat(protocol.ChatLine { text: "hello" })), says(2, starts_breaking(MEADOW))])
+    assert sent_to(mut game, 3).contains(number(.PlayerChat))
+    assert game.chunks.block(MEADOW) == .Some(world.AIR)
+}
+
+test "whoever is refused sees again what they hold" {
+    let game = heard_players([.UseBlock])
+    let use_ = protocol.BlockUse {
+        hand: .Main, pos: MEADOW, face: .Up, cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }, inside: false, sequence: 8
+    }
+    let place: protocol.PlayPacket = .UseItemOn(use_)
+    let pour: protocol.PlayPacket = .UseItem { hand: .Main, sequence: 9, rotation: game.players[0].rotation }
+    let feed: protocol.PlayPacket = .Interact { entity: game.players[1].entity, hand: .Main, at: game.players[1].position }
+    game.players[0].inventory[36] = holding(gamedata.item.WATER_BUCKET, 1)
+    step(mut game, [])
+    let _ = sent_to(mut game, 2)
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.ContainerSetSlot))
+    for packet in [place, pour, feed] {
+        step(mut game, [judged(2, packet.clone(), .Refuse)])
+        assert sent_to(mut game, 2).contains(number(.ContainerSetSlot))
+    }
+}
+
+test "plugins protect some of those whom a stab would hit" {
+    let game = heard_players([.Touch])
+    let alice = ConnectionId { raw: 2 }
+    for player in mut game.players {
+        player.mode = .Survival
+        player.vitals.loading = 0
+    }
+    game.players[0].rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+    game.players[1].position = world.Vec3 { z: game.players[0].position.z + 3.0, ..game.players[0].position }
+    assert game.stabs_in(alice, .Stab).is_empty()
+    game.players[0].inventory[36] = holding(gamedata.item.IRON_SPEAR, 1)
+    game.players[0].vitals.rested = 100
+    let bob = game.players[1].entity
+    let stabs = game.stabs_in(alice, .Stab)
+    assert stabs.len() == 1 && stabs[0].0 == bob
+    let target = game.players[1].profile.id
+    assert stabs[0].1 == .Touch { who: person("Alice"), target, kind: "minecraft:player", attacks: true }
+
+    game.plugins.spared = [bob]
+    game.stab(0)
+    assert game.players[1].vitals.life.health == 20.0
+    game.plugins.spared = []
+    game.players[0].vitals.rested = 100
+    game.stab(0)
+    assert game.players[1].vitals.life.health < 20.0
+}
+
+/// Alice empties a water bucket at the block below their feet.
+priv fn pours(mut game: Game) {
+    game.players[0].inventory[36] = holding(gamedata.item.WATER_BUCKET, 1)
+    game.players[0].rotation = world.Rotation { yaw: 0.0, pitch: 90.0 }
+    assert game.use_vessel(0, .Main)
+}
+
+test "plugins hear where a bucket went, unless nothing changed" {
+    let game = heard_players([.Place])
+    game.players[0].vitals.loading = 0
+    let below = game.players[0].position.block().neighbor(.Down)
+    let feet = below.neighbor(.Up)
+    pours(mut game)
+    let at = plugin_wire.Place { dimension: "minecraft:overworld", x: feet.x, y: feet.y, z: feet.z }
+    assert news_of(mut game) == [.Placed { who: person("Alice"), at: at.clone(), block: "minecraft:water[level=0]" }]
+    // Water into water.
+    pours(mut game)
+    assert news_of(mut game).is_empty()
+
+    // Below is a slab that holds water already. Someone who sneaks pours next to it.
+    let _ = game.answer_plugin("t", .Run { line: "/setblock ${feet.x} ${feet.y} ${feet.z} air" })
+    let slab = "oak_slab[type=top,waterlogged=true]"
+    let _ = game.answer_plugin("t", .Run { line: "/setblock ${below.x} ${below.y} ${below.z} $slab" })
+    game.players[0].posture.sneaking = true
+    pours(mut game)
+    assert news_of(mut game) == [.Placed { who: person("Alice"), at, block: "minecraft:water[level=0]" }]
+}
+
+test "plugins change what is said" {
+    let game = heard_players([.Chat])
+    step(mut game, [judged(2, .Chat(protocol.ChatLine { text: "hello" }), .Change { text: "good day" })])
+    let seen = sent_to(mut game, 3)
+    assert seen.contains(number(.DisguisedChat)) && !seen.contains(number(.PlayerChat))
+    assert game.console.any({ line => line.ends_with("<Alice> good day") })
+    assert !game.console.any({ line => line.contains("hello") })
+}
+
+test "plugins hear who comes, builds and goes" {
+    let game = heard_players([.Join, .Leave, .Place])
+    let use_ = protocol.BlockUse {
+        hand: .Main, pos: MEADOW, face: .Up, cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }, inside: false, sequence: 8
+    }
+    let stone = holding(gamedata.item.STONE, 1)
+    step(mut game, [joining(4, "Carol"), says(2, .SetCreativeSlot { slot: 36, item: stone }), says(2, .UseItemOn(use_))])
+    step(mut game, [.Left(ConnectionId { raw: 3 })])
+    step(mut game, [])
+    let news = news_of(mut game)
+    let at = plugin_wire.Place { dimension: "minecraft:overworld", x: 2, y: -60, z: 2 }
+    assert news.contains(.Placed { who: person("Alice"), at, block: "minecraft:stone" })
+    assert news.contains(.Join { who: person("Carol") })
+    assert news.contains(.Leave { who: person("Bob") })
+    assert news.len() == 3
+}
+
+test "plugins hear of wounds and deaths, and who is to blame" {
+    let game = heard_players([.Hurt, .Death])
+    game.players[0].mode = .Survival
+    game.players[0].vitals.loading = 0
+    let bob = game.players[1].entity
+    let _ = game.hurt_player(0, Damage { kind: gamedata.damage.PLAYER_ATTACK, amount: 100.0, cause: .Some(bob) })
+    let news = news_of(mut game)
+    let cause = "minecraft:player_attack"
+    assert news.contains(.Hurt { who: person("Alice"), amount: 20.0, cause: cause.clone(), by: .Some(person("Bob")) })
+    assert news.contains(.Death { who: person("Alice"), cause, by: .Some(person("Bob")) })
+    assert news.len() == 2
+}
+
+test "a plugin's command reaches it with what was typed" {
+    let game = heard_players([])
+    assert game.add_plugin_command(0, "home", 0) == .Done
+    assert game.add_plugin_command(0, "give", 0) is .Refused { .. }
+    for name in ["", "two words", "<x:int>", "[a", "Home"] { assert game.add_plugin_command(0, name, 0) is .Refused { .. } }
+    assert game.add_plugin_command(0, "away", 5) is .Refused { .. }
+
+    game.run_command(0, "home the old mill")
+    game.run_console("home")
+    let first = game.plugins.news[0]
+    assert first.only == .Some(0)
+    let news = news_of(mut game)
+    assert news[0] == .Command { by: .Some(person("Alice")), name: "home", rest: "the old mill" }
+    assert news[1] == .Command { by: .None, name: "home", rest: "" }
+
+    // Data packs bring a new list of commands.
+    game.commands = Commands.new(game.catalog)
+    game.restore_plugin_commands()
+    game.run_command(0, "home")
+    assert news_of(mut game).len() == 1
+
+    game.plugins.retire(0)
+    game.run_command(0, "home")
+    assert news_of(mut game).is_empty()
+    game.run_console("plugins")
+    assert game.console.any({ line => line == "Plugins: tester (broken)" })
+}
+
+test "plugins look around and run commands" {
+    let game = heard_players([])
+    let alice = game.players[0].profile.id
+    assert game.answer_plugin("t", .Players) == .Players { all: [person("Alice"), person("Bob")] }
+    let .Player { condition } = game.answer_plugin("t", .Look { who: alice }) else { assert false }
+    assert condition.who == person("Alice")
+    assert condition.mode == "creative" && condition.y == -60.0 && condition.health == 20.0
+    assert game.answer_plugin("t", .Look { who: std.Uuid.nil() }) == .Missing
+
+    let at = plugin_wire.Place { dimension: "minecraft:overworld", x: 2, y: -61, z: 2 }
+    let .Ran { output } = game.answer_plugin("t", .Run { line: "/setblock 2 -61 2 oak_log[axis=x]" }) else { assert false }
+    assert output.contains("2, -61, 2")
+    assert game.answer_plugin("t", .GetBlock { at: at.clone() }) == .Block { block: "minecraft:oak_log[axis=x]" }
+    assert game.answer_plugin("t", .GetBlock { at: plugin_wire.Place { x: 90_000, ..at } }) == .Missing
+    assert game.answer_plugin("t", .GetBlock { at: plugin_wire.Place { dimension: "minecraft:moon", ..at } }) == .Missing
+    // Failures are answers too, and none of it is for the console.
+    let .Ran { output: failure } = game.answer_plugin("t", .Run { line: "nonsense" }) else { assert false }
+    assert !failure.is_empty()
+    assert !game.console.any({ line => line.contains("nonsense") })
+}
+
+test "plugins talk to players" {
+    let game = heard_players([])
+    let alice = game.players[0].profile.id
+    assert game.answer_plugin("t", .Tell { who: alice, text: "hi", is_markup: false }) == .Done
+    step(mut game, [])
+    assert sent_to(mut game, 2).contains(number(.SystemChat))
+    let _ = sent_to(mut game, 3)
+    assert game.answer_plugin("t", .Announce { text: "{text:\"all\",color:\"gold\"}", is_markup: true }) == .Done
+    step(mut game, [])
+    assert sent_to(mut game, 3).contains(number(.SystemChat))
+    for wrong in ["{text:", "{text:\"a\"} b", "{}"] {
+        assert game.answer_plugin("t", .Announce { text: wrong.clone(), is_markup: true }) is .Refused { .. }
+    }
+    assert game.answer_plugin("t", .Log { line: "one\ntwo" }) == .Done
+    assert game.console.contains("[t] one") && game.console.contains("[t] two")
+}

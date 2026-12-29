@@ -35,6 +35,9 @@ A package may depend only on packages above it in this table.
 | `pkg/predicates` | Conditions of data packs, asked of whatever implements `Scene`: items, places, entities, damage | none | Add advancements |
 | `pkg/drops` | Loot tables, item modifiers and numbers of data packs, rolled for whatever implements `World` | none | Add commands and server administration |
 | `pkg/advancements` | Advancements: the tree, what sets them off, each player's progress and its form in the save | none | Add advancements |
+| `pkg/plugin_wire` | What the server and its plugins tell each other: events, requests and replies as bytes | none | Add server plugin support |
+| `pkg/plugin` | The toolkit for [plugins](plugins.md) written in Blood, compiled to WebAssembly; `examples` has two | none | Add server plugin support |
+| `pkg/wasm` | Runs WebAssembly modules with Wasmtime's library, which it opens only for the first plugin | that library, a thread | Add server plugin support |
 | `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
 | `apps/savecheck` | Compares saves and light with the official server's, for `tests/saves` | files | Save and load Minecraft worlds |
@@ -726,6 +729,27 @@ The code is in `apps/bloodcraft`: `network.blood` and `session.blood` for connec
 `workers.blood` and `disk.blood` for jobs, `game.blood` for the tick, and `messages.blood` for all that passes between
 tasks. `Game` does no I/O: tests hand it messages and read its outbox.
 
+### Plugins
+
+[plugins.md](plugins.md) is the guide for those who write and install them. A plugin is a WebAssembly module, so it can
+neither read the server's memory nor bring it down. `Plugins` in `plugin_host.blood` runs them on the game loop's thread:
+anywhere else, each event would cost two handoffs between threads. `Game` knows nothing of that.
+Its side is `plugins.blood`, where tests play without any plugin running:
+
+- **At the start of a tick**, `Plugins.tick` gives the game its messages one by one. Before one with something that a
+  player is about to do, it asks the plugins, and passes it on as `ToGame.Judged`. All at once would let a player get past
+  a plugin with two packets in one tick, such as one that swaps the item in hand. While the game handles one, `game.is_refused()` says whether to stop. To let plugins refuse one more
+  thing, add its packet to `Game.deed_in` and check there. A stab can hit many, so `Game.stabs_in` lists them and
+  `PluginDesk.spared` holds those whom the plugins protect.
+- **After a tick**, `Plugins.tell` takes what happened out of `game.plugins.news`. To report one more thing, push it there
+  if `game.plugins.wants(topic)`. That check is all that an event costs without plugins.
+- **A plugin's request** goes to `Game.answer_plugin`. It may change anything, since it comes between ticks or between messages. While it is
+  answered, the plugin waits on a stack of its own (`bloodcraft_ask` in `pkg/wasm/host.c`), so C never calls into Blood.
+- **The format** has a version, `plugin_wire.VERSION`. New events and requests do not change it, other fields do.
+
+Mods, which add blocks, items or packets, do not exist yet. They could be modules of the same kind with more to import;
+what stands in their way is that blocks and items are tables in `pkg/gamedata`, fixed when the server is compiled.
+
 ### Adding game rules
 
 `Game.tick` runs its steps in this order. The order matters: what a player did this tick reaches the
@@ -750,6 +774,7 @@ Each system has a file of its own and touches the shared ones with a line or two
 | Eyes of ender | `eyes.blood` | `What.Eye` in the entities; `Game.use_eye` in `using.blood` asks a worker for the stronghold, and `Game.release_eye` lets the eye go with the answer |
 | Commands | `commands.blood`, `command_*.blood`, `targets.blood` | A new command is a line in `ROUTES`, an `Action`, and a method that answers with `game.report`, `game.answer` or a `Refusal`. `Source.dimension` is where a command runs. Whatever acts on a target calls `Game.visit` first, since selectors look in every dimension |
 | Operators, whitelist, bans | `command_access.blood`, `pkg/admin` | `game.access` says who may join and with which permission level; every change also goes to its file. `Game.look_up` asks Mojang about names that nobody here has: the command waits for the answer and runs again |
+| Plugins | `plugins.blood`, `plugin_host.blood` | See [Plugins](#plugins) |
 | Teams | `command_team.blood`, `pkg/scores` | `Game.name_text` gives a name its team's looks, so use it for every name in a message. `Game.are_friends` says who cannot hurt whom |
 | Advancements | `advancements.blood`, `scene.blood`, `command_advancement.blood`, `pkg/advancements`, `pkg/predicates` | Report events with `Game.trigger`; see [Advancements](#advancements) |
 | Scores | `scoring.blood`, `command_scoreboard.blood`, `pkg/scores` | Change scores with `Game.set_score`, which also tells clients. What counts by itself is in `scoring.blood`. Criteria such as `minecraft.mined:minecraft.stone` follow the statistics |
