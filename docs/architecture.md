@@ -732,16 +732,17 @@ tasks. `Game` does no I/O: tests hand it messages and read its outbox.
 ### Plugins
 
 [plugins.md](plugins.md) is the guide for those who write and install them. A plugin is a WebAssembly module, so it can
-neither read the server's memory nor bring it down. `Plugins` in `plugin_host.blood` runs them on the game loop's thread,
-between ticks: anywhere else, each event would cost two handoffs between threads. `Game` knows nothing of that.
+neither read the server's memory nor bring it down. `Plugins` in `plugin_host.blood` runs them on the game loop's thread:
+anywhere else, each event would cost two handoffs between threads. `Game` knows nothing of that.
 Its side is `plugins.blood`, where tests play without any plugin running:
 
-- **Before a tick**, `Plugins.judge` asks about packets with something that a player is about to do, and passes them on as
-  `ToGame.Judged`. While the game handles one, `game.is_refused()` says whether to stop. To let plugins refuse one more
+- **At the start of a tick**, `Plugins.tick` gives the game its messages one by one. Before one with something that a
+  player is about to do, it asks the plugins, and passes it on as `ToGame.Judged`. All at once would let a player get past
+  a plugin with two packets in one tick, such as one that swaps the item in hand. While the game handles one, `game.is_refused()` says whether to stop. To let plugins refuse one more
   thing, add its packet to `Game.deed_in` and check there.
 - **After a tick**, `Plugins.tell` takes what happened out of `game.plugins.news`. To report one more thing, push it there
   if `game.plugins.wants(topic)`. That check is all that an event costs without plugins.
-- **A plugin's request** goes to `Game.answer_plugin`. It may change anything, since no tick is under way. While it is
+- **A plugin's request** goes to `Game.answer_plugin`. It may change anything, since it comes between ticks or between messages. While it is
   answered, the plugin waits on a stack of its own (`bloodcraft_ask` in `pkg/wasm/host.c`), so C never calls into Blood.
 - **The format** has a version, `plugin_wire.VERSION`. New events and requests do not change it, other fields do.
 

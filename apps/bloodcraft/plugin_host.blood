@@ -1,4 +1,4 @@
-/// Runs the plugins of a server: the files `plugins/NAME.wasm`. The game loop calls this between ticks.
+/// Runs the plugins of a server: the files `plugins/NAME.wasm`. The game loop calls this.
 namespace bloodcraft
 
 pub const PLUGINS: str = "plugins"
@@ -97,31 +97,37 @@ priv fn is_file_name(name: str) -> bool {
 
 priv fn read_saves(folder: str) -> Map<str, std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Map<str, std.bytes.Bytes> = []
+    let room = MOST_SAVED
     if !std.sys.Fs.exists(folder)? { return files }
     for entry in std.sys.Fs.list(folder)? {
         if !is_file_name(entry.name) || files.len() >= MOST_FILES { continue }
-        files.insert(entry.name.clone(), std.sys.Fs.read_regular_bounded("$folder/${entry.name}", LARGEST_SAVE)?)
+        // Fails if there is more than a plugin may keep. Leaving files out would look to it as if they were lost.
+        let bytes = std.sys.Fs.read_regular_bounded("$folder/${entry.name}", std.num.min(LARGEST_SAVE, room))?
+        room -= bytes.len()
+        files.insert(entry.name.clone(), bytes)
     }
     files
 }
 
-/// Asks the plugins about what players are about to do.
-pub fn Plugins.judge(mut plugins: Plugins, mut game: Game, move messages: Vec<ToGame>) -> Vec<ToGame> needs { wasm.Wasmtime } {
-    if game.plugins.topics & plugin_wire.REFUSABLE == 0 { return messages }
-    let judged: Vec<ToGame> = []
+/// `Game.tick`, but asks the plugins first about what players are about to do. One message at a time: after the
+/// ones before it, the player may stand elsewhere or hold something else.
+pub fn Plugins.tick(mut plugins: Plugins, mut game: Game, move messages: Vec<ToGame>, now_ms: u64) needs { wasm.Wasmtime } {
+    if game.plugins.topics & plugin_wire.REFUSABLE == 0 { return game.tick(move messages, now_ms) }
+    game.begin_tick(now_ms)
     for message in move messages {
         match move message {
             .Packet { from_, packet } => {
                 if game.deed_in(from_, packet) is .Some(event) {
-                    judged.push(.Judged { from_, packet, verdict: plugins.ask(mut game, event) })
+                    let verdict = plugins.ask(mut game, event)
+                    game.hear(.Judged { from_, packet, verdict })
                 } else {
-                    judged.push(.Packet { from_, packet })
+                    game.hear(.Packet { from_, packet })
                 }
             }
-            other => judged.push(move other),
+            other => game.hear(move other),
         }
     }
-    judged
+    game.end_tick()
 }
 
 /// What all plugins together say to an event. The first refusal ends it, and a changed text goes on to the rest.
@@ -159,13 +165,12 @@ pub fn Plugins.tell(mut plugins: Plugins, mut game: Game) needs { wasm.Wasmtime 
             let _ = plugins.ask(mut game, news.event)
         }
     }
-    let now = game.last_tick() + 1
     for i in 0..plugins.list.len() {
         if !plugins.list[i].timers.is_empty() {
             let due: Vec<Timer> = []
             let later: Vec<Timer> = []
             for timer in move std.mem.replace(mut plugins.list[i].timers, []) {
-                if timer.due <= now { due.push(move timer) } else { later.push(move timer) }
+                if timer.due <= game.age { due.push(move timer) } else { later.push(move timer) }
             }
             plugins.list[i].timers = later
             due.sort_by_key { timer => timer.due }
@@ -248,7 +253,7 @@ priv fn Plugins.answer(mut plugins: Plugins, mut game: Game, at: u64, request: p
             if ticks > LONGEST_WAIT { return .Refused { why: "$ticks ticks are too long a wait" } }
             if plugins.list[at].timers.len() >= MOST_TIMERS { return .Refused { why: "too many timers" } }
             // Not before the next tick, or a timer that sets itself again would never end.
-            let due = game.last_tick() + 1 + std.num.max(ticks, 1).to_u64()
+            let due = game.age + std.num.max(ticks, 1).to_u64()
             plugins.list[at].timers.push(Timer { due, token })
             .Done
         }
