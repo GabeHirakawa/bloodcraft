@@ -93,7 +93,7 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | `u8`, `u32`, `i32`, `f64` | little-endian |
 | `bool` | one byte, 0 or 1 |
 | `text`, `bytes` | the length in bytes as `u32`, then UTF-8 or the bytes |
-| `uuid` | a `text` such as `069a79f4-44e9-4726-a5be-fca90e38aaf5` |
+| `uuid` | 16 bytes, in the order in which it is written |
 | `person` | `uuid`, name as `text` |
 | `person?` | `bool`, and if it is 1 a `person` |
 | `place` | dimension as `text`, x, y and z as `i32` |
