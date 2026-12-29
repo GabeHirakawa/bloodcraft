@@ -61,9 +61,10 @@ pub fn handle(len: u32) -> u32 {
 - The struct lives as long as the server runs. Save what should last longer.
 - Commands can be added only at the start.
 - `Chat`, `Break`, `UseBlock`, `UseItem` and `Touch` come before they happen, and `.Refuse` stops them. `Touch` covers blows
-  against players too. Everything else has happened when a plugin hears of it. Damage cannot be refused yet.
+  and stabs against players too, but not whom a sword sweeps along, a charge with a lowered spear (that is `UseItem`) or
+  what is shot. Everything else has happened when a plugin hears of it. Damage cannot be refused yet.
 - Plugins hear an event in the order of their names. Once one refuses, the others do not hear of it.
-- The players' events of a tick come before any of them happens, the news of a tick at its end.
+- What players are about to do comes one by one, each after the one before it happened. The news of a tick come at its end.
 - `run_command` does what no function here does. Its answer is empty for commands that have to wait, such as `/locate`.
 - The server waits for plugins. Each event costs a few millionths of a second and whatever the plugin does, so keep
   the 50 milliseconds of a tick in mind, and listen only to what you need.

@@ -739,7 +739,8 @@ Its side is `plugins.blood`, where tests play without any plugin running:
 - **At the start of a tick**, `Plugins.tick` gives the game its messages one by one. Before one with something that a
   player is about to do, it asks the plugins, and passes it on as `ToGame.Judged`. All at once would let a player get past
   a plugin with two packets in one tick, such as one that swaps the item in hand. While the game handles one, `game.is_refused()` says whether to stop. To let plugins refuse one more
-  thing, add its packet to `Game.deed_in` and check there.
+  thing, add its packet to `Game.deed_in` and check there. A stab can hit many, so `Game.stabs_in` lists them and
+  `PluginDesk.spared` holds those whom the plugins protect.
 - **After a tick**, `Plugins.tell` takes what happened out of `game.plugins.news`. To report one more thing, push it there
   if `game.plugins.wants(topic)`. That check is all that an event costs without plugins.
 - **A plugin's request** goes to `Game.answer_plugin`. It may change anything, since it comes between ticks or between messages. While it is

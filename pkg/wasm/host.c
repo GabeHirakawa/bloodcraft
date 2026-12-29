@@ -113,8 +113,8 @@ typedef void (*wasmtime_func_async_callback_t)(
 #define POINTER(result, name, parameters) result(*name) parameters;
 static struct { FUNCTIONS(POINTER) } api;
 
-// More than any request or answer needs. A plugin that passes it is broken.
-#define MOST_BYTES (16u << 20)
+// More than any request or answer needs: a file of 16 MB, its name and their lengths. A plugin that passes it is broken.
+#define MOST_BYTES ((16u << 20) + 1024)
 #define EPOCH_NS 10000000L
 #define PLUGIN_STACK (512u << 10)
 #define MODULE "env"
@@ -136,6 +136,8 @@ typedef struct Guest {
     wasmtime_val_t argument, result;
     wasmtime_val_t *waiting;
     bool starts, broken;
+    // How long its start may run, until that began.
+    uint32_t start_epochs;
     // A number that the plugin keeps, see `keep`.
     int64_t kept;
     // What the plugin asks or answers, and what the server gives it: an event or a reply.
@@ -358,7 +360,7 @@ Guest *bloodcraft_wasm_new(const uint8_t *code, size_t len, uint64_t most_memory
     guest->store = api.wasmtime_store_new(engine, NULL, NULL);
     guest->context = api.wasmtime_store_context(guest->store);
     api.wasmtime_store_limiter(guest->store, (int64_t)most_memory, 100000, 1, 4, 1);
-    api.wasmtime_context_set_epoch_deadline(guest->context, epochs);
+    guest->start_epochs = epochs;
     guest->linker = api.wasmtime_linker_new(engine);
     wasm_functype_t *type = type_of("ii", "i");
     guest->error = api.wasmtime_linker_define_async_func(
@@ -392,6 +394,9 @@ int32_t bloodcraft_wasm_step(Guest *guest) {
     if (guest->broken) return FAILED;
     if (guest->error) return finish(guest);
     if (!guest->future) return DONE;
+    // Not when it was made: other plugins ran since.
+    if (guest->start_epochs) api.wasmtime_context_set_epoch_deadline(guest->context, guest->start_epochs);
+    guest->start_epochs = 0;
     __atomic_store_n(&running, true, __ATOMIC_RELAXED);
     bool is_done = api.wasmtime_call_future_poll(guest->future);
     __atomic_store_n(&running, false, __ATOMIC_RELAXED);
