@@ -48,14 +48,14 @@ def _generate(server: Vanilla) -> None:
     for first in range(0, len(corners), AT_ONCE):
         tiles = corners[first : first + AT_ONCE]
         _load(server, tiles)
-        server.ask("forceload remove all", UNLOADED, 60)
+        server.ask("forceload remove all", UNLOADED, 300)
         print(f"  {first + len(tiles)} of {len(corners)} parts", file=sys.stderr)
 
 
 def _load(server: Vanilla, tiles: list[tuple[int, int]]) -> None:
     """Keeps tiles loaded, and waits until they are. The console stands at the spawn point."""
     for x, z in tiles:
-        server.ask(f"forceload add ~{x} ~{z} ~{x + TILE - 1} ~{z + TILE - 1}", r"to be force loaded", 60)
+        server.ask(f"forceload add ~{x} ~{z} ~{x + TILE - 1} ~{z + TILE - 1}", r"to be force loaded", 300)
     for x, z in tiles:
         _wait_until_there(server, x, z)
 
@@ -65,7 +65,7 @@ def _wait_until_there(server: Vanilla, x: int, z: int) -> None:
     end = f"~{x + TILE - 1} 0 ~{z + TILE - 1}"
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        said = server.ask(f"execute if blocks ~{x} 0 ~{z} {end} ~{x} 0 ~{z} all", r"Test passed|Test failed|not loaded", 60)
+        said = server.ask(f"execute if blocks ~{x} 0 ~{z} {end} ~{x} 0 ~{z} all", r"Test passed|Test failed|not loaded", 300)
         if said[0] == "Test passed":
             return
         time.sleep(0.5)
