@@ -47,6 +47,8 @@ PROPERTIES = {
     "spawn-protection": "0",
     "level-seed": "1",
     "pause-when-empty-seconds": "0",  # Never: an idle server must still tick.
+    # Mojang's server shuts itself down once it is a minute behind, as it can be while it makes the saved land.
+    "max-tick-time": "-1",
 }
 
 # What `matched` makes of the game rules whose work differs from run to run or between servers, and
