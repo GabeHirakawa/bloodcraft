@@ -34,7 +34,7 @@
 	<div class="intro">
 		<h2>Now add the rest of the game</h2>
 		<p class="soft">
-			Mobs, weather and land to load cost more than walking. The bars show how many cpu cores each server keeps busy, and
+			Mobs, weather and loading land come on top of the players. The bars show how many cpu cores each server keeps busy, and
 			shorter is better. All three still kept 20 ticks a second.
 		</p>
 	</div>

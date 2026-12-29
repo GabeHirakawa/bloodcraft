@@ -25,12 +25,12 @@ export const newLand: Each = [695, 573, 288];
 export const jobs: { name: string; what: string; cores: Each }[] = [
 	{
 		name: '500 mobs',
-		what: '100 players hover near the same 500 mobs, which look around, wander and bump into each other.',
+		what: '100 players hover high above the same 500 mobs, which mostly stand still when nobody is close. It doesn’t show what busy mobs cost.',
 		cores: [0.183, 1.143, 1.252]
 	},
 	{
 		name: 'Everything on',
-		what: '100 players over natural land, with each server’s normal rules: mobs that spawn, weather and growing plants. Chance left Bloodcraft with less to do here: about 48 mobs and other entities, against 100 on Paper and 71 on vanilla.',
+		what: '100 players over natural land, with each server’s normal rules: weather, growing plants and a few animals. Not quite equal: Bloodcraft held 48 mobs and other entities, Paper 100 and vanilla 71.',
 		cores: [0.228, 1.724, 1.36]
 	},
 	{
@@ -84,7 +84,9 @@ export const caveats = [
 	'A dedicated server with a Ryzen 7 5700X. Four cores for the server, two for the simulated players. View distance 10.',
 	'Every server kept up its 20 ticks a second in every test. The lowest median was 19.9, for Paper on its default setting in new land.',
 	'Except with everything on, these were off on all three: mobs that spawn, plant growth, weather, wandering traders and the locator bar.',
-	'With everything on, about 48 mobs and other entities were around on Bloodcraft, 100 on Paper and 71 on vanilla, so it had less to do. The test with 500 mobs is the equal one.',
+	'With everything on, Bloodcraft held 48 mobs and other entities, Paper 100 and vanilla 71. In a repeat, most of the difference was items and falling gravel at the edge of the loaded land, which the Java servers keep without running them.',
+	'Part of that difference is a fault in Bloodcraft: farm animals only appear within 128 blocks of a player, which vanilla doesn’t ask of them.',
+	'Neither test with mobs shows what busy ones cost. The players were so high up that the 500 mobs mostly stood still, and that no monsters appeared with everything on.',
 	'In new land the servers don’t get equally far, so they hold different amounts of land and animals.',
 	'The Java servers fill the 4 GB heap they are given, so their memory shows what they take, not what they need.'
 ];
