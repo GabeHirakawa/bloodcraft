@@ -140,6 +140,10 @@ class Server:
         self.startup = time.perf_counter() - begun
         for rule, (matched, usual) in RULES.items():
             self.say(f"gamerule {rule} {matched if self.settings.matched else usual}")
+        # Mojang's server decides at the start whether monsters may appear. In a saved world without
+        # mobs that spawn, only a change of this rule makes it look again.
+        for value in ("false", "true"):
+            self.say(f"gamerule spawn_monsters {value}")
 
     def say(self, command: str) -> None:
         assert self.process.stdin is not None
