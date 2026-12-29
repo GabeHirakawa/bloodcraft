@@ -45,8 +45,13 @@ SCENARIOS = {
         "Everyone hovers near the same 500 mobs.",
         (10, 100), USUAL, land="herd",
     ),
+    "pasture": Scenario(
+        "Everyone walks among the same 500 mobs on flat land, so that the mobs are awake.",
+        (10, 100), USUAL, world="flat", land="pasture", height=None,
+    ),
     "everything": Scenario(
         "Natural land from the disk with every server's own game rules: mobs, growth, weather.",
-        (10, 50, 100), USUAL, land="land", matched=False,
+        # Low enough for monsters, which appear within 128 blocks of a player.
+        (10, 50, 100), USUAL, land="land", matched=False, height=100,
     ),
 }

@@ -3,10 +3,11 @@
 # into the folder bloodcraft-bench where you start it, and goes on after you close the connection.
 #
 #     curl -fsSL https://raw.githubusercontent.com/GabeHirakawa/bloodcraft/main/tests/bench/remote.sh |
-#         sh -s -- --accept-eula [--build build-12] [--rounds 3] [--anyway]
+#         sh -s -- --accept-eula [--build build-12] [--rounds 3] [--scenario pasture] [--anyway]
 #
 # --accept-eula says that you accept Minecraft's license, https://aka.ms/MinecraftEULA, since this downloads
-# and runs Mojang's server. Without --build it takes the newest release. It does not start while other
+# and runs Mojang's server. Without --build it takes the newest release, and without --scenario, which you can
+# repeat, it plays them all. It does not start while other
 # programs keep the machine busy, unless you add --anyway.
 set -eu
 
@@ -31,12 +32,13 @@ fetch() {
 
 # In a function, so that a download that breaks off runs nothing.
 main() {
-    accepted='' anyway='' build='' rounds=3
+    accepted='' anyway='' build='' rounds=3 scenarios=''
     while [ $# -gt 0 ]; do
         case $1 in
             --accept-eula) accepted=yes ;;
             --anyway) anyway=--anyway ;;
             --build) build=${2:?--build needs a name}; shift ;;
+            --scenario) scenarios="$scenarios --scenario ${2:?--scenario needs a name}"; shift ;;
             --rounds) rounds=${2:?--rounds needs a number}; shift ;;
             *) fail "unknown option $1" ;;
         esac
@@ -119,7 +121,7 @@ EOF
     # Paper leaves a folder in the user's cache otherwise.
     XDG_CACHE_HOME=$folder/cache JAVA_HOME=$folder/java setsid nohup "$python" -m tests.bench "$folder/work" --accept-eula --out "$folder/results.json" \
         --program "$folder/downloads/$PROGRAM" --program-version "$build ($(echo "$commit" | cut -c 1-7))" \
-        --rounds "$rounds" --port "$port" --server-cpus "$server_cpus" --load-cpus "$load_cpus" --workers "$workers" \
+        --rounds "$rounds" $scenarios --port "$port" --server-cpus "$server_cpus" --load-cpus "$load_cpus" --workers "$workers" \
         > ../log.txt 2>&1 < /dev/null &
     echo $! > ../pid
     sleep 2

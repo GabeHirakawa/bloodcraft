@@ -27,8 +27,8 @@ def prepare(directory: Path, name: str, cpus: str = "", port: int = PORT) -> Pat
         print(f"making the world {name}", file=sys.stderr)
         shutil.rmtree(world, ignore_errors=True)
         world.parent.mkdir(parents=True, exist_ok=True)
-        source = None if name == "land" else prepare(directory, "land", cpus, port)
-        server = Vanilla(directory / "maker", Settings("normal", saved=source, cpus=cpus, port=port))
+        source = prepare(directory, "land", cpus, port) if name == "herd" else None
+        server = Vanilla(directory / "maker", Settings("flat" if name == "pasture" else "normal", saved=source, cpus=cpus, port=port))
         server.start()
         try:
             if name == "land":

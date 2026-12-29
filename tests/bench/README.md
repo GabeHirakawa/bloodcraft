@@ -29,10 +29,11 @@ containers keep the machine busy. It does not start then, unless you add `--anyw
 | `crowd` | Everyone walks within sight of everyone on flat land | Moves sent grow with the square of the players |
 | `travel` | Everyone flies at 20 blocks a second over natural land that is on the disk | Loading, lighting and sending chunks |
 | `frontier` | Everyone flies apart into natural land that nobody has seen | Making terrain |
-| `herd` | Everyone hovers near the same 500 mobs | What mobs do, and telling players about it |
+| `herd` | Everyone hovers high above the same 500 mobs | Mobs that mostly stand still, since nobody is close, and telling players about them |
+| `pasture` | Everyone walks among the same 500 mobs on flat land | Mobs that are awake: they wander, look around and get pushed |
 | `everything` | Natural land from the disk, with every server's own game rules | All at once: mobs that spawn, growth, weather |
 
-`travel`, `herd` and `everything` start from saved worlds, which `lands.py` has Mojang's server make the
+`travel`, `herd`, `pasture` and `everything` start from saved worlds, which `lands.py` has Mojang's server make the
 first time, in a few minutes. Every server gets a copy, so they all load the same blocks and mobs.
 
 ## What is measured
@@ -66,12 +67,14 @@ instead of presenting that as its speed.
 
 What is still not the same:
 
-- In `everything`, Bloodcraft lacks some kinds of mobs, and which ones spawn is chance on every server.
-  Compare `entities`, and rely on `herd` for the cost of mobs.
+- In `everything`, which mobs spawn is chance on every server, and the Java servers also count items and
+  the like that they keep at the edge of the loaded land without running them. Compare `entities`, and
+  rely on `pasture` for the cost of mobs.
 - New flat land is not compared at all, since the Java servers run their full generator even for that.
 
 Older results have more differences: Bloodcraft did not check moves against blocks, let players push
-each other, send footsteps or have a locator bar, and before commit 8873c5f it ran no Nether or End.
+each other, send footsteps or have a locator bar, and before commit 8873c5f it ran no Nether or End. Up to build 1021 players hovered so high in
+`everything` that no monsters appeared on any server.
 
 Say so wherever the numbers are shown, and take a line out when Bloodcraft catches up.
 
