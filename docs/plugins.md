@@ -70,12 +70,43 @@ pub fn handle(len: u32) -> u32 {
 - The server waits for plugins. Each event costs a few millionths of a second and whatever the plugin does, so keep
   the 50 milliseconds of a tick in mind, and listen only to what you need.
 
+## Packets
+
+A plugin can also stand between the server and its clients, and see, change, hold back or add packets, from the first one
+of a connection on. That is what plugins on Paper do with ProtocolLib, and how ViaVersion lets older clients in. It runs
+beside the network instead of in the game, so such a plugin has two halves, with a memory each:
+
+- The half in the game calls `plugin.filter_packets()` when it starts. The server then starts the module a second time.
+- The half beside the network is what `bloodcraft_packet` exports, with `plugin.filter`. It hears `PacketEvent`s and can ask
+  for what is in [`pkg/plugin/filtering.blood`](../pkg/plugin/filtering.blood).
+- They send each other notes: `plugin.tell_filter` and `plugin.tell_game`.
+
+Two plugins show it: [`examples/quiet`](../examples/quiet/quiet.blood) keeps sounds from players who ask for that, and
+[`examples/older`](../examples/older/translator.blood) translates for a client with another login, other packet numbers and
+fewer blocks. `package.blood` lists `bloodcraft_packet` among the `symbols` too. Things to know:
+
+- A plugin sees only what it asks for with `plugin.watch`, for each connection, direction and phase. Everything else goes by
+  at full speed, so do not watch for chunks or moves without need.
+- Packets come as bytes, uncompressed and decrypted, with the id first. `plugin.PacketReader` and `plugin.PacketWriter` know the
+  usual fields. Plugins in this repository can use the packet ids of `pkg/protocol`.
+- What `plugin.send` sends goes out before the packet that the plugin handles. To send something after it, send that one
+  too and return `.Drop`.
+- Plugins stand in the order of their names, the first next to the server and the last next to the clients. A plugin that
+  translates belongs last, so that the others see packets of this version: call it `zz_older.wasm`.
+- For clients that log in another way, `plugin.compress` and `plugin.encrypt` say from when on the client does so,
+  `plugin.claim` asks Mojang about a player, and `plugin.vouch` tells the server who it is. The server believes that, also in
+  online mode, so a plugin that vouches has to be sure.
+- What a plugin changes here, the game does not know. If it hides a block, a player can still walk into it.
+
 ## Other languages
 
 The module exports its memory as `memory`, and a function:
 
 - `bloodcraft_handle(length: i32) -> i32` handles an event of so many bytes. It returns 0 to allow it, 1 to refuse it,
   or 2 to change the text of a chat message.
+
+One that filters packets exports `bloodcraft_packet(length: i32) -> i32` too. It returns 0 to let the packet pass, 1 to drop it
+or 2 to replace it. A second instance of the module runs it.
 
 It imports from the module `env` what it needs of:
 
@@ -115,6 +146,7 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | Touch | 12 | who `person`, target `uuid`, kind `text`, attacks `bool` |
 | Hurt | 13 | who `person`, amount `f64`, cause `text`, by `person?` |
 | Death | 14 | who `person`, cause `text`, by `person?` |
+| Note | 15 | from the other half: the rest of the event |
 
 | Request | Byte | Fields | Reply |
 |---|---|---|---|
@@ -130,6 +162,8 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | GetBlock | 9 | at `place` | Block, Missing |
 | Load | 10 | name `text` | File, Missing |
 | Save | 11 | name `text`, bytes `bytes` | Done |
+| FilterPackets | 12 | | Done |
+| Note | 13 | for the other half: the rest of the request | Done |
 
 | Reply | Byte | Fields |
 |---|---|---|
@@ -141,6 +175,32 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | Block | 5 | block `text` |
 | File | 6 | bytes `bytes` |
 | Ran | 7 | output `text` |
+
+The half that filters packets has events and requests of its own. A `way` is a `bool`, 1 for packets to the server. A
+`phase` is a `u8`: Handshake, Status, Login, Configuration, Play. An `account` is a `person`, a count as `u32` and as many
+properties: name `text`, value `text`, and a `bool` that says whether a signature follows as `text`.
+
+| Event | Byte | Fields |
+|---|---|---|
+| Start | 0 | version of this format as `u32` |
+| Opened | 1 | connection `u64`, address `text`, empty if unknown |
+| Named | 2 | connection `u64`, who `person` |
+| Packet | 3 | connection `u64`, `way`, `phase`, then the packet |
+| Closed | 4 | connection `u64` |
+| Note | 5 | the rest of the event |
+| Claimed | 6 | connection `u64`, a `bool`, and if it is 1 an `account` |
+
+| Request | Byte | Fields | Reply |
+|---|---|---|---|
+| Watch | 0 | connection `u64`, `way`, `phase`, 256 bits for the ids as four `u64` | Done, Missing |
+| Send | 1 | connection `u64`, `way`, then the packet | Done, Missing |
+| Note | 2 | the rest of the request | Done |
+| Log | 3 | line `text` | Done |
+| Compress | 4 | connection `u64`, `bool` | Done, Missing |
+| Encrypt | 5 | connection `u64`, key `bytes` | Done, Missing |
+| Claim | 6 | connection `u64`, name `text`, hash `text` | Done, Missing |
+| Vouch | 7 | connection `u64`, `account` | Done, Missing |
+| Random | 8 | count `u32` | File |
 
 Ignore events that you do not know: newer servers send more, but only to plugins that ask for them.
 

@@ -1,0 +1,77 @@
+namespace quiet
+
+/// The half in the game. It has the command, and remembers who wants no sounds until the server stops.
+priv struct Quiet { ears: Vec<std.Uuid> }
+
+priv fn start() -> Quiet needs { plugin.Server } {
+    plugin.listen([.Join])
+    plugin.add_command("quiet") catch { plugin.Refused { why } => plugin.log("no /quiet: $why") }
+    plugin.filter_packets() catch { plugin.Refused { why } => plugin.log("cannot filter packets: $why") }
+    Quiet { ears: [] }
+}
+
+priv fn Quiet.react(mut quiet: Quiet, event: plugin_wire.Event) -> plugin_wire.Verdict needs { plugin.Server } {
+    match event {
+        .Command { by, .. } => {
+            let .Some(who) = by else {
+                plugin.log("the console has no ears")
+                return .Allow
+            }
+            let was_quiet = quiet.ears.contains(who.id)
+            if was_quiet { quiet.ears.retain { id => id != who.id } } else { quiet.ears.push(who.id) }
+            tell(who.id, !was_quiet)
+            plugin.tell(who.id, if was_quiet { "You hear again." } else { "You hear nothing now." })
+        }
+        .Join { who } => if quiet.ears.contains(who.id) { tell(who.id, true) },
+        _ => (),
+    }
+    .Allow
+}
+
+/// Tells the other half whose sounds to keep.
+priv fn tell(who: std.Uuid, is_quiet: bool) needs { plugin.Server } {
+    let w = plugin.PacketWriter { bytes: [] }
+    w.uuid(who)
+    w.flag(is_quiet)
+    plugin.tell_filter(w.bytes) catch { plugin.Refused { why } => plugin.log("cannot tell: $why") }
+}
+
+/// The half beside the network, which knows players by their connections.
+priv struct Ears { players: Vec<(u64, std.Uuid)> }
+
+priv fn new_ears() -> Ears { Ears { players: [] } }
+
+priv fn Ears.react(mut ears: Ears, event: plugin_wire.PacketEvent) -> plugin_wire.PacketVerdict needs { plugin.Server } {
+    match event {
+        .Named { connection, who } => ears.players.push((connection, who.id)),
+        .Closed { connection } => ears.players.retain { player => player.0 != connection },
+        .Note { bytes } => ears.obey(bytes) catch { plugin.BadPacket { .. } => plugin.log_beside("a note from the other half makes no sense") },
+        // Only sounds come here.
+        .Packet { .. } => return .Drop,
+        _ => (),
+    }
+    .Pass
+}
+
+priv fn Ears.obey(ears: Ears, note: Vec<u8>) needs { plugin.Server } fails { plugin.BadPacket } {
+    let r = plugin.PacketReader.new(note)
+    let who = r.uuid()?
+    let sounds: Vec<u32> = if r.flag()? {
+        [protocol.id.PlayClientbound.Sound.index().to_u32(), protocol.id.PlayClientbound.SoundEntity.index().to_u32()]
+    } else {
+        []
+    }
+    for (connection, id) in ears.players {
+        if id == who { plugin.watch(connection, .ToClient, .Play, sounds) }
+    }
+}
+
+@export("bloodcraft_handle")
+pub fn handle(len: u32) -> u32 {
+    provide { plugin.Server } { plugin.run<Quiet>(len, start, Quiet.react) }
+}
+
+@export("bloodcraft_packet")
+pub fn handle_packet(len: u32) -> u32 {
+    provide { plugin.Server } { plugin.filter<Ears>(len, new_ears, Ears.react) }
+}
