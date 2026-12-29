@@ -40,3 +40,9 @@ entry when the pinned compiler no longer needs it.
   where vanilla calls `Math.sin` or `Math.cos` and the result decides a block.
 - Blood says that Clang 16 is enough, but a release build with it fails with "use of undefined value
   '@llvm.fshl.i32'". Clang 18 and 19 work, and `.github/workflows/release.yml` uses 19.
+- `main` cannot get the `extern service` of a package that it depends on through its `needs` ("does not declare
+  capability `.Unsafe`"). With `allow_ffi: true` on the `Dep`, `provide { wasm.Wasmtime } { ... }` inside `main` works.
+- Methods of traits cannot have `needs`, so `plugin.run` takes functions instead of a trait.
+- `ld_flags: ["--allow-undefined"]`, which WebAssembly modules need for what they import, breaks the native link of
+  their tests. A C file with `import_module` and `import_name` needs no flag; `pkg/plugin/server.c` does this.
+- Clang 18 also refuses the code for WebAssembly ("expected type" at `getelementptr nuw`). Clang 19 works.

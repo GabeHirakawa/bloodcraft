@@ -1,0 +1,295 @@
+/// What plugins see of the game and change in it. `plugin_host.blood` runs them, between ticks, so that
+/// nothing here depends on how they run.
+///
+/// What players are about to do, the plugins hear before the tick that handles it, and `verdict` holds what they
+/// said. Of everything else they hear after the tick, from `news`.
+namespace bloodcraft
+
+/// How much further than usual a player may reach before plugins no longer hear of it: they move within the tick.
+priv const ASKING_LEEWAY: f64 = 4.0
+/// As many ticks as a year has.
+pub const LONGEST_WAIT: u32 = 630_720_000
+
+/// Something for the plugins.
+pub struct News {
+    pub event: plugin_wire.Event
+    /// For this one alone, by its place in the list.
+    pub only: Option<u64> = .None
+}
+
+/// A command that a plugin added.
+pub struct PluginCommand {
+    pub name: str
+    pub level: u8
+    /// The plugin's place in the list, or `.None` once it broke.
+    pub plugin: Option<u64>
+}
+
+pub struct PluginDesk {
+    /// What any plugin listens to, by `Topic.bit`. Zero without plugins, so that the game makes no events.
+    pub topics: u32 = 0
+    pub news: Vec<News> = []
+    /// What the plugins said to the packet that the game handles now.
+    pub verdict: plugin_wire.Verdict = .Allow
+    pub commands: Vec<PluginCommand> = []
+    /// For `/plugins`, with a word about those that broke.
+    pub names: Vec<str> = []
+    /// What a plugin's command said so far, while one runs.
+    heard: Option<Vec<str>> = .None
+}
+
+pub fn PluginDesk.wants(desk: PluginDesk, topic: plugin_wire.Topic) -> bool { desk.topics & topic.bit() != 0 }
+
+/// Whether the plugins refused what the game is about to do.
+pub fn Game.is_refused(game: Game) -> bool { game.plugins.verdict is .Refuse }
+
+/// A line that a plugin's command said. False if it comes too late.
+pub fn PluginDesk.hear(mut desk: PluginDesk, line: str) -> bool {
+    let .Some(lines) = desk.heard.take() else { return false }
+    lines.push(line.clone())
+    desk.heard = .Some(lines)
+    true
+}
+
+pub fn Game.person(game: Game, who: u64) -> plugin_wire.Person {
+    plugin_wire.Person { id: game.players[who].profile.id, name: game.players[who].profile.name.clone() }
+}
+
+/// The player behind an entity.
+priv fn Game.person_of(game: Game, entity: Option<u32>) -> Option<plugin_wire.Person> {
+    let who = game.find_player(entity?)?
+    .Some(game.person(who))
+}
+
+priv fn site_of(dimension: world.Dimension, pos: world.BlockPos) -> plugin_wire.Place {
+    plugin_wire.Place { dimension: dimension.name(), x: pos.x, y: pos.y, z: pos.z }
+}
+
+/// Such as `minecraft:oak_log[axis=y]`, as commands spell it.
+pub fn state_text(state: world.BlockState) -> str {
+    let block = gamedata.block_of(state)
+    let settings: Vec<str> = []
+    for i in 0..block.property_count() {
+        let name = block.property_at(i).name()
+        if gamedata.property(state, name) is .Some(value) { settings.push("$name=$value") }
+    }
+    if settings.is_empty() { block.name() } else { "${block.name()}[${std.text.join(settings, ",")}]" }
+}
+
+/// Tells the plugins who came or left, if one listens.
+pub fn Game.tell_plugins_of(mut game: Game, topic: plugin_wire.Topic, player: protocol.Profile) {
+    if !game.plugins.wants(topic) { return }
+    let who = plugin_wire.Person { id: player.id, name: player.name.clone() }
+    game.plugins.news.push(News { event: if topic is .Join { .Join { who } } else { .Leave { who } } })
+}
+
+pub fn Game.tell_plugins_of_block(mut game: Game, who: u64, pos: world.BlockPos) {
+    if !game.plugins.wants(.Place) { return }
+    let state = game.chunks.block(pos) ?? world.AIR
+    let event: plugin_wire.Event = .Placed { who: game.person(who), at: site_of(game.here, pos), block: state_text(state) }
+    game.plugins.news.push(News { event })
+}
+
+pub fn Game.tell_plugins_of_wound(mut game: Game, who: u64, damage: Damage, lost: f32) {
+    if !game.plugins.wants(.Hurt) || lost <= 0.0 { return }
+    let cause = gamedata.registry.DAMAGE_TYPE.entry_name(damage.kind)
+    let event: plugin_wire.Event = .Hurt { who: game.person(who), amount: lost.to_f64(), cause, by: game.person_of(damage.cause) }
+    game.plugins.news.push(News { event })
+}
+
+pub fn Game.tell_plugins_of_death(mut game: Game, who: u64, damage: Damage, blamed: Option<u32>) {
+    if !game.plugins.wants(.Death) { return }
+    let cause = gamedata.registry.DAMAGE_TYPE.entry_name(damage.kind)
+    let event: plugin_wire.Event = .Death { who: game.person(who), cause, by: game.person_of(blamed) }
+    game.plugins.news.push(News { event })
+}
+
+/// What the plugins should hear before the game handles a packet, if one of them listens and the packet is about
+/// something that the player could do.
+pub fn Game.deed_in(mut game: Game, from_: ConnectionId, packet: protocol.PlayPacket) -> Option<plugin_wire.Event> {
+    if game.plugins.topics & plugin_wire.REFUSABLE == 0 { return .None }
+    let topic: plugin_wire.Topic = match packet {
+        .Chat(_) => .Chat,
+        .BlockAction { action: .StartBreaking, .. } => .Break,
+        .UseItemOn(_) => .UseBlock,
+        .UseItem { .. } => .UseItem,
+        .Attack(_) | .Interact { .. } => .Touch,
+        _ => return .None,
+    }
+    if !game.plugins.wants(topic) { return .None }
+    let at = game.find(from_)?
+    if game.players[at].leaving { return .None }
+    let who = game.person(at)
+    if packet is .Chat(line) {
+        if line.text.trim().is_empty() || !is_allowed_text(line.text) || game.players[at].settings.chat == .Hidden { return .None }
+        return .Some(.Chat { who, text: line.text.clone() })
+    }
+    let back = game.here
+    game.enter(game.players[at].dimension)
+    let deed = if game.players[at].is_present() && !game.players[at].in_credits { game.act_in(at, move who, packet) } else { .None }
+    game.enter(back)
+    deed
+}
+
+/// The part of `deed_in` that needs the player's dimension.
+priv fn Game.act_in(game: Game, at: u64, move who: plugin_wire.Person, packet: protocol.PlayPacket) -> Option<plugin_wire.Event> {
+    let player = game.players[at]
+    match packet {
+        .BlockAction { pos, .. } => {
+            if !player.can_reach(pos, ASKING_LEEWAY) { return .None }
+            let state = game.chunks.block(pos)?
+            if state.is_air() { return .None }
+            .Some(.Break { who, at: site_of(game.here, pos), block: state_text(state) })
+        }
+        .UseItemOn(use_) => {
+            if !player.can_reach(use_.pos, ASKING_LEEWAY) { return .None }
+            let block = state_text(game.chunks.block(use_.pos)?)
+            let item = name_in_hand(player, use_.hand)
+            .Some(.UseBlock { who, at: site_of(game.here, use_.pos), side: face_name(use_.face), block, item })
+        }
+        .UseItem { hand, .. } => {
+            let item = name_in_hand(player, hand)
+            if item.is_empty() { .None } else { .Some(.UseItem { who, item }) }
+        }
+        .Attack(entity) => game.touch(move who, entity, true),
+        .Interact { entity, .. } => game.touch(move who, entity, false),
+        _ => .None,
+    }
+}
+
+priv fn Game.touch(game: Game, move who: plugin_wire.Person, entity: u32, attacks: bool) -> Option<plugin_wire.Event> {
+    let target = game.uuid_of(.Some(entity))?
+    .Some(.Touch { who, target, kind: game.kind_of(entity)?.name(), attacks })
+}
+
+/// What someone holds, or nothing.
+priv fn name_in_hand(player: Player, hand: protocol.Hand) -> str {
+    if player.item_in(hand) is .Some(stack) { stack.item.name() } else { "" }
+}
+
+priv fn face_name(face: world.Face) -> str {
+    match face { .Down => "down", .Up => "up", .North => "north", .South => "south", .West => "west", .East => "east" }
+}
+
+/// Whether plugins may call a command so. `Tree.add` gives other signs a meaning.
+priv fn is_command_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for b in std.bytes.of_str(name) { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-') { return false } }
+    true
+}
+
+/// Adds a command of a plugin. Fails with the reason why not.
+pub fn Game.add_plugin_command(mut game: Game, plugin: u64, name: str, level: u8) -> plugin_wire.Reply {
+    if !is_command_name(name) { return .Refused { why: "$name is no name for a command: use a-z, 0-9, _ and -" } }
+    if level > 4 { return .Refused { why: "there is no permission level $level" } }
+    if game.commands.tree.usage_of(name, 4) is .Some(_) { return .Refused { why: "there is a command $name already" } }
+    game.plugins.commands.push(PluginCommand { name: name.clone(), level, plugin: .Some(plugin) })
+    game.commands.add(name, level)
+    .Done
+}
+
+/// Adds the plugins' commands to new `commands`, and `/plugins` if there are any.
+pub fn Game.restore_plugin_commands(mut game: Game) {
+    if game.plugins.names.is_empty() { return }
+    game.commands.add_route("plugins", OPERATOR, .Plugins)
+    for each in game.plugins.commands { game.commands.add(each.name, each.level) }
+}
+
+priv fn Commands.add(mut commands: Commands, name: str, level: u8) {
+    commands.add_route("$name [<arguments:greedy>]", level, .Plugin)
+}
+
+pub fn Game.command_plugin(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let name = stage.words[0].clone()
+    let at = game.plugins.commands.find_index({ each => each.name == name }) ?? { fail Refusal.silent() }
+    if game.plugins.commands[at].plugin is .None {
+        fail Refusal { reason: protocol.Text.literal("The plugin behind /$name broke. The server's log says why.") }
+    }
+    let by: Option<plugin_wire.Person> = if source.who is .Some(.Player(who)) { .Some(game.person(who)) } else { .None }
+    let event: plugin_wire.Event = .Command { by, name, rest: typed_text(stage, "arguments") }
+    game.plugins.news.push(News { event, only: game.plugins.commands[at].plugin })
+}
+
+pub fn Game.command_plugins(mut game: Game, source: Source) {
+    game.counted(game.plugins.names.len())
+    game.answer(source, protocol.Text.literal("Plugins: ${std.text.join(game.plugins.names, ", ")}"))
+}
+
+/// A plugin broke. Its commands stay, and say so.
+pub fn PluginDesk.retire(mut desk: PluginDesk, plugin: u64) {
+    desk.names[plugin] = "${desk.names[plugin]} (broken)"
+    for each in mut desk.commands { if each.plugin == .Some(plugin) { each.plugin = .None } }
+}
+
+/// Answers what a plugin asks of the game. Runs between ticks. What is about the plugin itself, its host answers.
+pub fn Game.answer_plugin(mut game: Game, name: str, request: plugin_wire.Request) -> plugin_wire.Reply {
+    match request {
+        .Log { line } => {
+            for each in line.split("\n") { game.log(protocol.Text.literal("[$name] $each")) }
+            .Done
+        }
+        .Tell { who, text, is_markup } => {
+            let .Some(at) = game.player_called(who) else { return .Missing }
+            let shown = game.plugin_text(text, is_markup) catch { refusal => return refused(refusal) }
+            game.players[at].out.message(shown)
+            .Done
+        }
+        .Announce { text, is_markup } => {
+            let shown = game.plugin_text(text, is_markup) catch { refusal => return refused(refusal) }
+            game.announce(shown)
+            .Done
+        }
+        .Run { line } => .Ran { output: game.run_for_plugin(line) },
+        .Players => {
+            let all: Vec<plugin_wire.Person> = []
+            for i in 0..game.players.len() { if !game.players[i].leaving { all.push(game.person(i)) } }
+            .Players { all }
+        }
+        .Look { who } => {
+            let .Some(at) = game.player_called(who) else { return .Missing }
+            let player = game.players[at]
+            .Player { condition: plugin_wire.Condition {
+                who: game.person(at), dimension: player.dimension.name()
+                x: player.position.x, y: player.position.y, z: player.position.z
+                yaw: player.rotation.yaw.to_f64(), pitch: player.rotation.pitch.to_f64()
+                health: player.vitals.life.health.to_f64(), food: player.vitals.hunger.food
+                mode: player.mode.name(), level: player.level
+            } }
+        }
+        .GetBlock { at } => {
+            let .Some(dimension) = world.Dimension.from_name(at.dimension) else { return .Missing }
+            let back = game.here
+            game.enter(dimension)
+            let state = game.chunks.block(world.BlockPos { x: at.x, y: at.y, z: at.z })
+            game.enter(back)
+            if state is .Some(known) { .Block { block: state_text(known) } } else { .Missing }
+        }
+        .Listen { .. } | .AddCommand { .. } | .Wait { .. } | .Load { .. } | .Save { .. } => .Refused { why: "not now" },
+    }
+}
+
+priv fn refused(refusal: Refusal) -> plugin_wire.Reply { .Refused { why: console_line(refusal.reason) } }
+
+priv fn Game.player_called(game: Game, id: std.Uuid) -> Option<u64> {
+    game.players.find_index { player => player.profile.id == id && !player.leaving }
+}
+
+priv fn Game.plugin_text(mut game: Game, text: str, is_markup: bool) -> protocol.Text fails { Refusal } {
+    if !is_markup { return protocol.Text.literal(text) }
+    let (tag, end) = nbt.read_snbt(text) catch { _ => fail Refusal { reason: protocol.Text.literal("this is no text: $text") } }
+    if !text[end..text.len()].trim().is_empty() { fail Refusal { reason: protocol.Text.literal("this is more than a text: $text") } }
+    let tags = game.commands.tree.tags.clone()
+    let read = protocol.read_markup(tag, { typed => (try read_selector(typed, tags)) is .Ok(_) }) ?? {
+        fail Refusal { reason: protocol.Text.literal("this is no text: $text") }
+    }
+    protocol.Text.saved(game.resolved_markup(game.console_source(), read)?)
+}
+
+/// Runs a command as the console would and answers what it says.
+priv fn Game.run_for_plugin(mut game: Game, typed: str) -> str {
+    let line = if typed.starts_with("/") { typed[1..typed.len()].clone() } else { typed.clone() }
+    game.plugins.heard = .Some([])
+    game.run_line(line, Source { hearer: .Plugin, ..game.console_source() })
+    let lines = game.plugins.heard.take() ?? []
+    std.text.join(lines, "\n")
+}
