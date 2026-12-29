@@ -57,7 +57,7 @@
 
 	<div class="method">
 		<h3>How we measured</h3>
-		<p class="soft">{measured}. Medians of three rounds of 30 seconds.</p>
+		<p class="soft">{measured}. Medians of three rounds of 15 seconds.</p>
 		<Collapsible>
 			<CollapsibleTrigger>Every number, and what isn’t equal</CollapsibleTrigger>
 			<CollapsiblePanel>

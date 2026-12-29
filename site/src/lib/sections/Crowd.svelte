@@ -8,7 +8,7 @@
 	let players = $state('100');
 	const cores = $derived(crowd[players]);
 
-	const SPACES = 34;
+	const SPACES = 28;
 	/** A face, its lit top and its bottom, for each server. */
 	const colors = [
 		['#ee3350', '#ff8a9b', '#a5152f'],
@@ -65,9 +65,7 @@
 	{/each}
 	<p class="key">Each block is a twentieth of a cpu core.</p>
 	<p class="soft note">
-		Not yet an even fight. Mobs, weather and plant growth were off for all three, but the Java servers also check every move
-		against blocks, let players push each other and keep the Nether and the End running. The measured Bloodcraft did none of
-		that. We are measuring again with all three doing the same work.
+		This is what players alone cost: mobs that spawn, weather and plant growth were off for all three.
 	</p>
 </Layer>
 

@@ -8,24 +8,45 @@ export const servers = ['Bloodcraft', 'Paper', 'Vanilla'] as const;
 /** One number for each of `servers`, in that order. */
 type Each = readonly [number, number, number];
 
-export const measured = 'December 23, 2026';
+export const measured = 'December 29, 2026';
 
 /** Cpu cores that a crowd of this many players takes. */
 export const crowd: Record<string, Each> = {
-	10: [0.019, 0.257, 0.235],
-	50: [0.035, 0.323, 0.294],
-	100: [0.06, 0.623, 0.671],
-	200: [0.121, 1.563, 1.689]
+	10: [0.015, 0.119, 0.109],
+	50: [0.041, 0.231, 0.339],
+	100: [0.077, 0.547, 0.762],
+	200: [0.171, 1.12, 1.137]
 };
 
 /** Chunks a second for 20 players who fly over natural terrain. Paper with one terrain thread per core. */
-export const newLand: Each = [440, 197, 110];
+export const newLand: Each = [695, 573, 288];
 
-/** Ticks a second with 100 players who fly over flat land. */
-export const tickRate: Each = [20, 10.537, 7.371];
+/** Cpu cores for heavier work, and what it is. */
+export const jobs: { name: string; what: string; cores: Each }[] = [
+	{
+		name: '500 mobs',
+		what: '100 players hover near the same 500 mobs, which look around, wander and bump into each other.',
+		cores: [0.183, 1.143, 1.252]
+	},
+	{
+		name: 'Everything on',
+		what: '100 players over natural land, with each server’s normal rules: mobs that spawn, weather and growing plants. Chance left Bloodcraft with less to do here: about 48 mobs and other entities, against 100 on Paper and 71 on vanilla.',
+		cores: [0.228, 1.724, 1.36]
+	},
+	{
+		name: 'Sightseeing',
+		what: '100 players fly over natural land that is already on the disk, so the server has to load and send it.',
+		cores: [0.838, 1.54, 3.864]
+	},
+	{
+		name: 'Ten sightseers',
+		what: 'The same flight with only 10 players. Of all jobs with saved land, this is where Paper comes closest.',
+		cores: [0.607, 0.811, 1.476]
+	}
+];
 
 /** Seconds until players can join a flat world. */
-export const startup: Each = [0.025, 10.147, 7.735];
+export const startup: Each = [0.042, 7.495, 5.753];
 
 /** Questions put to Mojang's server and ours: how many answers were the same, of how many. */
 export const comparisons = [
@@ -37,27 +58,33 @@ export const comparisons = [
 	{ same: 7, of: 8, what: 'Nether portal exits' }
 ];
 
-export const scenarios = '78';
-export const tests = '1,217';
-export const lines = '127,891';
+export const scenarios = '185';
+export const tests = '2,315';
+/** Without generated files. */
+export const lines = '207,496';
 
 export const results = [
-	['crowd of 100, cpu cores', '0.060', '0.623', '0.671'],
-	['crowd of 200, cpu cores', '0.121', '1.563', '1.689'],
-	['100 on natural terrain with mobs, weather and growth on, cpu cores', '0.139', '1.933', '1.946'],
-	['100 fly over flat land, chunks/s', '3,699', '2,249', '1,026'],
-	['the same, ticks/s', '20.0', '10.5', '7.4'],
-	['20 fly over natural terrain, chunks/s', '440', '197 tuned', '110'],
-	['the same after 45 s, chunks/s', '200', '0, see below', '78'],
-	['start on a flat world', '0.025 s', '10.1 s', '7.7 s'],
-	['memory with a crowd of 100', '38 MB', '2,823 MB', '3,291 MB']
+	['crowd of 10, cpu cores', '0.015', '0.119', '0.109'],
+	['crowd of 50, cpu cores', '0.041', '0.231', '0.339'],
+	['crowd of 100, cpu cores', '0.077', '0.547', '0.762'],
+	['crowd of 200, cpu cores', '0.171', '1.120', '1.137'],
+	['500 mobs and 100 players, cpu cores', '0.183', '1.143', '1.252'],
+	['100 players with everything on, cpu cores', '0.228', '1.724', '1.360'],
+	['100 fly over saved land, cpu cores', '0.838', '1.540', '3.864'],
+	['10 fly over saved land, cpu cores', '0.607', '0.811', '1.476'],
+	['20 fly into new land, chunks/s', '695', '573 tuned, 98 default', '288'],
+	['the same, cpu cores', '3.831', '3.927 tuned, 1.318 default', '2.795'],
+	['start on a flat world', '0.042 s', '7.5 s', '5.8 s'],
+	['memory with a crowd of 100', '62 MB', '2,922 MB', '3,444 MB'],
+	['memory with 20 in new land', '2,597 MB', '5,019 MB tuned', '4,811 MB']
 ];
 
 export const caveats = [
-	'Bloodcraft commit 1486cdc, vanilla 26.4.1, Paper 26.4.1 build 83, which Paper marks as alpha. A stable build may do better.',
-	'One 4-core cloud machine, Xeon at 2.3 GHz. Three cores for the server, one for the simulated players. View distance 10.',
-	'Bloodcraft does more now than it did then, which costs time. With mobs on it also had only part of the game’s mobs, so it had less to do.',
-	'Natural terrain in the Java servers had every structure. That Bloodcraft build lacked some, such as mineshafts.',
-	'Late in the long flight Paper sent no chunks at all. That looks like a fault in the alpha, not its speed.',
+	'Bloodcraft build 1020 (commit ef7eeeb), vanilla 26.4.1, Paper 26.4.1 build 83, which Paper marks as alpha. A stable build may do better.',
+	'A dedicated server with a Ryzen 7 5700X. Four cores for the server, two for the simulated players. View distance 10.',
+	'Every server kept up its 20 ticks a second in every test. The lowest median was 19.9, for Paper on its default setting in new land.',
+	'Except with everything on, these were off on all three: mobs that spawn, plant growth, weather, wandering traders and the locator bar.',
+	'With everything on, about 48 mobs and other entities were around on Bloodcraft, 100 on Paper and 71 on vanilla, so it had less to do. The test with 500 mobs is the equal one.',
+	'In new land the servers don’t get equally far, so they hold different amounts of land and animals.',
 	'The Java servers fill the 4 GB heap they are given, so their memory shows what they take, not what they need.'
 ];
