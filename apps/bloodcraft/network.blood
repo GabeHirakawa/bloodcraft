@@ -119,9 +119,12 @@ pub fn run_network(
             network.sweep(now)
             network.lobby.now = wall_seconds()
         }
+        // What plugins sent to others than whose turn it was.
+        network.push_out_touched()
     }
     // The reasons for disconnecting that the game sent last.
     network.obey(orders)
+    network.push_out_touched()
 }
 
 priv fn Network.close(move network: Network) needs { Wiring } {
@@ -185,7 +188,6 @@ priv fn Network.accept(mut network: Network, listener: std.os.Fd)
             tap: Tap.new()
         })
         network.tell_filters(.Opened { connection: id.raw, address })
-        network.push_out_touched()
     }
 }
 
@@ -225,7 +227,6 @@ priv fn Network.serve(mut network: Network, id: ConnectionId, event: std.sys.Pol
         }
     }
     network.push_out(at)
-    network.push_out_touched()
 }
 
 /// Reads and handles what the client sent. Answers false once the connection is gone.
@@ -239,13 +240,22 @@ priv fn Network.read(mut network: Network, at: u64) -> bool needs { Wiring } {
         if network.connections[at].closing { continue }
         if network.connections[at].tap.watched.is_empty() {
             network.connections[at].session.receive(mut network.input, network.lobby, mut network.events)
+            network.connections[at].packets_this_second += network.events.len()
             network.name_player(at)
         } else {
             network.read_filtered(at)
         }
+        if network.sends_too_much(at) {
+            network.connections[at].session.refuse(protocol.Text.translated("disconnect.spam"))
+        }
         network.report(at)
     }
     true
+}
+
+/// Whether a client sent more than any honest one does. What plugins send in its name does not count.
+pub fn Network.sends_too_much(network: Network, at: u64) -> bool {
+    network.connections[at].packets_this_second > MAX_PACKETS_PER_SECOND
 }
 
 /// Passes on what a session made of its client's bytes.
@@ -254,7 +264,6 @@ pub fn Network.report(mut network: Network, at: u64) needs { std.sys.Clock } {
     std.mem.swap(mut events, mut network.events)
     let from_ = network.connections[at].id
     let address = network.connections[at].session.address.clone()
-    network.connections[at].packets_this_second += events.len()
     for event in move events {
         let message: ToGame = match move event {
             .Claims { name, server_id } => {
@@ -268,9 +277,6 @@ pub fn Network.report(mut network: Network, at: u64) needs { std.sys.Clock } {
         }
         // It fails only once the game has stopped, and then this task stops too.
         let _ = network.game.try_send(move message)
-    }
-    if network.connections[at].packets_this_second > MAX_PACKETS_PER_SECOND {
-        network.connections[at].session.refuse(protocol.Text.translated("disconnect.spam"))
     }
     if network.connections[at].session.is_closed() { network.begin_close(at) }
 }
@@ -358,9 +364,9 @@ priv fn Network.obey(mut network: Network, orders: std.sync.Channel<ToNetwork>) 
                     network.push_out(at)
                 }
             }
-            .Verdict { who, verdict } => {
+            .Verdict { who, plugin, verdict } => {
                 if network.find(who) is .Some(at) {
-                    if network.connections[at].tap.claimer.take() is .Some(filter) {
+                    if plugin is .Some(filter) {
                         network.tell_claimer(filter, who, move verdict)
                         network.push_out(at)
                         continue
@@ -375,7 +381,6 @@ priv fn Network.obey(mut network: Network, orders: std.sync.Channel<ToNetwork>) 
             .Access(access) => { network.lobby.access = access }
             .Note { plugin, bytes } => network.pass_note(plugin, bytes)
         }
-        network.push_out_touched()
     }
 }
 

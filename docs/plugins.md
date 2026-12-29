@@ -90,7 +90,8 @@ fewer blocks. `package.blood` lists `bloodcraft_packet` among the `symbols` too.
 - Packets come as bytes, uncompressed and decrypted, with the id first. `plugin.PacketReader` and `plugin.PacketWriter` know the
   usual fields. Plugins in this repository can use the packet ids of `pkg/protocol`.
 - What `plugin.send` sends goes out before the packet that the plugin handles. To send something after it, send that one
-  too and return `.Drop`.
+  too and return `.Drop`. Packets the other way, and all that a plugin asks for after one, go once everything before them
+  has arrived.
 - Plugins stand in the order of their names, the first next to the server and the last next to the clients. A plugin that
   translates belongs last, so that the others see packets of this version: call it `zz_older.wasm`.
 - For clients that log in another way, `plugin.compress` and `plugin.encrypt` say from when on the client does so,

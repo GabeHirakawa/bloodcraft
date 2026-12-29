@@ -40,6 +40,9 @@ pub struct Filters {
     list: Vec<Filter>
     /// The next one is last. Packets that come of one go before all that waited already, which keeps them in order.
     parcels: Vec<Parcel>
+    /// What turned around: the server's answers to a client, and what a plugin sends against the way of the packet that it
+    /// handles. Its turn comes when everything before it has arrived, as on a real connection.
+    later: std.VecDeque<Parcel>
     /// Connections that got something, though it was not their turn.
     touched: Vec<ConnectionId>
     /// Reused to frame packets, for clients that compress and that do not.
@@ -53,13 +56,11 @@ pub struct Tap {
     watched: Vec<plugin_wire.PacketIds>
     /// Whether the client compresses, if a plugin decides that.
     compresses: Option<bool>
-    /// The plugin that waits for Mojang's word about the player.
-    claimer: Option<u64>
     /// Whether the plugins know who it is.
     is_named: bool
 }
 
-pub fn Tap.new() -> Tap { Tap { watched: [], compresses: .None, claimer: .None, is_named: false } }
+pub fn Tap.new() -> Tap { Tap { watched: [], compresses: .None, is_named: false } }
 
 pub fn tap_at(filter: u64, way: plugin_wire.Way, phase: plugin_wire.Phase) -> u64 {
     (filter * plugin_wire.PHASES.len() + phase.number().to_u64()) * 2 + if way is .ToServer { 1 } else { 0 }
@@ -89,6 +90,7 @@ pub fn Filters.new(threshold: u32) -> Filters {
     Filters {
         list: []
         parcels: []
+        later: std.VecDeque.new()
         touched: []
         packed: protocol.Packets.new(.Some(threshold))
         plain: protocol.Packets.new()
@@ -113,14 +115,15 @@ pub fn Filters.release(mut filters: Filters) needs { Wiring } {
     for filter in move std.mem.replace(mut filters.list, []) { wasm.Guest.release(filter.guest) }
 }
 
-/// Lets a plugin handle an event. What it sends waits in `parcels` afterwards.
-pub fn Network.consult(mut network: Network, filter: u64, event: std.bytes.Bytes, is_start: bool = false) -> plugin_wire.PacketVerdict needs { Wiring } {
+/// Lets a plugin handle an event. What it sends waits in `parcels` or `later` afterwards. `way` is that of the packet, if
+/// the event is one.
+pub fn Network.consult(mut network: Network, filter: u64, event: std.bytes.Bytes, is_start: bool = false, way: Option<plugin_wire.Way> = .None) -> plugin_wire.PacketVerdict needs { Wiring } {
     if network.filters.list[filter].broken { return .Pass }
     network.filters.list[filter].guest.begin(event, is_start)
-    network.run_filter(filter, true)
+    network.run_filter(filter, true, way)
 }
 
-pub fn Network.run_filter(mut network: Network, filter: u64, may_ask: bool) -> plugin_wire.PacketVerdict needs { Wiring } {
+pub fn Network.run_filter(mut network: Network, filter: u64, may_ask: bool, way: Option<plugin_wire.Way> = .None) -> plugin_wire.PacketVerdict needs { Wiring } {
     let sent: Vec<Parcel> = []
     let verdict: plugin_wire.PacketVerdict = .Pass
     loop {
@@ -148,8 +151,15 @@ pub fn Network.run_filter(mut network: Network, filter: u64, may_ask: bool) -> p
             }
         }
     }
-    sent.reverse()
-    for parcel in move sent { network.filters.parcels.push(move parcel) }
+    let ahead: Vec<Parcel> = []
+    let has_turned = false
+    for parcel in move sent {
+        if way is .Some(way) && parcel is .Packet { way: other, .. } && other != way { has_turned = true }
+        // The rest keeps its place behind that.
+        if has_turned { network.filters.later.push_back(move parcel) } else { ahead.push(move parcel) }
+    }
+    ahead.reverse()
+    for parcel in move ahead { network.filters.parcels.push(move parcel) }
     verdict
 }
 
@@ -188,11 +198,10 @@ pub fn Network.grant(mut network: Network, filter: u64, move request: plugin_wir
         }
         .Claim { connection, name, server_hash } => {
             let to = ConnectionId { raw: connection }
-            let .Some(at) = network.find(to) else { return .Missing }
-            // Nobody waits for claims then.
+            if network.find(to) is .None { return .Missing }
+            // Nobody answers claims then.
             if !network.lobby.config.online_mode { return .Refused { why: "the server is in offline mode" } }
-            network.connections[at].tap.claimer = .Some(filter)
-            let _ = network.accounts.try_send(Claim { connection: to, name, server_id: server_hash })
+            let _ = network.accounts.try_send(Claim { connection: to, name, server_id: server_hash, plugin: .Some(filter) })
         }
         .Vouch { connection, account } => {
             let .Some(at) = network.find(ConnectionId { raw: connection }) else { return .Missing }
@@ -301,7 +310,8 @@ pub fn Network.post(mut network: Network, at: u64, wire: [u8]) needs { Wiring } 
 pub fn Network.read_filtered(mut network: Network, at: u64) needs { Wiring } {
     let to = network.connections[at].id
     network.connections[at].session.feed(mut network.input)
-    while network.connections[at].session.next_packet() {
+    while !network.sends_too_much(at) && network.connections[at].session.next_packet() {
+        network.connections[at].packets_this_second += 1
         let bytes = network.connections[at].session.take_packet()
         let phase = network.connections[at].session.place()
         let last = network.filters.list.len().to_i64() - 1
@@ -318,14 +328,21 @@ pub fn Network.post_session(mut network: Network, at: u64) needs { Wiring } {
     network.post(at, wire)
 }
 
-/// Moves what waits past the plugins, until only the first `keep` parcels are left.
+/// Moves what waits past the plugins, until only the first `keep` parcels are left. If those are none, nothing waits
+/// afterwards.
 pub fn Network.drain_parcels(mut network: Network, keep: u64) needs { Wiring } {
     let count: u64 = 0
-    while network.filters.parcels.len() > keep {
+    loop {
+        if network.filters.parcels.len() <= keep {
+            if keep > 0 { return }
+            let .Some(turned) = network.filters.later.pop_front() else { return }
+            network.filters.parcels.push(move turned)
+        }
         let .Ok(parcel) = (try network.filters.parcels.pop()) else { return }
         count += 1
         if count > MOST_PARCELS {
             network.filters.parcels.truncate(keep)
+            network.filters.later.clear()
             let _ = network.game.try_send(.Line("bloodcraft: plugins send packets in circles, so the rest of them is lost"))
             return
         }
@@ -350,6 +367,8 @@ pub fn Network.pass_on(
 ) needs { Wiring } {
     let .Some(at) = network.find(to) else { return }
     let id = protocol.packet_id(bytes)
+    // A plugin may send some at once, and the one before this can have moved the client on.
+    let phase = if way is .ToServer { network.connections[at].session.place() } else { phase }
     let filter = from_
     let count = network.filters.list.len().to_i64()
     while filter >= 0 && filter < count {
@@ -360,7 +379,7 @@ pub fn Network.pass_on(
         if !is_watched || network.filters.list[i].broken { continue }
         // What the plugin sends goes first, so this packet has to wait below it.
         let below = network.filters.parcels.len()
-        let next: Option<Vec<u8>> = match network.consult(i, plugin_wire.packet_event(to.raw, way, phase, bytes)) {
+        let next: Option<Vec<u8>> = match network.consult(i, plugin_wire.packet_event(to.raw, way, phase, bytes), false, .Some(way)) {
             .Pass => .Some(bytes),
             .Drop => .None,
             .Replace { bytes: other } => if other.is_empty() || other.len() >= protocol.MAX_FRAME { .None } else { .Some(other) },
@@ -387,17 +406,14 @@ pub fn Network.arrive(mut network: Network, at: u64, packet: [u8]) needs { Wirin
     let wire = network.connections[at].session.out.take_wire()
     let compressed = network.connections[at].session.compresses()
     let phase = network.connections[at].session.place()
-    let answers: Vec<Parcel> = []
     let next: u64 = 0
     while protocol.frame_at(wire, next) is .Some(frame) {
         next = frame.end
         let bytes: Vec<u8> = []
         let unpacked = try frame.unpack(wire, compressed, mut bytes)
         assert unpacked is .Ok(_)
-        answers.push(.Packet { to, way: .ToClient, phase, at: 0, bytes })
+        network.filters.later.push_back(.Packet { to, way: .ToClient, phase, at: 0, bytes })
     }
-    answers.reverse()
-    for parcel in move answers { network.filters.parcels.push(move parcel) }
     network.touch(to)
 }
 

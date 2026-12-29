@@ -19,6 +19,8 @@ mkdir -p "$work/plugins/keeper"
 cd "$(dirname "$0")/../.."
 tools/wasmtime/download.sh "$work/plugins"
 for name in homes keeper older quiet; do tools/plugins/build.sh "examples/$name" "$work/plugins/$name.wasm"; done
+# One that translates stands next to the clients, so that the others see packets of this version.
+mv "$work/plugins/older.wasm" "$work/plugins/zz_older.wasm"
 echo "no plugin" > "$work/plugins/broken.wasm"
 printf 'keep minecraft:beacon\nhide creeper\n' > "$work/plugins/keeper/rules.txt"
 
