@@ -4,11 +4,11 @@
 	import Wordmark from '#lib/Wordmark.svelte';
 	import Island from '#lib/island/Island.svelte';
 	import Crowd from '#lib/sections/Crowd.svelte';
+	import Jobs from '#lib/sections/Jobs.svelte';
 	import NewLand from '#lib/sections/NewLand.svelte';
 	import Run from '#lib/sections/Run.svelte';
 	import SameWorld from '#lib/sections/SameWorld.svelte';
 	import Sky from '#lib/sections/Sky.svelte';
-	import Ticks from '#lib/sections/Ticks.svelte';
 	import Works from '#lib/sections/Works.svelte';
 	import { address, source, version } from '#lib/links.ts';
 
@@ -59,7 +59,7 @@
 	<main>
 		<Crowd />
 		<NewLand />
-		<Ticks />
+		<Jobs />
 		<SameWorld />
 		<Works />
 		<Run />

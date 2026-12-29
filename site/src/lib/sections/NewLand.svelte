@@ -6,15 +6,15 @@
 	import { newLand } from '#lib/numbers.ts';
 	import { Replay, painted, sharp } from '#lib/paint.svelte.ts';
 
-	const COLUMNS = 22;
-	const ROWS = 20;
+	const COLUMNS = 28;
+	const ROWS = 25;
 	const names = ['Bloodcraft', 'Paper, tuned', 'Vanilla'];
 	const squares = ['#ee3350', '#e8e4e0', '#8d8884'];
 	const texts = ['#ff6b80', '#f2efec', '#bdb8b3'];
 
 	/** Chunks arrive from the middle outward, a little out of order. */
 	const order = Array.from({ length: COLUMNS * ROWS }, (_, i) => ({ x: i % COLUMNS, y: Math.floor(i / COLUMNS), i }))
-		.map((cell) => ({ ...cell, far: Math.hypot(cell.x - 10.5, cell.y - 9.5) + noise(cell.i, 9) * 1.2 }))
+		.map((cell) => ({ ...cell, far: Math.hypot(cell.x - (COLUMNS - 1) / 2, cell.y - (ROWS - 1) / 2) + noise(cell.i, 9) * 1.2 }))
 		.sort((a, b) => a.far - b.far);
 
 	const replay = new Replay(4);
@@ -40,7 +40,7 @@
 		<h2>New land, chunk by chunk</h2>
 		<p class="soft">
 			20 players fly apart over hills, caves and villages. Each square is a chunk of 16 by 16 blocks, made and sent. It is the
-			hardest job a server has, and Bloodcraft’s slowest.
+			hardest job a server has, and the one where Bloodcraft’s lead is smallest.
 		</p>
 	</div>
 	<div class="action">
@@ -51,14 +51,14 @@
 		{#each names as name, i (name)}
 			<div>
 				<!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
-				<canvas {@attach map(i)} role="img" aria-label="{name}: {newLand[i]} chunks in one second"></canvas>
+				<canvas style:aspect-ratio="{COLUMNS} / {ROWS}" {@attach map(i)} role="img" aria-label="{name}: {newLand[i]} chunks in one second"></canvas>
 				<p>{name} <span class="pixel" style:color={texts[i]}>{counts[i]}</span></p>
 			</div>
 		{/each}
 	</div>
 	<p class="soft note">
-		Measured 15 to 45 seconds into the flight. Later, when nobody shares land any more, it is 200 for Bloodcraft and 78 for
-		vanilla. Paper gets one terrain thread per core here; on its default setting it sent 12.
+		Paper gets one terrain thread per core here, which is not its default. On its default setting it sent 98. Bloodcraft
+		and the tuned Paper both kept all four cores busy.
 	</p>
 </Layer>
 
@@ -69,7 +69,6 @@
 		gap: 28px;
 	}
 	canvas {
-		aspect-ratio: 22 / 20;
 		background: #0000004d;
 	}
 	.maps p {

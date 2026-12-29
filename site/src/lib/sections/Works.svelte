@@ -4,15 +4,18 @@
 	const works = [
 		'Vanilla’s terrain, caves and every kind of structure',
 		'The Nether and the End, with portals and the dragon fight',
+		'Every animal and monster, up to the warden and the wither',
+		'Villagers who work and trade, raids and patrols',
+		'Taming, breeding, horses, boats and minecarts',
 		'Redstone, pistons, water, lava, fire and weather',
-		'Mining, crafting, furnaces, brewing and enchanting',
-		'Hoppers, crafters, maps, books, signs and banners',
-		'Farm animals, pets, zombies, skeletons and creepers',
-		'Horses to ride, boats and minecarts',
-		'Commands, functions, teams and scoreboards',
+		'Mining, crafting, brewing, enchanting and fishing',
+		'Beacons, sculk, trial chambers, elytra and fireworks',
+		'Commands, command blocks, functions and data packs',
+		'Advancements, statistics, teams and scoreboards',
+		'Whitelist, bans, RCON and resource packs',
 		'Worlds that the official server can open'
 	];
-	const missing = ['Villagers that trade, and raids', 'The wither', 'Server plugins'];
+	const missing = ['Plugins and mods made for other servers', 'New dimensions from data packs', 'Hardcore mode'];
 </script>
 
 <Layer id="works" seed={5} colors={{ ground: '#171615', dark: '#100f0f', light: '#201e1d', ore: '#a5152f', top: '#c9c5c0' }}>
