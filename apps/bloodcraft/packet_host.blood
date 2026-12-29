@@ -97,6 +97,8 @@ pub fn Filters.new(threshold: u32) -> Filters {
     }
 }
 
+pub fn Filters.is_empty(filters: Filters) -> bool { filters.list.is_empty() }
+
 /// Starts the plugins, before the first client may connect.
 pub fn Network.start_filters(mut network: Network, codes: Vec<FilterCode>) needs { Wiring } {
     for code in codes {
@@ -236,8 +238,9 @@ pub fn Network.tell_filters(mut network: Network, event: plugin_wire.PacketEvent
     for i in 0..network.filters.list.len() {
         let waiting = network.filters.parcels.len()
         let _ = network.consult(i, bytes)
-        network.drain_parcels(waiting)
+        network.drain_parcels(waiting, false)
     }
+    network.drain_parcels(network.filters.parcels.len())
 }
 
 /// Tells the plugins who a player is, once that is sure.
@@ -328,13 +331,13 @@ pub fn Network.post_session(mut network: Network, at: u64) needs { Wiring } {
     network.post(at, wire)
 }
 
-/// Moves what waits past the plugins, until only the first `keep` parcels are left. If those are none, nothing waits
-/// afterwards.
-pub fn Network.drain_parcels(mut network: Network, keep: u64) needs { Wiring } {
+/// Moves what waits past the plugins, until only the first `keep` parcels are left. If those are none, what turned around
+/// has its turn too, unless it should not yet.
+pub fn Network.drain_parcels(mut network: Network, keep: u64, with_later: bool = true) needs { Wiring } {
     let count: u64 = 0
     loop {
         if network.filters.parcels.len() <= keep {
-            if keep > 0 { return }
+            if keep > 0 || !with_later { return }
             let .Some(turned) = network.filters.later.pop_front() else { return }
             network.filters.parcels.push(move turned)
         }
@@ -390,7 +393,7 @@ pub fn Network.pass_on(
         }
         return
     }
-    if way is .ToServer { network.arrive(at, bytes) } else { network.put_out(at, bytes) }
+    if way is .ToServer { network.arrive(at, bytes) } else { network.put_out(at, phase, bytes) }
 }
 
 /// A packet for the server is past all plugins.
@@ -400,8 +403,13 @@ pub fn Network.arrive(mut network: Network, at: u64, packet: [u8]) needs { Wirin
     network.connections[at].session.handle(packet, network.lobby, mut events)
     network.events = events
     network.report(at)
-    // Before the client hears that it may enter.
-    network.name_player(at)
+    network.settle(at)
+}
+
+/// Takes what the session has for the client while it is clear how that is framed, and tells the plugins who the player
+/// is if that is certain now. They hear it before the client hears that it may enter.
+pub fn Network.settle(mut network: Network, at: u64) needs { Wiring } {
+    if network.filters.is_empty() { return }
     let to = network.connections[at].id
     let wire = network.connections[at].session.out.take_wire()
     let compressed = network.connections[at].session.compresses()
@@ -415,18 +423,20 @@ pub fn Network.arrive(mut network: Network, at: u64, packet: [u8]) needs { Wirin
         network.filters.later.push_back(.Packet { to, way: .ToClient, phase, at: 0, bytes })
     }
     network.touch(to)
+    network.name_player(at)
 }
 
 /// A packet for the client is past all plugins.
-pub fn Network.put_out(mut network: Network, at: u64, packet: [u8]) {
-    let compresses = network.connections[at].tap.compresses ?? network.connections[at].session.compresses()
-    if compresses {
-        network.filters.packed.raw(packet)
-        network.connections[at].session.seal(network.filters.packed.take_wire(), mut network.connections[at].outbox)
-    } else {
-        network.filters.plain.raw(packet)
-        network.connections[at].session.seal(network.filters.plain.take_wire(), mut network.connections[at].outbox)
+pub fn Network.put_out(mut network: Network, at: u64, phase: plugin_wire.Phase, packet: [u8]) {
+    // The session may be ahead of this packet, but the client is not.
+    let compresses = network.connections[at].tap.compresses ?? phase is .Configuration | .Play
+    let framed = if compresses { try network.filters.packed.raw(packet) } else { try network.filters.plain.raw(packet) }
+    if framed is .Err(_) {
+        let _ = network.game.try_send(.Line("bloodcraft: a packet from a plugin is too long to send, so it is lost"))
+        return
     }
+    let wire = if compresses { network.filters.packed.take_wire() } else { network.filters.plain.take_wire() }
+    network.connections[at].session.seal(wire, mut network.connections[at].outbox)
     network.touch(network.connections[at].id)
 }
 
