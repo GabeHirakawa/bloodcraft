@@ -37,15 +37,15 @@
 
 <Layer id="land" seed={2} colors={{ ground: '#1b1a19', dark: '#161514', light: '#242221', ore: '#7d1a2e', top: '#f2efec' }}>
 	<div class="intro">
-		<h2>New land, chunk by chunk</h2>
+		<h2>New land, made faster</h2>
 		<p class="soft">
-			20 players fly apart over hills, caves and villages. Each square is a chunk of 16 by 16 blocks, made and sent. It is the
-			hardest job a server has, and the one where Bloodcraft’s lead is smallest.
+			20 players fly apart over hills, caves and villages. Each square is a chunk of 16 by 16 blocks that the server makes and sends
+			within one second, so more squares means faster. It is the hardest job a server has, and the one where Bloodcraft’s lead is smallest.
 		</p>
 	</div>
 	<div class="action">
-		<Button class="button" onclick={replay.play}>Replay one second</Button>
-		<span class="soft">four times slower</span>
+		<Button class="button" onclick={replay.play}>Watch one second</Button>
+		<span class="soft">in slow motion, the same for all three</span>
 	</div>
 	<div class="maps">
 		{#each names as name, i (name)}
@@ -53,6 +53,7 @@
 				<!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
 				<canvas style:aspect-ratio="{COLUMNS} / {ROWS}" {@attach map(i)} role="img" aria-label="{name}: {newLand[i]} chunks in one second"></canvas>
 				<p>{name} <span class="pixel" style:color={texts[i]}>{counts[i]}</span></p>
+				<p class="soft unit">chunks a second</p>
 			</div>
 		{/each}
 	</div>
@@ -76,6 +77,11 @@
 		justify-content: space-between;
 		align-items: baseline;
 		margin-top: 10px;
+	}
+	.maps .unit {
+		justify-content: flex-end;
+		margin-top: 0;
+		font-size: 15px;
 	}
 	.maps span {
 		font-size: 52px;
