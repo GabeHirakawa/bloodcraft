@@ -119,7 +119,7 @@ The console says that it runs:
 bloodcraft: plugin greeter runs
 ```
 
-Join `localhost` with Minecraft, and it greets you. `/plugins` lists what is installed. After you build a new version, copy
+Join `localhost` with Minecraft, and it greets you. Type `plugins` in the server's terminal to list what is installed. After you build a new version, copy
 it over the old one and restart the server.
 
 ## Where to go next

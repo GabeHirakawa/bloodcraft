@@ -18,7 +18,7 @@ Or take `lib/libwasmtime.so` out of the archive for your machine from
 
 ## For each plugin
 
-Put its `.wasm` file in `plugins` and restart the server. `/plugins` lists what is installed.
+Put its `.wasm` file in `plugins` and restart the server. `plugins` in the console lists what is installed, as `/plugins` does for operators in the game.
 
 To update a plugin, replace the file and restart. To remove it, delete the file. The server cannot reload plugins while it runs.
 

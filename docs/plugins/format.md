@@ -80,7 +80,8 @@ It imports from the module `env` what it needs of:
 - `bloodcraft_ask(pointer: i32, length: i32) -> i32` sends a request and returns the length of the reply.
 - `bloodcraft_take(pointer: i32, room: i32)` copies the event, or after `bloodcraft_ask` the reply, to this place.
   Take the event before the first request.
-- `bloodcraft_answer(pointer: i32, length: i32)` gives the new text before `bloodcraft_handle` returns 2.
+- `bloodcraft_answer(pointer: i32, length: i32)` gives the new text before `bloodcraft_handle` returns 2, or
+  the new packet, with its id first, before `bloodcraft_packet` returns 2.
 - `bloodcraft_keep(number: i64)` and `bloodcraft_kept() -> i64` hold a number between events, for languages without
   global variables.
 
@@ -117,7 +118,7 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | Touch | 12 | who `person`, target `uuid`, kind `text`, attacks `bool` |
 | Hurt | 13 | who `person`, amount `f64`, cause `text`, by `person?` |
 | Death | 14 | who `person`, cause `text`, by `person?` |
-| Note | 15 | from the other half: the rest of the event |
+| Note | 15 | from the other half: bytes `bytes` |
 
 ## Requests
 
@@ -136,7 +137,7 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | Load | 10 | name `text` | File, Missing |
 | Save | 11 | name `text`, bytes `bytes` | Done |
 | FilterPackets | 12 | | Done |
-| Note | 13 | for the other half: the rest of the request | Done |
+| Note | 13 | for the other half: bytes `bytes` | Done |
 
 ## Replies
 
