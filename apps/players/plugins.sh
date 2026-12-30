@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the example plugins, runs them on a Bloodcraft that this starts, and plays the scenario about them.
+# Builds the example plugins, runs them on a Bloodcraft that this starts, and plays the scenarios about them.
 # Needs Clang 19 and wasm-ld 19 or newer. If the default ones are older, set BLOOD_CC and BLOOD_WASM_LD.
 # Usage: apps/players/plugins.sh PLAYERS BLOODCRAFT WORK_DIR
 set -eu
@@ -18,7 +18,9 @@ mkdir -p "$work/plugins/keeper"
 
 cd "$(dirname "$0")/../.."
 tools/wasmtime/download.sh "$work/plugins"
-for name in homes keeper; do tools/plugins/build.sh "examples/$name" "$work/plugins/$name.wasm"; done
+for name in homes keeper older quiet; do tools/plugins/build.sh "examples/$name" "$work/plugins/$name.wasm"; done
+# One that translates stands next to the clients, so that the others see packets of this version.
+mv "$work/plugins/older.wasm" "$work/plugins/zz_older.wasm"
 echo "no plugin" > "$work/plugins/broken.wasm"
 printf 'keep minecraft:beacon\nhide creeper\n' > "$work/plugins/keeper/rules.txt"
 
@@ -29,7 +31,7 @@ echo spawn-protection=0 > server.properties
 server=$!
 trap 'kill -TERM $server 2>/dev/null' INT TERM
 outcome=0
-"$players" "$address" --wait 60 --only plugins || outcome=$?
+"$players" "$address" --wait 60 --only plugins --only filtered_packets --only older_clients || outcome=$?
 kill -TERM $server
 wait $server || outcome=$?
 # expect WHAT FILE: the file holds the words.

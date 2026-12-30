@@ -1,0 +1,192 @@
+/// The half beside the network. It stands between the server and clients that say they are version 700, which
+///
+/// - agree on a key with RSA, as clients did for years,
+/// - compress from the moment they hear of it, not only after the login,
+/// - get less in `login_finished`,
+/// - have no `set_time` and no `attack`, so that the packets after them have other ids,
+/// - know no beacons.
+namespace older
+
+/// The made-up version.
+pub const OLDER: u32 = 700
+
+/// What an old client has left to say before it may enter.
+priv struct Login {
+    connection: u64
+    /// Its `hello`, held back until its key is known.
+    hello: Vec<u8>
+    name: str
+    token: Vec<u8>
+}
+
+pub struct Translator {
+    priv logins: Vec<Login>
+    /// Connections of old clients.
+    priv known: Vec<u64>
+}
+
+pub fn Translator.new() -> Translator { Translator { logins: [], known: [] } }
+
+pub fn Translator.react(mut t: Translator, event: plugin_wire.PacketEvent) -> plugin_wire.PacketVerdict needs { plugin.Server } {
+    match event {
+        .Opened { connection, .. } => {
+            plugin.watch_all(connection, .ToServer, .Handshake)
+            .Pass
+        }
+        .Packet { connection, way, phase, bytes } => {
+            // A packet that makes no sense goes on as it is, and the server or the client complains.
+            t.translate(connection, way, phase, bytes) catch { plugin.BadPacket { .. } => .Pass }
+        }
+        .Named { connection, who } => {
+            if t.known.contains(connection) { plugin.tell_game(std.bytes.of_str(who.name)) }
+            .Pass
+        }
+        .Claimed { connection, account } => {
+            if account is .Some(known) { t.admit(connection, .Some(known.clone())) } else { refuse(connection) }
+            .Pass
+        }
+        .Closed { connection } => {
+            t.known.retain { each => each != connection }
+            t.logins.retain { login => login.connection != connection }
+            .Pass
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn Translator.translate(
+    mut t: Translator, connection: u64, way: plugin_wire.Way, phase: plugin_wire.Phase, packet: Vec<u8>,
+) -> plugin_wire.PacketVerdict needs { plugin.Server } fails { plugin.BadPacket } {
+    let r = plugin.PacketReader.new(packet)
+    let id = r.var_int()?
+    match (phase, way) {
+        (.Handshake, _) => t.greet(connection, mut r)?,
+        (.Login, .ToServer) => match protocol.id.LoginServerbound.of(id.to_u64()) {
+            .Hello => {
+                let name = r.text()?
+                // The server refuses what is no name, or has more behind it than an id. So nothing long is kept here.
+                if !protocol.is_player_name(name) || r.rest().len() != 16 { return .Pass }
+                t.ask_for_key(connection, packet, name)
+            }
+            .Key => t.take_key(connection, mut r)?,
+            _ => .Pass,
+        }
+        (.Login, .ToClient) => {
+            if id == protocol.id.LoginClientbound.SetupCompression.index().to_u32() {
+                // The client compresses right after this packet, so it has to go first.
+                send(connection, .ToClient, packet)
+                plugin.compress(connection, true)
+                return .Drop
+            }
+            // `login_finished` had only the profile.
+            .Replace { bytes: packet[..packet.len() - 17].to_vec() }
+        }
+        (.Play, .ToServer) => {
+            let newer = if id >= protocol.id.PlayServerbound.Attack.index().to_u32() { id + 1 } else { id }
+            renumbered(newer, r.rest())
+        }
+        (.Play, .ToClient) => {
+            let gone = protocol.id.PlayClientbound.SetTime.index().to_u32()
+            if id == gone { return .Drop }
+            let w = plugin.PacketWriter.new(if id > gone { id - 1 } else { id })
+            match protocol.id.PlayClientbound.of(id.to_u64()) {
+                .BlockUpdate => {
+                    w.long(r.long()?)
+                    w.var_int(older_state(r.var_int()?))
+                }
+                .SectionBlocksUpdate => older_changes(mut r, mut w)?,
+                .LevelChunkWithLight => older_chunk(mut r, mut w)?,
+                _ => (),
+            }
+            w.raw(r.rest())
+            .Replace { bytes: w.bytes }
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn renumbered(id: u32, rest: [u8]) -> plugin_wire.PacketVerdict {
+    let w = plugin.PacketWriter.new(id)
+    w.raw(rest)
+    .Replace { bytes: w.bytes }
+}
+
+/// The first packet, which says the client's version. Others than ours are none of our business.
+priv fn Translator.greet(mut t: Translator, connection: u64, mut r: plugin.PacketReader) -> plugin_wire.PacketVerdict
+    needs { plugin.Server } fails { plugin.BadPacket }
+{
+    if r.var_int()? != OLDER { return .Pass }
+    t.known.push(connection)
+    plugin.watch(connection, .ToServer, .Login, [protocol.id.LoginServerbound.Hello.index().to_u32(), protocol.id.LoginServerbound.Key.index().to_u32()])
+    plugin.watch(connection, .ToClient, .Login, [
+        protocol.id.LoginClientbound.SetupCompression.index().to_u32(), protocol.id.LoginClientbound.LoginFinished.index().to_u32()
+    ])
+    plugin.watch_all(connection, .ToServer, .Play)
+    plugin.watch_all(connection, .ToClient, .Play)
+    let w = plugin.PacketWriter.new(protocol.id.HandshakeServerbound.Intention.index().to_u32())
+    w.var_int(protocol.VERSION)
+    w.raw(r.rest())
+    .Replace { bytes: w.bytes }
+}
+
+/// Answers a `hello` with our public key.
+priv fn Translator.ask_for_key(mut t: Translator, connection: u64, hello: Vec<u8>, name: str) -> plugin_wire.PacketVerdict
+    needs { plugin.Server }
+{
+    // Who asks again and again must not fill our memory.
+    if t.logins.any({ login => login.connection == connection }) {
+        refuse(connection)
+        return .Drop
+    }
+    let token = plugin.random(4) catch { plugin.Refused { .. } => return .Pass }
+    let w = plugin.PacketWriter.new(protocol.id.LoginClientbound.Key.index().to_u32())
+    w.text("")
+    let key = public_key()
+    w.var_int(key.len().to_u32())
+    w.raw(key)
+    w.var_int(token.len().to_u32())
+    w.raw(token)
+    send(connection, .ToClient, w.bytes)
+    t.logins.push(Login { connection, hello: hello.clone(), name: name.clone(), token })
+    .Drop
+}
+
+/// Takes the client's key, encrypts with it and has Mojang asked who the player is.
+priv fn Translator.take_key(mut t: Translator, connection: u64, mut r: plugin.PacketReader) -> plugin_wire.PacketVerdict
+    needs { plugin.Server } fails { plugin.BadPacket }
+{
+    let .Some(at) = t.logins.find_index({ login => login.connection == connection }) else { return .Drop }
+    let secret = unlock(r.block()?)
+    let token = unlock(r.block()?)
+    if secret.len() != 16 || token != t.logins[at].token {
+        refuse(connection)
+        return .Drop
+    }
+    plugin.encrypt(connection, secret) catch { plugin.Refused { .. } => return .Drop }
+    plugin.claim(connection, t.logins[at].name, server_hash(secret, public_key())) catch {
+        // The server is in offline mode and takes everyone's word.
+        plugin.Refused { .. } => t.admit(connection, .None)
+    }
+    .Drop
+}
+
+/// Lets the server have the `hello`, and says whose it is if that is certain.
+priv fn Translator.admit(mut t: Translator, connection: u64, account: Option<plugin_wire.Account>) needs { plugin.Server } {
+    let .Some(at) = t.logins.find_index({ login => login.connection == connection }) else { return }
+    if account is .Some(known) {
+        plugin.vouch(connection, known) catch { plugin.Refused { .. } => return refuse(connection) }
+    }
+    send(connection, .ToServer, t.logins[at].hello)
+    let _ = (try t.logins.remove(at))
+}
+
+priv fn refuse(connection: u64) needs { plugin.Server } {
+    let w = plugin.PacketWriter.new(protocol.id.LoginClientbound.LoginDisconnect.index().to_u32())
+    w.text("{\"translate\":\"multiplayer.disconnect.unverified_username\"}")
+    send(connection, .ToClient, w.bytes)
+}
+
+/// Who is gone needs no packet.
+priv fn send(connection: u64, way: plugin_wire.Way, packet: [u8]) needs { plugin.Server } {
+    let _ = try plugin.send(connection, way, packet)
+}

@@ -5,6 +5,9 @@
 // to the server's code, which answers and steps on. So nothing here calls back into the server, and no pointer
 // to its state leaves Blood.
 //
+// All functions here may run on several threads at once, as long as each `Guest` is used by one at a time: Wasmtime shares
+// its engine between threads, and everything else is in the `Guest`. `wasm.Guest` in Blood sees to the latter.
+//
 // The declarations below are the part of the C API of Wasmtime 48 that this file uses, a release with long-term
 // support. `tools/wasmtime/download.sh` says how to compare them with Wasmtime's own headers.
 #define _GNU_SOURCE
@@ -142,12 +145,15 @@ typedef struct Guest {
     int64_t kept;
     // What the plugin asks or answers, and what the server gives it: an event or a reply.
     Buffer from, answer, to;
+    // The function that handles its events.
+    char entry[64];
     char why[512];
 } Guest;
 
 static wasm_engine_t *engine;
-// Whether a plugin runs now. The time that the server takes for its answers is not the plugin's.
-static bool running;
+static pthread_mutex_t opening = PTHREAD_MUTEX_INITIALIZER;
+// How many plugins run now, each on its own thread. The time that the server takes for its answers is not theirs.
+static int running;
 
 static bool fill(Buffer *b, const uint8_t *bytes, size_t len) {
     if (len > b->room) {
@@ -175,13 +181,12 @@ static void *count_epochs(void *unused) {
     struct timespec pause = {0, EPOCH_NS};
     for (;;) {
         nanosleep(&pause, NULL);
-        if (__atomic_load_n(&running, __ATOMIC_RELAXED)) api.wasmtime_engine_increment_epoch(engine);
+        if (__atomic_load_n(&running, __ATOMIC_RELAXED)) api.wasmtime_engine_increment_epoch(__atomic_load_n(&engine, __ATOMIC_ACQUIRE));
     }
     return NULL;
 }
 
-// Opens Wasmtime's library. Returns whether that worked, and otherwise writes why not. Call it from one thread.
-int32_t bloodcraft_wasm_open(const uint8_t *name, size_t len, uint8_t *why, size_t room) {
+static int32_t open_library(const uint8_t *name, size_t len, uint8_t *why, size_t room) {
     if (engine) return 1;
     char path[4096];
     say(path, sizeof path, (const char *)name, len);
@@ -205,7 +210,6 @@ int32_t bloodcraft_wasm_open(const uint8_t *name, size_t len, uint8_t *why, size
     api.wasmtime_config_max_wasm_stack_set(config, PLUGIN_STACK);
     wasm_engine_t *made = api.wasm_engine_new_with_config(config);
     if (!made) { say((char *)why, room, "it does not start", 17); return 0; }
-    engine = made;
 
     // The thread leaves all signals to the server's own.
     sigset_t all, before;
@@ -215,12 +219,21 @@ int32_t bloodcraft_wasm_open(const uint8_t *name, size_t len, uint8_t *why, size
     int failed = pthread_create(&clock, NULL, count_epochs, NULL);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
     if (failed) {
-        engine = NULL;
         say((char *)why, room, "no thread for its clock", 23);
         return 0;
     }
     pthread_detach(clock);
+    // Last, for whoever looks at it without the lock.
+    __atomic_store_n(&engine, made, __ATOMIC_RELEASE);
     return 1;
+}
+
+// Opens Wasmtime's library. Returns whether that worked, and otherwise writes why not.
+int32_t bloodcraft_wasm_open(const uint8_t *name, size_t len, uint8_t *why, size_t room) {
+    pthread_mutex_lock(&opening);
+    int32_t opened = open_library(name, len, why, room);
+    pthread_mutex_unlock(&opening);
+    return opened;
 }
 
 static bool memory_of(wasmtime_caller_t *caller, uint8_t **data, size_t *size) {
@@ -351,10 +364,11 @@ static int32_t broke(Guest *guest, const char *why) {
 
 // Compiles a plugin. The next steps run its start. NULL only without memory; what is wrong with the plugin
 // comes out of the first step.
-Guest *bloodcraft_wasm_new(const uint8_t *code, size_t len, uint64_t most_memory, uint32_t epochs) {
+Guest *bloodcraft_wasm_new(const uint8_t *code, size_t len, const uint8_t *entry, size_t entry_len, uint64_t most_memory, uint32_t epochs) {
     Guest *guest = calloc(1, sizeof *guest);
-    if (!guest || !engine) { free(guest); return NULL; }
+    if (!guest || !__atomic_load_n(&engine, __ATOMIC_ACQUIRE)) { free(guest); return NULL; }
     guest->starts = true;
+    say(guest->entry, sizeof guest->entry, (const char *)entry, entry_len);
     guest->error = api.wasmtime_module_new(engine, code, len, &guest->module);
     if (guest->error) return guest;
     guest->store = api.wasmtime_store_new(engine, NULL, NULL);
@@ -397,17 +411,19 @@ int32_t bloodcraft_wasm_step(Guest *guest) {
     // Not when it was made: other plugins ran since.
     if (guest->start_epochs) api.wasmtime_context_set_epoch_deadline(guest->context, guest->start_epochs);
     guest->start_epochs = 0;
-    __atomic_store_n(&running, true, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&running, 1, __ATOMIC_RELAXED);
     bool is_done = api.wasmtime_call_future_poll(guest->future);
-    __atomic_store_n(&running, false, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&running, 1, __ATOMIC_RELAXED);
     if (!is_done) return ASKS;
     int32_t state = finish(guest);
     if (state != DONE || !guest->starts) return state;
     guest->starts = false;
     wasmtime_extern_t item;
-    if (!api.wasmtime_instance_export_get(guest->context, &guest->instance, "bloodcraft_handle", 17, &item)
+    if (!api.wasmtime_instance_export_get(guest->context, &guest->instance, guest->entry, strlen(guest->entry), &item)
         || item.kind != WASMTIME_EXTERN_FUNC) {
-        return broke(guest, "it exports no function bloodcraft_handle");
+        char why[128];
+        snprintf(why, sizeof why, "it exports no function %s", guest->entry);
+        return broke(guest, why);
     }
     guest->handle = item.of.func;
     return DONE;

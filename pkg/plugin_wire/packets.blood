@@ -1,0 +1,328 @@
+/// What the half of a plugin that filters packets hears and asks. It runs beside the network, away from the game, so
+/// it has events and requests of its own.
+namespace plugin_wire
+
+/// Where a connection is on its way into the game. Packet ids start anew in each.
+@derive(Copy, Eq, Show)
+pub enum Phase { Handshake, Status, Login, Configuration, Play }
+
+pub const PHASES: [Phase; 5] = [.Handshake, .Status, .Login, .Configuration, .Play]
+
+pub fn Phase.number(phase: Phase) -> u8 {
+    match phase { .Handshake => 0, .Status => 1, .Login => 2, .Configuration => 3, .Play => 4 }
+}
+
+/// Which way a packet goes.
+@derive(Copy, Eq, Show)
+pub enum Way { ToClient, ToServer }
+
+/// A set of packet ids. No version of the game has ids above 255.
+@derive(Copy, Eq, Show)
+pub struct PacketIds { pub bits: [u64; 4] }
+
+pub fn PacketIds.none() -> PacketIds { PacketIds { bits: [0; 4] } }
+
+pub fn PacketIds.all() -> PacketIds { PacketIds { bits: [0xFFFF_FFFF_FFFF_FFFF; 4] } }
+
+pub fn PacketIds.of(ids: [u32]) -> PacketIds {
+    let set = PacketIds.none()
+    for id in ids { if id < 256 { set.bits[(id / 64).to_u64()] |= 1u64 << (id % 64).to_u64() } }
+    set
+}
+
+pub fn PacketIds.has(set: PacketIds, id: u32) -> bool {
+    id < 256 && set.bits[(id / 64).to_u64()] >> (id % 64).to_u64() & 1 != 0
+}
+
+pub fn PacketIds.is_empty(set: PacketIds) -> bool { set == PacketIds.none() }
+
+/// Something that Mojang says about an account, such as its skin.
+@derive(Eq, Show)
+pub struct Trait { pub name: str, pub value: str, pub signature: Option<str> }
+
+/// Who a player is, and what others see of them.
+@derive(Eq, Show)
+pub struct Account { pub who: Person, pub traits: Vec<Trait> }
+
+@derive(Eq, Show)
+pub enum PacketEvent {
+    Start { version: u32 }
+    /// Someone connected, perhaps only to ask for the server's status. Nothing was read from them yet. `address` is
+    /// empty if the system does not say.
+    Opened { connection: u64, address: str }
+    /// The server knows who it is. Comes once at most, before the client hears that it may enter.
+    Named { connection: u64, who: Person }
+    /// A packet that the plugin watches for: its id as a VarInt, then its fields.
+    Packet { connection: u64, way: Way, phase: Phase, bytes: Vec<u8> }
+    /// They are gone. The last event of a connection.
+    Closed { connection: u64 }
+    /// From the plugin's other half, in the game.
+    Note { bytes: Vec<u8> }
+    /// What Mojang says to a `Claim`: whose account it is, or `.None` if they do not confirm it.
+    Claimed { connection: u64, account: Option<Account> }
+}
+
+/// What a plugin says to a packet.
+@derive(Eq, Show)
+pub enum PacketVerdict {
+    Pass
+    Drop
+    /// Another packet goes on in its place, with its id first.
+    Replace { bytes: Vec<u8> }
+}
+
+/// The number that the plugin's `bloodcraft_packet` returns. The bytes of a `Replace` travel on their own.
+pub fn PacketVerdict.number(verdict: PacketVerdict) -> u32 {
+    match verdict { .Pass => 0, .Drop => 1, .Replace { .. } => 2 }
+}
+
+@derive(Eq, Show)
+pub enum PacketRequest {
+    /// From now on, packets with these ids on this connection, and no others of this way and phase.
+    Watch { connection: u64, way: Way, phase: Phase, ids: PacketIds }
+    /// Sends a packet of the plugin's own, before the one that it handles now.
+    Send { connection: u64, way: Way, bytes: Vec<u8> }
+    /// Something for the other half, as `Event.Note`.
+    Note { bytes: Vec<u8> }
+    Log { line: str }
+    /// Compresses packets to and from the client from now on, or stops. The server does this by itself where 26.4.1
+    /// expects it, until a plugin has asked once.
+    Compress { connection: u64, on: bool }
+    /// Encrypts everything to and from the client from now on, as the game does with this key of 16 bytes.
+    Encrypt { connection: u64, key: Vec<u8> }
+    /// Asks Mojang whether the player who calls themselves so has proven it with this hash, in online mode only.
+    /// `PacketEvent.Claimed` has the answer.
+    Claim { connection: u64, name: str, server_hash: str }
+    /// The plugin made sure who this is, so the server asks no one, also in online mode. Before the server gets the
+    /// player's `hello`. Bans and the whitelist still count.
+    Vouch { connection: u64, account: Account }
+    /// So many bytes that nobody can guess, 1024 at most. `Reply.File` has them.
+    Random { count: u32 }
+}
+
+priv fn push_way(mut out: std.bytes.Bytes, way: Way) { out.push_byte(if way is .ToServer { 1 } else { 0 }) }
+
+priv fn Input.way(mut input: Input) -> Way fails { Malformed } { if input.flag()? { .ToServer } else { .ToClient } }
+
+priv fn Input.phase(mut input: Input) -> Phase fails { Malformed } {
+    let at = input.at
+    let number = input.byte()?.to_u64()
+    if number >= PHASES.len() { fail Malformed { at } }
+    PHASES[number]
+}
+
+pub fn Input.long(mut input: Input) -> u64 fails { Malformed } {
+    let at = input.skip(8)?
+    std.bytes.load_u64_le(input.bytes, at)
+}
+
+priv fn push_account(mut out: std.bytes.Bytes, account: Account) {
+    push_person(mut out, account.who)
+    out.push_u32_le(account.traits.len().to_u32())
+    for known in account.traits {
+        push_text(mut out, known.name)
+        push_text(mut out, known.value)
+        push_flag(mut out, known.signature is .Some(_))
+        if known.signature is .Some(signature) { push_text(mut out, signature) }
+    }
+}
+
+priv fn Input.account(mut input: Input) -> Account fails { Malformed } {
+    let who = input.person()?
+    let traits: Vec<Trait> = []
+    for _ in 0..input.word()? {
+        let name = input.text()?
+        let value = input.text()?
+        traits.push(Trait { name, value, signature: if input.flag()? { .Some(input.text()?) } else { .None } })
+    }
+    Account { who, traits }
+}
+
+/// The rest of the message.
+priv fn Input.rest(mut input: Input) -> Vec<u8> {
+    let start = input.at
+    input.at = input.bytes.len()
+    input.bytes[start..input.at].to_vec()
+}
+
+pub fn PacketEvent.encode(event: PacketEvent) -> std.bytes.Bytes {
+    match event {
+        .Packet { connection, way, phase, bytes } => packet_event(connection, way, phase, bytes),
+        .Start { version } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(0)
+            out.push_u32_le(version)
+            out
+        }
+        .Opened { connection, address } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(1)
+            out.push_u64_le(connection)
+            push_text(mut out, address)
+            out
+        }
+        .Named { connection, who } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(2)
+            out.push_u64_le(connection)
+            push_person(mut out, who)
+            out
+        }
+        .Closed { connection } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(4)
+            out.push_u64_le(connection)
+            out
+        }
+        .Note { bytes } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(5)
+            out.push_bytes(bytes)
+            out
+        }
+        .Claimed { connection, account } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(6)
+            out.push_u64_le(connection)
+            push_flag(mut out, account is .Some(_))
+            if account is .Some(known) { push_account(mut out, known) }
+            out
+        }
+    }
+}
+
+/// `PacketEvent.Packet` as bytes, without a copy of the packet in between.
+pub fn packet_event(connection: u64, way: Way, phase: Phase, packet: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(3)
+    out.push_u64_le(connection)
+    push_way(mut out, way)
+    out.push_byte(phase.number())
+    out.push_bytes(packet)
+    out
+}
+
+pub fn PacketEvent.decode(bytes: [u8]) -> PacketEvent fails { Malformed } {
+    let input = Input.new(bytes)
+    let event: PacketEvent = match input.byte()? {
+        0 => .Start { version: input.word()? },
+        1 => {
+            let connection = input.long()?
+            .Opened { connection, address: input.text()? }
+        }
+        2 => {
+            let connection = input.long()?
+            .Named { connection, who: input.person()? }
+        }
+        3 => {
+            let connection = input.long()?
+            let way = input.way()?
+            let phase = input.phase()?
+            .Packet { connection, way, phase, bytes: input.rest() }
+        }
+        4 => .Closed { connection: input.long()? },
+        5 => .Note { bytes: input.rest() },
+        6 => {
+            let connection = input.long()?
+            .Claimed { connection, account: if input.flag()? { .Some(input.account()?) } else { .None } }
+        }
+        _ => fail Malformed { at: 0 },
+    }
+    input.end()?
+    event
+}
+
+pub fn PacketRequest.encode(request: PacketRequest) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match request {
+        .Watch { connection, way, phase, ids } => {
+            out.push_byte(0)
+            out.push_u64_le(connection)
+            push_way(mut out, way)
+            out.push_byte(phase.number())
+            for word in ids.bits { out.push_u64_le(word) }
+        }
+        .Send { connection, way, bytes } => {
+            out.push_byte(1)
+            out.push_u64_le(connection)
+            push_way(mut out, way)
+            out.push_bytes(bytes)
+        }
+        .Note { bytes } => {
+            out.push_byte(2)
+            out.push_bytes(bytes)
+        }
+        .Log { line } => {
+            out.push_byte(3)
+            push_text(mut out, line)
+        }
+        .Compress { connection, on } => {
+            out.push_byte(4)
+            out.push_u64_le(connection)
+            push_flag(mut out, on)
+        }
+        .Encrypt { connection, key } => {
+            out.push_byte(5)
+            out.push_u64_le(connection)
+            push_blob(mut out, key)
+        }
+        .Claim { connection, name, server_hash } => {
+            out.push_byte(6)
+            out.push_u64_le(connection)
+            push_text(mut out, name)
+            push_text(mut out, server_hash)
+        }
+        .Vouch { connection, account } => {
+            out.push_byte(7)
+            out.push_u64_le(connection)
+            push_account(mut out, account)
+        }
+        .Random { count } => {
+            out.push_byte(8)
+            out.push_u32_le(count)
+        }
+    }
+    out
+}
+
+pub fn PacketRequest.decode(bytes: [u8]) -> PacketRequest fails { Malformed } {
+    let input = Input.new(bytes)
+    let request: PacketRequest = match input.byte()? {
+        0 => {
+            let connection = input.long()?
+            let way = input.way()?
+            let phase = input.phase()?
+            let ids = PacketIds.none()
+            for i in 0u64..4 { ids.bits[i] = input.long()? }
+            .Watch { connection, way, phase, ids }
+        }
+        1 => {
+            let connection = input.long()?
+            let way = input.way()?
+            .Send { connection, way, bytes: input.rest() }
+        }
+        2 => .Note { bytes: input.rest() },
+        3 => .Log { line: input.text()? },
+        4 => {
+            let connection = input.long()?
+            .Compress { connection, on: input.flag()? }
+        }
+        5 => {
+            let connection = input.long()?
+            .Encrypt { connection, key: input.blob()? }
+        }
+        6 => {
+            let connection = input.long()?
+            let name = input.text()?
+            .Claim { connection, name, server_hash: input.text()? }
+        }
+        7 => {
+            let connection = input.long()?
+            .Vouch { connection, account: input.account()? }
+        }
+        8 => .Random { count: input.word()? },
+        _ => fail Malformed { at: 0 },
+    }
+    input.end()?
+    request
+}

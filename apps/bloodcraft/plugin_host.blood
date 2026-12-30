@@ -26,14 +26,21 @@ priv struct Plugin {
     /// While it handles its first event.
     starts: bool
     broken: bool
+    /// Whether it also wants to run beside the network.
+    filters: bool
 }
 
 /// Every plugin of the server, by their names. One that broke keeps its place.
-pub struct Plugins { list: Vec<Plugin> }
+pub struct Plugins {
+    list: Vec<Plugin>
+    /// Those that filter packets, for `run_network`.
+    pub filters: Vec<FilterCode>
+}
 
 /// Starts every plugin in the folder. One that does not work is left out, and the console hears why.
 pub fn load_plugins(mut game: Game) -> Plugins needs { std.sys.Fs, std.sys.Stdio, wasm.Wasmtime } {
-    let plugins = Plugins { list: [] }
+    let plugins = Plugins { list: [], filters: [] }
+    let codes: Vec<Vec<u8>> = []
     let names = plugin_names() catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind")
@@ -56,8 +63,9 @@ pub fn load_plugins(mut game: Game) -> Plugins needs { std.sys.Fs, std.sys.Stdio
             .Ok((code, files)) => {
                 let kept: u64 = 0
                 for saved in files.values() { kept += saved.len() }
-                let .Some(guest) = wasm.Guest.new(code) else { continue }
-                plugins.list.push(Plugin { name: name.clone(), guest, topics: 0, timers: [], files, kept, starts: true, broken: false })
+                let .Some(guest) = wasm.Guest.new(code, "bloodcraft_handle") else { continue }
+                plugins.list.push(Plugin { name: name.clone(), guest, topics: 0, timers: [], files, kept, starts: true, broken: false, filters: false })
+                codes.push(code.view_of().to_vec())
                 game.plugins.names.push(name.clone())
             }
             .Err(std.sys.IoError { kind, path }) => std.sys.Stdio.eprintln("bloodcraft: cannot read $path: $kind"),
@@ -69,7 +77,11 @@ pub fn load_plugins(mut game: Game) -> Plugins needs { std.sys.Fs, std.sys.Stdio
         let _ = plugins.run(mut game, i)
         let _ = plugins.hand(mut game, i, .Start { version: plugin_wire.VERSION })
         plugins.list[i].starts = false
-        if !plugins.list[i].broken { std.sys.Stdio.eprintln("bloodcraft: plugin ${plugins.list[i].name} runs") }
+        if plugins.list[i].broken { continue }
+        std.sys.Stdio.eprintln("bloodcraft: plugin ${plugins.list[i].name} runs")
+        if plugins.list[i].filters {
+            plugins.filters.push(FilterCode { plugin: i, name: plugins.list[i].name.clone(), code: codes[i].clone() })
+        }
     }
     plugins
 }
@@ -269,6 +281,16 @@ priv fn Plugins.answer(mut plugins: Plugins, mut game: Game, at: u64, request: p
             if (try plugins.list[at].files.get(name)) is .Ok(bytes) { .File { bytes: bytes.view_of().to_vec() } } else { .Missing }
         }
         .Save { name, bytes } => plugins.save(mut game, at, name, bytes),
+        .FilterPackets => {
+            if !plugins.list[at].starts { return .Refused { why: "packets can be filtered only from the start" } }
+            plugins.list[at].filters = true
+            .Done
+        }
+        .Note { bytes } => {
+            if !plugins.list[at].filters { return .Refused { why: "this plugin does not filter packets" } }
+            game.outbox.push(.Note { plugin: at, bytes: bytes.clone() })
+            .Done
+        }
         _ => game.answer_plugin(plugins.list[at].name, request),
     }
 }

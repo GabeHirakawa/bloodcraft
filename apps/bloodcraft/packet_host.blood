@@ -1,0 +1,445 @@
+/// Runs the halves of plugins that filter packets, on the network task. Each is a second start of the plugin's module,
+/// with a memory of its own, so nothing here waits for the game or keeps it waiting.
+///
+/// The plugins stand in a line between the server and its clients, in the order of their names: the first is next to
+/// the server and the last next to the clients. So one that translates for old clients can stand behind all others,
+/// which then see only packets of this version. A plugin sees only what it watches for, on connections where it asked.
+/// The bytes of all others go by untouched.
+namespace bloodcraft
+
+/// The most that may come of one packet, before a plugin is taken to run in circles.
+priv const MOST_PARCELS: u64 = 10_000
+priv const MOST_RANDOM: u32 = 1024
+priv const PACKET_ENTRY: str = "bloodcraft_packet"
+
+/// A plugin that asked to filter packets.
+pub struct FilterCode {
+    /// Its place in the list of plugins.
+    pub plugin: u64
+    pub name: str
+    pub code: Vec<u8>
+}
+
+pub struct Filter {
+    plugin: u64
+    name: str
+    guest: wasm.Guest
+    broken: bool
+}
+
+/// What waits to go through the plugins, or to the client itself.
+pub enum Parcel {
+    /// A packet that has yet to pass the plugin at `at`, or, if there is none, has arrived.
+    Packet { to: ConnectionId, way: plugin_wire.Way, phase: plugin_wire.Phase, at: i64, bytes: Vec<u8> }
+    /// The client compresses from here on, or no more.
+    Compress { to: ConnectionId, on: bool }
+    Encrypt { to: ConnectionId, key: Vec<u8> }
+}
+
+pub struct Filters {
+    list: Vec<Filter>
+    /// The next one is last. Packets that come of one go before all that waited already, which keeps them in order.
+    parcels: Vec<Parcel>
+    /// What turned around: the server's answers to a client, and what a plugin sends against the way of the packet that it
+    /// handles. Its turn comes when everything before it has arrived, as on a real connection.
+    later: std.VecDeque<Parcel>
+    /// Connections that got something, though it was not their turn.
+    touched: Vec<ConnectionId>
+    /// Reused to frame packets, for clients that compress and that do not.
+    packed: protocol.Packets
+    plain: protocol.Packets
+}
+
+/// What plugins want of one connection.
+pub struct Tap {
+    /// For each plugin, way and phase, see `tap_at`. Empty while no plugin watches.
+    watched: Vec<plugin_wire.PacketIds>
+    /// Whether the client compresses, if a plugin decides that.
+    compresses: Option<bool>
+    /// Whether the plugins know who it is.
+    is_named: bool
+}
+
+pub fn Tap.new() -> Tap { Tap { watched: [], compresses: .None, is_named: false } }
+
+pub fn tap_at(filter: u64, way: plugin_wire.Way, phase: plugin_wire.Phase) -> u64 {
+    (filter * plugin_wire.PHASES.len() + phase.number().to_u64()) * 2 + if way is .ToServer { 1 } else { 0 }
+}
+
+pub fn Tap.watch(mut tap: Tap, filters: u64, filter: u64, way: plugin_wire.Way, phase: plugin_wire.Phase, ids: plugin_wire.PacketIds) {
+    if tap.watched.is_empty() {
+        if ids.is_empty() { return }
+        tap.watched = Vec.filled(filters * plugin_wire.PHASES.len() * 2, plugin_wire.PacketIds.none())
+    }
+    tap.watched[tap_at(filter, way, phase)] = ids
+    if tap.watched.all({ set => set.is_empty() }) { tap.watched = [] }
+}
+
+/// All ids that any plugin watches for.
+pub fn Tap.union(tap: Tap, way: plugin_wire.Way, phase: plugin_wire.Phase) -> plugin_wire.PacketIds {
+    let all = plugin_wire.PacketIds.none()
+    let at = tap_at(0, way, phase)
+    while at < tap.watched.len() {
+        for i in 0u64..4 { all.bits[i] |= tap.watched[at].bits[i] }
+        at += plugin_wire.PHASES.len() * 2
+    }
+    all
+}
+
+pub fn Filters.new(threshold: u32) -> Filters {
+    Filters {
+        list: []
+        parcels: []
+        later: std.VecDeque.new()
+        touched: []
+        packed: protocol.Packets.new(.Some(threshold))
+        plain: protocol.Packets.new()
+    }
+}
+
+pub fn Filters.is_empty(filters: Filters) -> bool { filters.list.is_empty() }
+
+/// Starts the plugins, before the first client may connect.
+pub fn Network.start_filters(mut network: Network, codes: Vec<FilterCode>) needs { Wiring } {
+    for code in codes {
+        let .Some(guest) = wasm.Guest.new(code.code, PACKET_ENTRY) else { continue }
+        network.filters.list.push(Filter { plugin: code.plugin, name: code.name.clone(), guest, broken: false })
+    }
+    for i in 0..network.filters.list.len() {
+        // The first run makes the plugin ready for events.
+        let _ = network.run_filter(i, false)
+        let _ = network.consult(i, plugin_wire.PacketEvent.Start { version: plugin_wire.VERSION }.encode(), true)
+    }
+    network.drain_parcels(0)
+}
+
+pub fn Filters.release(mut filters: Filters) needs { Wiring } {
+    for filter in move std.mem.replace(mut filters.list, []) { wasm.Guest.release(filter.guest) }
+}
+
+/// Lets a plugin handle an event. What it sends waits in `parcels` or `later` afterwards. `way` is that of the packet, if
+/// the event is one.
+pub fn Network.consult(mut network: Network, filter: u64, event: std.bytes.Bytes, is_start: bool = false, way: Option<plugin_wire.Way> = .None) -> plugin_wire.PacketVerdict needs { Wiring } {
+    if network.filters.list[filter].broken { return .Pass }
+    network.filters.list[filter].guest.begin(event, is_start)
+    network.run_filter(filter, true, way)
+}
+
+pub fn Network.run_filter(mut network: Network, filter: u64, may_ask: bool, way: Option<plugin_wire.Way> = .None) -> plugin_wire.PacketVerdict needs { Wiring } {
+    let sent: Vec<Parcel> = []
+    let verdict: plugin_wire.PacketVerdict = .Pass
+    loop {
+        match network.filters.list[filter].guest.step() {
+            .Done { result, answer } => {
+                verdict = match result {
+                    1 => .Drop,
+                    2 => .Replace { bytes: answer },
+                    _ => .Pass,
+                }
+                break
+            }
+            .Asks { request } => {
+                let reply: plugin_wire.Reply = match (try plugin_wire.PacketRequest.decode(request)) {
+                    .Ok(known) => if may_ask { network.grant(filter, known, mut sent) } else { .Refused { why: "too early" } },
+                    .Err(_) => .Refused { why: "the server does not know this request" },
+                }
+                network.filters.list[filter].guest.reply(reply.encode())
+            }
+            .Failed { why } => {
+                let name = network.filters.list[filter].name.clone()
+                let _ = network.game.try_send(.Line("bloodcraft: plugin $name broke and filters no more packets: ${on_one_line(why)}"))
+                network.filters.list[filter].broken = true
+                break
+            }
+        }
+    }
+    let ahead: Vec<Parcel> = []
+    let has_turned = false
+    for parcel in move sent {
+        if way is .Some(way) && parcel is .Packet { way: other, .. } && other != way { has_turned = true }
+        // The rest keeps its place behind that.
+        if has_turned { network.filters.later.push_back(move parcel) } else { ahead.push(move parcel) }
+    }
+    ahead.reverse()
+    for parcel in move ahead { network.filters.parcels.push(move parcel) }
+    verdict
+}
+
+/// Does what a plugin asks for. What has to keep its place among the packets goes to `sent`.
+pub fn Network.grant(mut network: Network, filter: u64, move request: plugin_wire.PacketRequest, mut sent: Vec<Parcel>) -> plugin_wire.Reply
+    needs { std.sys.Random }
+{
+    match move request {
+        .Watch { connection, way, phase, ids } => {
+            let .Some(at) = network.find(ConnectionId { raw: connection }) else { return .Missing }
+            network.connections[at].tap.watch(network.filters.list.len(), filter, way, phase, ids)
+        }
+        .Send { connection, way, bytes } => {
+            let to = ConnectionId { raw: connection }
+            let .Some(at) = network.find(to) else { return .Missing }
+            if bytes.is_empty() || bytes.len() >= protocol.MAX_FRAME { return .Refused { why: "a packet has 1 to ${protocol.MAX_FRAME - 1} bytes" } }
+            let phase = network.connections[at].session.place()
+            sent.push(.Packet { to, way, phase, at: next_filter(filter.to_i64(), way), bytes })
+        }
+        .Note { bytes } => { let _ = network.game.try_send(.Note { plugin: network.filters.list[filter].plugin, bytes }) }
+        .Log { line } => {
+            for each in line.split("\n") {
+                let _ = network.game.try_send(.Line("[${network.filters.list[filter].name}] $each"))
+            }
+        }
+        .Compress { connection, on } => {
+            let to = ConnectionId { raw: connection }
+            if network.find(to) is .None { return .Missing }
+            sent.push(.Compress { to, on })
+        }
+        .Encrypt { connection, key } => {
+            let to = ConnectionId { raw: connection }
+            if network.find(to) is .None { return .Missing }
+            if key.len() != 16 { return .Refused { why: "a key has 16 bytes" } }
+            sent.push(.Encrypt { to, key })
+        }
+        .Claim { connection, name, server_hash } => {
+            let to = ConnectionId { raw: connection }
+            if network.find(to) is .None { return .Missing }
+            // Nobody answers claims then.
+            if !network.lobby.config.online_mode { return .Refused { why: "the server is in offline mode" } }
+            let _ = network.accounts.try_send(Claim { connection: to, name, server_id: server_hash, plugin: .Some(filter) })
+        }
+        .Vouch { connection, account } => {
+            let .Some(at) = network.find(ConnectionId { raw: connection }) else { return .Missing }
+            if !protocol.is_player_name(account.who.name) { return .Refused { why: "a name has 1 to 16 visible characters" } }
+            if !network.connections[at].session.vouch(profile_of(account)) { return .Refused { why: "the player said hello already" } }
+        }
+        .Random { count } => {
+            if count > MOST_RANDOM { return .Refused { why: "$MOST_RANDOM bytes at most" } }
+            let bytes = std.sys.Random.bytes(count.to_u64()) catch { std.os.Errno { .. } => return .Refused { why: "the system has none" } }
+            return .File { bytes: bytes.view_of().to_vec() }
+        }
+    }
+    .Done
+}
+
+pub fn next_filter(filter: i64, way: plugin_wire.Way) -> i64 { if way is .ToClient { filter + 1 } else { filter - 1 } }
+
+pub fn profile_of(account: plugin_wire.Account) -> protocol.Profile {
+    let properties = [protocol.Property { name: t.name.clone(), value: t.value.clone(), signature: t.signature.clone() } for t in account.traits]
+    protocol.Profile { id: account.who.id, name: account.who.name.clone(), properties }
+}
+
+pub fn account_of(profile: protocol.Profile) -> plugin_wire.Account {
+    let traits = [plugin_wire.Trait { name: p.name.clone(), value: p.value.clone(), signature: p.signature.clone() } for p in profile.properties]
+    plugin_wire.Account { who: plugin_wire.Person { id: profile.id, name: profile.name.clone() }, traits }
+}
+
+/// Tells every plugin about a connection.
+pub fn Network.tell_filters(mut network: Network, event: plugin_wire.PacketEvent) needs { Wiring } {
+    if network.filters.list.is_empty() { return }
+    let bytes = event.encode()
+    for i in 0..network.filters.list.len() {
+        let waiting = network.filters.parcels.len()
+        let _ = network.consult(i, bytes)
+        network.drain_parcels(waiting, false)
+    }
+    network.drain_parcels(network.filters.parcels.len())
+}
+
+/// Tells the plugins who a player is, once that is sure.
+pub fn Network.name_player(mut network: Network, at: u64) needs { Wiring } {
+    if network.filters.list.is_empty() || network.connections[at].tap.is_named { return }
+    let .Some(profile) = network.connections[at].session.known_profile() else { return }
+    network.connections[at].tap.is_named = true
+    let who = plugin_wire.Person { id: profile.id, name: profile.name }
+    network.tell_filters(.Named { connection: network.connections[at].id.raw, who })
+}
+
+/// Gives a plugin Mojang's answer to its claim.
+pub fn Network.tell_claimer(mut network: Network, filter: u64, who: ConnectionId, move verdict: Verdict) needs { Wiring } {
+    let account: Option<plugin_wire.Account> = if verdict is .Confirmed(profile) { .Some(account_of(profile)) } else { .None }
+    let _ = network.consult(filter, plugin_wire.PacketEvent.Claimed { connection: who.raw, account }.encode())
+    network.drain_parcels(0)
+}
+
+/// Gives a plugin what its other half has for it.
+pub fn Network.pass_note(mut network: Network, plugin: u64, bytes: Vec<u8>) needs { Wiring } {
+    let .Some(filter) = network.filters.list.find_index({ filter => filter.plugin == plugin }) else { return }
+    let _ = network.consult(filter, plugin_wire.PacketEvent.Note { bytes: bytes.clone() }.encode())
+    network.drain_parcels(0)
+}
+
+/// Sends what plugins gave connections whose turn it was not.
+pub fn Network.push_out_touched(mut network: Network) needs { Wiring } {
+    while (try network.filters.touched.pop()) is .Ok(who) {
+        if network.find(who) is .Some(at) { network.push_out(at) }
+    }
+}
+
+/// Puts bytes from the server's side into a connection's outbox, past the plugins that watch. `wire` is as
+/// `protocol.Packets` made it for where the session is now.
+pub fn Network.post(mut network: Network, at: u64, wire: [u8]) needs { Wiring } {
+    if wire.len == 0 { return }
+    let compressed = network.connections[at].session.compresses()
+    let phase = network.connections[at].session.place()
+    let is_framed = (network.connections[at].tap.compresses ?? compressed) == compressed
+    let watched = network.connections[at].tap.union(.ToClient, phase)
+    if is_framed && watched.is_empty() {
+        network.connections[at].session.seal(wire, mut network.connections[at].outbox)
+        return
+    }
+    let to = network.connections[at].id
+    // Up to `sealed`, everything is in the outbox.
+    let sealed: u64 = 0
+    let next: u64 = 0
+    while protocol.frame_at(wire, next) is .Some(frame) {
+        next = frame.end
+        if is_framed {
+            let is_watched = if frame.id(wire, compressed) is .Some(id) { watched.has(id) } else { false }
+            if !is_watched { continue }
+        }
+        network.connections[at].session.seal(wire[sealed..frame.start], mut network.connections[at].outbox)
+        sealed = frame.end
+        let bytes: Vec<u8> = []
+        let unpacked = try frame.unpack(wire, compressed, mut bytes)
+        assert unpacked is .Ok(_)
+        network.filters.parcels.push(.Packet { to, way: .ToClient, phase, at: 0, bytes })
+        network.drain_parcels(0)
+        // The plugin may have changed what it wants, and how the client reads.
+        is_framed = (network.connections[at].tap.compresses ?? compressed) == compressed
+        watched = network.connections[at].tap.union(.ToClient, phase)
+    }
+    network.connections[at].session.seal(wire[sealed..wire.len], mut network.connections[at].outbox)
+}
+
+/// Handles what the client sent, packet by packet, with the plugins in between.
+pub fn Network.read_filtered(mut network: Network, at: u64) needs { Wiring } {
+    let to = network.connections[at].id
+    network.connections[at].session.feed(mut network.input)
+    while !network.sends_too_much(at) && network.connections[at].session.next_packet() {
+        network.connections[at].packets_this_second += 1
+        let bytes = network.connections[at].session.take_packet()
+        let phase = network.connections[at].session.place()
+        let last = network.filters.list.len().to_i64() - 1
+        network.filters.parcels.push(.Packet { to, way: .ToServer, phase, at: last, bytes })
+        network.drain_parcels(0)
+    }
+    // A broken frame ends the session with a word to the client.
+    network.post_session(at)
+}
+
+/// Passes on what the session itself has for the client.
+pub fn Network.post_session(mut network: Network, at: u64) needs { Wiring } {
+    let wire = network.connections[at].session.out.take_wire()
+    network.post(at, wire)
+}
+
+/// Moves what waits past the plugins, until only the first `keep` parcels are left. If those are none, what turned around
+/// has its turn too, unless it should not yet.
+pub fn Network.drain_parcels(mut network: Network, keep: u64, with_later: bool = true) needs { Wiring } {
+    let count: u64 = 0
+    loop {
+        if network.filters.parcels.len() <= keep {
+            if keep > 0 || !with_later { return }
+            let .Some(turned) = network.filters.later.pop_front() else { return }
+            network.filters.parcels.push(move turned)
+        }
+        let .Ok(parcel) = (try network.filters.parcels.pop()) else { return }
+        count += 1
+        if count > MOST_PARCELS {
+            network.filters.parcels.truncate(keep)
+            network.filters.later.clear()
+            let _ = network.game.try_send(.Line("bloodcraft: plugins send packets in circles, so the rest of them is lost"))
+            return
+        }
+        match move parcel {
+            .Packet { to, way, phase, at, bytes } => network.pass_on(to, way, phase, at, move bytes),
+            .Compress { to, on } => if network.find(to) is .Some(at) {
+                network.connections[at].tap.compresses = .Some(on)
+                network.connections[at].session.steer(on)
+            }
+            .Encrypt { to, key } => if network.find(to) is .Some(at) {
+                if !network.connections[at].session.encrypt(key) {
+                    network.connections[at].session.refuse(protocol.Text.translated("disconnect.packetError"))
+                }
+            }
+        }
+    }
+}
+
+/// Moves one packet to the next plugin that watches for it, or to its end.
+pub fn Network.pass_on(
+    mut network: Network, to: ConnectionId, way: plugin_wire.Way, phase: plugin_wire.Phase, from_: i64, move bytes: Vec<u8>,
+) needs { Wiring } {
+    let .Some(at) = network.find(to) else { return }
+    let id = protocol.packet_id(bytes)
+    // A plugin may send some at once, and the one before this can have moved the client on.
+    let phase = if way is .ToServer { network.connections[at].session.place() } else { phase }
+    let filter = from_
+    let count = network.filters.list.len().to_i64()
+    while filter >= 0 && filter < count {
+        let i = filter.to_u64()
+        filter = next_filter(filter, way)
+        if network.connections[at].tap.watched.is_empty() { break }
+        let is_watched = if id is .Some(id) { network.connections[at].tap.watched[tap_at(i, way, phase)].has(id) } else { false }
+        if !is_watched || network.filters.list[i].broken { continue }
+        // What the plugin sends goes first, so this packet has to wait below it.
+        let below = network.filters.parcels.len()
+        let next: Option<Vec<u8>> = match network.consult(i, plugin_wire.packet_event(to.raw, way, phase, bytes), false, .Some(way)) {
+            .Pass => .Some(bytes),
+            .Drop => .None,
+            .Replace { bytes: other } => if other.is_empty() || other.len() >= protocol.MAX_FRAME { .None } else { .Some(other) },
+        }
+        if next is .Some(rest) {
+            let inserted = try network.filters.parcels.insert(below, .Packet { to, way, phase, at: filter, bytes: rest })
+            assert inserted is .Ok(_)
+        }
+        return
+    }
+    if way is .ToServer { network.arrive(at, bytes) } else { network.put_out(at, phase, bytes) }
+}
+
+/// A packet for the server is past all plugins.
+pub fn Network.arrive(mut network: Network, at: u64, packet: [u8]) needs { Wiring } {
+    if network.connections[at].closing { return }
+    let events = std.mem.replace(mut network.events, [])
+    network.connections[at].session.handle(packet, network.lobby, mut events)
+    network.events = events
+    network.report(at)
+    network.settle(at)
+}
+
+/// Takes what the session has for the client while it is clear how that is framed, and tells the plugins who the player
+/// is if that is certain now. They hear it before the client hears that it may enter.
+pub fn Network.settle(mut network: Network, at: u64) needs { Wiring } {
+    if network.filters.is_empty() { return }
+    let to = network.connections[at].id
+    let wire = network.connections[at].session.out.take_wire()
+    let compressed = network.connections[at].session.compresses()
+    let phase = network.connections[at].session.place()
+    let next: u64 = 0
+    while protocol.frame_at(wire, next) is .Some(frame) {
+        next = frame.end
+        let bytes: Vec<u8> = []
+        let unpacked = try frame.unpack(wire, compressed, mut bytes)
+        assert unpacked is .Ok(_)
+        network.filters.later.push_back(.Packet { to, way: .ToClient, phase, at: 0, bytes })
+    }
+    network.touch(to)
+    network.name_player(at)
+}
+
+/// A packet for the client is past all plugins.
+pub fn Network.put_out(mut network: Network, at: u64, phase: plugin_wire.Phase, packet: [u8]) {
+    // The session may be ahead of this packet, but the client is not.
+    let compresses = network.connections[at].tap.compresses ?? phase is .Configuration | .Play
+    let framed = if compresses { try network.filters.packed.raw(packet) } else { try network.filters.plain.raw(packet) }
+    if framed is .Err(_) {
+        let _ = network.game.try_send(.Line("bloodcraft: a packet from a plugin is too long to send, so it is lost"))
+        return
+    }
+    let wire = if compresses { network.filters.packed.take_wire() } else { network.filters.plain.take_wire() }
+    network.connections[at].session.seal(wire, mut network.connections[at].outbox)
+    network.touch(network.connections[at].id)
+}
+
+pub fn Network.touch(mut network: Network, who: ConnectionId) {
+    if !network.filters.touched.contains(who) { network.filters.touched.push(who) }
+}

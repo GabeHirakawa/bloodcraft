@@ -36,7 +36,7 @@ A package may depend only on packages above it in this table.
 | `pkg/drops` | Loot tables, item modifiers and numbers of data packs, rolled for whatever implements `World` | none | Add commands and server administration |
 | `pkg/advancements` | Advancements: the tree, what sets them off, each player's progress and its form in the save | none | Add advancements |
 | `pkg/plugin_wire` | What the server and its plugins tell each other: events, requests and replies as bytes | none | Add server plugin support |
-| `pkg/plugin` | The toolkit for [plugins](plugins.md) written in Blood, compiled to WebAssembly; `examples` has two | none | Add server plugin support |
+| `pkg/plugin` | The toolkit for [plugins](plugins.md) written in Blood, compiled to WebAssembly; `examples` has four | none | Add server plugin support |
 | `pkg/wasm` | Runs WebAssembly modules with Wasmtime's library, which it opens only for the first plugin | that library, a thread | Add server plugin support |
 | `pkg/island` | The small world on the website: `blocks` and `physics`, compiled to WebAssembly for [`site`](../site/README.md) | none | Design the Bloodcraft website |
 | `apps/bloodcraft` | Sockets, login, the tick loop, game rules, configuration | all | Let players join the server |
@@ -745,6 +745,10 @@ Its side is `plugins.blood`, where tests play without any plugin running:
   if `game.plugins.wants(topic)`. That check is all that an event costs without plugins.
 - **A plugin's request** goes to `Game.answer_plugin`. It may change anything, since it comes between ticks or between messages. While it is
   answered, the plugin waits on a stack of its own (`bloodcraft_ask` in `pkg/wasm/host.c`), so C never calls into Blood.
+- **Packets** go through `packet_host.blood`, on the network's task: `Network.post` for what goes out and
+  `Network.read_filtered` for what comes in. It runs a second instance of each plugin that asked for that, and what such a
+  plugin says to the game comes as `ToGame.Note`. A connection that no plugin watches takes the old way, after one look at
+  `Tap.watched`. What plugins send waits on a stack, `Filters.parcels`, so that packets keep their order without recursion.
 - **The format** has a version, `plugin_wire.VERSION`. New events and requests do not change it, other fields do.
 
 Mods, which add blocks, items or packets, do not exist yet. They could be modules of the same kind with more to import;

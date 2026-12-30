@@ -62,6 +62,12 @@ pub struct Session {
     priv joined: bool
     /// What the client has yet to answer to show that it is there.
     priv beat: Option<u64>
+    /// Where the client is, also once the session has closed.
+    priv place: plugin_wire.Phase
+    /// Whether a plugin decides what the client compresses.
+    priv is_steered: bool
+    /// Who the player is, if a plugin made sure of that.
+    priv vouched: Option<protocol.Profile>
     /// How the client broke the protocol, for whoever debugs it.
     pub fault: Option<protocol.Error>
 }
@@ -101,6 +107,9 @@ pub fn Session.new(move secrets: Secrets, address: str = "") -> Session {
         settings: .None
         joined: false
         beat: .None
+        place: .Handshake
+        is_steered: false
+        vouched: .None
         fault: .None
     }
 }
@@ -121,17 +130,79 @@ pub fn Session.receive(
     lobby: Lobby,
     mut events: Vec<SessionEvent>,
 ) {
+    session.feed(mut bytes)
+    while session.next_packet() {
+        let packet = std.mem.replace(mut session.packet, [])
+        session.handle(packet, lobby, mut events)
+        session.packet = packet
+    }
+}
+
+/// The first half of `receive`, for whoever wants to see the packets: `next_packet` and `handle` are the other.
+pub fn Session.feed(mut session: Session, mut bytes: [u8]) {
     if session.incoming.take() is .Some(cipher) {
         cipher.decrypt(mut bytes)
         session.incoming = .Some(cipher)
     }
     session.frames.feed(bytes)
-    session.read_packets(lobby, mut events) catch {
+}
+
+/// Makes `packet` the next one from the client. False if there is none, or the session closed.
+pub fn Session.next_packet(mut session: Session) -> bool {
+    if session.is_closed() { return false }
+    session.frames.next(mut session.packet) catch {
         e => {
-            session.fault = .Some(e)
-            session.refuse(protocol.Text.translated("disconnect.packetError"))
+            session.give_up(e)
+            false
         }
     }
+}
+
+/// The packet that `next_packet` found.
+pub fn Session.take_packet(mut session: Session) -> Vec<u8> { std.mem.replace(mut session.packet, []) }
+
+/// Does what a packet from the client asks for.
+pub fn Session.handle(mut session: Session, packet: [u8], lobby: Lobby, mut events: Vec<SessionEvent>) {
+    session.obey(packet, lobby, mut events) catch { e => session.give_up(e) }
+}
+
+priv fn Session.give_up(mut session: Session, fault: protocol.Error) {
+    session.fault = .Some(fault)
+    session.refuse(protocol.Text.translated("disconnect.packetError"))
+}
+
+/// Where the client is on its way into the game. Everything in `out` belongs there, if `out` was taken after every
+/// packet.
+pub fn Session.place(session: Session) -> plugin_wire.Phase { session.place }
+
+/// Whether the packets in `out` are compressed, or have the header for it.
+pub fn Session.compresses(session: Session) -> bool { session.place is .Configuration | .Play }
+
+/// Who the player is, from when that is certain until they are in the game.
+pub fn Session.known_profile(session: Session) -> Option<protocol.Profile> { session.profile.clone() }
+
+/// Lets a plugin decide from now on whether the client compresses its packets.
+pub fn Session.steer(mut session: Session, compressed: bool) {
+    session.is_steered = true
+    session.frames.set_compression(compressed)
+}
+
+/// Encrypts everything from here on with a plugin's key. False if the client sent something after it already, or
+/// all is encrypted.
+pub fn Session.encrypt(mut session: Session, key: [u8]) -> bool
+    requires key.len == 16
+{
+    if session.outgoing is .Some(_) || !session.frames.is_empty() { return false }
+    session.incoming = .Some(protocol.StreamCipher.new(key, key))
+    session.outgoing = .Some(protocol.StreamCipher.new(key, key))
+    true
+}
+
+/// Takes a plugin's word for who the player is. False if it comes too late.
+pub fn Session.vouch(mut session: Session, profile: protocol.Profile) -> bool {
+    if !(session.phase is .Handshake | .Login) { return false }
+    session.vouched = .Some(profile.clone())
+    true
 }
 
 /// Appends bytes that `protocol.Packets` made to `outbox`, encrypted if this connection is. Every
@@ -156,33 +227,34 @@ pub fn Session.refuse(mut session: Session, reason: protocol.Text) {
     session.phase = .Closed
 }
 
-priv fn Session.read_packets(
+priv fn Session.obey(
     mut session: Session,
+    packet: [u8],
     lobby: Lobby,
     mut events: Vec<SessionEvent>,
 ) fails { protocol.Error } {
-    while !session.is_closed() && session.frames.next(mut session.packet)? {
-        match session.phase {
-            .Handshake => session.on_handshake(protocol.decode_handshake(session.packet)?),
-            .Status => session.on_status(protocol.decode_status(session.packet)?, lobby),
-            .Login | .Exchanging | .Verifying | .Encrypting | .Admitted => {
-                session.on_login(protocol.decode_login(session.packet)?, lobby, mut events)?
-            }
-            .Configuration | .ChoosingPack | .Configured => {
-                session.on_configuration(protocol.decode_configuration(session.packet)?, lobby, mut events)?
-            }
-            .Play => events.push(.Packet(protocol.decode_play(session.packet)?)),
-            .Closed => (),
+    match session.phase {
+        .Handshake => session.on_handshake(protocol.decode_handshake(packet)?),
+        .Status => session.on_status(protocol.decode_status(packet)?, lobby),
+        .Login | .Exchanging | .Verifying | .Encrypting | .Admitted => {
+            session.on_login(protocol.decode_login(packet)?, lobby, mut events)?
         }
+        .Configuration | .ChoosingPack | .Configured => {
+            session.on_configuration(protocol.decode_configuration(packet)?, lobby, mut events)?
+        }
+        .Play => events.push(.Packet(protocol.decode_play(packet)?)),
+        .Closed => (),
     }
 }
 
 priv fn Session.on_handshake(mut session: Session, intention: protocol.Intention) {
     if intention.next is .Status {
         session.phase = .Status
+        session.place = .Status
         return
     }
     session.phase = .Login
+    session.place = .Login
     if intention.protocol != protocol.VERSION {
         session.refuse(protocol.Text.translated(
             "multiplayer.disconnect.incompatible",
@@ -215,7 +287,10 @@ priv fn Session.on_login(
     match move packet {
         .Hello { name, .. } => {
             if !(session.phase is .Login) { fail .BadValue }
-            if lobby.config.online_mode {
+            if session.vouched.take() is .Some(profile) {
+                session.profile = .Some(profile)
+                session.admit(lobby)?
+            } else if lobby.config.online_mode {
                 let exchange = protocol.KeyExchange.new(session.secrets.key, session.secrets.salt)
                 session.out.key(exchange)
                 session.exchange = .Some(exchange)
@@ -228,9 +303,10 @@ priv fn Session.on_login(
         }
         .Acknowledged => {
             if !(session.phase is .Admitted) { fail .BadValue }
-            session.frames.enable_compression()
+            if !session.is_steered { session.frames.enable_compression() }
             session.out.enable_compression(lobby.config.compression_threshold)
             session.phase = .Configuration
+            session.place = .Configuration
             session.out.brand("bloodcraft")
             if !lobby.config.bug_report_link.is_empty() { session.out.link_bug_reports(lobby.config.bug_report_link) }
             session.out.enable_vanilla_features()
@@ -324,6 +400,7 @@ priv fn Session.on_configuration(
             let .Some(profile) = session.profile.take() else { fail .BadValue }
             let .Some(settings) = session.settings.take() else { fail .BadValue }
             session.phase = .Play
+            session.place = .Play
             session.joined = true
             session.frames.set_max_frame(protocol.MAX_FRAME)
             events.push(.Joined { profile, settings })
