@@ -9,6 +9,10 @@ priv const PATIENCE: u32 = 200
 
 /// Anyone can send datagrams, also with false addresses.
 priv const MOST_GUESTS: u64 = 20
+/// Bytes of a signature.
+priv const SIGNATURE: u64 = 256
+/// How a text without colors begins, which the game writes as NBT.
+priv const STRING_TAG: u8 = 8
 
 priv struct Guest {
     /// Where their datagrams come from.
@@ -17,6 +21,8 @@ priv struct Guest {
     connection: u64
     is_playing: bool
     silence: u32
+    /// The signature of the newest chat message that has one.
+    signature: Vec<u8>
 }
 
 pub struct Guests { list: Vec<Guest> }
@@ -67,7 +73,7 @@ priv fn Guests.hear(mut guests: Guests, address: str, line: str) needs { plugin.
         w.long(0) // The time, and a random number for a signature that there is not.
         w.long(0)
         w.flag(false)
-        w.var_int(0) // Which messages were seen.
+        w.var_int(0) // Messages seen since the last answer: `acknowledge` said all of them.
         w.raw([0, 0, 0, 0])
         guests.list[at].say(protocol.id.PlayServerbound.Chat.index(), w.bytes)
     }
@@ -79,7 +85,7 @@ priv fn Guests.let_in(mut guests: Guests, address: str, name: str) needs { plugi
     let connection = plugin.connect(host) catch { plugin.Refused { why } => return plugin.log_beside("cannot let $name in: $why") }
     // No account of Mojang's has an id that starts like this.
     let id = std.Uuid { hi: 0, lo: std.hash.fnv1a(std.bytes.of_str(name)) }
-    let guest = Guest { address: address.clone(), name: name.clone(), connection, is_playing: false, silence: 0 }
+    let guest = Guest { address: address.clone(), name: name.clone(), connection, is_playing: false, silence: 0, signature: [] }
     plugin.vouch(connection, plugin_wire.Account { who: plugin_wire.Person { id, name: name.clone() }, traits: [] }) catch {
         plugin.Refused { why } => {
             plugin.log_beside("cannot let $name in: $why")
@@ -123,6 +129,12 @@ priv fn Guest.take(mut guest: Guest, phase: plugin_wire.Phase, packet: Vec<u8>) 
             .SelectKnownPacks => guest.say(protocol.id.ConfigurationServerbound.SelectKnownPacks.index(), r.rest()),
             .KeepAlive => guest.say(protocol.id.ConfigurationServerbound.KeepAlive.index(), r.rest()),
             .Ping => guest.say(protocol.id.ConfigurationServerbound.Pong.index(), r.rest()),
+            .ResourcePackPush => {
+                let w = plugin.PacketWriter { bytes: [] }
+                w.uuid(r.uuid()?)
+                w.var_int(0) // It is loaded. The server waits for an answer, and may insist on this one.
+                guest.say(protocol.id.ConfigurationServerbound.ResourcePack.index(), w.bytes)
+            }
             .FinishConfiguration => guest.say(protocol.id.ConfigurationServerbound.FinishConfiguration.index(), []),
             _ => (),
         }
@@ -139,13 +151,30 @@ priv fn Guest.take(mut guest: Guest, phase: plugin_wire.Phase, packet: Vec<u8>) 
                 let _ = r.var_int()?
                 let _ = r.uuid()?
                 let _ = r.var_int()?
-                if r.flag()? { for _ in 0u64..32 { let _ = r.long()? } } // The signature.
+                if r.flag()? { guest.acknowledge(r.raw(SIGNATURE)?) }
                 guest.tell("chat ${r.text()?}")
+            }
+            // Words that nobody signed, or that a plugin changed. This reads those without colors.
+            .DisguisedChat => if r.byte()? == STRING_TAG {
+                let length = r.short()?.to_u64()
+                let bytes = r.raw(length)?
+                let words = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return }
+                guest.tell("chat $words")
             }
             _ => (),
         }
         _ => (),
     }
+}
+
+/// The server sends away who leaves too many signed messages without an answer.
+priv fn Guest.acknowledge(mut guest: Guest, move signature: Vec<u8>) needs { plugin.Server } {
+    // The server counts a message that comes twice in a row once.
+    if guest.signature == signature { return }
+    guest.signature = signature
+    let w = plugin.PacketWriter { bytes: [] }
+    w.var_int(1)
+    guest.say(protocol.id.PlayServerbound.ChatAck.index(), w.bytes)
 }
 
 /// Goes where the server puts them.
