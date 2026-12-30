@@ -10,8 +10,7 @@
 		'Redstone, pistons, water, lava, fire and weather',
 		'Mining, crafting, brewing, enchanting and fishing',
 		'Beacons, sculk, trial chambers, elytra and fireworks',
-		'Commands, command blocks, functions and data packs',
-		'Advancements, statistics, teams and scoreboards',
+		'Commands, data packs, advancements and scoreboards',
 		'Whitelist, bans, RCON and resource packs',
 		'Worlds that the official server can open'
 	];
@@ -22,6 +21,7 @@
 	<h2>What’s in the chest</h2>
 	<ul>
 		{#each works as thing (thing)}<li>{thing}</li>{/each}
+		<li><span>Plugins of its own, and <a href="/plugins" data-sveltekit-reload>a guide to write them</a></span></li>
 	</ul>
 	<h3>Not yet</h3>
 	<ul class="missing">

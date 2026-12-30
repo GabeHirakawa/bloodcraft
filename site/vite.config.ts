@@ -28,6 +28,8 @@ export default defineConfig({
 			}
 		})
 	],
+	// The plugin guide and its examples are outside this folder.
+	server: { fs: { allow: ['..'] } },
 	// Fonts are better off as files of their own, which browsers keep.
 	build: { assetsInlineLimit: 0 }
 });
