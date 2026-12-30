@@ -99,6 +99,23 @@ fewer blocks. `package.blood` lists `bloodcraft_packet` among the `symbols` too.
   online mode, so a plugin that vouches has to be sure.
 - What a plugin changes here, the game does not know. If it hides a block, a player can still walk into it.
 
+## Players from elsewhere
+
+The half beside the network can let players in who have no connection to the server and do not speak its protocol, as Geyser
+does for the Bedrock edition. [`examples/doorway`](../examples/doorway/guests.blood) shows it with guests who send lines of
+text:
+
+- `plugin.listen_at` opens a port of the plugin's own for datagrams (UDP), which come as `Datagram`. `plugin.send_datagram`
+  answers.
+- `plugin.connect` makes a connection whose client is the plugin. It says all that a client has to, from the handshake on,
+  with `plugin.send` and `.ToServer`, and gets every packet for the client as `Packet`, without watching. Other plugins see
+  and filter these packets like anyone's.
+- `plugin.vouch` tells the server who it is, before the plugin says `hello` for them. Check first that it is true.
+- `plugin.tick_every` gives the plugin a clock, for what has to be sent again and for guests who fell silent.
+- `plugin.close` ends a connection, this kind or any other.
+
+The server ends such connections for the same reasons as all others, such as a `keep_alive` without an answer.
+
 ## Other languages
 
 The module exports its memory as `memory`, and a function:
@@ -176,6 +193,7 @@ Events, requests and replies start with a byte that says which one it is. Fields
 | Block | 5 | block `text` |
 | File | 6 | bytes `bytes` |
 | Ran | 7 | output `text` |
+| Connected | 8 | connection `u64` |
 
 The half that filters packets has events and requests of its own. A `way` is a `bool`, 1 for packets to the server. A
 `phase` is a `u8`: Handshake, Status, Login, Configuration, Play. An `account` is a `person`, a count as `u32` and as many
@@ -190,6 +208,8 @@ properties: name `text`, value `text`, and a `bool` that says whether a signatur
 | Closed | 4 | connection `u64` |
 | Note | 5 | the rest of the event |
 | Claimed | 6 | connection `u64`, a `bool`, and if it is 1 an `account` |
+| Datagram | 7 | sender `text`, such as `10.0.0.1:19132`, then the datagram |
+| Tick | 8 | |
 
 | Request | Byte | Fields | Reply |
 |---|---|---|---|
@@ -202,6 +222,11 @@ properties: name `text`, value `text`, and a `bool` that says whether a signatur
 | Claim | 6 | connection `u64`, name `text`, hash `text` | Done, Missing |
 | Vouch | 7 | connection `u64`, `account` | Done, Missing |
 | Random | 8 | count `u32` | File |
+| Listen | 9 | address `text`, such as `0.0.0.0:19132` | Done |
+| Tell | 10 | receiver `text`, then the datagram | Done |
+| Connect | 11 | address of the player `text` | Connected |
+| Close | 12 | connection `u64` | Done, Missing |
+| Tick | 13 | milliseconds `u32` | Done |
 
 Ignore events that you do not know: newer servers send more, but only to plugins that ask for them.
 

@@ -10,6 +10,11 @@ namespace bloodcraft
 /// The most that may come of one packet, before a plugin is taken to run in circles.
 priv const MOST_PARCELS: u64 = 10_000
 priv const MOST_RANDOM: u32 = 1024
+/// The most datagrams of one plugin before the connections get their turn.
+priv const DATAGRAMS_PER_TURN: u64 = 64
+priv const LARGEST_DATAGRAM: u64 = 0xFFFF
+priv const MILLISECOND: u64 = 1_000_000
+priv const SHORTEST_TICK: u32 = 10
 priv const PACKET_ENTRY: str = "bloodcraft_packet"
 
 /// A plugin that asked to filter packets.
@@ -25,6 +30,9 @@ pub struct Filter {
     name: str
     guest: wasm.Guest
     broken: bool
+    /// The nanoseconds between its ticks, or 0 if it wants none, and when the next one is due.
+    pace: u64
+    next_tick: u64
 }
 
 /// What waits to go through the plugins, or to the client itself.
@@ -34,6 +42,9 @@ pub enum Parcel {
     /// The client compresses from here on, or no more.
     Compress { to: ConnectionId, on: bool }
     Encrypt { to: ConnectionId, key: Vec<u8> }
+    /// The plugin brought someone in.
+    Open { to: ConnectionId, address: str }
+    Close { to: ConnectionId }
 }
 
 pub struct Filters {
@@ -58,9 +69,11 @@ pub struct Tap {
     compresses: Option<bool>
     /// Whether the plugins know who it is.
     is_named: bool
+    /// The plugin that is the client, for players who are not connected to the server itself.
+    client: Option<u64>
 }
 
-pub fn Tap.new() -> Tap { Tap { watched: [], compresses: .None, is_named: false } }
+pub fn Tap.new() -> Tap { Tap { watched: [], compresses: .None, is_named: false, client: .None } }
 
 pub fn tap_at(filter: u64, way: plugin_wire.Way, phase: plugin_wire.Phase) -> u64 {
     (filter * plugin_wire.PHASES.len() + phase.number().to_u64()) * 2 + if way is .ToServer { 1 } else { 0 }
@@ -75,8 +88,9 @@ pub fn Tap.watch(mut tap: Tap, filters: u64, filter: u64, way: plugin_wire.Way, 
     if tap.watched.all({ set => set.is_empty() }) { tap.watched = [] }
 }
 
-/// All ids that any plugin watches for.
+/// All ids that any plugin has to see.
 pub fn Tap.union(tap: Tap, way: plugin_wire.Way, phase: plugin_wire.Phase) -> plugin_wire.PacketIds {
+    if tap.client is .Some(_) { return plugin_wire.PacketIds.all() }
     let all = plugin_wire.PacketIds.none()
     let at = tap_at(0, way, phase)
     while at < tap.watched.len() {
@@ -103,7 +117,8 @@ pub fn Filters.is_empty(filters: Filters) -> bool { filters.list.is_empty() }
 pub fn Network.start_filters(mut network: Network, codes: Vec<FilterCode>) needs { Wiring } {
     for code in codes {
         let .Some(guest) = wasm.Guest.new(code.code, PACKET_ENTRY) else { continue }
-        network.filters.list.push(Filter { plugin: code.plugin, name: code.name.clone(), guest, broken: false })
+        network.filters.list.push(Filter { plugin: code.plugin, name: code.name.clone(), guest, broken: false, pace: 0, next_tick: 0 })
+        network.ports.push_linear(.None)
     }
     for i in 0..network.filters.list.len() {
         // The first run makes the plugin ready for events.
@@ -166,9 +181,7 @@ pub fn Network.run_filter(mut network: Network, filter: u64, may_ask: bool, way:
 }
 
 /// Does what a plugin asks for. What has to keep its place among the packets goes to `sent`.
-pub fn Network.grant(mut network: Network, filter: u64, move request: plugin_wire.PacketRequest, mut sent: Vec<Parcel>) -> plugin_wire.Reply
-    needs { std.sys.Random }
-{
+pub fn Network.grant(mut network: Network, filter: u64, move request: plugin_wire.PacketRequest, mut sent: Vec<Parcel>) -> plugin_wire.Reply needs { Wiring } {
     match move request {
         .Watch { connection, way, phase, ids } => {
             let .Some(at) = network.find(ConnectionId { raw: connection }) else { return .Missing }
@@ -179,7 +192,10 @@ pub fn Network.grant(mut network: Network, filter: u64, move request: plugin_wir
             let .Some(at) = network.find(to) else { return .Missing }
             if bytes.is_empty() || bytes.len() >= protocol.MAX_FRAME { return .Refused { why: "a packet has 1 to ${protocol.MAX_FRAME - 1} bytes" } }
             let phase = network.connections[at].session.place()
-            sent.push(.Packet { to, way, phase, at: next_filter(filter.to_i64(), way), bytes })
+            // What a client says passes all plugins, also if the client is one.
+            let is_client = way is .ToServer && network.connections[at].tap.client == .Some(filter)
+            let next = if is_client { network.filters.list.len().to_i64() - 1 } else { next_filter(filter.to_i64(), way) }
+            sent.push(.Packet { to, way, phase, at: next, bytes })
         }
         .Note { bytes } => { let _ = network.game.try_send(.Note { plugin: network.filters.list[filter].plugin, bytes }) }
         .Log { line } => {
@@ -215,8 +231,82 @@ pub fn Network.grant(mut network: Network, filter: u64, move request: plugin_wir
             let bytes = std.sys.Random.bytes(count.to_u64()) catch { std.os.Errno { .. } => return .Refused { why: "the system has none" } }
             return .File { bytes: bytes.view_of().to_vec() }
         }
+        .Listen { address } => return network.listen_at(filter, address),
+        .Tell { to, bytes } => {
+            let .Ok(peer) = (try std.sys.SocketAddr.parse(to)) else { return .Refused { why: "$to is no address" } }
+            let .Some(port) = network.ports[filter] else { return .Refused { why: "you listen nowhere" } }
+            // Datagrams may get lost, so it does not matter if the system has no room for one.
+            let _ = try std.sys.Net.send_to(port, peer, bytes)
+        }
+        .Connect { address } => {
+            let .Some(to) = network.admit(.None, address, .Some(filter)) else { return .Refused { why: "the server is full" } }
+            sent.push(.Open { to, address })
+            return .Connected { connection: to.raw }
+        }
+        .Close { connection } => {
+            let to = ConnectionId { raw: connection }
+            if network.find(to) is .None { return .Missing }
+            sent.push(.Close { to })
+        }
+        .Tick { every } => {
+            if every > 0 && every < SHORTEST_TICK { return .Refused { why: "$SHORTEST_TICK milliseconds at least" } }
+            network.filters.list[filter].pace = every.to_u64() * MILLISECOND
+            network.filters.list[filter].next_tick = std.sys.Clock.now() + network.filters.list[filter].pace
+        }
     }
     .Done
+}
+
+/// Opens a port for datagrams.
+priv fn Network.listen_at(mut network: Network, filter: u64, address: str) -> plugin_wire.Reply needs { std.sys.Net, std.sys.Poll } {
+    if network.ports[filter] is .Some(_) { return .Refused { why: "you listen already" } }
+    let .Ok(own) = (try std.sys.SocketAddr.parse(address)) else { return .Refused { why: "$address is no address" } }
+    let port = std.sys.bind_udp(own) catch { e => return .Refused { why: "cannot listen at $address: ${e.kind}" } }
+    let watched = try {
+        std.sys.Net.set_nonblocking(port, true)?
+        let token = std.sys.Token { raw: FIRST_PORT + filter }
+        std.sys.Poll.register_fd(mut network.poller, port.borrow(), token, std.sys.Interest.of(.Readable))?
+    }
+    if watched is .Err(e) {
+        std.sys.Net.close_quiet(move port)
+        return .Refused { why: "cannot listen at $address: ${e.kind}" }
+    }
+    let old: Option<std.os.Fd> = .Some(move port)
+    std.mem.swap(mut old, mut network.ports[filter])
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    .Done
+}
+
+/// Gives a plugin what came to its port.
+pub fn Network.hear_datagrams(mut network: Network, filter: u64) needs { Wiring } {
+    for _ in 0..DATAGRAMS_PER_TURN {
+        network.input.clear()
+        let .Some(port) = network.ports[filter] else { return }
+        // It also fails with what the system says about earlier answers that nobody took.
+        let .Ok(info) = (try std.sys.Net.recv_from(port, mut network.input, LARGEST_DATAGRAM)) else { return }
+        let event: plugin_wire.PacketEvent = .Datagram { from_: info.addr.text(), bytes: network.input.view_of().to_vec() }
+        let _ = network.consult(filter, event.encode())
+        network.drain_parcels(0)
+    }
+}
+
+/// Tells plugins that want it how time passes, and says how long the network may sleep.
+pub fn Network.tick_filters(mut network: Network) -> u64 needs { Wiring } {
+    let rest = SECOND
+    for i in 0..network.filters.list.len() {
+        if network.filters.list[i].pace == 0 || network.filters.list[i].broken { continue }
+        let now = std.sys.Clock.now()
+        if now >= network.filters.list[i].next_tick {
+            // After a long pause, one tick is enough.
+            let next = network.filters.list[i].next_tick + network.filters.list[i].pace
+            network.filters.list[i].next_tick = if next > now { next } else { now + network.filters.list[i].pace }
+            let _ = network.consult(i, plugin_wire.PacketEvent.Tick.encode())
+            network.drain_parcels(0)
+            network.push_out_touched()
+        }
+        rest = std.num.min(rest, network.filters.list[i].next_tick.saturating_sub(std.sys.Clock.now()))
+    }
+    rest
 }
 
 pub fn next_filter(filter: i64, way: plugin_wire.Way) -> i64 { if way is .ToClient { filter + 1 } else { filter - 1 } }
@@ -360,6 +450,16 @@ pub fn Network.drain_parcels(mut network: Network, keep: u64, with_later: bool =
                     network.connections[at].session.refuse(protocol.Text.translated("disconnect.packetError"))
                 }
             }
+            .Open { to, address } => {
+                let waiting = network.filters.parcels.len()
+                network.tell_filters(.Opened { connection: to.raw, address })
+                network.drain_parcels(waiting)
+            }
+            .Close { to } => if network.find(to) is .Some(at) {
+                // Whoever holds its place in the list now goes on with it, so it goes later.
+                network.begin_close(at)
+                network.touch(to)
+            }
         }
     }
 }
@@ -379,7 +479,7 @@ pub fn Network.pass_on(
         filter = next_filter(filter, way)
         if network.connections[at].tap.watched.is_empty() { break }
         let is_watched = if id is .Some(id) { network.connections[at].tap.watched[tap_at(i, way, phase)].has(id) } else { false }
-        if !is_watched || network.filters.list[i].broken { continue }
+        if !is_watched || network.filters.list[i].broken || network.connections[at].tap.client == .Some(i) { continue }
         // What the plugin sends goes first, so this packet has to wait below it.
         let below = network.filters.parcels.len()
         let next: Option<Vec<u8>> = match network.consult(i, plugin_wire.packet_event(to.raw, way, phase, bytes), false, .Some(way)) {
@@ -427,7 +527,12 @@ pub fn Network.settle(mut network: Network, at: u64) needs { Wiring } {
 }
 
 /// A packet for the client is past all plugins.
-pub fn Network.put_out(mut network: Network, at: u64, phase: plugin_wire.Phase, packet: [u8]) {
+pub fn Network.put_out(mut network: Network, at: u64, phase: plugin_wire.Phase, packet: [u8]) needs { Wiring } {
+    if network.connections[at].tap.client is .Some(filter) {
+        let to = network.connections[at].id
+        let _ = network.consult(filter, plugin_wire.packet_event(to.raw, .ToClient, phase, packet), false, .Some(.ToClient))
+        return
+    }
     // The session may be ahead of this packet, but the client is not.
     let compresses = network.connections[at].tap.compresses ?? phase is .Configuration | .Play
     let framed = if compresses { try network.filters.packed.raw(packet) } else { try network.filters.plain.raw(packet) }

@@ -1,0 +1,208 @@
+/// Speaks the game's own protocol for guests who do not. To the server, each is a player like any other.
+namespace doorway
+
+priv const ADDRESS: str = "0.0.0.0:25599"
+/// A player's own clock ticks 20 times a second.
+priv const TICK: u32 = 50
+/// Ticks after which a guest who says nothing has gone.
+priv const PATIENCE: u32 = 200
+
+/// Anyone can send datagrams, also with false addresses.
+priv const MOST_GUESTS: u64 = 20
+/// Bytes of a signature.
+priv const SIGNATURE: u64 = 256
+/// How a text without colors begins, which the game writes as NBT.
+priv const STRING_TAG: u8 = 8
+
+priv struct Guest {
+    /// Where their datagrams come from.
+    address: str
+    name: str
+    connection: u64
+    is_playing: bool
+    silence: u32
+    /// The signature of the newest chat message that has one.
+    signature: Vec<u8>
+}
+
+pub struct Guests { list: Vec<Guest> }
+
+pub fn open_door() -> Guests needs { plugin.Server } {
+    plugin.listen_at(ADDRESS) catch { plugin.Refused { why } => plugin.log_beside(why) }
+    plugin.tick_every(TICK)
+    Guests { list: [] }
+}
+
+pub fn Guests.react(mut guests: Guests, event: plugin_wire.PacketEvent) -> plugin_wire.PacketVerdict needs { plugin.Server } {
+    match event {
+        .Datagram { from_, bytes } => {
+            let line = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .Pass }
+            guests.hear(from_, line)
+        }
+        .Packet { connection, phase, bytes, .. } => if guests.at(connection) is .Some(at) {
+            guests.list[at].take(phase, bytes) catch { plugin.BadPacket { .. } => plugin.close(connection) }
+        }
+        .Tick => for guest in mut guests.list {
+            guest.silence += 1
+            if guest.silence > PATIENCE { plugin.close(guest.connection) }
+            if guest.is_playing { guest.say(protocol.id.PlayServerbound.ClientTickEnd.index(), []) }
+        }
+        .Closed { connection } => if guests.at(connection) is .Some(at) {
+            plugin.send_datagram(guests.list[at].address, std.bytes.of_str("bye"))
+            guests.list.retain { guest => guest.connection != connection }
+        }
+        _ => (),
+    }
+    .Pass
+}
+
+priv fn Guests.at(guests: Guests, connection: u64) -> Option<u64> { guests.list.find_index { guest => guest.connection == connection } }
+
+/// Does what a guest says.
+priv fn Guests.hear(mut guests: Guests, address: str, line: str) needs { plugin.Server } {
+    let known = guests.list.find_index({ guest => guest.address == address })
+    let .Some(at) = known else {
+        if line.starts_with("join ") && guests.list.len() < MOST_GUESTS { guests.let_in(address, "${line[5..]}") }
+        return
+    }
+    guests.list[at].silence = 0
+    if line == "leave" { plugin.close(guests.list[at].connection) }
+    if line.starts_with("say ") && guests.list[at].is_playing {
+        let w = plugin.PacketWriter { bytes: [] }
+        w.text("${line[4..]}")
+        w.long(0) // The time, and a random number for a signature that there is not.
+        w.long(0)
+        w.flag(false)
+        w.var_int(0) // Messages seen since the last answer: `acknowledge` said all of them.
+        w.raw([0, 0, 0, 0])
+        guests.list[at].say(protocol.id.PlayServerbound.Chat.index(), w.bytes)
+    }
+}
+
+/// Connects a guest. A real plugin asks first for proof of who that is, as the server believes it.
+priv fn Guests.let_in(mut guests: Guests, address: str, name: str) needs { plugin.Server } {
+    let host = address.split(":")[0].clone()
+    let connection = plugin.connect(host) catch { plugin.Refused { why } => return plugin.log_beside("cannot let $name in: $why") }
+    // No account of Mojang's has an id that starts like this.
+    let id = std.Uuid { hi: 0, lo: std.hash.fnv1a(std.bytes.of_str(name)) }
+    let guest = Guest { address: address.clone(), name: name.clone(), connection, is_playing: false, silence: 0, signature: [] }
+    plugin.vouch(connection, plugin_wire.Account { who: plugin_wire.Person { id, name: name.clone() }, traits: [] }) catch {
+        plugin.Refused { why } => {
+            plugin.log_beside("cannot let $name in: $why")
+            return plugin.close(connection)
+        }
+    }
+    let intention = plugin.PacketWriter { bytes: [] }
+    intention.var_int(protocol.VERSION)
+    intention.text("localhost")
+    intention.short(25565)
+    intention.var_int(2) // To play.
+    guest.say(protocol.id.HandshakeServerbound.Intention.index(), intention.bytes)
+    let hello = plugin.PacketWriter { bytes: [] }
+    hello.text(name)
+    hello.uuid(id)
+    guest.say(protocol.id.LoginServerbound.Hello.index(), hello.bytes)
+    guests.list.push(guest)
+}
+
+/// Sends the server a packet of the guest's.
+priv fn Guest.say(guest: Guest, id: u64, fields: [u8]) needs { plugin.Server } {
+    let w = plugin.PacketWriter.new(id.to_u32())
+    w.raw(fields)
+    // Who is gone needs no packet.
+    let _ = try plugin.send(guest.connection, .ToServer, w.bytes)
+}
+
+priv fn Guest.tell(guest: Guest, line: str) needs { plugin.Server } { plugin.send_datagram(guest.address, std.bytes.of_str(line)) }
+
+/// Answers what every client has to, and tells the guest what they can understand.
+priv fn Guest.take(mut guest: Guest, phase: plugin_wire.Phase, packet: Vec<u8>) needs { plugin.Server } fails { plugin.BadPacket } {
+    let r = plugin.PacketReader.new(packet)
+    let id = r.var_int()?.to_u64()
+    match phase {
+        .Login => if id == protocol.id.LoginClientbound.LoginFinished.index() {
+            guest.say(protocol.id.LoginServerbound.LoginAcknowledged.index(), [])
+            guest.say(protocol.id.ConfigurationServerbound.ClientInformation.index(), settings())
+        }
+        .Configuration => match protocol.id.ConfigurationClientbound.of(id) {
+            // The same list back: this client knows all that the server does, or does not care.
+            .SelectKnownPacks => guest.say(protocol.id.ConfigurationServerbound.SelectKnownPacks.index(), r.rest()),
+            .KeepAlive => guest.say(protocol.id.ConfigurationServerbound.KeepAlive.index(), r.rest()),
+            .Ping => guest.say(protocol.id.ConfigurationServerbound.Pong.index(), r.rest()),
+            .ResourcePackPush => {
+                let w = plugin.PacketWriter { bytes: [] }
+                w.uuid(r.uuid()?)
+                w.var_int(0) // It is loaded. The server waits for an answer, and may insist on this one.
+                guest.say(protocol.id.ConfigurationServerbound.ResourcePack.index(), w.bytes)
+            }
+            .FinishConfiguration => guest.say(protocol.id.ConfigurationServerbound.FinishConfiguration.index(), []),
+            _ => (),
+        }
+        .Play => match protocol.id.PlayClientbound.of(id) {
+            .KeepAlive => guest.say(protocol.id.PlayServerbound.KeepAlive.index(), r.rest()),
+            .Ping => guest.say(protocol.id.PlayServerbound.Pong.index(), r.rest()),
+            .ChunkBatchFinished => {
+                let w = plugin.PacketWriter { bytes: [] }
+                w.float(9.0) // Chunks that this client wants in a tick.
+                guest.say(protocol.id.PlayServerbound.ChunkBatchReceived.index(), w.bytes)
+            }
+            .PlayerPosition => guest.arrive(mut r)?,
+            .PlayerChat => {
+                let _ = r.var_int()?
+                let _ = r.uuid()?
+                let _ = r.var_int()?
+                if r.flag()? { guest.acknowledge(r.raw(SIGNATURE)?) }
+                guest.tell("chat ${r.text()?}")
+            }
+            // Words that nobody signed, or that a plugin changed. This reads those without colors.
+            .DisguisedChat => if r.byte()? == STRING_TAG {
+                let length = r.short()?.to_u64()
+                let bytes = r.raw(length)?
+                let words = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return }
+                guest.tell("chat $words")
+            }
+            _ => (),
+        }
+        _ => (),
+    }
+}
+
+/// The server sends away who leaves too many signed messages without an answer.
+priv fn Guest.acknowledge(mut guest: Guest, move signature: Vec<u8>) needs { plugin.Server } {
+    // The server counts a message that comes twice in a row once.
+    if guest.signature == signature { return }
+    guest.signature = signature
+    let w = plugin.PacketWriter { bytes: [] }
+    w.var_int(1)
+    guest.say(protocol.id.PlayServerbound.ChatAck.index(), w.bytes)
+}
+
+/// Goes where the server puts them.
+priv fn Guest.arrive(mut guest: Guest, mut r: plugin.PacketReader) needs { plugin.Server } fails { plugin.BadPacket } {
+    let w = plugin.PacketWriter { bytes: [] }
+    w.var_int(r.var_int()?)
+    // The first time, these are where the player is. This client never moves, so it does not matter that they can be
+    // steps from there later.
+    for _ in 0u64..3 { w.long(r.long()?) }
+    for _ in 0u64..3 { let _ = r.long()? }
+    for _ in 0u64..2 { w.int(r.int()?) }
+    guest.say(protocol.id.PlayServerbound.AcceptTeleportation.index(), w.bytes)
+    if guest.is_playing { return }
+    guest.is_playing = true
+    guest.say(protocol.id.PlayServerbound.PlayerLoaded.index(), [])
+    guest.tell("welcome ${guest.name}")
+}
+
+priv fn settings() -> Vec<u8> {
+    let w = plugin.PacketWriter { bytes: [] }
+    w.text("en_us")
+    w.byte(2) // View distance.
+    w.var_int(0) // All chat, with colors.
+    w.flag(true)
+    w.byte(0x7F) // Every part of the skin.
+    w.var_int(1) // Right-handed.
+    w.flag(false) // No filter for text.
+    w.flag(true) // May be listed.
+    w.var_int(0) // All particles.
+    w.bytes
+}
