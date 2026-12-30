@@ -40,9 +40,10 @@
 		<div class="content">
 			<nav aria-label="Main">
 				<a href="#crowd">Speed</a>
-				<a href="#same">Same world</a>
+				<a class="less" href="#same">Same world</a>
 				<a href="#works">What works</a>
 				<a href="#run">Download</a>
+				<a href="/plugins" data-sveltekit-reload>Plugins</a>
 				<a href={source}>GitHub</a>
 			</nav>
 			<h1><Wordmark /></h1>
@@ -134,6 +135,10 @@
 		}
 		nav a {
 			font-size: 18px;
+		}
+		/* So that the rest stays on one line. */
+		nav .less {
+			display: none;
 		}
 		.play :global(.copy) {
 			gap: 10px;
