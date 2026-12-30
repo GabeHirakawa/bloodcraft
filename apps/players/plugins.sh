@@ -18,7 +18,7 @@ mkdir -p "$work/plugins/keeper"
 
 cd "$(dirname "$0")/../.."
 tools/wasmtime/download.sh "$work/plugins"
-for name in homes keeper older quiet; do tools/plugins/build.sh "examples/$name" "$work/plugins/$name.wasm"; done
+for name in doorway homes keeper older quiet; do tools/plugins/build.sh "examples/$name" "$work/plugins/$name.wasm"; done
 # One that translates stands next to the clients, so that the others see packets of this version.
 mv "$work/plugins/older.wasm" "$work/plugins/zz_older.wasm"
 echo "no plugin" > "$work/plugins/broken.wasm"
@@ -31,7 +31,7 @@ echo spawn-protection=0 > server.properties
 server=$!
 trap 'kill -TERM $server 2>/dev/null' INT TERM
 outcome=0
-"$players" "$address" --wait 60 --only plugins --only filtered_packets --only older_clients || outcome=$?
+"$players" "$address" --wait 60 --only plugins --only doorway --only filtered_packets --only older_clients || outcome=$?
 kill -TERM $server
 wait $server || outcome=$?
 # expect WHAT FILE: the file holds the words.
